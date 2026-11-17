@@ -53,7 +53,9 @@
               currentBranch="$(git symbolic-ref --short HEAD)"
               debug "currentBranch=''${currentBranch}"
 
-              if ${helpers.notFlag "force"}; then
+              if [ "$hostenv_type" != "production" ]; then
+                debug "Environment is not production; skipping confirmation"
+              elif ${helpers.notFlag "force"}; then
                 if [ ! "$currentBranch" = "$hostenv_env_name" ]; then
                   deploy_msg="$hostenv_emoji  Deploy '$currentBranch' to environment '$hostenv_env_name'?"
                   default="--default=false"
