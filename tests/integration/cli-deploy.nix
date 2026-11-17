@@ -27,6 +27,50 @@ asserts.assertRun {
   script = ''
     cli=${cli}/bin/hostenv
 
+    # Run the generated deploy preflight without starting any remote operations.
+    sed -n '/^[[:space:]]*currentBranch=/,/^[[:space:]]*debug .*mkdir/{
+      /debug .*mkdir/d
+      p
+    }' "$cli" > deploy-preflight.sh
+    test -s deploy-preflight.sh
+
+    check_confirmation() {
+      local environment_type="$1" target="$2" forced="$3" expected_status="$4"
+      local status=0
+      (
+        hostenv_type="$environment_type"
+        hostenv_env_name="$target"
+        hostenv_emoji=""
+        force="$forced"
+        git() { printf 'main\n'; }
+        debug() { :; }
+        # Declining must stop production deployments before remote work begins.
+        gum() { printf '%s\n' "$*"; return 1; }
+        source deploy-preflight.sh
+        printf 'proceed\n'
+      ) > preflight.out || status=$?
+      if [ "$status" -ne "$expected_status" ]; then
+        printf 'Unexpected confirmation status for %s / %s / force=%s: %s\n' \
+          "$environment_type" "$target" "$forced" "$status" >&2
+        exit 1
+      fi
+      if [ "$expected_status" -eq 0 ]; then
+        test "$(cat preflight.out)" = proceed
+      else
+        grep -Fq 'confirm ' preflight.out
+        ! grep -Fq proceed preflight.out
+      fi
+    }
+
+    check_confirmation production main "" 67
+    check_confirmation production live "" 67
+    grep -Fq -- '--default=false' preflight.out
+    check_confirmation production main 1 0
+    for environment_type in testing development; do
+      check_confirmation "$environment_type" main "" 0
+      check_confirmation "$environment_type" preview "" 0
+    done
+
     assert_cli_contains() {
       expected="$1"
       reason="$2"
