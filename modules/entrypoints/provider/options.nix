@@ -63,21 +63,6 @@ let
         };
       };
 
-      userPackages = userInfo:
-        let
-          envOnly = packages.lib.filterAttrs (name: _: builtins.elem name envUsers) userInfo.users.users;
-        in
-        {
-          users.users = packages.lib.concatMapAttrs
-            (name: _user:
-              let
-                userPackage = inputs.${name}.packages.${system}.${(environmentWith name).hostenv.environmentName};
-              in
-              { ${name}.packages = [ userPackage ]; }
-            )
-            envOnly;
-        };
-
       envUserMismatch =
         let
           envs = envsForNode;
@@ -229,7 +214,6 @@ let
             (nodePath + "/configuration.nix")
             nodeConfig
             (sopsSecrets nodeConfig)
-            (userPackages nodeConfig)
           ];
       }
     else
@@ -291,6 +275,10 @@ let
     in
     {
       inherit inputs config environmentsWith;
+
+      apps = forEachSystem (system: {
+        deploy-rs = deploy-rs.apps.${system}.deploy-rs;
+      });
 
       packages = forEachSystem (system:
         let

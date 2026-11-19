@@ -223,6 +223,21 @@ in
               import ../../tests/integration/provider-migration-vm.nix {
                 inherit pkgs;
               };
+
+            provider-independent-deploy-vm-test =
+              import ../../tests/integration/provider-independent-deploy-vm.nix {
+                inherit pkgs;
+                inherit (inputs) deploy-rs;
+                hostenvTopLevelModule = cfgTop.flake.modules.nixos.hostenv-top-level;
+              };
+          } // lib.optionalAttrs (system == "x86_64-linux") {
+            provider-arm64-deploy-vm-test =
+              import ../../tests/integration/provider-independent-deploy-vm.nix {
+                inherit pkgs;
+                inherit (inputs) deploy-rs;
+                hostenvTopLevelModule = cfgTop.flake.modules.nixos.hostenv-top-level;
+                targetPkgs = import inputs.nixpkgs { system = "aarch64-linux"; };
+              };
           };
         }
       );

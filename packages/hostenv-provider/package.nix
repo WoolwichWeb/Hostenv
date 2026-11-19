@@ -9,7 +9,7 @@ let
       pkgs.haskell.lib.dontHaddock raw;
   runtimeInputs = [
     pkgs.jq
-    pkgs.bind
+    pkgs.bind.dnsutils
     pkgs.curl
   ];
 in

@@ -60,6 +60,12 @@ flake-check:
           echo "Cachix write token unavailable; running without cache uploads"
           nix flake check --show-trace --print-build-logs --keep-failed
         fi
+    # nix flake check builds the system, the healthy application and the test
+    # executable. Run it separately to build the deliberately broken application
+    # in the CI runner's Nix store and check for the expected hash mismatch.
+    - |
+        system=$(nix eval --impure --raw --expr builtins.currentSystem)
+        nix run ".#checks.$system.provider-nixos-system-independent-build"
   rules:
     - if: '$CI_MERGE_REQUEST_DRAFT == true'
       when: never

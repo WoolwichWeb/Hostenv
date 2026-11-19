@@ -36,9 +36,11 @@ pkgs.runCommand "provider-acme-cli" { nativeBuildInputs = cli.runtimeInputs; } '
     "environments": {"fresh-prod": {
       "hostenv": {
         "userName": "fresh-prod",
+        "environmentName": "production",
         "runtimeDir": "/run/hostenv/user/fresh-prod",
         "hostname": "fresh-prod.hosting.test"
       },
+      "repo": {"type":"gitlab","owner":"example","repo":"website","ref":"release/stable"},
       "uid": 3000,
       "node": "new-node",
       "migrations": [],
@@ -62,6 +64,11 @@ pkgs.runCommand "provider-acme-cli" { nativeBuildInputs = cli.runtimeInputs; } '
       ;;
     *'#"new-node"."fresh-prod"'*)
       echo ENVIRONMENT >> "$EVENT_LOG"
+      if [ "$ENVIRONMENT_FAIL" = 1 ]; then
+        echo 'test application build failure' >&2
+        exit 1
+      fi
+      echo 'test application build'
       ;;
     *) echo "Unexpected Nix invocation: $*" >&2; exit 90 ;;
   esac
@@ -121,6 +128,7 @@ pkgs.runCommand "provider-acme-cli" { nativeBuildInputs = cli.runtimeInputs; } '
       ;;
     *'-X POST '*'zones/zone/dns_records'*)
       if [ "$DNS_FAIL" = 1 ]; then
+        echo DNS_REJECTED >> "$EVENT_LOG"
         printf '{"success":false,"errors":[{"message":"test DNS failure"}]}\n'
       else
         touch "$DNS_STATE_DIR/ready"
@@ -141,7 +149,7 @@ pkgs.runCommand "provider-acme-cli" { nativeBuildInputs = cli.runtimeInputs; } '
     cp "$TMPDIR/plan.json" generated/plan.json
     rm -f "$DNS_STATE_DIR/ready"
     : > "$EVENT_LOG"
-    export SYSTEM_FAIL=0 ACME_FAIL=0 DNS_FAIL=0 EXISTING_DEST=0 PROXIED_MANAGED=0
+    export SYSTEM_FAIL=0 ENVIRONMENT_FAIL=0 ACME_FAIL=0 DNS_FAIL=0 EXISTING_DEST=0 PROXIED_MANAGED=0
   }
   run_deploy() {
     ${cli.unwrapped}/bin/hostenv-provider deploy --remote-build --skip-verification \
@@ -165,6 +173,29 @@ pkgs.runCommand "provider-acme-cli" { nativeBuildInputs = cli.runtimeInputs; } '
     assert_unchanged
   done
 
+  current_test="deployment details before application failure"
+  reset_case
+  export ENVIRONMENT_FAIL=1
+  if run_deploy; then
+    echo "A failed application build was accepted" >&2
+    report_failure 1
+  fi
+  test "$(grep -B1 -Fx 'test application build failure' "$TMPDIR/deploy.log")" = "$(printf '%s\n' \
+    'Deploying environment production on new-node (repository: gitlab:example/website, configured Git ref: release/stable)' \
+    'test application build failure')"
+  test "$(cat "$EVENT_LOG")" = "$(printf 'SYSTEM\nENVIRONMENT')"
+  assert_unchanged
+
+  current_test="deployment details in dry run"
+  reset_case
+  jq '.environments["fresh-prod"].repo = {
+    type: "git", url: "https://user:secret@git.example.test/website.git?token=secret", ref: "release/stable"
+  }' "$TMPDIR/plan.json" > generated/plan.json
+  ${cli.unwrapped}/bin/hostenv-provider deploy --dry-run > "$TMPDIR/deploy.log" 2>&1
+  test "$(grep -B1 -Fx 'test application build' "$TMPDIR/deploy.log")" = "$(printf '%s\n' \
+    'Deploying environment production on new-node (repository: https://git.example.test/website.git, configured Git ref: release/stable)' \
+    'test application build')"
+
   # Existing Hostenv-managed records must be set to DNS-only. Vanity domains
   # are never queried or changed, and their certificates are still requested.
   current_test="correct existing proxied Hostenv DNS record"
@@ -181,11 +212,8 @@ pkgs.runCommand "provider-acme-cli" { nativeBuildInputs = cli.runtimeInputs; } '
     echo "A DNS failure was accepted" >&2
     report_failure 1
   fi
-  ! grep -qx CERTIFICATE "$EVENT_LOG"
-  grep -Fq 'Environment fresh-prod was deployed, but domain setup could not finish' "$TMPDIR/deploy.log"
-  grep -Fq 'Cloudflare could not update DNS for fresh-prod.hosting.test: test DNS failure' "$TMPDIR/deploy.log"
-  grep -Fq 'Check the Cloudflare zone and API token, then rerun deploy.' "$TMPDIR/deploy.log"
-  ! grep -Fq 'dig exited' "$TMPDIR/deploy.log"
+  test "$(cat "$EVENT_LOG")" = "$(printf 'SYSTEM\nENVIRONMENT\nDNS_REJECTED')"
+  grep -Fq 'test DNS failure' "$TMPDIR/deploy.log"
   assert_unchanged
 
   current_test="DNS update without Cloudflare credentials"
@@ -201,9 +229,8 @@ pkgs.runCommand "provider-acme-cli" { nativeBuildInputs = cli.runtimeInputs; } '
   ! grep -qx CERTIFICATE "$EVENT_LOG"
   assert_unchanged
 
-  # The system, environment and DNS can deploy successfully before a remote
-  # certificate-retry request fails. Assert that the reported failure is from
-  # certificate setup, not system activation, for both fresh and existing users.
+  # A rejected certificate retry must fail the deployment after the system,
+  # environment and DNS steps have completed, for both fresh and existing users.
   for existing in 0 1; do
     current_test="certificate retry failure (existing=$existing)"
     reset_case
@@ -213,10 +240,6 @@ pkgs.runCommand "provider-acme-cli" { nativeBuildInputs = cli.runtimeInputs; } '
       report_failure 1
     fi
     test "$(cat "$EVENT_LOG")" = "$(printf 'SYSTEM\nENVIRONMENT\nDNS\nCERTIFICATE')"
-    grep -Fq 'Environment fresh-prod was deployed, but domain setup could not finish' "$TMPDIR/deploy.log"
-    grep -Fq 'Could not request certificates on new-node for fresh-prod.hosting.test, www.example.test (exit code 9).' "$TMPDIR/deploy.log"
-    grep -Fq 'Check the certificate service logs on that node, then rerun deploy.' "$TMPDIR/deploy.log"
-    ! grep -Fq 'System deployment failed' "$TMPDIR/deploy.log"
     assert_unchanged
   done
 

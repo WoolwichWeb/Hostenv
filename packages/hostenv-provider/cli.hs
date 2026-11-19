@@ -14,7 +14,7 @@ import Data.Aeson.Types (iparseEither, parseJSON)
 import Data.ByteString.Lazy qualified as BL
 import Data.ByteString.Lazy.Char8 qualified as BLC
 import Data.Char (isAlphaNum, isHexDigit, toUpper)
-import Data.Foldable (toList)
+import Data.Foldable (asum, toList)
 import Data.List ((\\))
 import Data.Map.Strict qualified as M
 import Data.Maybe (catMaybes, fromMaybe, isNothing, listToMaybe, mapMaybe)
@@ -47,7 +47,7 @@ import System.Directory qualified as Dir
 import System.Environment qualified as Env
 import System.Exit (ExitCode (..))
 import System.FilePath qualified as FP
-import System.IO (hClose, openBinaryTempFile, openTempFile, stderr)
+import System.IO (hClose, hFlush, openBinaryTempFile, openTempFile, stderr, stdout)
 import System.Process (readProcessWithExitCode)
 import Turtle (FilePath, (<|>))
 import Turtle qualified as Sh
@@ -269,6 +269,9 @@ printDiffAgainstFile path proposedPretty = do
 -- -------- Migration helpers --------
 data EnvInfo = EnvInfo
     { userName :: Text
+    , environmentName :: Maybe Text
+    , repository :: Maybe Text
+    , gitRef :: Maybe Text
     , node :: Text
     , migrateBackups :: [Text]
     , runtimeDir :: Text
@@ -295,12 +298,33 @@ instance A.FromJSON EnvInfo where
         pure $
             EnvInfo
                 { userName = userName
+                , environmentName = lookupText "environmentName" hostenvObj
+                , repository = lookupObj "repo" o >>= repositoryLabel
+                , gitRef = asum [lookupObj "repo" o >>= lookupText "ref", lookupText "gitRef" hostenvObj]
                 , node = node
                 , migrateBackups = migrateBackups
                 , runtimeDir = runtimeDir
                 , hostname = hostname
                 , uid = uid
                 }
+
+repositoryLabel :: KM.KeyMap A.Value -> Maybe Text
+repositoryLabel repo =
+    case lookupText "url" repo of
+        Just url ->
+            -- A repository URL can contain credentials in its authority or query.
+            let (scheme, rest) = T.breakOn "://" (T.takeWhile (`notElem` ['?', '#']) url)
+             in Just $
+                    if T.null rest
+                        then scheme
+                        else
+                            let (authority, path) = T.breakOn "/" (T.drop 3 rest)
+                             in scheme <> "://" <> snd (T.breakOnEnd "@" authority) <> path
+        Nothing -> do
+            forge <- lookupText "type" repo
+            owner <- lookupText "owner" repo
+            name <- lookupText "repo" repo
+            pure (forge <> ":" <> owner <> "/" <> name)
 
 data Snapshot = Snapshot {snapId :: Text}
 
@@ -1595,7 +1619,7 @@ runDeploy mNode mCfTokenOverride mCfZoneOverride mSigningKeyPath forceRemoteBuil
                         sigArgs = if useCheckSigs then ["--checksigs"] else []
                         dryActivateArgs = if useDryActivate then ["--dry-activate"] else []
                      in [ "run"
-                        , "nixpkgs#deploy-rs"
+                        , flakeRef <> "#deploy-rs"
                         , "--"
                         , "--skip-checks"
                         ]
@@ -1604,6 +1628,19 @@ runDeploy mNode mCfTokenOverride mCfZoneOverride mSigningKeyPath forceRemoteBuil
                             <> remoteBuildArgs
                             <> targetArgs
             let deployGuard res args = when (res /= ExitSuccess) $ printProviderErrLine ("Command failed: nix " <> T.unwords args)
+            let runEnvironmentDeploy envInfo args = do
+                    printProviderLine ("Running nix " <> T.unwords args)
+                    printProviderLine
+                        ( "Deploying environment "
+                            <> fromMaybe envInfo.userName envInfo.environmentName
+                            <> " on " <> envInfo.node
+                            <> " (repository: " <> fromMaybe "unknown" envInfo.repository
+                            <> ", configured Git ref: " <> fromMaybe "unknown" envInfo.gitRef <> ")"
+                        )
+                    hFlush stdout
+                    res <- Sh.proc "nix" args Sh.empty
+                    deployGuard res args
+                    pure res
 
             when dryRun $ do
                 printProviderLine "Dry run: skipping migrations, signing, and deployment preflight checks"
@@ -1626,12 +1663,10 @@ runDeploy mNode mCfTokenOverride mCfZoneOverride mSigningKeyPath forceRemoteBuil
                             (_, code) : [] -> Left ("system deployment failed for node " <> envInfo.node <> " (exit " <> T.pack (show code) <> ")")
                             _moreThanOneNode -> Left "multiple matching nodes found in system deployment list"
 
-                    printProviderLine ("Running nix " <> T.unwords args)
                     case systemStatus of
                         Left err -> printProviderErrLine err >> pure (envName, ExitFailure 1)
                         Right ExitSuccess -> do
-                            res <- Sh.proc "nix" args Sh.empty
-                            deployGuard res args
+                            res <- runEnvironmentDeploy envInfo args
                             pure (envName, res)
 
                 let systemDeploymentFailures = any (\(_, code) -> code /= ExitSuccess) systemDeployRes
@@ -2196,6 +2231,8 @@ runDeploy mNode mCfTokenOverride mCfZoneOverride mSigningKeyPath forceRemoteBuil
                             printProviderLine ("Running nix " <> T.unwords args)
                             res <- Sh.proc "nix" args Sh.empty
                             deployGuard res args
+                            when (res == ExitSuccess) $
+                                printProviderLine ("System deployment succeeded for " <> nodeName)
                             pure res
 
             let deployEnvironment envInfo = do
@@ -2203,7 +2240,6 @@ runDeploy mNode mCfTokenOverride mCfZoneOverride mSigningKeyPath forceRemoteBuil
                     let target = envInfo.node <> "." <> envInfo.userName
                     let targetInstallable = deployProfilePathInstallableAt generatedFlake envInfo.node envInfo.userName
                     let args = deployArgs generatedFlake True False (Just target)
-                    printProviderLine ("Running nix " <> T.unwords args)
                     signRes <-
                         if S.member envInfo.node localPushSet
                             then case signingKeyInfo of
@@ -2217,8 +2253,9 @@ runDeploy mNode mCfTokenOverride mCfZoneOverride mSigningKeyPath forceRemoteBuil
                             printProviderErrLine ("Could not sign deployment target " <> target)
                             pure (envName, signRes)
                         else do
-                            res <- Sh.proc "nix" args Sh.empty
-                            deployGuard res args
+                            res <- runEnvironmentDeploy envInfo args
+                            when (res == ExitSuccess) $
+                                printProviderLine ("Environment activation succeeded for " <> envName <> " on " <> envInfo.node)
                             pure (envName, res)
 
             let retryCertificateOrders envInfo = do
@@ -2401,12 +2438,16 @@ runDeploy mNode mCfTokenOverride mCfZoneOverride mSigningKeyPath forceRemoteBuil
                                                 else do
                                                     dnsResult <- reconcileDnsAfterDeployment envInfo
                                                     case dnsResult of
-                                                        Right () -> pure (envResult, True, verificationFailure)
+                                                        Right () -> do
+                                                            printProviderLine ("Environment deployment succeeded for " <> envName <> " on " <> envInfo.node)
+                                                            pure (envResult, True, verificationFailure)
                                                         Left err -> do
                                                             printProviderErrLine
                                                                 ( "Environment "
                                                                     <> envName
-                                                                    <> " was deployed, but domain setup could not finish: "
+                                                                    <> " was activated on "
+                                                                    <> envInfo.node
+                                                                    <> ", but domain setup could not finish: "
                                                                     <> err
                                                                 )
                                                             pure ((envName, ExitFailure 1), False, verificationFailure)
@@ -2561,13 +2602,22 @@ runDeploy mNode mCfTokenOverride mCfZoneOverride mSigningKeyPath forceRemoteBuil
                                                                 when (systemCode /= ExitSuccess && not (null cleanedUsers)) $
                                                                     rollbackRetiredCleanedUsers nodeName cleanedUsers
                                                                 when (systemCode == ExitSuccess) $ do
-                                                                    forM_ movedCleanedUsers $ \userName ->
-                                                                        forM_ (M.lookup userName envInfoByUser) $ \envInfo ->
+                                                                    let finishEnvironmentMove envInfo = do
                                                                             UserLifecycle.clearMigrationHandoffOnNode
                                                                                 userLifecycleOps
                                                                                 envInfo.userName
                                                                                 envInfo.uid
                                                                                 envInfo.node
+                                                                            printProviderLine
+                                                                                ( "Environment "
+                                                                                    <> envInfo.userName
+                                                                                    <> " moved from "
+                                                                                    <> nodeName
+                                                                                    <> " to "
+                                                                                    <> envInfo.node
+                                                                                )
+                                                                    forM_ movedCleanedUsers $ \userName ->
+                                                                        forM_ (M.lookup userName envInfoByUser) finishEnvironmentMove
                                                                     forM_
                                                                         [ envInfo
                                                                         | (sourceNode, envInfo) <- completedMigrationHandoffs
@@ -2580,11 +2630,7 @@ runDeploy mNode mCfTokenOverride mCfZoneOverride mSigningKeyPath forceRemoteBuil
                                                                                     <> " after reconciling source node "
                                                                                     <> nodeName
                                                                                 )
-                                                                            UserLifecycle.clearMigrationHandoffOnNode
-                                                                                userLifecycleOps
-                                                                                envInfo.userName
-                                                                                envInfo.uid
-                                                                                envInfo.node
+                                                                            finishEnvironmentMove envInfo
                                                                 nodeEnvResults <-
                                                                     if systemCode == ExitSuccess
                                                                         then forM (envsForNode nodeName) deployEnvironmentAndVerify

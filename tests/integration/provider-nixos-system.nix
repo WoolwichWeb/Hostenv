@@ -13,6 +13,7 @@ let
   aliasHostName = "alias.hostenv.test";
   nodeName = "node-a";
   deployUser = "shipper";
+  environmentPublicKey = "ssh-ed25519 environment-test";
   trustedSigningKey = "hostenv-provider-test-1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
   providerCacheUrl = "https://cache.hosting.test";
   providerCachePublicKey = "cache.hosting.test-1:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=";
@@ -24,6 +25,12 @@ let
     { ... }: {
       system.stateVersion = "24.11";
       networking.hostName = "node-a";
+      boot.loader.grub.enable = false;
+      sops.validateSopsFiles = false;
+      fileSystems."/" = {
+        device = "/dev/vda";
+        fsType = "ext4";
+      };
     }
     EOF
   '';
@@ -70,6 +77,10 @@ let
         enable = true;
         type = "production";
         requiredSecretFiles = [ "laravel_env" ];
+        users.operator = {
+          email = "ops@example.test";
+          publicKeys = [ "${environmentPublicKey}" ];
+        };
         virtualHosts."${hostName}" = {
           enableLetsEncrypt = false;
         };
@@ -78,11 +89,17 @@ let
         };
         virtualHosts."4-example.test".enableLetsEncrypt = true;
       };
+      environments.testing = {
+        enable = true;
+        type = "testing";
+        virtualHosts = { };
+      };
     }
     EOF
   '';
 
   projectEval = makeHostenv [ (projectDir + /hostenv.nix) ] "main";
+  testingUser = projectEval.config.environments.testing.hostenv.userName;
 
   secretsFile = "secrets/secrets.yaml";
   secretsPath = pkgs.writeText "secrets.yaml" ''
@@ -92,6 +109,7 @@ let
       backups_secret: "dummy"
     acme_demo:
       backups_env: "dummy"
+      backups_secret: "dummy"
     acme:
       laravel_env: |
         APP_KEY=base64:provider-test-key
@@ -109,7 +127,7 @@ let
 
   sopsSecretKeys = {
     ${envName} = [ "backups_secret" ];
-    acme_demo = [ "backups_env" ];
+    acme_demo = [ "backups_env" "backups_secret" ];
     acme = [ "laravel_env" ];
   };
   missingRequiredSecretKeys = builtins.removeAttrs sopsSecretKeys [ "acme" ];
@@ -159,6 +177,12 @@ let
   envInput = {
     packages.${system}.main = pkgs.hello;
   };
+  badPackage = pkgs.runCommand "hostenv-provider-deliberate-hash-mismatch" {
+    outputHash = lib.fakeHash;
+    outputHashAlgo = "sha256";
+  } ''
+    echo 'deliberately different from the fixed hash' > "$out"
+  '';
 
   providerFlake = inputs.flake-parts.lib.mkFlake { inherit inputs; } {
     systems = [ system ];
@@ -185,6 +209,7 @@ let
   pkgsBySystem = lib.genAttrs [ system ] (_: pkgs);
   inputsForSystem = inputs // {
     "${envName}" = envInput;
+    "${testingUser}".packages.${system}.testing = badPackage;
     parent = providerFlake;
   };
 
@@ -264,21 +289,47 @@ let
   };
 
   nixosSystem = providerFlake.lib.provider.nixosSystem;
-  deployOutputs = providerFlake.lib.provider.deployOutputs {
+  deployOutputsFor = deploymentInputs: providerFlake.lib.provider.deployOutputs {
     inherit
-      config
       nodeSystems
       nodesPath
       secretsFile
       secretsPath
       sopsSecretKeys
       ;
-    inputs = inputsForSystem;
+    config = generatedPlan;
+    inputs = deploymentInputs;
     nixpkgs = inputs.nixpkgs;
     deploy-rs = inputs.deploy-rs;
     systems = systemsInput;
     localSystem = system;
+    nodeRemoteBuild.${nodeName} = true;
+    nodeSshPorts.${nodeName} = 2222;
+    nodeSshOpts.${nodeName} = [ "-o" "BatchMode=yes" ];
   };
+  deployOutputs = deployOutputsFor inputsForSystem;
+  throwingOutputs = deployOutputsFor (inputsForSystem // {
+    "${testingUser}".packages.${system}.testing = throw "synthetic application evaluation failure";
+  });
+  nodePackage = deployOutputs.packages.${system}."node-${nodeName}";
+  healthyEnvironmentPackage = deployOutputs.packages.${system}."env-${envName}";
+  failingEnvironmentPackage = deployOutputs.packages.${system}."env-${testingUser}";
+  checkFailingEnvironmentBuild = pkgs.writeShellScriptBin "provider-nixos-system-independent-build" ''
+    drv=${builtins.unsafeDiscardOutputDependency failingEnvironmentPackage.drvPath}
+    if output=$(nix-store --realise "$drv" 2>&1); then
+      printf '%s\n' "$output" "The generated environment package unexpectedly built successfully." >&2
+      exit 1
+    fi
+    printf '%s\n' "$output"
+    if ! grep -Fq "hash mismatch in fixed-output derivation '${builtins.unsafeDiscardStringContext badPackage.drvPath}'" <<< "$output"; then
+      echo "Expected a fixed-output hash mismatch while building $drv." >&2
+      exit 1
+    fi
+  '';
+  throwingProfile = throwingOutputs.deploy.nodes.${nodeName}.profiles.${testingUser}.path;
+  systemIndependent =
+    throwingOutputs.packages.${system}."node-${nodeName}".drvPath == nodePackage.drvPath
+    && !(builtins.tryEval throwingProfile.drvPath).success;
   deployProfiles = deployOutputs.deploy.nodes.${nodeName}.profiles;
   systemEval = nixosSystem {
     inherit
@@ -449,6 +500,28 @@ let
   deployKeysOk = lib.elem "ssh-ed25519 test" (
     systemEval.config.users.users.${deployUser}.openssh.authorizedKeys.keys or [ ]
   );
+  environmentAccountOk =
+    let
+      cfg = systemEval.config;
+      user = cfg.users.users.${envName};
+      uid = toString user.uid;
+      sliceName = "user-acme-${builtins.head (lib.splitString "-" envName)}";
+      slice = cfg.systemd.services."user@${uid}".serviceConfig.Slice;
+    in
+    user.uid == config.environments.${envName}.uid
+    && user.group == envName
+    && cfg.users.groups.${envName}.gid == user.uid
+    && lib.unique user.openssh.authorizedKeys.keys == [ environmentPublicKey ]
+    && user.linger
+    && slice == "${sliceName}-${uid}.slice"
+    && cfg.systemd.slices.${sliceName}.sliceConfig.CPUQuota == "300%"
+    && cfg.systemd.slices.${sliceName}.sliceConfig.MemoryMax == "24G"
+    && lib.elem "d /run/hostenv/user/${envName}  2700 ${envName} users -" cfg.systemd.tmpfiles.rules
+    && user.packages == [ ]
+    && cfg.users.users.${testingUser}.packages == [ ]
+    && lib.elem deployUser cfg.nix.settings.trusted-users
+    && !(lib.elem envName cfg.nix.settings.trusted-users)
+    && !(lib.elem testingUser cfg.nix.settings.trusted-users);
   trustedPublicKeysOk = lib.elem trustedSigningKey (
     systemEval.config.nix.settings.trusted-public-keys or [ ]
   );
@@ -514,17 +587,16 @@ let
     && (sessionVars.XDG_CONFIG_HOME or null) == "$HOME/.config"
     && (sessionVars.XDG_DATA_HOME or null) == "$HOME/.local/share"
     && (sessionVars.XDG_STATE_HOME or null) == "$HOME/.local/state";
-  deploySystemSshUserOk = (deployProfiles.system.sshUser or null) == deployUser;
-  # This behaviour may change, depending on systemd, which user it's okay
-  # for a provider to login as, and whether it's okay for a hostenv
-  # provider to propagate deploy user keys to all user environments.
-  # This is about policy as much as it's about a technical choice.
-  deployEnvSshUserOk =
-    let
-      sshUser = (deployProfiles.${envName}.sshUser or null);
-    in
-    sshUser == deployUser || sshUser == envName;
-  deployEnvProfileUserOk = (deployProfiles.${envName}.user or null) == envName;
+  deployProfilesOk =
+    let node = deployOutputs.deploy.nodes.${nodeName}; in
+    node.remoteBuild
+    && node.sshOpts == [ "-p" "2222" "-o" "BatchMode=yes" ]
+    && deployOutputs.apps.${system}.deploy-rs.program == inputs.deploy-rs.apps.${system}.deploy-rs.program
+    && deployProfiles.system.sshUser == deployUser
+    && deployProfiles.system.user == "root"
+    && lib.all (name:
+      deployProfiles.${name}.sshUser == deployUser && deployProfiles.${name}.user == name
+    ) [ envName testingUser ];
   firewallPorts = systemEval.config.networking.firewall.allowedTCPPorts or [ ];
   firewallPortsOk = lib.all (port: lib.elem port firewallPorts) [
     22
@@ -541,27 +613,52 @@ let
   missingCacheSettingsOk =
     hasAssertionMessage "provider.cache.url must be configured when provider.cache.enable is true" systemCacheMissing
     && hasAssertionMessage "provider.cache.publicKey must be configured when provider.cache.enable is true" systemCacheMissing;
+  failedSystemChecks = builtins.attrNames (lib.filterAttrs (_: ok: !ok) {
+    inherit
+      nginxOk accountLeaderOk vhostOk vhostTlsOk vhostBoundaryOk preRenderedNginxSkippedOk
+      deployKeysOk trustedPublicKeysOk secretsOk requiredSecretRestartsUserServicesOk
+      requiredSecretsInPlanOk environmentAccountOk deployProfilesOk firewallPortsOk;
+    rejectsMissingRequiredSecret = !missingRequiredSecretEval.success;
+    rejectsMismatchedEnvironmentUser = !systemMismatch.success;
+  });
 in
 {
-  provider-nixos-system-eval = asserts.assertTrue "provider-nixos-system-eval" (
-    nginxOk
-    && accountLeaderOk
-    && vhostOk
-    && vhostTlsOk
-    && vhostBoundaryOk
-    && preRenderedNginxSkippedOk
-    && deployKeysOk
-    && trustedPublicKeysOk
-    && secretsOk
-    && requiredSecretRestartsUserServicesOk
-    && requiredSecretsInPlanOk
-    && !missingRequiredSecretEval.success
-    && deploySystemSshUserOk
-    && deployEnvSshUserOk
-    && deployEnvProfileUserOk
-    && firewallPortsOk
-    && !systemMismatch.success
-  ) "provider nixosSystem should enforce env key/userName alignment";
+  provider-nixos-system-eval =
+    asserts.assertTrue "provider-nixos-system-eval" (failedSystemChecks == [ ])
+      "Failed provider system checks: ${lib.concatStringsSep ", " failedSystemChecks}";
+  provider-nixos-system-independent-build =
+    assert systemIndependent;
+    pkgs.runCommand "provider-nixos-system-independent-build" { } ''
+      test -x ${nodePackage}/bin/switch-to-configuration
+
+      etc=${nodePackage}/etc
+      for file in set-environment pam/environment environment.d/50-systemd-path.conf; do
+        if grep -F -e ${lib.escapeShellArg envName} -e ${lib.escapeShellArg testingUser} "$etc/$file"; then
+          echo "Session initialisation contains a Hostenv account name in $etc/$file" >&2
+          exit 1
+        fi
+      done
+
+      export USER=${lib.escapeShellArg envName}
+      export HOME="$TMPDIR/home"
+      modernProfile="$HOME/.local/state/nix/profiles/$USER"
+      mkdir -p "$(dirname "$modernProfile")"
+      ln -s ${healthyEnvironmentPackage} "$modernProfile"
+
+      (
+        source "$etc/set-environment"
+        test "$(command -v hello)" = "$modernProfile/bin/hello"
+        hello
+      )
+
+      ln -s ${healthyEnvironmentPackage} "$HOME/.local/state/nix/profile"
+      (
+        source "$etc/set-environment"
+        test "$(command -v hello)" = "$HOME/.local/state/nix/profile/bin/hello"
+      )
+      mkdir "$out"
+      ln -s ${checkFailingEnvironmentBuild}/bin "$out/bin"
+    '';
   provider-nixos-system-assembly =
     asserts.assertTrue "provider-nixos-system-assembly" assemblyExtensionOk
       "shared provider NixOS assembly must be reusable with additional test modules";

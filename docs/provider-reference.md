@@ -30,8 +30,20 @@ If Hostenv must connect to a node using an address other than its node name, use
 
 - `provider.nodeAddresses` for the SSH hostname or IP address;
 - `provider.nodeSshPorts` for a non-standard SSH port;
-- `provider.nodeSshOpts` for additional SSH options; and
-- `provider.nodeRemoteBuild` to build on a particular remote node.
+- `provider.nodeSshOpts` for additional SSH options.
+
+To build on the target node, set `provider.nodeRemoteBuild.node-b = true;`
+in the provider configuration. Replace `node-b` with a name from
+`provider.nodeSystems` and regenerate the plan. This is useful when the
+node and workstation have different architectures. Hostenv connects over
+SSH as the provider deployment account and builds in the node's Nix store.
+
+For a one-off remote build on that node, use an up-to-date plan and run this
+from the provider flake directory:
+
+```bash
+nix run .#hostenv-provider -- deploy --node=node-b --remote-build
+```
 
 ## Client projects
 
@@ -74,6 +86,13 @@ The `generated/` directory contains three files with different purposes:
 - `generated/flake.nix` is generated from the current provider and project configuration. You may choose to commit this file to version control, but doing so is optional.
 
 A normal deployment may update DNS, move environments between nodes, verify applications, and remove obsolete environment accounts as part of the same operation.
+
+If `deploy` fails, check which targets succeeded before retrying. A failed
+application build leaves its previous profile selected if one exists. Other
+applications on the node can still deploy. A failed system deployment skips
+application deployments on that node. Correct the reported error and rerun
+`deploy`. For an interrupted move, see the
+[migration instructions](#moving-an-environment-to-another-node).
 
 ## Moving an environment to another node
 
