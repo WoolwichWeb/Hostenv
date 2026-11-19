@@ -30,3 +30,39 @@ package for manual runs on hosts with KVM:
 ```sh
 nix build .#systemd-services-vm-test -L
 ```
+
+## Provider deployment VM tests
+
+These tests check that a failed application build leaves its previous release
+running while the system and another application update. They also check that
+both active releases and the healthy application's rollback generation survive
+Nix garbage collection. Run them from the Hostenv checkout on Linux.
+
+```sh
+# Use the host architecture for both VMs.
+nix build .#provider-independent-deploy-vm-test -L
+
+# Use an x86_64 controller and an ARM64 target.
+nix build .#provider-arm64-deploy-vm-test -L
+```
+
+Run the ARM64 variant on x86_64 Linux. QEMU boots the guest in software, and
+Nix needs an ARM64 builder to prepare uncached guest dependencies. To build
+locally under emulation, set `boot.binfmt.emulatedSystems = [ "aarch64-linux" ];`
+on NixOS and activate the host configuration. On Ubuntu 26.04, install
+`qemu-user-binfmt`, add `aarch64-linux` to `extra-platforms` in
+`/etc/nix/nix.conf`, and restart `nix-daemon.service`.
+
+The test deliberately triggers a hash mismatch during deployment. A passing
+run exits successfully.
+
+## Provider build-independence check
+
+From the Hostenv checkout on Linux, build the generated system and healthy
+environment and check that the failing environment reports a fixed-output hash
+mismatch.
+
+```sh
+system=$(nix eval --impure --raw --expr builtins.currentSystem)
+nix run ".#checks.$system.provider-nixos-system-independent-build"
+```

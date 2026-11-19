@@ -42,6 +42,19 @@
           ];
         }
         (lib.mkIf (enabledEnvs != { }) {
+          # NixOS uses these profiles for shells, PAM and systemd user managers.
+          # Keep deploy-rs profiles after user profiles and before system profiles.
+          environment.profiles =
+            let
+              stateDir = config.environment.sessionVariables.NIX_STATE_DIR or "/nix/var/nix";
+              xdgStateDir = config.environment.sessionVariables.XDG_STATE_HOME or "$HOME/.local/state";
+            in
+            lib.mkOrder 1200 (lib.unique [
+              "${stateDir}/profiles/per-user/$USER/$USER"
+              "${xdgStateDir}/nix/profiles/$USER"
+              "$HOME/.local/state/nix/profiles/$USER"
+            ]);
+
           # Ensure runtime directories exist for user-level services and upstream sockets.
           # Permissions align with the hostenv/nginx contract:
           # - user/<env>: owned by the env user, setgid to keep group 'users', private to others.

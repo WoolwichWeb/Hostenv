@@ -73,3 +73,70 @@ Under the dendritic and flake-parts based layout this repo follows,
 2. Data crossing the boundary from project/environment config to system config should be validated and/or kept to a restrictive type (think: nothing that can break system configuration).
 3. Environments are not allowed to bind to numeric ports, only sockets inside the hostenv runtime directory. The workaround for this is if the service is inside a systemd-nspawn container. There a service may bind to a port, that port bound to a Unix socket in the hostenv runtime directory, which is itself bind mounted to the host OS so other services can see the socket and communicate with the service through it.
 4. Inter machine communication between services is facilitated by tunneling sockets through SSH connections.
+
+## Documentation and Messages
+
+These rules apply to guides, examples, code comments, error and status messages,
+development-shell messages, generated merge requests and package descriptions.
+
+### Writing for the Reader
+
+- Use plain, simple British English. Assume the reader has not seen this
+  conversation and knows little about the project's internal architecture.
+- Lead with the task and the steps needed to complete it. Explain internal
+  details only when they help the reader use the project or resolve a failure.
+  Link to further documentation for optional background.
+- Give complete, minimal examples with the required inputs and their order,
+  where to run commands, what to replace and what result to expect. Explain
+  how to find placeholder values, including system names, revisions and paths.
+- Describe the development environment by its purpose rather than copying its
+  tool inventory into prose. Make sure it provides the tools that the documented
+  commands require. Name individual tools when the reader needs to invoke or
+  diagnose them.
+- Keep related ideas together. Avoid unrelated reassurances, implementation
+  commentary and conversational digressions.
+- Keep lasting instructions separate from evidence about a particular run.
+  Put test results and platform coverage in merge requests, CI results or audit
+  records. Do not turn a past test result into a lasting support claim.
+
+### Recovery Instructions and Error Messages
+
+- State what failed, identify the affected version, file, field or stage, and
+  give a useful next step. Link to the matching recovery section. A label such
+  as "invalid" or "unsafe" alone does not explain how to proceed.
+- Preserve the underlying command error alongside the project's explanation.
+  Avoid suppressing the evidence that the recovery instructions ask the reader
+  to inspect. Make fixture, assertion and audit-runner failures actionable too.
+- Explain how to distinguish a retryable service failure from a correction that
+  needs review. Distinguish changed contents from a failed comparison, and an
+  absent remote branch from a failed lookup. Ensure the code makes the same
+  distinctions as its messages.
+- Explain how to obtain and compare current and proposed state, including
+  moved environments and retired accounts. Say which files or settings to
+  update after review and which checks to run. Do not suggest accepting a
+  hash or bypassing migration or verification checks merely to clear an error.
+- Account for partial completion. Say which stages may have finished and which
+  later stages did not run. Do not promise that records or remote state are
+  unchanged after a failure that can occur after replacement, upload, commit,
+  push or cleanup. Explain how to check the actual state before retrying.
+- Link to maintained instructions rather than copying long workflows into
+  startup messages or generated text. Keep the short message useful on its own.
+
+### Reviewing and Verifying Documentation
+
+- Review each message against all six criteria: plain British English,
+  standalone context, a practical next step, necessary detail only, accurate
+  and durable claims, and relevant recovery guidance with coherent transitions.
+- Check instructions against the implementation. Verify local links and anchors,
+  command syntax and examples; run examples where practical. Syntax checks alone
+  do not establish that an example works.
+- For a complete error-message audit, inventory the message templates and their
+  failure paths, exercise them, and retain the commands, exit statuses and
+  captured output. Include parameter variants, security checks, test assertions,
+  command failures and cleanup failures. Keep focused regression tests for bugs
+  found during an audit; keep temporary audit tools with the review evidence
+  unless they will be maintained and run regularly.
+- Distinguish manual wording review, exercised failures, simulated service
+  failures and live-service evidence. State gaps explicitly. Do not call an
+  audit exhaustive merely because the messages were read or existing tests
+  passed.

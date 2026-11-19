@@ -746,8 +746,16 @@ in
       : > "$sshLog"
       : > "$eventLog"
       if PATH="$fakeBin:$PATH" NIX_LOG="$nixLog" SSH_LOG="$sshLog" EVENT_LOG="$eventLog" VERIFY_FAIL=1 \
-        ${cliPkg}/bin/hostenv-provider deploy --remote-build; then
+        ${cliPkg}/bin/hostenv-provider deploy --remote-build > "$TMPDIR/verification-failure.out" 2>&1; then
+        cat "$TMPDIR/verification-failure.out"
         echo "enforced destination verification failure was reported as success"
+        exit 1
+      fi
+      cat "$TMPDIR/verification-failure.out"
+      ${pkgs.gnugrep}/bin/grep -Fq 'Environment activation succeeded for acme-prod on new-node' "$TMPDIR/verification-failure.out"
+      ${pkgs.gnugrep}/bin/grep -Fq 'Deployment verification failed for: acme-prod' "$TMPDIR/verification-failure.out"
+      if ${pkgs.gnugrep}/bin/grep -Fq 'Environment deployment succeeded for acme-prod' "$TMPDIR/verification-failure.out"; then
+        echo "Destination deployment was reported as complete after verification failed"
         exit 1
       fi
       ${pkgs.gnugrep}/bin/grep -Fq '#"new-node"."acme-prod"' "$nixLog"
@@ -1021,13 +1029,19 @@ in
       # If the source system succeeds but clearing the destination handoff
       # fails, the next deploy can see that the old account and runtime are
       # already gone and remove the stale marker.
+      completion='Environment acme-prod moved from old-node to new-node'
       rm -f "$HANDOFF_DIR"/* "$SOURCE_STATE_DIR"/* "$DNS_STATE_DIR"/*
       : > "$nixLog"
       : > "$sshLog"
       : > "$eventLog"
       if PATH="$fakeBin:$PATH" NIX_LOG="$nixLog" SSH_LOG="$sshLog" EVENT_LOG="$eventLog" FAIL_DEST_HANDOFF_CLEAR=1 DNS_AUTOMATIC=1 CF_API_TOKEN=test-token CF_ZONE_ID=zone \
-        ${cliPkg}/bin/hostenv-provider deploy --remote-build --skip-verification; then
+        ${cliPkg}/bin/hostenv-provider deploy --remote-build --skip-verification > "$TMPDIR/move.out" 2>&1; then
         echo "destination handoff clear failure was reported as success"
+        exit 1
+      fi
+      cat "$TMPDIR/move.out"
+      if ${pkgs.gnugrep}/bin/grep -Fq "$completion" "$TMPDIR/move.out"; then
+        echo "move completion was reported before clearing the destination handoff"
         exit 1
       fi
       ${pkgs.gnugrep}/bin/grep -Fq '#"old-node"."system"' "$nixLog"
@@ -1038,7 +1052,8 @@ in
       : > "$sshLog"
       : > "$eventLog"
       PATH="$fakeBin:$PATH" NIX_LOG="$nixLog" SSH_LOG="$sshLog" EVENT_LOG="$eventLog" SOURCE_REMOVED=1 \
-        ${cliPkg}/bin/hostenv-provider deploy --remote-build --skip-verification
+        ${cliPkg}/bin/hostenv-provider deploy --remote-build --skip-verification | tee "$TMPDIR/move.out"
+      ${pkgs.gnugrep}/bin/grep -Fq "$completion" "$TMPDIR/move.out"
       ${pkgs.gnugrep}/bin/grep -Fq 'HANDOFF_CLEARED acme-prod' "$eventLog"
       ${pkgs.gnugrep}/bin/grep -Fq '#"old-node"."system"' "$nixLog"
       source_system_line="$(${pkgs.gnugrep}/bin/grep -n -F '#"old-node"."system"' "$eventLog" | head -n1 | cut -d: -f1)"
@@ -1056,7 +1071,9 @@ in
       : > "$sshLog"
       : > "$eventLog"
       PATH="$fakeBin:$PATH" NIX_LOG="$nixLog" SSH_LOG="$sshLog" EVENT_LOG="$eventLog" ORPHAN_SOURCE=1 \
-        ${cliPkg}/bin/hostenv-provider deploy --remote-build --skip-verification
+        ${cliPkg}/bin/hostenv-provider deploy --remote-build --skip-verification | tee "$TMPDIR/move.out"
+      ${pkgs.gnugrep}/bin/grep -Fq 'Environment activation succeeded for acme-prod on new-node' "$TMPDIR/move.out"
+      ${pkgs.gnugrep}/bin/grep -Fq "$completion" "$TMPDIR/move.out"
       ${pkgs.gnugrep}/bin/grep -Fq '#"old-node"."system"' "$nixLog"
       ! ${pkgs.gnugrep}/bin/grep -Fq 'snapshots --latest 1' "$sshLog"
       ${pkgs.gnugrep}/bin/grep -Fq 'CLEANUP acme-prod' "$eventLog"
