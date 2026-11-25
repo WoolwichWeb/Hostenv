@@ -41,6 +41,18 @@
           '';
         };
 
+        allowWebInstaller = lib.mkEnableOption "access to the Drupal web installer" // {
+          description = ''
+            Whether to allow HTTP access to the Drupal web installer
+            (`/core/install.php`) for Drupal 8 and later.
+
+            Keep this disabled on publicly accessible sites. Use
+            `drush site:install` instead, or enable the installer temporarily
+            on a site with restricted access and disable it again after
+            installation. Database updates do not require this option.
+          '';
+        };
+
         composer = {
 
           enable =

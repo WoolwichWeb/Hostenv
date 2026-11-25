@@ -46,6 +46,44 @@ let
     };
   };
 
+  nginxWebInstaller = env: prefix: allowed: {
+    "${prefix}-web-installer" = asserts.assertRun {
+      name = "${prefix}-web-installer";
+      inherit env;
+      script = ''
+        conf="$profile/etc/nginx/nginx.conf"
+        test -f "$conf" || { echo "missing nginx.conf"; exit 1; }
+        ${if allowed then ''
+          if grep -Fq 'location ^~ /core/install.php {' "$conf"; then
+            echo "web installer is blocked despite explicit opt-in"
+            exit 1
+          fi
+        '' else ''
+          if ! awk '
+            /^[[:space:]]*location \^~ \/core\/install\.php \{[[:space:]]*$/ {
+              in_installer = 1
+              next
+            }
+            in_installer && /^[[:space:]]*return 404;[[:space:]]*$/ {
+              found = 1
+            }
+            in_installer && /^[[:space:]]*\}[[:space:]]*$/ {
+              in_installer = 0
+            }
+            END { exit !found }
+          ' "$conf"; then
+            echo "expected a ^~ /core/install.php location returning 404"
+            exit 1
+          fi
+        ''}
+        grep -Fq 'location ~ \.php$|^/update.php {' "$conf" || {
+          echo "normal PHP and update.php handler missing"
+          exit 1
+        }
+      '';
+    };
+  };
+
   nginxExtraConfig = env: prefix: {
     "${prefix}-test-nginx-extra-config" = asserts.assertRun {
       name = "${prefix}-test-nginx-extra-config";
@@ -197,6 +235,9 @@ profileStructure envs.drupalProduction "drupal-prod"
 // profileStructure envs.drupalDev "drupal-dev"
 // nginxSyntax envs.drupalProduction "drupal-prod"
 // nginxSyntax envs.drupalDev "drupal-dev"
+// nginxWebInstaller envs.drupalProduction "drupal-prod" false
+// nginxWebInstaller envs.drupalDev "drupal-dev" false
+// nginxWebInstaller envs.drupalWebInstaller "drupal-opt-in" true
 // nginxExtraConfig envs.drupalProduction "drupal-prod"
 // nginxExtraConfig envs.drupalDev "drupal-dev"
 // (nginxDebugHeaders { prod = envs.drupalProduction; dev = envs.drupalDev; prefix = "drupal"; })

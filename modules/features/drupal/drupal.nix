@@ -266,6 +266,14 @@ in
           "${cfg.codebase.name}" = {
             root = lib.mkDefault "${project}/share/php/${cfg.codebase.name}/web";
 
+            # Block the installer before Nginx can select a PHP regex location,
+            # including requests with additional path information.
+            # https://www.drupal.org/sa-core-2026-019
+            locations."^~ /core/install.php" =
+              lib.mkIf (cfg.majorVersion >= 8 && !cfg.allowWebInstaller) {
+                return = lib.mkDefault 404;
+              };
+
             locations."/" = {
               extraConfig = ''
                 try_files $uri /index.php?$query_string;

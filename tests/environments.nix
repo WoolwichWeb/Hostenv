@@ -75,6 +75,10 @@ in
 
   drupalProduction = makeHostenv baseModules "main";
 
+  drupalWebInstaller = makeHostenv (baseModules ++ [
+    { services.drupal.allowWebInstaller = true; }
+  ]) "dev";
+
   drupal7 =
     let
       drupal7src = pkgs.stdenv.mkDerivation {
