@@ -94,9 +94,76 @@ application deployments on that node. Correct the reported error and rerun
 `deploy`. For an interrupted move, see the
 [migration instructions](#moving-an-environment-to-another-node).
 
+### Deployment health checks
+
+Hostenv modules like Drupal and Laravel check their health on the
+deployment node using the environment's canonical hostname. They use HTTPS
+when Let's Encrypt is enabled for that hostname. The machine running
+`deploy` needs access to the node on port 80 for HTTP or port 443 for HTTPS.
+
+Hostenv projects can provide their own checks in `.hostenv/hostenv.nix`,
+with each check requesting one URL.
+
+#### Health check limitations
+
+- If the URL redirects, the project will need to use a different one
+  (probably the target of that redirect). Otherwise the check will fail.
+- Choose a page with a response body no larger than 1 MiB. Encode spaces in
+  the path as `%20`.
+
+#### Example health check
+
+Add the following inside the attribute set in the project's
+`.hostenv/hostenv.nix`, replacing `main`, the hostname and the path with the
+environment name and its health URL. This check accepts HTTP 200 to 299 and
+requires the destination to serve a trusted certificate for the hostname.
+
+```nix
+environments.main.deploymentVerification.checks = [
+  {
+    name = "health";
+    request = {
+      scheme = "https";
+      virtualHost = "www.example.test";
+      path = "/up";
+    };
+    constraints = [
+      { rule = "minHttpStatus"; value = 200; }
+      { rule = "maxHttpStatus"; value = 299; }
+    ];
+  }
+];
+```
+
+If you plan to move this environment, see how to
+[prepare its HTTPS health check](#prepare-a-custom-https-health-check).
+
+#### Regex checks
+
+Checks may use POSIX extended regular expressions; the attributes for this
+are named `stdoutRegexMustMatch` and `stderrRegexMustNotMatch`. These match
+using the response body and curl error output respectively.
+
+Hostenv checks each line of the response body or curl's error output
+separately. Use `|` or put patterns on separate lines to match alternatives.
+Character classes such as `[[:alpha:]]` use ASCII.
+Use `[[:space:]]` and `[[:word:]]` for whitespace and word characters.
+
+##### Regex check limitations
+
+- Hostenv rejects unsupported constructs such as backreferences (`\1`),
+  collating elements (`[[.a.]]`) and equivalence classes (`[[=a=]]`).
+- Use `*` for zero or more repetitions and `{0,2}` for zero to two.
+- Hostenv warns when it sees the GNU forms `{,}` and `{,2}`, which are
+  unsupported. If these are used in checks then they are matched as
+  literal text.
+- Each repetition count must be at most 128. Keep repeated groups small and
+  character ranges narrow so the whole pattern stays within the size limit.
+- If matching uses too much memory, Hostenv reports a failed check.
+
 ## Moving an environment to another node
 
-Change `provider.nodeFor` so that the environment type is assigned to the new node. Then run `plan` and `deploy`.
+Change `provider.nodeFor` so that the environment type is assigned to the new node.
 
 For example:
 
@@ -106,13 +173,27 @@ provider.nodeFor.production = "node-b";
 
 Hostenv discovers the existing source node from the live Hostenv account and its reserved UID. It then moves any configured backup data, deploys and verifies the destination, moves DNS, and removes the old account only after the destination is ready.
 
-Run migrations with an unfiltered deployment:
+### Prepare a custom HTTPS health check
+
+If the environment uses a custom HTTPS health check, make sure it can pass
+on the new node before you deploy. Hostenv runs the check before changing DNS.
+The new node may still serve a temporary self-signed certificate, which can
+cause the check to fail and stop the move.
+
+If the new node will serve a self-signed certificate, add
+`tlsMode = "insecure";` to the check's `request` block in the project's
+`.hostenv/hostenv.nix` before generating the plan. This skips certificate
+verification for that request. After changing DNS, Hostenv checks that the
+new node serves a trusted certificate for the HTTPS hostnames it manages.
+
+### Run the deployment
+
+In the provider directory, generate the plan and deploy without a node filter.
 
 ```bash
+nix run .#hostenv-provider -- plan
 nix run .#hostenv-provider -- deploy
 ```
-
-Hint: Do not use `--node` for a move that involves another node.
 
 If more than one possible source is found, specify the source explicitly:
 

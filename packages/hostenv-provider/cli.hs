@@ -1007,8 +1007,12 @@ runRemoteScriptOutput target script = do
                 <> "status=$?; "
                 <> "rm -f \"$tmp\"; "
                 <> "exit $status"
-    let sshArgs = ["-o", "BatchMode=yes"] ++ target.targetSshOpts ++ [target.targetUserHost, runner]
-    (code, out, err) <- readProcessWithExitCode "ssh" (map T.unpack sshArgs) (T.unpack script)
+    runSshOutput target runner script
+
+runSshOutput :: SshTarget -> Text -> Text -> IO (ExitCode, Text, Text)
+runSshOutput target command input = do
+    let sshArgs = ["-o", "BatchMode=yes"] ++ target.targetSshOpts ++ [target.targetUserHost, command]
+    (code, out, err) <- readProcessWithExitCode "ssh" (map T.unpack sshArgs) (T.unpack input)
     pure (code, T.pack out, T.pack err)
 
 runRemoteScriptStrict :: SshTarget -> Text -> IO Text
@@ -1055,8 +1059,6 @@ mkUserLifecycleOps deployUser resolveNodeConnection =
             runRemoteOutput (mkSshTarget deployUser (resolveNodeConnection nodeName)) args
         , runRemoteScriptOutput = \nodeName script ->
             runRemoteScriptOutput (mkSshTarget deployUser (resolveNodeConnection nodeName)) script
-        , runRemoteStrict = \nodeName args ->
-            runRemoteStrict (mkSshTarget deployUser (resolveNodeConnection nodeName)) args
         , printLine = printProviderLine
         , printErrLine = printProviderErrLine
         }
@@ -1279,26 +1281,11 @@ planNodeRemoteBuild :: KM.KeyMap A.Value -> KM.KeyMap A.Value
 planNodeRemoteBuild plan =
     fromMaybe KM.empty (lookupObj (K.fromString "nodeRemoteBuild") plan)
 
-dnsRemovedInventoryHint :: Text -> [Text] -> EnvInfo -> IO (Either Dns.DnsLookupFailure (Maybe Text))
-dnsRemovedInventoryHint hostenvHostname inventoryNodes envInfo = do
-    -- This lookup decides whether an apparently fresh environment may actually
-    -- live on a node that was removed from provider inventory. A lookup failure
-    -- is therefore indeterminate and must propagate to the caller; treating it
-    -- like an empty CNAME answer could skip a required migration.
-    cnameResult <- Dns.queryRecursiveRecord 1 envInfo.hostname "CNAME"
-    pure $ do
-        cnames <- cnameResult
-        let domain = Dns.normalizeName hostenvHostname
-        let suffix = "." <> domain
-        let inventory = S.fromList (map Dns.normalizeName inventoryNodes)
-        let nodeFromTarget target =
-                let normalized = Dns.normalizeName target
-                 in case T.stripSuffix suffix normalized of
-                        Just nodeName
-                            | not (T.null nodeName)
-                            , not (S.member nodeName inventory) -> Just nodeName
-                        _ -> Nothing
-        pure (listToMaybe (mapMaybe nodeFromTarget cnames))
+providerNodesInCnames :: Text -> [Text] -> [Text]
+providerNodesInCnames hostenvHostname =
+    filter (not . T.null) . mapMaybe (T.stripSuffix suffix . Dns.normalizeName)
+  where
+    suffix = "." <> Dns.normalizeName hostenvHostname
 
 nodeUsesRemoteBuild :: KM.KeyMap A.Value -> Text -> Bool
 nodeUsesRemoteBuild remoteBuildMap nodeName =
@@ -1494,6 +1481,12 @@ writeRestorePlan deployUser nodeConnection envInfo prevNode snapshots = do
         ExitSuccess -> pure ()
         ExitFailure code -> error ("Could not write the restore plan for " <> T.unpack envInfo.userName <> " (exit " <> show code <> ").")
 
+data MigrationSourceResolution
+    = NoMigrationSource
+    | ResolvedMigrationSource Text
+    | UnresolvedMigrationSource [Text] Text
+    | DeferredMigrationSource [Text] Text
+
 runDeploy :: Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Bool -> Bool -> [Text] -> [Text] -> Bool -> Bool -> IO ()
 runDeploy mNode mCfTokenOverride mCfZoneOverride mSigningKeyPath forceRemoteBuild skipVerification skipMigrations migrationSourceSpecs ignoreMigrationErrors dryRun = do
     let planPath = "generated/plan.json"
@@ -1535,22 +1528,7 @@ runDeploy mNode mCfTokenOverride mCfZoneOverride mSigningKeyPath forceRemoteBuil
                                     <> "'"
                                 )
                             )
-                    Right envInfo ->
-                        case env of
-                            A.Object envObj ->
-                                case Verify.parseEnvVerificationSpec envObj of
-                                    Left parseErr ->
-                                        pure
-                                            ( Left
-                                                ( "Invalid deploymentVerification for "
-                                                    <> envInfo.userName
-                                                    <> " ("
-                                                    <> parseErr
-                                                    <> ")"
-                                                )
-                                            )
-                                    Right spec -> pure (Right (envInfo, spec))
-                            _ -> pure (Right (envInfo, Verify.defaultEnvVerificationSpec))
+                    Right envInfo -> pure (Right (envInfo, env))
 
             let envParseErrors = [err | Left err <- envRowsParsed]
             unless (null envParseErrors) $ do
@@ -1563,33 +1541,64 @@ runDeploy mNode mCfTokenOverride mCfZoneOverride mSigningKeyPath forceRemoteBuil
             let desiredNodesByUser = M.fromList [(envInfo.userName, envInfo.node) | (envInfo, _) <- envRows]
 
             -- Filter environments to node requested by the user.
-            let envRowsFiltered =
+            let selectedRows =
                     case mNode of
                         Nothing -> envRows
                         Just n -> filter (\(e, _) -> e.node == n) envRows
-            let envInfosFiltered = map fst envRowsFiltered
-            let envVerificationSpecs = map (\(e, spec) -> (e.userName, spec)) envRowsFiltered
+            let verificationSpecs =
+                    [ (envInfo, Verify.parseEnvVerificationSpec env)
+                    | not skipVerification
+                    , (envInfo, A.Object env) <- selectedRows
+                    ]
+            forM_ verificationSpecs $ \(envInfo, parsed) ->
+                forM_ (either (const []) Verify.verificationSettingsWarnings parsed) $ \warning ->
+                    printProviderErrLine ("Warning: Health check for " <> envInfo.userName <> " on " <> envInfo.node <> ". " <> warning)
+            let invalidChecks =
+                    [ (envInfo, field, errors)
+                    | (envInfo, parsed) <- verificationSpecs
+                    , let (field, errors) = case parsed of
+                            Left reason -> ("deploymentVerification", [reason])
+                            Right spec -> ("deploymentVerification.checks", [reason | spec.evEnforce, reason <- Verify.verificationSettingsErrors spec])
+                    , not (null errors)
+                    ]
+            unless (null invalidChecks) $ do
+                forM_ invalidChecks $ \(envInfo, field, errors) -> do
+                    let action = if dryRun then "Dry run: a live deployment would defer " else "Deferring "
+                    printProviderErrLine (action <> "the system and application deployments on " <> envInfo.node
+                        <> " because " <> envInfo.userName <> " has invalid health check settings in generated/plan.json.")
+                    forM_ errors printProviderErrLine
+                    printProviderErrLine ("Correct environments.<name>." <> field <> " in the project's .hostenv/hostenv.nix, replacing <name> with the environment name.")
+                printProviderErrLine "For a Git-backed project, publish the fix and run 'nix flake update INPUT' from the provider directory, using the project's input name. Then run 'nix run .#hostenv-provider -- plan' from the provider directory."
+            let initiallyDeferredNodes = S.fromList [envInfo.node | (envInfo, _, _) <- invalidChecks]
+            let envInfosSelected = map fst selectedRows
+            -- Keep skipped applications in desiredNodesByUser so the source
+            -- cleanup still requires a successful destination deployment.
+            let candidateEnvironments = filter (\envInfo -> envInfo.node `S.notMember` initiallyDeferredNodes) envInfosSelected
+            let envVerificationSpecs = [(envInfo.userName, spec) | (envInfo, Right spec) <- verificationSpecs]
             let verificationSpecFor envName = fromMaybe Verify.defaultEnvVerificationSpec (lookup envName envVerificationSpecs)
 
             let skipHits =
                     filter
-                        (\s -> any (\e -> e.userName == s) envInfosFiltered)
+                        (\s -> any (\e -> e.userName == s) envInfosSelected)
                         skipMigrations
             let skipMisses = skipMigrations \\ skipHits
-            let sourceHits = filter (\(envName, _) -> any (\e -> e.userName == envName) envInfosFiltered) migrationSources
-            let sourceMisses = map fst migrationSources \\ map fst sourceHits
-            let sourceFor envName = lookup envName migrationSources
+            let selectedSourceOverrides =
+                    filter (\(envName, _) -> any (\e -> e.userName == envName) envInfosSelected) migrationSources
+            let sourceHits =
+                    filter (\(envName, _) -> any (\e -> e.userName == envName) candidateEnvironments) selectedSourceOverrides
+            let sourceMisses = map fst migrationSources \\ map fst selectedSourceOverrides
+            let sourceFor envName = lookup envName sourceHits
+            let inventoryNodes = PlanTransition.planSystemTargetNodes plan Nothing
+            let sshOnlyOverrides = S.fromList (map snd selectedSourceOverrides) S.\\ S.fromList inventoryNodes
             let discoveryNodes =
                     S.toList . S.fromList $
-                        PlanTransition.planConnectionNodes plan
-                            ++ PlanTransition.planSystemTargetNodes plan Nothing
-                            ++ map snd sourceHits
+                        inventoryNodes ++ PlanTransition.planConnectionNodes plan ++ map snd selectedSourceOverrides
 
             -- Perform data migrations if the environment has moved node.
             case mNode of
                 Nothing -> pure ()
                 Just n -> printProviderLine ("Deploying only node " <> n)
-            printProviderLine ("Selected environments: " <> T.pack (show (length envInfosFiltered)))
+            printProviderLine ("Selected environments: " <> T.pack (show (length envInfosSelected)))
             when (not (null skipHits)) $
                 printProviderLine ("Skipping migration for: " <> T.intercalate ", " skipHits)
             when (not (null skipMisses)) $
@@ -1604,7 +1613,8 @@ runDeploy mNode mCfTokenOverride mCfZoneOverride mSigningKeyPath forceRemoteBuil
             -- System profiles come from plan.nodes, not plan.environments.
             -- A node may intentionally have no current environments while it
             -- receives one final system deployment to retire lingering users.
-            let targetNodes = PlanTransition.planSystemTargetNodes plan mNode
+            let selectedNodes = PlanTransition.planSystemTargetNodes plan mNode
+            let candidateNodes = filter (`S.notMember` initiallyDeferredNodes) selectedNodes
             stateRaw <- BL.readFile (T.unpack statePath)
             state <- case A.eitherDecode' stateRaw of
                 Left err -> error ("Could not parse " <> T.unpack statePath <> ": " <> err)
@@ -1646,7 +1656,7 @@ runDeploy mNode mCfTokenOverride mCfZoneOverride mSigningKeyPath forceRemoteBuil
                 printProviderLine "Dry run: skipping migrations, signing, and deployment preflight checks"
                 let dryArgs = deployArgs "generated/." False True
                 systemDeployRes <-
-                    forM targetNodes $ \nodeName -> do
+                    forM selectedNodes $ \nodeName -> do
                         let target = nodeName <> ".system"
                         let args = dryArgs (Just target)
                         printProviderLine ("Running nix " <> T.unwords args)
@@ -1654,7 +1664,7 @@ runDeploy mNode mCfTokenOverride mCfZoneOverride mSigningKeyPath forceRemoteBuil
                         deployGuard res args
                         pure (nodeName, res)
 
-                envDeployRes <- forM (toNamed envInfosFiltered) $ \(envName, envInfo) -> do
+                envDeployRes <- forM (toNamed envInfosSelected) $ \(envName, envInfo) -> do
                     let target = envInfo.node <> "." <> envInfo.userName
                     let args = dryArgs (Just target)
                     let systemStatus = case filter ((==) envInfo.node . fst) systemDeployRes of
@@ -1677,6 +1687,370 @@ runDeploy mNode mCfTokenOverride mCfZoneOverride mSigningKeyPath forceRemoteBuil
 
             let deployUser = PlanTransition.planDeployUser plan
             let userLifecycleOps = mkUserLifecycleOps deployUser resolveNodeConnection
+            let checkNodeOs nodeName =
+                    let target = mkSshTarget deployUser (resolveNodeConnection nodeName)
+                     in Preflight.checkNodeOs nodeName deployUser $ \args ->
+                            runSshOutput target (T.unwords (map shellEscape args)) ""
+            let nodeOsFailureLine problem =
+                    "Could not confirm NixOS on " <> problem.failureNode <> ". " <> sentenceCase problem.failureReason <> "."
+            let readHandoff envInfo = do
+                    result <- UserLifecycle.readMigrationHandoff userLifecycleOps envInfo.userName envInfo.uid envInfo.node
+                    case result of
+                        Right handoff -> pure (Right handoff)
+                        Left failure -> do
+                            osFailure <- checkNodeOs envInfo.node
+                            pure . Left $ case osFailure of
+                                Just problem@Preflight.UnsupportedNodeOs{} -> T.intercalate "\n" $
+                                    nodeOsFailureLine problem : problem.failureRemediation ++ [failure.handoffReadReason]
+                                _ -> UserLifecycle.renderHandoffReadFailure failure
+            let readHandoffForDeployment envInfo = do
+                    result <- readHandoff envInfo
+                    case result of
+                        Left reason -> do
+                            printProviderErrLine reason
+                            Sh.exitWith (ExitFailure 1)
+                        Right handoff -> pure handoff
+
+            let lifecycleEnvInfos =
+                    filter
+                        (\envInfo -> envInfo.userName `notElem` skipMigrations)
+                        candidateEnvironments
+            let observationNodes =
+                    S.toList . S.fromList $
+                        candidateNodes
+                            ++ if null lifecycleEnvInfos then [] else discoveryNodes
+            let stopOnObservationErrors :: [Either UserLifecycle.ObservationFailure a] -> IO ()
+                stopOnObservationErrors results =
+                    case [err | Left err <- results, err.observationNode `S.notMember` sshOnlyOverrides] of
+                        [] -> pure ()
+                        errors -> do
+                            forM_ errors $ \failure -> do
+                                printProviderErrLine (sentenceCase failure.observationReason)
+                                if failure.observationExitStatus == 255
+                                    then printRemediationBlock [Preflight.sshAccessRemediation deployUser]
+                                    else do
+                                        let nodeName = failure.observationNode
+                                        -- Reading os-release directly also works on targets without Bash.
+                                        osFailure <- checkNodeOs nodeName
+                                        case osFailure of
+                                            Just problem -> do
+                                                printProviderErrLine (nodeOsFailureLine problem)
+                                                printRemediationBlock problem.failureRemediation
+                                            Nothing -> printRemediationBlock ["Check the reported command error on " <> nodeName <> ", then run deploy again."]
+                            Sh.exitWith (ExitFailure 1)
+            observedResults <-
+                forM observationNodes $
+                    UserLifecycle.readNodeUsers userLifecycleOps
+            stopOnObservationErrors observedResults
+            let observedNodeUsers =
+                    M.fromList [row | Right row <- observedResults]
+
+            let managedIdentities = EnvironmentState.managedIdentities state
+            runtimeResults <-
+                forM (M.keys observedNodeUsers) $
+                    UserLifecycle.readNodeRuntimeUsers
+                        userLifecycleOps
+                        managedIdentities
+            stopOnObservationErrors runtimeResults
+            let observedNodeRuntimeUsers =
+                    M.fromList [row | Right row <- runtimeResults]
+            -- Failed probes on override hosts outside the inventory still matter
+            -- for source discovery. Only deployments that need the result stop.
+            let unobservedSourceFailures =
+                    [err | Left err <- observedResults] ++ [err | Left err <- runtimeResults]
+            let unobservedSources = map (.observationNode) unobservedSourceFailures
+            let unobservedSourceReason =
+                    T.intercalate "\n" (map (sentenceCase . (.observationReason)) unobservedSourceFailures)
+                        <> "\nCheck SSH access and fix any reported command errors on those nodes, then run deploy again."
+            let normalizedInventory = S.fromList (map Dns.normalizeName inventoryNodes)
+
+            let uidMismatches =
+                    [ (nodeName, userName,
+                        "Hostenv account UID mismatch on " <> nodeName <> ": " <> userName
+                            <> " observed=" <> T.pack (show observedUid) <> " expected=" <> T.pack (show expectedUid))
+                    | (nodeName, users) <- M.toList observedNodeUsers
+                    , (userName, expectedUid, observedUid) <-
+                        EnvironmentState.managedUserUidMismatches users state
+                    ]
+            let uidOwnerConflicts =
+                    [ (nodeName, userName,
+                        "Reserved Hostenv UID conflict on " <> nodeName <> ": " <> userName
+                            <> " expects UID " <> T.pack (show expectedUid) <> ", which is owned by " <> owner)
+                    | (nodeName, users) <- M.toList observedNodeUsers
+                    , (userName, expectedUid, owner) <-
+                        EnvironmentState.managedReservedUidConflicts users state
+                    ]
+            let uidProblems = uidMismatches ++ uidOwnerConflicts
+            let requiredUidErrors = [reason | (nodeName, _, reason) <- uidProblems, nodeName `S.notMember` sshOnlyOverrides]
+            let overrideUidErrors =
+                    M.fromListWith (++)
+                        [(userName, [(nodeName, reason)]) | (nodeName, userName, reason) <- uidProblems, nodeName `S.member` sshOnlyOverrides]
+            unless (null requiredUidErrors) $ do
+                forM_ requiredUidErrors printProviderErrLine
+                printProviderErrLine "Deployment stopped because Hostenv account UIDs do not match generated/state.json. Restore the expected UIDs before deploying."
+                Sh.exitWith (ExitFailure 1)
+
+            -- A handoff can survive a crash after the source system has already
+            -- removed the old account. Remember markers whose source is still
+            -- part of this deployment and has no account or runtime left. The
+            -- marker is cleared only after that source system deploy succeeds,
+            -- so a failed reconciliation remains recoverable.
+            handoffRows <- forM lifecycleEnvInfos $ \envInfo -> (envInfo,) <$> readHandoff envInfo
+            let observedHandoffs = M.fromList [(envInfo.userName, handoff) | (envInfo, handoff) <- handoffRows]
+            let observedCompletedHandoffs =
+                    [ (sourceNode, envInfo)
+                    | (envInfo, Right (Just handoff)) <- handoffRows
+                    , let sourceNode = MigrationHandoff.handoffSourceNode handoff
+                    , sourceNode `elem` inventoryNodes, sourceNode `elem` selectedNodes
+                    , (M.lookup sourceNode observedNodeUsers >>= M.lookup envInfo.userName) /= Just envInfo.uid
+                    , envInfo.userName `S.notMember` M.findWithDefault S.empty sourceNode observedNodeRuntimeUsers
+                    ]
+
+            migrationResolutions <-
+                forM candidateEnvironments $ \envInfo -> fmap ((,) envInfo) $ do
+                    let accountSources = EnvironmentState.observedNodesForUser envInfo.userName envInfo.uid observedNodeUsers
+                    let orphanRuntimeSources =
+                            [ nodeName
+                            | (nodeName, runtimeUsers) <- M.toList observedNodeRuntimeUsers
+                            , nodeName /= envInfo.node
+                            , S.member envInfo.userName runtimeUsers
+                            ]
+                    let possibleSources otherSources =
+                            S.toList (S.delete envInfo.node (S.fromList (accountSources ++ orphanRuntimeSources ++ otherSources)))
+                    let unresolved otherSources = UnresolvedMigrationSource (possibleSources otherSources)
+                    let incompleteDiscovery =
+                            DeferredMigrationSource (possibleSources unobservedSources)
+                                ("Could not determine the migration source for " <> envInfo.userName <> ".\n" <> unobservedSourceReason)
+                    let observedHandoff = M.lookup envInfo.userName observedHandoffs
+                    case sourceFor envInfo.userName of
+                        _ | envInfo.userName `elem` skipMigrations -> pure NoMigrationSource
+                        _ | Just conflicts <- M.lookup envInfo.userName overrideUidErrors ->
+                            pure (DeferredMigrationSource (possibleSources (map fst conflicts))
+                                (T.unlines (map snd conflicts)
+                                    <> "Check the account and its reserved UID in generated/state.json before running deploy again."))
+                        explicitSource | Just (Left reason) <- observedHandoff ->
+                            pure (unresolved (toList explicitSource) reason)
+                        Just sourceNode | sourceNode `notElem` inventoryNodes ->
+                            pure (unresolved [] ("The --migration-source override for " <> envInfo.userName <> " names " <> sourceNode
+                                <> ", which is missing from provider.nodeSystems. Use a node in provider.nodeSystems or restore the source node to the provider configuration."))
+                        explicitSource -> do
+                            let resolution =
+                                    EnvironmentState.resolveMigrationSourceNode
+                                        envInfo.node
+                                        envInfo.userName
+                                        envInfo.uid
+                                        explicitSource
+                                        observedNodeUsers
+                            case resolution of
+                                Right (Just sourceNode)
+                                    | sourceNode `notElem` inventoryNodes ->
+                                        pure
+                                            ( unresolved [sourceNode]
+                                                ( "migration source "
+                                                    <> sourceNode
+                                                    <> " for "
+                                                    <> envInfo.userName
+                                                    <> " is reachable but is not in provider.nodeSystems. "
+                                                    <> "Keep source nodes in provider.nodeSystems until migration and retirement are complete."
+                                                )
+                                            )
+                                Right (Just _) | not (null unobservedSources) ->
+                                    pure incompleteDiscovery
+                                Right (Just sourceNode) -> do
+                                    case explicitSource of
+                                        Just _ ->
+                                            printProviderLine
+                                                ("Migration source for " <> envInfo.userName <> " set by --migration-source: " <> sourceNode)
+                                        Nothing ->
+                                            printProviderLine
+                                                ("Migration source for " <> envInfo.userName <> " found on node: " <> sourceNode)
+                                    pure (ResolvedMigrationSource sourceNode)
+                                Right Nothing ->
+                                    case orphanRuntimeSources of
+                                        [] | Just (Right (Just handoff)) <- observedHandoff
+                                           , let sourceNode = MigrationHandoff.handoffSourceNode handoff
+                                           , sourceNode `elem` unobservedSources ->
+                                            pure (unresolved [sourceNode] ("Migration recovery for " <> envInfo.userName
+                                                <> " still refers to " <> sourceNode <> ", which is missing from provider.nodeSystems. Restore the source node to the provider configuration."))
+                                        [] -> do
+                                            cnameResult <- Dns.queryRecursiveRecord 1 envInfo.hostname "CNAME"
+                                            pure $ case cnameResult of
+                                                Left dnsFailure ->
+                                                    unresolved []
+                                                        ( "could not determine whether "
+                                                            <> envInfo.hostname
+                                                            <> " still points to a removed provider node: "
+                                                            <> Dns.renderLookupFailure dnsFailure
+                                                            <> ". Cannot treat the environment as new until DNS can be verified."
+                                                        )
+                                                Right cnames
+                                                    | Just removedNode <-
+                                                        listToMaybe (filter (`S.notMember` normalizedInventory) (providerNodesInCnames hostenvHostname cnames)) ->
+                                                        unresolved [removedNode]
+                                                            ( "DNS for "
+                                                                <> envInfo.hostname
+                                                                <> " points to provider node "
+                                                                <> removedNode
+                                                                <> ", but that node is not in provider.nodeSystems. "
+                                                                <> "Restore the source node to provider.nodeSystems until migration and retirement are complete."
+                                                            )
+                                                    | null unobservedSources -> NoMigrationSource
+                                                    | otherwise ->
+                                                        DeferredMigrationSource (possibleSources unobservedSources)
+                                                            ("Could not determine whether " <> envInfo.userName <> " needs migration.\n" <> unobservedSourceReason)
+                                        [sourceNode] | sourceNode `notElem` inventoryNodes ->
+                                            pure (unresolved [sourceNode] ("Hostenv runtime for " <> envInfo.userName
+                                                <> " remains on " <> sourceNode <> ", which is missing from provider.nodeSystems. Restore the source node to the provider configuration."))
+                                        [_] | not (null unobservedSources) -> pure incompleteDiscovery
+                                        [sourceNode] -> do
+                                            let completedHandoff = either (const Nothing) id =<< observedHandoff
+                                            if null envInfo.migrateBackups
+                                                then do
+                                                    printProviderLine
+                                                        ( "Hostenv runtime for "
+                                                            <> envInfo.userName
+                                                            <> " remains on "
+                                                            <> sourceNode
+                                                            <> " without a Unix account; no migration backups are configured, so source clean-up can resume after the destination is accepted"
+                                                        )
+                                                    pure (ResolvedMigrationSource sourceNode)
+                                                else
+                                                    if maybe False ((== sourceNode) . MigrationHandoff.handoffSourceNode) completedHandoff
+                                                        then do
+                                                            printProviderLine
+                                                                ( "Hostenv runtime for "
+                                                                    <> envInfo.userName
+                                                                    <> " remains on "
+                                                                    <> sourceNode
+                                                                    <> " without a Unix account, but the destination records completed migration progress; resuming source clean-up"
+                                                                )
+                                                            pure (ResolvedMigrationSource sourceNode)
+                                                        else
+                                                            pure
+                                                                ( unresolved []
+                                                                    ( "Hostenv runtime for "
+                                                                        <> envInfo.userName
+                                                                        <> " remains on "
+                                                                        <> sourceNode
+                                                                        <> " but the Unix account is missing. Cannot treat the destination as new because the migration data cannot be recovered safely.\n\n"
+                                                                        <> "Restore the source Unix account and runtime state, or resolve the environment manually."
+                                                                    )
+                                                                )
+                                        sources ->
+                                            pure
+                                                ( unresolved []
+                                                    ( "Hostenv runtime for "
+                                                        <> envInfo.userName
+                                                        <> " remains on multiple possible source nodes without a matching Unix account: "
+                                                        <> T.intercalate ", " sources
+                                                        <> ". Migration cannot continue until the remaining runtime state is cleaned up."
+                                                    )
+                                                )
+                                Left err -> pure (unresolved (toList explicitSource) err)
+
+            let resolvedMigrations =
+                    [ (envInfo, sourceNode)
+                    | (envInfo, ResolvedMigrationSource sourceNode) <- migrationResolutions
+                    ]
+            let unresolvedMigrations =
+                    [(envInfo, sources, reason) | (envInfo, UnresolvedMigrationSource sources reason) <- migrationResolutions]
+            let deferredMigrations =
+                    [(envInfo, sources, reason) | (envInfo, DeferredMigrationSource sources reason) <- migrationResolutions]
+
+            let retirementsForNode nodeName =
+                    EnvironmentState.managedUsersToRetire
+                        nodeName
+                        desiredNodesByUser
+                        (M.findWithDefault M.empty nodeName observedNodeUsers)
+                        (M.findWithDefault S.empty nodeName observedNodeRuntimeUsers)
+                        state
+            let movedSourceUsers nodeName =
+                    [ userName
+                    | (userName, _) <- retirementsForNode nodeName
+                    , M.member userName desiredNodesByUser
+                    ]
+
+            -- A move needs both its source and destination. Use the observed
+            -- retirements to find sources even when the destination was
+            -- excluded before migration discovery. Completed handoffs only
+            -- need marker cleanup after the source node reconciles.
+            let moveDependencies = resolvedMigrations
+                    ++ [(envInfo, sourceNode) | (envInfo, sources, _) <- unresolvedMigrations ++ deferredMigrations, sourceNode <- sources]
+            let sourceDependencies =
+                    [ (sourceNode, userName, destinationNode)
+                    | sourceNode <- candidateNodes
+                    , userName <- movedSourceUsers sourceNode
+                    , Just destinationNode <- [M.lookup userName desiredNodesByUser]
+                    ]
+            let deferDependentNodes deferred = do
+                    let blockedDestinations =
+                            [ (envInfo, sourceNode)
+                            | (envInfo, sourceNode) <- moveDependencies
+                            , sourceNode `S.member` deferred
+                            , envInfo.node `S.notMember` deferred
+                            ]
+                    let blockedSources =
+                            [ (sourceNode, userName, destinationNode)
+                            | (sourceNode, userName, destinationNode) <- sourceDependencies
+                            , destinationNode `S.member` deferred
+                            , sourceNode `S.notMember` deferred
+                            ]
+                    let newlyBlocked = S.fromList
+                            ([envInfo.node | (envInfo, _) <- blockedDestinations] ++ [sourceNode | (sourceNode, _, _) <- blockedSources])
+                    if S.null newlyBlocked
+                        then pure deferred
+                        else do
+                            forM_ blockedDestinations $ \(envInfo, sourceNode) ->
+                                printProviderErrLine ("Deferring the system and application deployments on " <> envInfo.node
+                                    <> " because " <> envInfo.userName <> " needs to finish its move from deferred source " <> sourceNode <> ".")
+                            forM_ blockedSources $ \(sourceNode, userName, destinationNode) ->
+                                printProviderErrLine ("Deferring the system and application deployments on " <> sourceNode
+                                    <> " to keep " <> userName <> " in place while its destination " <> destinationNode <> " is deferred.")
+                            deferDependentNodes (deferred `S.union` newlyBlocked)
+            forM_ deferredMigrations $ \(envInfo, _, reason) ->
+                printProviderErrLine ("Deferring the system and application deployments on " <> envInfo.node <> ". " <> reason)
+            let deferredDestinations = S.fromList [envInfo.node | (envInfo, _, _) <- deferredMigrations]
+            deferredNodes <- deferDependentNodes (initiallyDeferredNodes `S.union` deferredDestinations)
+            let canDeploy nodeName = nodeName `S.notMember` deferredNodes
+            let targetNodes = filter canDeploy candidateNodes
+            let envInfosFiltered = filter (canDeploy . (.node)) candidateEnvironments
+            let migrations = filter (canDeploy . (.node) . fst) resolvedMigrations
+            let completedMigrationHandoffs =
+                    filter (\(sourceNode, envInfo) -> canDeploy sourceNode && canDeploy envInfo.node) observedCompletedHandoffs
+
+            forM_ unresolvedMigrations $ \(envInfo, sources, reason) ->
+                when (not (null sources) && not (canDeploy envInfo.node)) $
+                    printProviderErrLine ("Deferred move for " <> envInfo.userName <> ". " <> reason)
+            let migrationFatalErrors =
+                    [ err
+                    | (envInfo, _, err) <- unresolvedMigrations
+                    , canDeploy envInfo.node
+                    ]
+            unless (null migrationFatalErrors) $ do
+                forM_ migrationFatalErrors (printProviderErrLine . sentenceCase)
+                Sh.exitWith (ExitFailure 1)
+
+            case mNode of
+                Nothing -> pure ()
+                Just selectedNode -> do
+                    let externalMigrationSources =
+                            [ (envInfo.userName, sourceNode)
+                            | (envInfo, sourceNode) <- migrations
+                            , sourceNode /= selectedNode
+                            ]
+                    unless (null externalMigrationSources) $ do
+                        forM_ externalMigrationSources $ \(userName, sourceNode) ->
+                            printProviderErrLine
+                                ( "Cannot complete migration "
+                                    <> userName
+                                    <> " with --node "
+                                    <> selectedNode
+                                    <> ": source "
+                                    <> sourceNode
+                                    <> " also needs to be finalised; run an unfiltered deploy"
+                                )
+                        Sh.exitWith (ExitFailure 1)
+
             let remoteBuildMap = planNodeRemoteBuild plan
             let usesRemoteBuild nodeName = forceRemoteBuild || nodeUsesRemoteBuild remoteBuildMap nodeName
             let requiresLocalPush nodeName = not (usesRemoteBuild nodeName)
@@ -1740,274 +2114,10 @@ runDeploy mNode mCfTokenOverride mCfZoneOverride mSigningKeyPath forceRemoteBuil
                 printProviderErrLine "Deployment stopped because one or more preflight checks failed"
                 Sh.exitWith (ExitFailure 1)
 
-            let inventoryNodes = PlanTransition.planSystemTargetNodes plan Nothing
-
-            let lifecycleEnvInfos =
-                    filter
-                        (\envInfo -> envInfo.userName `notElem` skipMigrations)
-                        envInfosFiltered
-            let observationNodes =
-                    S.toList . S.fromList $
-                        targetNodes
-                            ++ if null lifecycleEnvInfos then [] else discoveryNodes
-            observedResults <-
-                forM observationNodes $
-                    UserLifecycle.readNodeUsers userLifecycleOps
-            let observationErrors = [err | Left err <- observedResults]
-            unless (null observationErrors) $ do
-                forM_ observationErrors $
-                    printProviderErrLine . sentenceCase
-                Sh.exitWith (ExitFailure 1)
-            let observedNodeUsers =
-                    M.fromList [row | Right row <- observedResults]
-
-            let managedIdentities = EnvironmentState.managedIdentities state
-            runtimeResults <-
-                forM observationNodes $
-                    UserLifecycle.readNodeRuntimeUsers
-                        userLifecycleOps
-                        managedIdentities
-            let runtimeErrors = [err | Left err <- runtimeResults]
-            unless (null runtimeErrors) $ do
-                forM_ runtimeErrors $
-                    printProviderErrLine . sentenceCase
-                Sh.exitWith (ExitFailure 1)
-            let observedNodeRuntimeUsers =
-                    M.fromList [row | Right row <- runtimeResults]
-
-            let observedUidDrift =
-                    [ (nodeName, userName, expectedUid, observedUid)
-                    | (nodeName, users) <- M.toList observedNodeUsers
-                    , (userName, expectedUid, observedUid) <-
-                        EnvironmentState.managedUserUidMismatches
-                            users
-                            state
-                    ]
-            let observedUidOwnerConflicts =
-                    [ (nodeName, userName, expectedUid, owner)
-                    | (nodeName, users) <- M.toList observedNodeUsers
-                    , (userName, expectedUid, owner) <-
-                        EnvironmentState.managedReservedUidConflicts
-                            users
-                            state
-                    ]
-            unless (null observedUidDrift && null observedUidOwnerConflicts) $ do
-                forM_ observedUidDrift $ \(nodeName, userName, expectedUid, observedUid) ->
-                    printProviderErrLine
-                        ( "Hostenv account UID mismatch on "
-                            <> nodeName
-                            <> ": "
-                            <> userName
-                            <> " observed="
-                            <> T.pack (show observedUid)
-                            <> " expected="
-                            <> T.pack (show expectedUid)
-                        )
-                forM_ observedUidOwnerConflicts $ \(nodeName, userName, expectedUid, owner) ->
-                    printProviderErrLine
-                        ( "Reserved Hostenv UID conflict on "
-                            <> nodeName
-                            <> ": "
-                            <> userName
-                            <> " expects UID "
-                            <> T.pack (show expectedUid)
-                            <> ", which is owned by "
-                            <> owner
-                        )
-                printProviderErrLine "Deployment stopped because Hostenv account UIDs do not match generated/state.json. Restore the expected UIDs before deploying."
-                Sh.exitWith (ExitFailure 1)
-
-            -- A handoff can survive a crash after the source system has already
-            -- removed the old account. Remember markers whose source is still
-            -- part of this deployment and has no account or runtime left. The
-            -- marker is cleared only after that source system deploy succeeds,
-            -- so a failed reconciliation remains recoverable.
-            completedMigrationHandoffs <-
-                fmap catMaybes $
-                    forM lifecycleEnvInfos $ \envInfo -> do
-                        existingHandoff <-
-                            UserLifecycle.readMigrationHandoff
-                                userLifecycleOps
-                                envInfo.userName
-                                envInfo.uid
-                                envInfo.node
-                        pure $
-                            case existingHandoff of
-                                Nothing -> Nothing
-                                Just handoff ->
-                                    let sourceNode = MigrationHandoff.handoffSourceNode handoff
-                                        sourceAccountPresent =
-                                            (M.lookup sourceNode observedNodeUsers >>= M.lookup envInfo.userName)
-                                                == Just envInfo.uid
-                                        sourceRuntimePresent =
-                                            S.member
-                                                envInfo.userName
-                                                (M.findWithDefault S.empty sourceNode observedNodeRuntimeUsers)
-                                     in if
-                                            sourceNode `elem` inventoryNodes
-                                                && sourceNode `elem` targetNodes
-                                                && not sourceAccountPresent
-                                                && not sourceRuntimePresent
-                                            then Just (sourceNode, envInfo)
-                                            else Nothing
-
             let skippedEnvInfos =
                     filter (\envInfo -> envInfo.userName `elem` skipHits) envInfosFiltered
             forM_ skippedEnvInfos $
                 clearRestorePlan deployUser resolveNodeConnection
-
-            migrationResolutions <-
-                forM envInfosFiltered $ \envInfo ->
-                    if envInfo.userName `elem` skipMigrations
-                        then pure (Right Nothing)
-                        else do
-                            let resolution =
-                                    EnvironmentState.resolveMigrationSourceNode
-                                        envInfo.node
-                                        envInfo.userName
-                                        envInfo.uid
-                                        (sourceFor envInfo.userName)
-                                        observedNodeUsers
-                            case resolution of
-                                Right (Just sourceNode)
-                                    | sourceNode `notElem` inventoryNodes ->
-                                        pure
-                                            ( Left
-                                                ( "migration source "
-                                                    <> sourceNode
-                                                    <> " for "
-                                                    <> envInfo.userName
-                                                    <> " is reachable but is not in provider.nodeSystems. "
-                                                    <> "Keep source nodes in provider.nodeSystems until migration and retirement are complete."
-                                                )
-                                            )
-                                Right (Just sourceNode) -> do
-                                    case sourceFor envInfo.userName of
-                                        Just _ ->
-                                            printProviderLine
-                                                ("Migration source for " <> envInfo.userName <> " set by --migration-source: " <> sourceNode)
-                                        Nothing ->
-                                            printProviderLine
-                                                ("Migration source for " <> envInfo.userName <> " found on node: " <> sourceNode)
-                                    pure (Right (Just (envInfo, sourceNode)))
-                                Right Nothing -> do
-                                    let orphanRuntimeSources =
-                                            [ nodeName
-                                            | (nodeName, runtimeUsers) <- M.toList observedNodeRuntimeUsers
-                                            , nodeName /= envInfo.node
-                                            , S.member envInfo.userName runtimeUsers
-                                            ]
-                                    case orphanRuntimeSources of
-                                        [] -> do
-                                            removedNodeHint <-
-                                                dnsRemovedInventoryHint
-                                                    hostenvHostname
-                                                    inventoryNodes
-                                                    envInfo
-                                            pure $ case removedNodeHint of
-                                                Left dnsFailure ->
-                                                    Left
-                                                        ( "could not determine whether "
-                                                            <> envInfo.hostname
-                                                            <> " still points to a removed provider node: "
-                                                            <> Dns.renderLookupFailure dnsFailure
-                                                            <> ". Cannot treat the environment as new until DNS can be verified."
-                                                        )
-                                                Right (Just removedNode) ->
-                                                    Left
-                                                        ( "DNS for "
-                                                            <> envInfo.hostname
-                                                            <> " points to provider node "
-                                                            <> removedNode
-                                                            <> ", but that node is not in provider.nodeSystems. "
-                                                            <> "Restore the source node to provider.nodeSystems until migration and retirement are complete."
-                                                        )
-                                                Right Nothing -> Right Nothing
-                                        [sourceNode] -> do
-                                            completedHandoff <-
-                                                UserLifecycle.readMigrationHandoff
-                                                    userLifecycleOps
-                                                    envInfo.userName
-                                                    envInfo.uid
-                                                    envInfo.node
-                                            if null envInfo.migrateBackups
-                                                then do
-                                                    printProviderLine
-                                                        ( "Hostenv runtime for "
-                                                            <> envInfo.userName
-                                                            <> " remains on "
-                                                            <> sourceNode
-                                                            <> " without a Unix account; no migration backups are configured, so source clean-up can resume after the destination is accepted"
-                                                        )
-                                                    pure (Right (Just (envInfo, sourceNode)))
-                                                else
-                                                    if maybe False ((== sourceNode) . MigrationHandoff.handoffSourceNode) completedHandoff
-                                                        then do
-                                                            printProviderLine
-                                                                ( "Hostenv runtime for "
-                                                                    <> envInfo.userName
-                                                                    <> " remains on "
-                                                                    <> sourceNode
-                                                                    <> " without a Unix account, but the destination records completed migration progress; resuming source clean-up"
-                                                                )
-                                                            pure (Right (Just (envInfo, sourceNode)))
-                                                        else
-                                                            pure
-                                                                ( Left
-                                                                    ( "Hostenv runtime for "
-                                                                        <> envInfo.userName
-                                                                        <> " remains on "
-                                                                        <> sourceNode
-                                                                        <> " but the Unix account is missing. Cannot treat the destination as new because the migration data cannot be recovered safely.\n\n"
-                                                                        <> "Restore the source Unix account and runtime state, or resolve the environment manually."
-                                                                    )
-                                                                )
-                                        sources ->
-                                            pure
-                                                ( Left
-                                                    ( "Hostenv runtime for "
-                                                        <> envInfo.userName
-                                                        <> " remains on multiple possible source nodes without a matching Unix account: "
-                                                        <> T.intercalate ", " sources
-                                                        <> ". Migration cannot continue until the remaining runtime state is cleaned up."
-                                                    )
-                                                )
-                                Left err -> pure (Left err)
-
-            let migrationFatalErrors =
-                    [ err
-                    | Left err <- migrationResolutions
-                    ]
-            when (not (null migrationFatalErrors)) $ do
-                forM_ migrationFatalErrors $
-                    printProviderErrLine . sentenceCase
-                Sh.exitWith (ExitFailure 1)
-
-            let migrations =
-                    [ migration
-                    | Right (Just migration) <- migrationResolutions
-                    ]
-
-            case mNode of
-                Nothing -> pure ()
-                Just selectedNode -> do
-                    let externalMigrationSources =
-                            [ (envInfo.userName, sourceNode)
-                            | (envInfo, sourceNode) <- migrations
-                            , sourceNode /= selectedNode
-                            ]
-                    unless (null externalMigrationSources) $ do
-                        forM_ externalMigrationSources $ \(userName, sourceNode) ->
-                            printProviderErrLine
-                                ( "Cannot complete migration "
-                                    <> userName
-                                    <> " with --node "
-                                    <> selectedNode
-                                    <> ": source "
-                                    <> sourceNode
-                                    <> " also needs to be finalised; run an unfiltered deploy"
-                                )
-                        Sh.exitWith (ExitFailure 1)
 
             deployDnsCache <- Dns.newLookupCache
             preflightDnsObservation <- Dns.newObservationCache
@@ -2047,12 +2157,7 @@ runDeploy mNode mCfTokenOverride mCfZoneOverride mSigningKeyPath forceRemoteBuil
 
             migrationHandoffStates <-
                 forM migrations $ \migration@(envInfo, prevNode) -> do
-                    completedHandoff <-
-                        UserLifecycle.readMigrationHandoff
-                            userLifecycleOps
-                            envInfo.userName
-                            envInfo.uid
-                            envInfo.node
+                    completedHandoff <- readHandoffForDeployment envInfo
                     alreadyQuiesced <-
                         case completedHandoff of
                             Nothing -> pure False
@@ -2182,18 +2287,6 @@ runDeploy mNode mCfTokenOverride mCfZoneOverride mSigningKeyPath forceRemoteBuil
             let protectedSourceUsers =
                     S.fromList (skipHits ++ ignoredMigrationFailures)
 
-            let retirementsForNode nodeName =
-                    EnvironmentState.managedUsersToRetire
-                        nodeName
-                        desiredNodesByUser
-                        (M.findWithDefault M.empty nodeName observedNodeUsers)
-                        (M.findWithDefault S.empty nodeName observedNodeRuntimeUsers)
-                        state
-            let movedSourceUsers nodeName =
-                    [ userName
-                    | (userName, _) <- retirementsForNode nodeName
-                    , M.member userName desiredNodesByUser
-                    ]
             let envsForNode nodeName =
                     filter (\envInfo -> envInfo.node == nodeName) envInfosFiltered
             let envInfoByUser =
@@ -2425,13 +2518,19 @@ runDeploy mNode mCfTokenOverride mCfZoneOverride mSigningKeyPath forceRemoteBuil
                                 else
                                     case M.lookup envName acceptedMigrationSources of
                                         Just sourceNode -> do
-                                            UserLifecycle.writeMigrationHandoffAccepted
-                                                userLifecycleOps
-                                                envInfo.userName
-                                                envInfo.uid
-                                                envInfo.node
-                                                sourceNode
-                                            pure (envResult, True, verificationFailure)
+                                            handoffResult <-
+                                                UserLifecycle.writeMigrationHandoffAccepted
+                                                    userLifecycleOps
+                                                    envInfo.userName
+                                                    envInfo.uid
+                                                    envInfo.node
+                                                    sourceNode
+                                            case handoffResult of
+                                                Right () -> pure (envResult, True, verificationFailure)
+                                                Left reason -> do
+                                                    printProviderErrLine ("Environment " <> envName <> " was activated on " <> envInfo.node
+                                                        <> ", but its migration could not continue. " <> reason)
+                                                    pure ((envName, ExitFailure 1), False, verificationFailure)
                                         Nothing ->
                                             if envName `S.member` protectedSourceUsers
                                                 then pure (envResult, True, verificationFailure)
@@ -2678,7 +2777,7 @@ runDeploy mNode mCfTokenOverride mCfZoneOverride mSigningKeyPath forceRemoteBuil
                                     (verificationFailures ++ roundVerificationFailures)
 
             (pendingNodes, systemDeployRes, envDeployRes, successfulEnvironments, verificationFatalFailures) <-
-                deployReadyNodes targetNodes [] [] S.empty []
+                deployReadyNodes targetNodes [] [] S.empty [envInfo.userName | (envInfo, _, _) <- invalidChecks]
 
             let pendingNodeDetails =
                     [ ( nodeName
@@ -2723,7 +2822,8 @@ runDeploy mNode mCfTokenOverride mCfZoneOverride mSigningKeyPath forceRemoteBuil
             let systemDeploymentFailures = any (\(_, code) -> code /= ExitSuccess) systemDeployRes
             let environmentDeploymentFailures = any (\(_, code) -> code /= ExitSuccess) envDeployRes
             let finalizationFailures = not (null unsafePending)
-            let deploymentFailures = systemDeploymentFailures || environmentDeploymentFailures || finalizationFailures
+            let deploymentFailures =
+                    systemDeploymentFailures || environmentDeploymentFailures || finalizationFailures || not (null deferredMigrations)
             let verificationFailures = not (null verificationFatalFailures)
             when deploymentFailures $ printProviderErrLine "Deployment finished with errors"
             when verificationFailures $

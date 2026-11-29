@@ -1,6 +1,8 @@
 module Hostenv.Provider.DeployPreflight
     ( DeployPreflightConfig (..)
     , PreflightFailure (..)
+    , checkNodeOs
+    , sshAccessRemediation
     , signingKeyNotTrustedReason
     , runPreflight
     ) where
@@ -17,38 +19,56 @@ data DeployPreflightConfig = DeployPreflightConfig
     , runRemote :: [Text] -> IO (ExitCode, Text, Text)
     }
 
-data PreflightFailure = PreflightFailure
-    { failureNode :: Text
-    , failureReason :: Text
-    , failureRemediation :: [Text]
-    }
+data PreflightFailure
+    = PreflightFailure
+        { failureNode :: Text
+        , failureReason :: Text
+        , failureRemediation :: [Text]
+        }
+    | UnsupportedNodeOs
+        { failureNode :: Text
+        , failureReason :: Text
+        , failureRemediation :: [Text]
+        }
 
 signingKeyNotTrustedReason :: Text
 signingKeyNotTrustedReason = "the signing key is not trusted by the remote Nix daemon"
 
-runPreflight :: DeployPreflightConfig -> IO (Maybe PreflightFailure)
-runPreflight cfg = do
-    nixOsRes <- checkNixOs cfg
+sshAccessRemediation :: Text -> Text
+sshAccessRemediation user =
+    "Check that you can connect to the node over SSH as `" <> user <> "` using the SSH settings in your provider configuration."
+
+checkNodeOs :: Text -> Text -> ([Text] -> IO (ExitCode, Text, Text)) -> IO (Maybe PreflightFailure)
+checkNodeOs node user runRemote = do
+    nixOsRes <- checkNixOs runRemote
     case nixOsRes of
         Left reason ->
             pure . Just $
                 PreflightFailure
-                    { failureNode = cfg.nodeName
+                    { failureNode = node
                     , failureReason = reason
                     , failureRemediation =
-                        [ "Check SSH access to the node, then run `cat /etc/os-release` there."
+                        [ sshAccessRemediation user
+                        , "Run `cat /etc/os-release` on the node to check that the file is readable."
                         ]
                     }
         Right False ->
             pure . Just $
-                PreflightFailure
-                    { failureNode = cfg.nodeName
+                UnsupportedNodeOs
+                    { failureNode = node
                     , failureReason = "the target machine is not running NixOS"
                     , failureRemediation =
                         [ "Install NixOS on this node before deploying with Hostenv."
                         ]
                     }
-        Right True ->
+        Right True -> pure Nothing
+
+runPreflight :: DeployPreflightConfig -> IO (Maybe PreflightFailure)
+runPreflight cfg = do
+    osFailure <- checkNodeOs cfg.nodeName cfg.deployUser cfg.runRemote
+    case osFailure of
+        Just failure -> pure (Just failure)
+        Nothing ->
             if not cfg.requiresTrustedKey
                 then pure Nothing
                 else case cfg.signingPublicKey of
@@ -86,15 +106,15 @@ runPreflight cfg = do
                                                     ]
                                                 }
 
-checkNixOs :: DeployPreflightConfig -> IO (Either Text Bool)
-checkNixOs cfg = do
+checkNixOs :: ([Text] -> IO (ExitCode, Text, Text)) -> IO (Either Text Bool)
+checkNixOs runRemote = do
     let cmd = ["cat", "/etc/os-release"]
-    (code, out, err) <- cfg.runRemote cmd
+    (code, out, err) <- runRemote cmd
     case code of
         ExitSuccess ->
-            let lines' = map T.strip (T.lines out)
-                idValue = lookupOsReleaseKey "ID" lines'
-             in pure (Right (idValue == Just "nixos"))
+            pure $ case lookupOsReleaseKey "ID" (map T.strip (T.lines out)) of
+                Just system | not (T.null system) -> Right (system == "nixos")
+                _ -> Left "The /etc/os-release file does not identify the operating system. Check its ID field."
         ExitFailure _ ->
             pure (Left (commandFailure "Could not read /etc/os-release" cmd code out err))
 

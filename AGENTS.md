@@ -70,7 +70,9 @@ Under the dendritic and flake-parts based layout this repo follows,
 ## Constraints and security
 
 1. Environment and project configuration should be separated from system configuration where possible.
-2. Data crossing the boundary from project/environment config to system config should be validated and/or kept to a restrictive type (think: nothing that can break system configuration).
+2. **Parse, don't validate.** Parse external data such as `plan.json` into types
+   that can only represent valid states. Check invariants when constructing
+   those values so system configuration and other callers can use them directly.
 3. Environments are not allowed to bind to numeric ports, only sockets inside the hostenv runtime directory. The workaround for this is if the service is inside a systemd-nspawn container. There a service may bind to a port, that port bound to a Unix socket in the hostenv runtime directory, which is itself bind mounted to the host OS so other services can see the socket and communicate with the service through it.
 4. Inter machine communication between services is facilitated by tunneling sockets through SSH connections.
 
@@ -101,6 +103,10 @@ development-shell messages, generated merge requests and package descriptions.
 
 ### Recovery Instructions and Error Messages
 
+- Represent expected CLI failures with `Either` or a suitable error type.
+  Report them at the command boundary and exit with an error status when the
+  command cannot continue. Avoid partial functions and exceptions for these
+  failures.
 - State what failed, identify the affected version, file, field or stage, and
   give a useful next step. Link to the matching recovery section. A label such
   as "invalid" or "unsafe" alone does not explain how to proceed.
@@ -140,3 +146,8 @@ development-shell messages, generated merge requests and package descriptions.
   failures and live-service evidence. State gaps explicitly. Do not call an
   audit exhaustive merely because the messages were read or existing tests
   passed.
+
+## Reviewing deployment health checks
+
+Use the [deployment health check requirements and review criteria](tests/README.md#deployment-health-checks)
+when reviewing changes to the verifier or its built-in checks.

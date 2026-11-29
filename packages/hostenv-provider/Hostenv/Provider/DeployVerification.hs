@@ -8,31 +8,51 @@ module Hostenv.Provider.DeployVerification (
     nodeConnectionFor,
     TargetHostSource (..),
     TlsMode (..),
+    VerificationScheme (..),
+    HttpMethod,
     VerificationRequest (..),
     VerificationConstraint (..),
-    VerificationCheck (..),
+    VerificationCheck,
+    mkVerificationCheck,
     EnvVerificationSpec (..),
     VerificationCheckResult (..),
     defaultEnvVerificationSpec,
     parseEnvVerificationSpec,
+    verificationSettingsErrors,
+    verificationSettingsWarnings,
     runEnvVerification,
     runEnvVerificationWith,
     canonicalNodeHostname,
 ) where
 
+import Control.Concurrent.Async (withAsync, wait)
+import Control.Exception (AllocationLimitExceeded, bracket_, evaluate, try)
 import Control.Monad (forM)
 import Data.Aeson ((.!=), (.:), (.:?))
 import Data.Aeson qualified as A
 import Data.Aeson.Key qualified as K
 import Data.Aeson.KeyMap qualified as KM
-import Data.Aeson.Types (Parser, parseEither)
-import Data.List (find)
-import Data.Maybe (fromMaybe)
-import Data.Scientific (floatingOrInteger)
+import Data.Aeson.Types (JSONPathElement (Key), Parser, parseEither, (<?>))
+import Data.ByteString.Char8 qualified as BSC
+import Data.Char (digitToInt, isAlphaNum, isAscii, isControl, isDigit)
+import Data.List (foldl')
+import Data.Maybe (catMaybes, fromMaybe)
+import Data.Scientific (toBoundedInteger)
+import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
+import Data.Text.Encoding qualified as TE
+import Data.Text.Encoding.Error (lenientDecode)
+import Foreign.C.Types (CLong)
+import GHC.Conc (disableAllocationLimit, enableAllocationLimit, setAllocationCounter)
 import System.Exit (ExitCode (..))
-import System.Process (readProcessWithExitCode)
+import Text.Regex.TDFA qualified as Regex
+import Text.Regex.TDFA.Pattern qualified as RegexPattern
+import Text.Regex.TDFA.ReadRegex qualified as RegexParser
+import Text.Regex.TDFA.TDFA qualified as RegexCompiler
+import Text.Regex.TDFA.Text ()
+import Turtle qualified as Sh
+import Turtle.Bytes qualified as ShBytes
 
 data NodeConnection = NodeConnection
     { hostname :: Text
@@ -102,13 +122,24 @@ instance A.FromJSON TlsMode where
             "insecure" -> pure TlsInsecure
             _ -> fail ("Unknown tlsMode value: " <> T.unpack value)
 
+newtype HttpMethod = HttpMethod Text
+    deriving (Eq, Show)
+
+instance A.FromJSON HttpMethod where
+    parseJSON = A.withText "HTTP method" $ \method ->
+        if not (T.null method) && T.all tokenCharacter method
+            then pure (HttpMethod method)
+            else fail "Set request.method to a single HTTP method, such as GET or HEAD."
+      where
+        tokenCharacter c = isAscii c && (isAlphaNum c || c `elem` ("!#$%&'*+-.^_`|~" :: String))
+
 data VerificationRequest = VerificationRequest
     { vrVirtualHost :: Text
+    , vrScheme :: VerificationScheme
     , vrPath :: Text
-    , vrMethod :: Text
+    , vrMethod :: HttpMethod
     , vrTargetHostSource :: TargetHostSource
     , vrFollowRedirects :: Bool
-    , vrMaxRedirects :: Int
     , vrTimeoutSeconds :: Int
     , vrTlsMode :: TlsMode
     }
@@ -117,24 +148,34 @@ data VerificationRequest = VerificationRequest
 instance A.FromJSON VerificationRequest where
     parseJSON = A.withObject "VerificationRequest" $ \o -> do
         virtualHost <- o .: "virtualHost"
+        scheme <- o .:? "scheme" .!= CheckHttp
         path <- o .:? "path" .!= "/"
-        method <- o .:? "method" .!= "GET"
+        method <- o .:? "method" .!= HttpMethod "GET"
         targetHostSource <- o .:? "targetHostSource" .!= TargetNodeConnectionHost
         followRedirects <- o .:? "followRedirects" .!= False
-        maxRedirects <- o .:? "maxRedirects" .!= 5
         timeoutSeconds <- o .:? "timeoutSeconds" .!= 15
         tlsMode <- o .:? "tlsMode" .!= TlsStrict
         pure
             VerificationRequest
                 { vrVirtualHost = virtualHost
+                , vrScheme = scheme
                 , vrPath = path
                 , vrMethod = method
                 , vrTargetHostSource = targetHostSource
                 , vrFollowRedirects = followRedirects
-                , vrMaxRedirects = maxRedirects
                 , vrTimeoutSeconds = timeoutSeconds
                 , vrTlsMode = tlsMode
                 }
+
+data VerificationScheme = CheckHttp | CheckHttps
+    deriving (Eq, Show)
+
+instance A.FromJSON VerificationScheme where
+    parseJSON = A.withText "VerificationScheme" $ \scheme ->
+        case scheme of
+            "http" -> pure CheckHttp
+            "https" -> pure CheckHttps
+            _ -> fail "Set request.scheme to http or https."
 
 data VerificationConstraint
     = AllowNonZeroExitStatus Bool
@@ -168,25 +209,30 @@ instance A.FromJSON VerificationConstraint where
                     _ -> fail "stderrRegexMustNotMatch must be a regular-expression string"
             "minHttpStatus" ->
                 case value of
-                    A.Number n -> case (floatingOrInteger n :: Either Double Int) of
-                        Right i -> pure (MinHttpStatus i)
-                        Left _ -> fail "minHttpStatus must be an integer"
+                    A.Number n | Just i <- toBoundedInteger n -> pure (MinHttpStatus i)
                     _ -> fail "minHttpStatus must be an integer"
             "maxHttpStatus" ->
                 case value of
-                    A.Number n -> case (floatingOrInteger n :: Either Double Int) of
-                        Right i -> pure (MaxHttpStatus i)
-                        Left _ -> fail "maxHttpStatus must be an integer"
+                    A.Number n | Just i <- toBoundedInteger n -> pure (MaxHttpStatus i)
                     _ -> fail "maxHttpStatus must be an integer"
             _ -> fail ("Unknown verification constraint: " <> T.unpack rule)
 
+data HttpStatusRange = HttpStatusRange (Maybe Int) (Maybe Int)
+    deriving (Eq, Show)
+
+data RegexConstraint
+    = StdoutMustMatch Text [Regex.Regex]
+    | StderrMustNotMatch Text [Regex.Regex]
+
 data VerificationCheck = VerificationCheck
     { vcName :: Text
-    , vcType :: Text
     , vcRequest :: VerificationRequest
-    , vcConstraints :: [VerificationConstraint]
+    , vcStatusRange :: HttpStatusRange
+    , vcAllowNonZeroExitStatus :: Bool
+    , vcSkipStdoutRegexOnRedirect :: Bool
+    , vcRegexConstraints :: [RegexConstraint]
+    , vcWarnings :: [Text]
     }
-    deriving (Eq, Show)
 
 instance A.FromJSON VerificationCheck where
     parseJSON = A.withObject "VerificationCheck" $ \o -> do
@@ -194,20 +240,173 @@ instance A.FromJSON VerificationCheck where
         checkType <- o .:? "type" .!= "httpHostHeaderCurl"
         request <- o .: "request"
         constraints <- o .:? "constraints" .!= []
-        pure
-            VerificationCheck
-                { vcName = name
-                , vcType = checkType
-                , vcRequest = request
-                , vcConstraints = constraints
-                }
+        either (fail . T.unpack) pure (mkVerificationCheck name checkType request constraints)
+
+mkVerificationCheck :: Text -> Text -> VerificationRequest -> [VerificationConstraint] -> Either Text VerificationCheck
+mkVerificationCheck name checkType request constraints
+    | Just reason <- requestSettingsError checkType request = Left reason
+    | max 100 (fromMaybe 100 lower) > min 599 (fromMaybe 599 upper) =
+        Left "Set minHttpStatus and maxHttpStatus so the range includes at least one HTTP status from 100 to 599."
+    | otherwise = do
+        (regexConstraints, warnings) <- unzip <$> traverse compileRegexConstraint constraints
+        pure VerificationCheck
+            { vcName = name
+            , vcRequest = request
+            , vcStatusRange = HttpStatusRange lower upper
+            , vcAllowNonZeroExitStatus = resolveAllowNonZero constraints
+            , vcSkipStdoutRegexOnRedirect = resolveSkipStdoutRegex constraints
+            , vcRegexConstraints = catMaybes regexConstraints
+            , vcWarnings = concat warnings
+            }
+  where
+    lower = case [status | MinHttpStatus status <- constraints] of
+        [] -> Nothing
+        statuses -> Just (maximum statuses)
+    upper = case [status | MaxHttpStatus status <- constraints] of
+        [] -> Nothing
+        statuses -> Just (minimum statuses)
+
+compileRegexConstraint :: VerificationConstraint -> Either Text (Maybe RegexConstraint, [Text])
+compileRegexConstraint constraint = case constraint of
+    StdoutRegexMustMatch pattern ->
+        compile StdoutMustMatch "stdoutRegexMustMatch" pattern
+    StderrRegexMustNotMatch pattern ->
+        compile StderrMustNotMatch "stderrRegexMustNotMatch" pattern
+    _ -> Right (Nothing, [])
+  where
+    compile constructor rule pattern
+        | T.any (== '\0') pattern = Left (withRule "Remove null characters from the regular expression.")
+        | otherwise = do
+            alternatives <- traverse (parseLine withRule) (T.splitOn "\n" pattern)
+            _ <- either (Left . withRule) Right (checkedRegexSize (sum (map fst alternatives)))
+            let (parsed, shorthand) = unzip (map snd alternatives)
+            let regexes = [RegexCompiler.patternToRegex syntax Regex.defaultCompOpt Regex.defaultExecOpt | syntax <- parsed]
+            let warnings = map (withRule . shorthandWarning) (Set.toList (Set.unions shorthand))
+            pure (Just (constructor pattern regexes), warnings)
+      where
+        withRule reason = rule <> ". " <> reason
+    parseLine withRule pattern = do
+        -- An empty pattern matches any line. TDFA spells that as ().
+        let expression = if T.null pattern then "()" else T.unpack pattern
+        shorthand <- either (Left . withRule) Right (scanRegexSource expression)
+        case RegexParser.parseRegex expression of
+            Left reason -> Left (withRule ("Invalid regular expression. " <> T.pack (show reason)))
+            Right parsed@(syntax, _) -> do
+                size <- either (Left . withRule) Right (regexSize syntax)
+                pure (size, (parsed, shorthand))
+
+data RegexShorthand = UnboundedShorthand | BoundedShorthand
+    deriving (Eq, Ord)
+
+shorthandWarning :: RegexShorthand -> Text
+shorthandWarning shorthand =
+    message <> " See https://hackage-content.haskell.org/package/regex-tdfa-1.3.2.5/docs/Text-Regex-TDFA.html"
+  where
+    message = case shorthand of
+        UnboundedShorthand -> "{,} matches literal text in regex-tdfa. Use * to match zero or more repetitions."
+        BoundedShorthand -> "Regex forms such as {,2} match literal text in regex-tdfa. Use {0,2} to match zero to two repetitions."
+
+-- Check counts before TDFA reads them as Ints or expands ranges into sets.
+scanRegexSource :: String -> Either Text (Set.Set RegexShorthand)
+scanRegexSource = scan
+  where
+    scan ('\\' : _ : rest) = scan rest
+    scan ('[' : '^' : rest) = afterBracket rest >>= scan
+    scan ('[' : rest) = afterBracket rest >>= scan
+    scan ('{' : ',' : rest)
+        | (upper, '}' : suffix) <- span isDigit rest =
+            Set.insert (if null upper then UnboundedShorthand else BoundedShorthand) <$> scan suffix
+    scan ('{' : rest)
+        | (lower, afterLower) <- span isDigit rest, not (null lower) =
+            case afterLower of
+                '}' : suffix -> checkCount lower >> scan suffix
+                ',' : afterComma
+                    | (upper, '}' : suffix) <- span isDigit afterComma ->
+                        checkCount lower >> checkCount upper >> scan suffix
+                _ -> scan afterLower
+    scan (_ : rest) = scan rest
+    scan [] = Right Set.empty
+
+    checkCount digits
+        | foldl' addDigit 0 digits > maxRegexRepetitions = Left regexSizeError
+        | otherwise = Right ()
+    addDigit count digit = min (maxRegexRepetitions + 1) (count * 10 + digitToInt digit)
+
+    afterBracket (']' : rest) = endBracket 1 rest
+    afterBracket (':' : rest)
+        | (name, ':' : ']' : _) <- span (\c -> c /= ':' && c /= ']') rest
+        , not (null (RegexPattern.decodeCharacterClass (RegexPattern.PatternSetCharacterClass name))) = Left malformedClassError
+    afterBracket rest = endBracket 0 rest
+    endBracket size ('[' : delimiter : rest)
+        | delimiter `elem` (":.=" :: String) =
+            case span (\c -> c /= delimiter && c /= ']') rest of
+                (name, closing : ']' : suffix) | closing == delimiter && not (null name) ->
+                    advanceBracket size 1 suffix
+                _ | delimiter == ':' -> Left malformedClassError
+                  | otherwise -> Left "Malformed collating element or equivalence class. List the characters to match in brackets."
+    endBracket size (start : '-' : end : rest)
+        | start /= ']' && end /= ']' = advanceBracket size (max 0 (fromEnum end - fromEnum start + 1)) rest
+    endBracket _ (']' : rest) = Right rest
+    endBracket size (_ : rest) = advanceBracket size 1 rest
+    endBracket _ [] = Right []
+    advanceBracket size next rest = do
+        total <- checkedRegexSize (size + next)
+        endBracket total rest
+    malformedClassError = "Malformed character class. Use [:name:] inside brackets, for example [[:digit:]]."
+
+-- TDFA copies the repeated expression before building its matcher.
+-- Count those copies, including nested repetitions, before compiling it.
+regexSize :: RegexPattern.Pattern -> Either Text Int
+regexSize syntax = case syntax of
+    RegexPattern.PEscape _ c | c >= '1' && c <= '9' ->
+        Left "Backreferences such as \\1 are unsupported. Rewrite the regular expression without references to captured groups."
+    RegexPattern.PEscape _ c | Just replacement <- lookup c characterClassEscapes ->
+        Left ("Replace the unsupported escape \\" <> T.singleton c <> " with " <> replacement <> ".")
+    RegexPattern.PAny _ chars -> bracketSize chars
+    RegexPattern.PAnyNot _ chars -> bracketSize chars
+    RegexPattern.PGroup _ inner -> repeatedSize 1 inner
+    RegexPattern.POr alternatives -> checkedRegexSize . (1 +) . sum =<< traverse regexSize alternatives
+    RegexPattern.PConcat parts -> checkedRegexSize . (1 +) . sum =<< traverse regexSize parts
+    RegexPattern.PQuest inner -> repeatedSize 1 inner
+    RegexPattern.PPlus inner -> repeatedSize 2 inner
+    RegexPattern.PStar _ inner -> repeatedSize 1 inner
+    RegexPattern.PBound lower upper inner
+        | lower < 0 || lower > maxRegexRepetitions || maybe False (\n -> n < lower || n > maxRegexRepetitions) upper -> Left regexSizeError
+        | otherwise -> repeatedSize (fromMaybe (lower + 1) upper) inner
+    _ -> Right 1
+  where
+    characterClassEscapes = [('s', "[[:space:]]"), ('S', "[^[:space:]]"), ('w', "[[:word:]]"), ('W', "[^[:word:]]")]
+    bracketSize chars@(RegexPattern.PatternSet _ classes collating equivalence)
+        | not (null collating) || not (null equivalence) =
+            Left "Collating elements and equivalence classes are unsupported. List the characters to match in brackets."
+        | otherwise = case filter (null . RegexPattern.decodeCharacterClass) (maybe [] Set.toList classes) of
+            RegexPattern.PatternSetCharacterClass name : _ ->
+                Left ("Unknown character class [:" <> T.pack name <> ":]. Check its spelling in the regular expression.")
+            [] -> checkedRegexSize (1 + Set.size (RegexPattern.decodePatternSet chars))
+    repeatedSize copies inner = do
+        _ <- checkedRegexSize copies
+        innerSize <- regexSize inner
+        checkedRegexSize (1 + copies * innerSize)
+
+checkedRegexSize :: Int -> Either Text Int
+checkedRegexSize size
+    | size > maxRegexSize = Left regexSizeError
+    | otherwise = Right size
+
+maxRegexSize :: Int
+maxRegexSize = 4096
+
+maxRegexRepetitions :: Int
+maxRegexRepetitions = 128
+
+regexSizeError :: Text
+regexSizeError = "The regular expression is too large after expanding repetitions or character ranges. Use smaller counts or narrower ranges."
 
 data EnvVerificationSpec = EnvVerificationSpec
     { evEnable :: Bool
     , evEnforce :: Bool
-    , evChecks :: [VerificationCheck]
+    , evChecks :: [Either (Text, Text) VerificationCheck]
     }
-    deriving (Eq, Show)
 
 instance A.FromJSON EnvVerificationSpec where
     parseJSON = A.withObject "EnvVerificationSpec" $ \o -> do
@@ -218,8 +417,15 @@ instance A.FromJSON EnvVerificationSpec where
             EnvVerificationSpec
                 { evEnable = enable
                 , evEnforce = enforce
-                , evChecks = checks
+                , evChecks = map parseCheck checks
                 }
+      where
+        parseCheck raw =
+            case parseEither A.parseJSON raw of
+                Left err -> Left (checkName raw, T.pack err)
+                Right check -> Right check
+        checkName (A.Object o) | Just (A.String name) <- KM.lookup "name" o = name
+        checkName _ = "verification-check"
 
 data VerificationCheckResult = VerificationCheckResult
     { vcrName :: Text
@@ -242,73 +448,147 @@ parseEnvVerificationSpec envObj =
     case KM.lookup (K.fromString "deploymentVerification") envObj of
         Nothing -> Right defaultEnvVerificationSpec
         Just raw ->
-            case A.fromJSON raw of
-                A.Error err -> Left (T.pack err)
-                A.Success parsed -> Right parsed
+            case parseEither (\value -> A.parseJSON value <?> Key "deploymentVerification") raw of
+                Left err -> Left (T.pack err)
+                Right parsed -> Right parsed
 
-type CurlRunner = [String] -> IO (ExitCode, String, String)
+type CurlRunner = [Text] -> IO (ExitCode, BSC.ByteString, BSC.ByteString)
 
 runEnvVerification :: Text -> EnvVerificationSpec -> IO [VerificationCheckResult]
 runEnvVerification targetHost spec =
-    runEnvVerificationWith (\args -> readProcessWithExitCode "curl" args "") targetHost spec
+    runEnvVerificationWith (\args -> ShBytes.procStrictWithErr "curl" args Sh.empty) targetHost spec
 
 runEnvVerificationWith :: CurlRunner -> Text -> EnvVerificationSpec -> IO [VerificationCheckResult]
 runEnvVerificationWith runCurl targetHost spec =
-    forM spec.evChecks (runOneCheck runCurl targetHost)
+    forM spec.evChecks $ \entry -> case entry of
+        Left (name, reason) -> pure (VerificationCheckResult name False Nothing [reason])
+        Right check -> runOneCheck runCurl targetHost check
 
 statusMarker :: Text
 statusMarker = "__HOSTENV_PROVIDER_HTTP_STATUS__:"
 
-effectiveUrlMarker :: Text
-effectiveUrlMarker = "__HOSTENV_PROVIDER_EFFECTIVE_URL__:"
+verificationSettingsErrors :: EnvVerificationSpec -> [Text]
+verificationSettingsErrors spec =
+    [name <> ". " <> reason | spec.evEnable, Left (name, reason) <- spec.evChecks]
+
+verificationSettingsWarnings :: EnvVerificationSpec -> [Text]
+verificationSettingsWarnings spec =
+    [check.vcName <> ". " <> warning | spec.evEnable, Right check <- spec.evChecks, warning <- check.vcWarnings]
+
+requestSettingsError :: Text -> VerificationRequest -> Maybe Text
+requestSettingsError checkType request
+    | checkType /= "httpHostHeaderCurl" = Just ("Unsupported verification check type: " <> checkType)
+    | request.vrFollowRedirects =
+        Just "This check uses the old redirect setting. Update the project's Hostenv input. For a custom check, remove request.followRedirects and request.maxRedirects and set the final scheme, hostname and path."
+    | not (validVirtualHost request.vrVirtualHost) =
+        Just "Set request.virtualHost to a DNS name or IPv4 address without a port."
+    | T.any (== ' ') request.vrPath =
+        Just "Replace spaces in request.path with %20."
+    | T.any isControl request.vrPath =
+        Just "Remove control characters from request.path."
+    | request.vrTimeoutSeconds <= 0 = Just "Set request.timeoutSeconds to a positive number of seconds."
+    | request.vrTimeoutSeconds > maxTimeoutSeconds =
+        Just "The verification timeout is too large for curl. Set request.timeoutSeconds to a shorter duration in seconds, such as 15."
+    | otherwise = Nothing
+
+maxTimeoutSeconds :: Int
+-- Curl's secs2ms parser leaves room for fractional seconds before converting to milliseconds.
+maxTimeoutSeconds = fromIntegral ((maxBound :: CLong) `div` 1000 - 1)
+
+validVirtualHost :: Text -> Bool
+validVirtualHost name =
+    T.length hostname <= 253 && all validLabel (T.splitOn "." hostname)
+  where
+    hostname = fromMaybe name (T.stripSuffix "." name)
+    validLabel label =
+        case (T.uncons label, T.unsnoc label) of
+            (Just (first, _), Just (_, lastChar)) ->
+                T.length label <= 63
+                    && asciiAlnum first
+                    && asciiAlnum lastChar
+                    && T.all (\c -> asciiAlnum c || c == '-') label
+            _ -> False
+    asciiAlnum c = isAscii c && isAlphaNum c
+
+validConnectionHost :: Text -> Bool
+validConnectionHost name =
+    not (T.null name) && T.all (\c -> isAscii c && (isAlphaNum c || c `elem` (".-_" :: String))) name
 
 runOneCheck :: CurlRunner -> Text -> VerificationCheck -> IO VerificationCheckResult
-runOneCheck runCurl targetHost check =
-    if check.vcType /= "httpHostHeaderCurl"
-        then
-            pure
-                VerificationCheckResult
-                    { vcrName = check.vcName
-                    , vcrPassed = False
-                    , vcrHttpStatus = Nothing
-                    , vcrFailures = ["Unsupported verification check type: " <> check.vcType]
-                    }
-        else do
-            let request = check.vcRequest
-            let curlArgs = buildCurlArgs targetHost request
-            (code, out, err) <- runCurl curlArgs
-            let (body, mStatus, _effectiveUrl) = parseCurlOutput (T.pack out)
-            failures <- evaluateConstraints code mStatus body (T.pack err) check.vcConstraints
-            pure
-                VerificationCheckResult
-                    { vcrName = check.vcName
-                    , vcrPassed = null failures
-                    , vcrHttpStatus = mStatus
-                    , vcrFailures = failures
-                    }
+runOneCheck runCurl targetHost check
+    | not (validConnectionHost targetHost) =
+        pure (result Nothing ["The deployment node hostname is invalid. Check the provider's node name and Hostenv hostname."])
+    | otherwise = do
+        (code, out, err) <- runCurl (buildCurlArgs targetHost check.vcRequest)
+        let (body, status) = parseCurlOutput out
+        let diagnostics = decode err
+            transportFailures = noResponse code : curlDiagnostics diagnostics
+            constraints = case status of
+                Nothing ->
+                    transportFailures <> concat
+                        [checkStderrRegex diagnostics pattern regexes | StderrMustNotMatch pattern regexes <- check.vcRegexConstraints]
+                Just httpStatus -> evaluateConstraints code httpStatus (decode body) diagnostics check
+        failures <- case code of
+            ExitFailure 63 -> pure ["The response exceeded the 1 MiB limit. Choose a check path that returns a smaller response."]
+            _ | null check.vcRegexConstraints -> pure constraints
+              | otherwise -> do
+                    bounded <- enforceRegexAllocationLimit constraints
+                    pure $ case bounded of
+                        Right () -> constraints
+                        Left _ -> "The regular expression check used too much memory. Simplify the pattern or choose a check path that returns a smaller response."
+                            : [detail | status == Nothing, detail <- transportFailures]
+        let redirectHint =
+                [ "The health URL returned a redirect. Set request.scheme, request.virtualHost and request.path to the final URL. See 'Deployment health checks' in docs/provider-reference.md."
+                | not (null failures)
+                , Just responseStatus <- [status]
+                , responseStatus `elem` [301, 302, 303, 307, 308]
+                , code /= ExitFailure 63
+                ]
+        pure (result status (failures <> redirectHint))
+  where
+    decode = TE.decodeUtf8With lenientDecode
+    result status failures = VerificationCheckResult check.vcName (null failures) status failures
+    noResponse (ExitFailure 28) = "The verification check timed out."
+    noResponse (ExitFailure code) =
+        "The check received no HTTP response from " <> targetHost <> " (curl exit " <> T.pack (show code) <> ")."
+    noResponse ExitSuccess = "The check received no HTTP response from " <> targetHost <> "."
 
-buildCurlArgs :: Text -> VerificationRequest -> [String]
+enforceRegexAllocationLimit :: [Text] -> IO (Either AllocationLimitExceeded ())
+enforceRegexAllocationLimit failures =
+    withAsync (try (bracket_ enable disableAllocationLimit (evaluate (length failures) >> pure ()))) wait
+  where
+    -- Force all matches on a thread with its own allocation counter.
+    enable = setAllocationCounter (128 * 1024 * 1024) >> enableAllocationLimit
+
+curlDiagnostics :: Text -> [Text]
+curlDiagnostics diagnostics
+    -- Curl prints the configured proxy URL in these errors. It can truncate
+    -- the URL in the middle of the credentials, so keep just the diagnosis.
+    | "Unsupported proxy syntax in " `T.isInfixOf` diagnostics =
+        ["Curl reported invalid proxy syntax. Check the proxy URL in your environment."]
+    | "Unsupported proxy scheme for " `T.isInfixOf` diagnostics =
+        ["Curl reported an unsupported proxy scheme. Check the proxy URL in your environment."]
+    | otherwise = [cleaned | not (T.null cleaned)]
+  where
+    cleaned = T.unwords (T.words (T.filter (\c -> not (isControl c) || c `elem` ("\t\r\n" :: String)) diagnostics))
+
+buildCurlArgs :: Text -> VerificationRequest -> [Text]
 buildCurlArgs targetHost request =
-    map T.unpack $
-        [ "--silent"
-        , "--show-error"
-        , "--request"
-        , T.toUpper request.vrMethod
-        , "--header"
-        , "Host: " <> request.vrVirtualHost
-        , "--connect-timeout"
-        , "5"
-        , "--max-time"
-        , T.pack (show request.vrTimeoutSeconds)
-        , "--connect-to"
-        , request.vrVirtualHost <> ":80:" <> targetHost <> ":80"
-        , "--connect-to"
-        , request.vrVirtualHost <> ":443:" <> targetHost <> ":443"
-        ]
-            <> redirectArgs
-            <> tlsArgs
-            <> writeOutArgs
-            <> [requestUrl]
+    [ "--disable"
+    , "--globoff"
+    , "--silent"
+    , "--show-error"
+    , "--header"
+    , "Host: " <> request.vrVirtualHost
+    , "--connect-timeout"
+    , "5"
+    , "--max-time"
+    , T.pack (show request.vrTimeoutSeconds)
+    , "--connect-to"
+    , "::" <> targetHost <> ":" <> port
+    ]
+        <> methodArgs <> tlsArgs
+        <> ["--write-out", "\n" <> statusMarker <> "%{http_code}\n", "--", requestUrl]
   where
     requestPath =
         if T.null request.vrPath
@@ -317,85 +597,47 @@ buildCurlArgs targetHost request =
                 if T.isPrefixOf "/" request.vrPath
                     then request.vrPath
                     else "/" <> request.vrPath
-    requestUrl = "http://" <> request.vrVirtualHost <> requestPath
-    redirectArgs =
-        if request.vrFollowRedirects
-            then
-                [ "--location"
-                , "--max-redirs"
-                , T.pack (show request.vrMaxRedirects)
-                ]
-            else []
+    (scheme, port) = case request.vrScheme of
+        CheckHttp -> ("http", "80")
+        CheckHttps -> ("https", "443")
+    requestUrl = scheme <> "://" <> request.vrVirtualHost <> requestPath
+    HttpMethod requestMethod = request.vrMethod
+    methodArgs = case T.toUpper requestMethod of
+        "HEAD" -> ["--head", "--output", "/dev/null"]
+        method -> ["--request", method, "--max-filesize", "1048576"]
     tlsArgs = case request.vrTlsMode of
         TlsStrict -> []
         TlsInsecure -> ["--insecure"]
-    writeOutArgs =
-        [ "--write-out"
-        , "\n"
-            <> statusMarker
-            <> "%{http_code}\n"
-            <> effectiveUrlMarker
-            <> "%{url_effective}\n"
-        ]
 
-parseCurlOutput :: Text -> (Text, Maybe Int, Maybe Text)
+parseCurlOutput :: BSC.ByteString -> (BSC.ByteString, Maybe Int)
 parseCurlOutput output =
-    let lines' = T.lines output
-        statusText = extractMarker statusMarker lines'
-        mStatus = statusText >>= parseStatus
-        effectiveUrl = extractMarker effectiveUrlMarker lines'
-        bodyLines =
-            filter
-                (\line -> not (statusMarker `T.isPrefixOf` line || effectiveUrlMarker `T.isPrefixOf` line))
-                lines'
-        body =
-            if null bodyLines
-                then ""
-                else T.intercalate "\n" bodyLines
-     in (body, mStatus, effectiveUrl)
+    case BSC.stripPrefix marker footer >>= BSC.stripSuffix "\n" of
+        Just digits | BSC.length digits == 3 && BSC.all isDigit digits ->
+            (body, if digits == "000" then Nothing else Just (read (BSC.unpack digits)))
+        _ -> (output, Nothing)
   where
-    extractMarker marker lines' =
-        fmap (T.drop (T.length marker)) $
-            find (T.isPrefixOf marker) (reverse lines')
-    parseStatus raw =
-        case reads (T.unpack (T.strip raw)) of
-            [(value, "")] -> Just value
-            _ -> Nothing
+    marker = TE.encodeUtf8 ("\n" <> statusMarker)
+    -- Curl appends the marker, three status digits and a newline.
+    (body, footer) = BSC.splitAt (BSC.length output - BSC.length marker - 4) output
 
-evaluateConstraints :: ExitCode -> Maybe Int -> Text -> Text -> [VerificationConstraint] -> IO [Text]
-evaluateConstraints exitCode mHttpStatus stdoutText stderrText constraints = do
-    let skipStdoutRegex = resolveSkipStdoutRegex constraints && isRedirectStatus mHttpStatus
-    regexFailures <- fmap concat $
-        forM constraints $ \constraint ->
-            case constraint of
-                StdoutRegexMustMatch pattern -> do
-                    if skipStdoutRegex
-                        then pure []
-                        else do
-                            matched <- regexMatches pattern stdoutText
-                            pure $
-                                case matched of
-                                    Left err -> [err]
-                                    Right True -> []
-                                    Right False -> ["Standard output did not match the regular expression: " <> pattern]
-                StderrRegexMustNotMatch pattern -> do
-                    matched <- regexMatches pattern stderrText
-                    pure $
-                        case matched of
-                            Left err -> [err]
-                            Right True -> ["Standard error matched a forbidden regular expression: " <> pattern]
-                            Right False -> []
-                _ -> pure []
+evaluateConstraints :: ExitCode -> Int -> Text -> Text -> VerificationCheck -> [Text]
+evaluateConstraints exitCode httpStatus stdoutText stderrText check =
+    exitFailures <> checkHttpStatus httpStatus check.vcStatusRange <> concatMap checkRegex check.vcRegexConstraints
+  where
+    exitFailures = case exitCode of
+        ExitFailure code | not check.vcAllowNonZeroExitStatus -> ["curl exited with status " <> T.pack (show code)]
+        _ -> []
+    skipStdoutRegex = check.vcSkipStdoutRegexOnRedirect && httpStatus >= 300 && httpStatus <= 399
+    checkRegex (StdoutMustMatch pattern regexes) =
+        ["Standard output did not match the regular expression: " <> pattern | not skipStdoutRegex, not (matchesLine regexes stdoutText)]
+    checkRegex (StderrMustNotMatch pattern regexes) = checkStderrRegex stderrText pattern regexes
 
-    let allowNonZero = resolveAllowNonZero constraints
-    let exitFailures =
-            case exitCode of
-                ExitFailure code
-                    | not allowNonZero -> ["curl exited with status " <> T.pack (show code)]
-                _ -> []
+checkStderrRegex :: Text -> Text -> [Regex.Regex] -> [Text]
+checkStderrRegex stderrText pattern regexes =
+    ["Standard error matched a forbidden regular expression: " <> pattern | matchesLine regexes stderrText]
 
-    let statusFailures = concatMap (checkHttpStatus mHttpStatus) constraints
-    pure (exitFailures <> statusFailures <> regexFailures)
+matchesLine :: [Regex.Regex] -> Text -> Bool
+matchesLine regexes = any (\line -> any (`Regex.matchTest` line) regexes) . T.lines
 
 resolveAllowNonZero :: [VerificationConstraint] -> Bool
 resolveAllowNonZero constraints =
@@ -409,41 +651,12 @@ resolveSkipStdoutRegex constraints =
         [] -> False
         values -> last values
 
-isRedirectStatus :: Maybe Int -> Bool
-isRedirectStatus mStatus =
-    case mStatus of
-        Just status -> status >= 300 && status <= 399
-        Nothing -> False
-
-checkHttpStatus :: Maybe Int -> VerificationConstraint -> [Text]
-checkHttpStatus mHttpStatus constraint =
-    case constraint of
-        MinHttpStatus minStatus ->
-            case mHttpStatus of
-                Nothing -> ["No HTTP status was returned for minHttpStatus"]
-                Just status ->
-                    if status >= minStatus
-                        then []
-                        else ["HTTP status " <> T.pack (show status) <> " is below minimum " <> T.pack (show minStatus)]
-        MaxHttpStatus maxStatus ->
-            case mHttpStatus of
-                Nothing -> ["No HTTP status was returned for maxHttpStatus"]
-                Just status ->
-                    if status <= maxStatus
-                        then []
-                        else ["HTTP status " <> T.pack (show status) <> " is above maximum " <> T.pack (show maxStatus)]
-        _ -> []
-
-regexMatches :: Text -> Text -> IO (Either Text Bool)
-regexMatches pattern subject = do
-    (code, _out, err) <- readProcessWithExitCode "grep" ["-E", "-q", "--", T.unpack pattern] (T.unpack subject)
-    pure $ case code of
-        ExitSuccess -> Right True
-        ExitFailure 1 -> Right False
-        ExitFailure _ ->
-            Left
-                ( "Could not evaluate regular expression '"
-                    <> pattern
-                    <> "': "
-                    <> T.strip (T.pack err)
-                )
+checkHttpStatus :: Int -> HttpStatusRange -> [Text]
+checkHttpStatus status (HttpStatusRange lower upper) =
+    [ prefix <> " is below minimum " <> T.pack (show minimumStatus)
+    | Just minimumStatus <- [lower], status < minimumStatus
+    ] <> [ prefix <> " is above maximum " <> T.pack (show maximumStatus)
+         | Just maximumStatus <- [upper], status > maximumStatus
+         ]
+  where
+    prefix = "HTTP status " <> T.pack (show status)

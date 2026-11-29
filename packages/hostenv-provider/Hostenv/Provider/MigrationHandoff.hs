@@ -112,6 +112,7 @@ readCommand uid =
      in T.unlines
             [ "set -euo pipefail"
             , "marker_path=" <> shellQuote path
+            , "sudo -n true"
             , "if sudo test -L \"$marker_path\"; then"
             , "  echo \"migration recovery file must not be a symbolic link: $marker_path\" >&2"
             , "  exit 94"
@@ -119,6 +120,10 @@ readCommand uid =
             , "if sudo test -e \"$marker_path\"; then"
             , "  if ! sudo test -f \"$marker_path\"; then"
             , "    echo \"migration recovery path is not a regular file: $marker_path\" >&2"
+            , "    exit 94"
+            , "  fi"
+            , "  if ! sudo test -s \"$marker_path\"; then"
+            , "    echo \"migration recovery file is empty: $marker_path\" >&2"
             , "    exit 94"
             , "  fi"
             , "  sudo cat \"$marker_path\""

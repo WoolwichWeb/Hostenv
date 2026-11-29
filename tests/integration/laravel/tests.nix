@@ -477,7 +477,9 @@ EOF
         cfg10.environments.main.deploymentVerification.checks != [ ]
         && (builtins.head cfg10.environments.main.deploymentVerification.checks).request.path == "/"
         && (builtins.head cfg10.environments.main.deploymentVerification.checks).request.virtualHost
-          == cfg10.environments.main.canonicalHost;
+          == cfg10.environments.main.canonicalHost
+        && (builtins.head cfg10.environments.main.deploymentVerification.checks).request.scheme
+          == (if cfg10.environments.main.virtualHosts.${cfg10.environments.main.canonicalHost}.enableLetsEncrypt then "https" else "http");
     }
     {
       name = "Laravel 12 configured deployment health check";
@@ -485,7 +487,9 @@ EOF
         cfg12.environments.main.deploymentVerification.checks != [ ]
         && (builtins.head cfg12.environments.main.deploymentVerification.checks).request.path == "/up"
         && (builtins.head cfg12.environments.main.deploymentVerification.checks).request.virtualHost
-          == cfg12.environments.main.canonicalHost;
+          == cfg12.environments.main.canonicalHost
+        && (builtins.head cfg12.environments.main.deploymentVerification.checks).request.scheme
+          == (if cfg12.environments.main.virtualHosts.${cfg12.environments.main.canonicalHost}.enableLetsEncrypt then "https" else "http");
     }
   ];
 

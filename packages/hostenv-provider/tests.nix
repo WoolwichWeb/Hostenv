@@ -12,10 +12,14 @@ let
     })
       (p: [
         p.aeson
+        p.async
         p.containers
+        p.network
         p.process
+        p.regex-tdfa
         p.scientific
         p.text
+        p.turtle
       ]);
   providerCliDnsObservationCache = pkgs.runCommand "provider-cli-dns-observation-cache" { } ''
     set -euo pipefail
@@ -128,13 +132,67 @@ in
       } >> "$SSH_LOG"
     fi
 
+    if [[ "$target" == *unreachable-node.hosting.test* ]]; then
+      case "''${SSH_ONLY_SOURCE:-unreachable}:$script" in
+        account:*"'getent' 'passwd'"*) printf 'retired-prod:x:2001:100::/home/retired-prod:/bin/sh\n' ;;
+        runtime:*"# HOSTENV_RUNTIME_PROBE"*) printf 'retired-prod\n' ;;
+        unreachable:*) echo 'Connection timed out' >&2; exit 255 ;;
+        no-getent:*"'getent' 'passwd'"*) echo 'getent: command not found' >&2; exit 127 ;;
+        runtime-error:*"# HOSTENV_RUNTIME_PROBE"*) echo 'systemctl failed' >&2; exit 1 ;;
+        deferred-uid-conflict:*"'getent' 'passwd'"*) printf 'other-user:x:2000:100::/home/other-user:/bin/sh\n' ;;
+        eligible-uid-conflict:*"'getent' 'passwd'"*) printf 'other-user:x:2002:100::/home/other-user:/bin/sh\n' ;;
+        deferred-uid-drift:*"'getent' 'passwd'"*) printf 'acme-prod:x:2999:100::/home/acme-prod:/bin/sh\n' ;;
+      esac
+      exit 0
+    fi
+    if [[ "$target" == *retired-node.hosting.test* && "''${FAIL_DISCOVERY_SSH:-0}" = 1 ]]; then
+      echo 'Permission denied (publickey).' >&2
+      exit 255
+    fi
+    if [[ "$target" == *retired-node.hosting.test* && "''${DISCOVERY_ALPINE:-0}" = 1 ]]; then
+      case "$target" in
+        */etc/os-release*) printf 'ID=alpine\n'; exit 0 ;;
+      esac
+      echo 'getent: command not found' >&2
+      exit 127
+    fi
+    if [[ "$target" == *new-node.hosting.test* && "''${HANDOFF_UBUNTU:-0}" = 1 ]]; then
+      case "$target" in
+        */etc/os-release*) printf 'ID=ubuntu\n'; exit 0 ;;
+      esac
+      if [[ "$script" == *migration-handoffs/2000* ]]; then
+        echo 'sudo: a password is required' >&2
+        exit 1
+      fi
+    fi
+    if [[ "$target" == *new-node.hosting.test* && "$script" == *migration-handoffs/2000* && "''${FAIL_HANDOFF_READ:-0}" = 1 ]]; then
+      echo 'Could not read the migration handoff' >&2
+      exit 94
+    fi
+    if [[ "$target" == *retired-node.hosting.test* && "$script" == *migration-handoffs/2001* && "''${RETIRED_HANDOFF_STRANDED:-0}" = 1 ]]; then
+      printf 'quiesced unreachable-node\n'
+      exit 0
+    fi
+
     if printf '%s\n' "$script" | ${pkgs.gnugrep}/bin/grep -Fq "/etc/os-release"; then
+      if [[ "$target" == *old-node.hosting.test* && "''${DEFERRED_SOURCE:-0}" = 1 ]]; then
+        echo "deployment preflight reached a deferred source" >&2
+        exit 1
+      fi
       printf 'ID=nixos\n'
       exit 0
     fi
 
     if printf '%s\n' "$script" | ${pkgs.gnugrep}/bin/grep -Fq "# HOSTENV_RUNTIME_PROBE"; then
       case "$target" in
+        *old-node.hosting.test*)
+          if [ "''${ORPHANED_ACME:-0}" = 1 ]; then
+            printf 'acme-prod\n'
+          fi
+          if [ "''${RETIRED_OTHER_SOURCE:-0}" = runtime ]; then
+            printf 'retired-prod\n'
+          fi
+          ;;
         *retired-node.hosting.test*)
           if [ "''${ORPHAN_RUNTIME:-0}" = 1 ]; then
             printf 'orphan-prod\n'
@@ -147,14 +205,26 @@ in
     if printf '%s\n' "$script" | ${pkgs.gnugrep}/bin/grep -Fq "'getent' 'passwd'"; then
       case "$target" in
         *old-node.hosting.test*)
-          if [ "''${UID_DRIFT:-0}" = 1 ]; then
+          if [ "''${ORPHANED_ACME:-0}" = 1 ]; then
+            :
+          elif [ "''${UID_DRIFT:-0}" = 1 ]; then
             printf 'acme-prod:x:2999:100::/home/acme-prod:/bin/sh\n'
           else
             printf 'acme-prod:x:2000:100::/home/acme-prod:/bin/sh\n'
           fi
+          if [ "''${RETIRED_OTHER_SOURCE:-0}" = account ]; then
+            printf 'retired-prod:x:2001:100::/home/retired-prod:/bin/sh\n'
+          fi
+          ;;
+        *new-node.hosting.test*)
+          if [ "''${DEPENDENT_MOVES:-0}" = 1 ]; then
+            printf 'orphan-prod:x:2002:100::/home/orphan-prod:/bin/sh\n'
+          fi
           ;;
         *retired-node.hosting.test*)
-          printf 'retired-prod:x:2001:100::/home/retired-prod:/bin/sh\n'
+          if [ "''${RETIRED_DESTINATION_EMPTY:-0}" = 0 ]; then
+            printf 'retired-prod:x:2001:100::/home/retired-prod:/bin/sh\n'
+          fi
           ;;
       esac
       exit 0
@@ -168,6 +238,54 @@ in
 
     (
       cd "$work"
+
+      : > "$log"
+      : > "$sshLog"
+      if PATH="$fakeBin:$PATH" NIX_LOG="$log" SSH_LOG="$sshLog" FAIL_DISCOVERY_SSH=1 \
+        ${cliPkg}/bin/hostenv-provider deploy --node retired-node --remote-build > "$TMPDIR/discovery-ssh.out" 2>&1; then
+        echo "deployment accepted a failed SSH connection during node discovery"
+        exit 1
+      fi
+      grep -F 'Unix accounts on retired-node' "$TMPDIR/discovery-ssh.out"
+      grep -F 'Permission denied (publickey).' "$TMPDIR/discovery-ssh.out"
+      grep -F 'over SSH as `deploy`' "$TMPDIR/discovery-ssh.out"
+      test ! -s "$log"
+      if grep -Fq '/etc/os-release' "$sshLog"; then
+        echo "deployment ran preflight after node discovery failed"
+        exit 1
+      fi
+
+      : > "$log"
+      : > "$sshLog"
+      if PATH="$fakeBin:$PATH" NIX_LOG="$log" SSH_LOG="$sshLog" DISCOVERY_ALPINE=1 \
+        ${cliPkg}/bin/hostenv-provider deploy --node retired-node --remote-build > "$TMPDIR/discovery-os.out" 2>&1; then
+        echo "deployment accepted a target running Alpine"
+        exit 1
+      fi
+      grep -F 'getent: command not found' "$TMPDIR/discovery-os.out"
+      grep -F 'The target machine is not running NixOS' "$TMPDIR/discovery-os.out"
+      grep -F 'Install NixOS' "$TMPDIR/discovery-os.out"
+      test ! -s "$log"
+      if grep -Fq 'Check that you can connect' "$TMPDIR/discovery-os.out"; then
+        echo "deployment reported a reachable non-NixOS target as an SSH connection problem"
+        exit 1
+      fi
+
+      : > "$log"
+      : > "$sshLog"
+      if PATH="$fakeBin:$PATH" NIX_LOG="$log" SSH_LOG="$sshLog" HANDOFF_UBUNTU=1 \
+        ${cliPkg}/bin/hostenv-provider deploy --remote-build > "$TMPDIR/handoff-os.out" 2>&1; then
+        echo "deployment accepted an Ubuntu target whose recovery file could not be read"
+        exit 1
+      fi
+      grep -F 'The target machine is not running NixOS' "$TMPDIR/handoff-os.out"
+      grep -F 'Install NixOS' "$TMPDIR/handoff-os.out"
+      grep -F 'sudo: a password is required' "$TMPDIR/handoff-os.out"
+      if grep -Fq 'Check SSH and sudo access' "$TMPDIR/handoff-os.out"; then
+        echo "deployment gave sudo advice even though the target was running Ubuntu"
+        exit 1
+      fi
+      test ! -s "$log"
 
       : > "$log"
       PATH="$fakeBin:$PATH" NIX_LOG="$log" \
@@ -267,13 +385,429 @@ in
       mv "$TMPDIR/malformed-plan.json" generated/plan.json
       : > "$log"
       : > "$sshLog"
+      PATH="$fakeBin:$PATH" NIX_LOG="$log" SSH_LOG="$sshLog" \
+        ${cliPkg}/bin/hostenv-provider deploy --remote-build --node retired-node
+      grep -F '#"retired-node"."system"' "$log"
+      : > "$log"
       if PATH="$fakeBin:$PATH" NIX_LOG="$log" SSH_LOG="$sshLog" \
-        ${cliPkg}/bin/hostenv-provider deploy --remote-build; then
-        echo "invalid deployment verification was reported as success"
+        ${cliPkg}/bin/hostenv-provider deploy --remote-build --node new-node > "$TMPDIR/malformed-check.out" 2>&1; then
+        echo "malformed health check settings on the selected node were accepted"
         exit 1
       fi
+      grep -F '$.deploymentVerification.enable' "$TMPDIR/malformed-check.out"
+      grep -F 'Correct environments.<name>.deploymentVerification in the project' "$TMPDIR/malformed-check.out"
       test ! -s "$log"
       ! ${pkgs.gnugrep}/bin/grep -Fq "loginctl disable-linger" "$sshLog"
+      mv "$TMPDIR/valid-plan.json" generated/plan.json
+
+      cp generated/plan.json "$TMPDIR/valid-plan.json"
+      ${pkgs.jq}/bin/jq '.environments["acme-prod"].deploymentVerification.checks = [
+        {request: {virtualHost: "www.example.test"}, constraints: [{rule: "stdoutRegexMustMatch", value: "healthy"}]}
+      ]' "$TMPDIR/valid-plan.json" > generated/plan.json
+      : > "$log"
+      PATH="$fakeBin" NIX_LOG="$log" \
+        ${cliPkg}/bin/hostenv-provider deploy --dry-run --node new-node > "$TMPDIR/preview-without-grep.out" 2>&1
+      if grep -Fq 'a live deployment would defer' "$TMPDIR/preview-without-grep.out"; then
+        echo "preview rejected a valid health check without grep on PATH"
+        exit 1
+      fi
+      grep -F -- '--dry-activate' "$log" | grep -F '#"new-node"."acme-prod"'
+      ${pkgs.jq}/bin/jq '.environments["acme-prod"].deploymentVerification.checks[0].constraints[0].value = "^errors{,2}$|^oks{,}$"' \
+        generated/plan.json > "$TMPDIR/shorthand-plan.json"
+      mv "$TMPDIR/shorthand-plan.json" generated/plan.json
+      : > "$log"
+      PATH="$fakeBin:$PATH" NIX_LOG="$log" \
+        ${cliPkg}/bin/hostenv-provider deploy --dry-run --node new-node > "$TMPDIR/shorthand.out" 2> "$TMPDIR/shorthand.err"
+      grep -F 'Warning: Health check for acme-prod on new-node' "$TMPDIR/shorthand.err"
+      grep -F 'Use {0,2}' "$TMPDIR/shorthand.err"
+      grep -F 'Use * to match zero or more repetitions' "$TMPDIR/shorthand.err"
+      grep -F 'Text-Regex-TDFA.html' "$TMPDIR/shorthand.err"
+      grep -F -- '--dry-activate' "$log" | grep -F '#"new-node"."acme-prod"'
+      if grep -Fq 'a live deployment would defer' "$TMPDIR/shorthand.err" || grep -Fq -e '{,2}' -e '{,}' "$TMPDIR/shorthand.out"; then
+        echo "the regex warning blocked the preview or appeared on standard output"
+        exit 1
+      fi
+      mv "$TMPDIR/valid-plan.json" generated/plan.json
+
+      cp generated/plan.json "$TMPDIR/valid-plan.json"
+      ${pkgs.jq}/bin/jq '
+        .nodeRemoteBuild = {"new-node": true, "retired-node": true, "old-node": false}
+        | .nodeConnections["unreachable-node"] = {hostname: "unreachable-node.hosting.test", sshOpts: []}
+        | .environments["acme-prod"].deploymentVerification.checks = [
+          {request: {virtualHost: "www.example.test", followRedirects: true}}
+        ]
+        | .environments["retired-prod"] = {
+            hostenv: {
+              userName: "retired-prod",
+              runtimeDir: "/run/hostenv/user/retired-prod",
+              hostname: "retired-prod.hosting.test"
+            },
+            uid: 2001,
+            node: "retired-node",
+            virtualHosts: {}
+          }
+        | .environments["orphan-prod"] = {
+            hostenv: {
+              userName: "orphan-prod",
+              runtimeDir: "/run/hostenv/user/orphan-prod",
+              hostname: "orphan-prod.hosting.test"
+            },
+            uid: 2002,
+            node: "new-node",
+            virtualHosts: {}
+          }
+      ' "$TMPDIR/valid-plan.json" > generated/plan.json
+      cat > "$fakeBin/dig" <<'EOF'
+    #!${pkgs.runtimeShell}
+    printf ';; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 1\n'
+    if [[ "$*" == *'retired-prod.hosting.test CNAME'* ]]; then
+      if [ "''${RETIRED_DNS_STRANDED:-0}" = 1 ]; then
+        printf 'retired-prod.hosting.test. 60 IN CNAME unreachable-node.hosting.test.\n'
+      elif [ "''${RETIRED_DESTINATION_EMPTY:-0}" = 0 ]; then
+        printf 'retired-prod.hosting.test. 60 IN CNAME retired-node.hosting.test.\n'
+      fi
+    fi
+    EOF
+      chmod +x "$fakeBin/dig"
+      # retired-prod already has a matching account and CNAME at its
+      # destination. A second copy, or a failed probe that could hide one,
+      # must prevent activation there. Conflicts for acme-prod are separate.
+      for source_state in empty deferred-uid-conflict deferred-uid-drift account unreachable no-getent runtime-error; do
+        : > "$log"
+        : > "$sshLog"
+        if PATH="$fakeBin:$PATH" NIX_LOG="$log" SSH_LOG="$sshLog" DEFERRED_SOURCE=1 \
+          SSH_ONLY_SOURCE="$source_state" \
+          ${cliPkg}/bin/hostenv-provider deploy --signing-key-file "$TMPDIR/missing.key" \
+            --migration-source acme-prod=unreachable-node > "$TMPDIR/old-check-error" 2>&1; then
+          echo "a legacy redirect check was accepted"
+          exit 1
+        fi
+        cat "$TMPDIR/old-check-error"
+        case "$source_state" in
+          empty|deferred-uid-conflict|deferred-uid-drift)
+            grep -F '#"retired-node"."retired-prod"' "$log"
+            ;;
+          account)
+            grep -Fi 'migration source unreachable-node for retired-prod' "$TMPDIR/old-check-error"
+            test ! -s "$log"
+            ;;
+          *)
+            grep -F 'Could not determine whether retired-prod needs migration' "$TMPDIR/old-check-error"
+            test ! -s "$log"
+            ;;
+        esac
+        if grep -Fq -e '#"new-node".' -e '#"old-node"."system"' "$log"; then
+          echo "the blocked destination or its source received a live deployment"
+          cat "$log"
+          exit 1
+        fi
+        if grep -Fq "loginctl disable-linger 'acme-prod'" "$sshLog"; then
+          echo "the deferred move attempted source cleanup"
+          cat "$sshLog"
+          exit 1
+        fi
+        grep -F 'nix run .#hostenv-provider -- plan' "$TMPDIR/old-check-error"
+      done
+      : > "$log"
+      PATH="$fakeBin:$PATH" NIX_LOG="$log" SSH_LOG="$sshLog" \
+        ${cliPkg}/bin/hostenv-provider deploy --dry-run > "$TMPDIR/old-check-preview" 2>&1
+      grep -F -- '--dry-activate' "$log" | grep -F '#"new-node"."acme-prod"'
+      grep -F -- '--dry-activate' "$log" | grep -F '#"new-node"."system"'
+      grep -F 'nix run .#hostenv-provider -- plan' "$TMPDIR/old-check-preview"
+
+      # A reserved UID conflict on an override host defers the affected
+      # environment and leaves other environments eligible.
+      cp generated/plan.json "$TMPDIR/before-uid-conflict.json"
+      ${pkgs.jq}/bin/jq '
+        .nodes["chain-node"] = {}
+        | .environments["orphan-prod"].node = "chain-node"
+        | del(.nodeConnections["unreachable-node"])
+      ' "$TMPDIR/before-uid-conflict.json" > generated/plan.json
+      : > "$log"
+      : > "$sshLog"
+      if PATH="$fakeBin:$PATH" NIX_LOG="$log" SSH_LOG="$sshLog" SSH_ONLY_SOURCE=eligible-uid-conflict \
+        ${cliPkg}/bin/hostenv-provider deploy --remote-build \
+          --migration-source acme-prod=unreachable-node > "$TMPDIR/uid-conflict.out" 2>&1; then
+        echo "deployment succeeded despite the reserved UID conflict for orphan-prod"
+        exit 1
+      fi
+      grep -F 'Reserved Hostenv UID conflict on unreachable-node: orphan-prod expects UID 2002, which is owned by other-user' \
+        "$TMPDIR/uid-conflict.out"
+      grep -F '#"retired-node"."retired-prod"' "$log"
+      if grep -Fq '#"chain-node".' "$log"; then
+        echo "deployment activated chain-node despite the reserved UID conflict for orphan-prod"
+        cat "$log"
+        exit 1
+      fi
+      mv "$TMPDIR/before-uid-conflict.json" generated/plan.json
+
+      # A deferred app's override must not hide the only source of another app.
+      # There is no account on the destination and neither DNS nor a handoff
+      # identifies the source. A failed probe cannot establish absence.
+      for source_state in account runtime unreachable no-getent runtime-error; do
+        : > "$log"
+        : > "$sshLog"
+        if PATH="$fakeBin:$PATH" NIX_LOG="$log" SSH_LOG="$sshLog" \
+          RETIRED_DESTINATION_EMPTY=1 SSH_ONLY_SOURCE="$source_state" \
+          ${cliPkg}/bin/hostenv-provider deploy --remote-build \
+            --migration-source acme-prod=unreachable-node > "$TMPDIR/ssh-only-source.out" 2>&1; then
+          echo "deployment treated retired-prod as new with an SSH-only source ($source_state)"
+          exit 1
+        fi
+        case "$source_state" in
+          account) grep -Fi 'migration source unreachable-node for retired-prod is reachable but is not in provider.nodeSystems' "$TMPDIR/ssh-only-source.out" ;;
+          runtime) grep -F 'Hostenv runtime for retired-prod remains on unreachable-node' "$TMPDIR/ssh-only-source.out" ;;
+          *)
+            grep -F 'Could not determine whether retired-prod needs migration' "$TMPDIR/ssh-only-source.out"
+            case "$source_state" in
+              unreachable) grep -F 'Connection timed out' "$TMPDIR/ssh-only-source.out" ;;
+              no-getent) grep -F 'getent: command not found' "$TMPDIR/ssh-only-source.out" ;;
+              runtime-error) grep -F 'systemctl failed' "$TMPDIR/ssh-only-source.out" ;;
+            esac
+            ;;
+        esac
+        grep -F 'unreachable-node.hosting.test' "$sshLog"
+        test ! -s "$log"
+      done
+      : > "$log"
+      if PATH="$fakeBin:$PATH" NIX_LOG="$log" SSH_LOG="$sshLog" \
+        RETIRED_DESTINATION_EMPTY=1 SSH_ONLY_SOURCE=empty \
+        ${cliPkg}/bin/hostenv-provider deploy --remote-build \
+          --migration-source acme-prod=unreachable-node > "$TMPDIR/empty-source.out" 2>&1; then
+        echo "deployment succeeded despite the deferred application"
+        exit 1
+      fi
+      # The same application can deploy once the remaining source is inspected.
+      grep -F '#"retired-node"."retired-prod"' "$log"
+
+      # An override without a configured address uses the default SSH hostname.
+      cp generated/plan.json "$TMPDIR/ssh-only-plan.json"
+      ${pkgs.jq}/bin/jq 'del(.nodeConnections["unreachable-node"])' \
+        "$TMPDIR/ssh-only-plan.json" > generated/plan.json
+      : > "$log"
+      : > "$sshLog"
+      if PATH="$fakeBin:$PATH" NIX_LOG="$log" SSH_LOG="$sshLog" \
+        RETIRED_DESTINATION_EMPTY=1 SSH_ONLY_SOURCE=account \
+        ${cliPkg}/bin/hostenv-provider deploy --remote-build \
+          --migration-source acme-prod=unreachable-node > "$TMPDIR/override-only-source.out" 2>&1; then
+        echo "deployment treated retired-prod as new even though the override host holds its account"
+        exit 1
+      fi
+      grep -F 'unreachable-node.hosting.test' "$sshLog"
+      grep -Fi 'migration source unreachable-node for retired-prod' "$TMPDIR/override-only-source.out"
+      test ! -s "$log"
+      mv "$TMPDIR/ssh-only-plan.json" generated/plan.json
+
+      # Reachability must not turn ambiguous discovery into a migration from
+      # the one node that answered. DNS still points at the SSH-only source.
+      for source_state in account unreachable; do
+        for other_source in account runtime; do
+          : > "$log"
+          : > "$sshLog"
+          if PATH="$fakeBin:$PATH" NIX_LOG="$log" SSH_LOG="$sshLog" \
+            RETIRED_DESTINATION_EMPTY=1 RETIRED_DNS_STRANDED=1 \
+            SSH_ONLY_SOURCE="$source_state" RETIRED_OTHER_SOURCE="$other_source" \
+            ${cliPkg}/bin/hostenv-provider deploy --remote-build \
+              --migration-source acme-prod=unreachable-node > "$TMPDIR/competing-source.out" 2>&1; then
+            echo "deployment accepted incomplete source discovery ($source_state, $other_source)"
+            exit 1
+          fi
+          if [ "$source_state" = unreachable ]; then
+            grep -F 'Could not determine the migration source for retired-prod' "$TMPDIR/competing-source.out"
+            grep -F 'Connection timed out' "$TMPDIR/competing-source.out"
+          elif [ "$other_source" = account ]; then
+            grep -F 'more than one possible source node: old-node, unreachable-node' "$TMPDIR/competing-source.out"
+          else
+            grep -Fi 'migration source unreachable-node for retired-prod' "$TMPDIR/competing-source.out"
+          fi
+          test ! -s "$log"
+          if grep -Fq 'loginctl disable-linger' "$sshLog"; then
+            echo "deployment attempted source cleanup before establishing the migration source for retired-prod"
+            exit 1
+          fi
+        done
+      done
+
+      # Selecting the reachable source explicitly must still leave both the
+      # destination and the selected source untouched when another probe fails.
+      : > "$log"
+      : > "$sshLog"
+      if PATH="$fakeBin:$PATH" NIX_LOG="$log" SSH_LOG="$sshLog" \
+        RETIRED_DESTINATION_EMPTY=1 SSH_ONLY_SOURCE=unreachable RETIRED_OTHER_SOURCE=account \
+        ${cliPkg}/bin/hostenv-provider deploy --remote-build \
+          --migration-source acme-prod=unreachable-node --migration-source retired-prod=old-node \
+          > "$TMPDIR/explicit-source-incomplete.out" 2>&1; then
+        echo "deployment accepted an explicit source before completing discovery"
+        exit 1
+      fi
+      grep -F 'Could not determine the migration source for retired-prod' "$TMPDIR/explicit-source-incomplete.out"
+      grep -F 'Connection timed out' "$TMPDIR/explicit-source-incomplete.out"
+      test ! -s "$log"
+      if grep -Fq 'loginctl disable-linger' "$sshLog"; then
+        echo "deployment attempted source cleanup before completing discovery"
+        exit 1
+      fi
+
+      # Invalid health check settings block old-node, which is the source for new-node.
+      # New-node in turn holds the source of a move to chain-node.
+      ${pkgs.jq}/bin/jq '
+        .nodes["chain-node"] = {}
+        | .nodeRemoteBuild = {"old-node": true, "retired-node": true, "chain-node": true, "new-node": false}
+        | .environments["acme-prod"] |= (del(.deploymentVerification) | .migrations = ["demo-migrate"])
+        | .environments["orphan-prod"].node = "chain-node"
+        | .environments["override-prod"] = {
+            hostenv: {
+              userName: "override-prod",
+              runtimeDir: "/run/hostenv/user/override-prod",
+              hostname: "override-prod.hosting.test"
+            },
+            uid: 2004,
+            node: "new-node",
+            virtualHosts: {}
+          }
+        | .environments["blocked-prod"] = {
+            hostenv: {
+              userName: "blocked-prod",
+              runtimeDir: "/run/hostenv/user/blocked-prod",
+              hostname: "blocked-prod.hosting.test"
+            },
+            uid: 2003,
+            node: "old-node",
+            virtualHosts: {},
+            deploymentVerification: { checks: [
+              {request: {virtualHost: "www.example.test", path: "/health check"}}
+            ]}
+          }
+      ' generated/plan.json > "$TMPDIR/dependent-moves.json"
+      for invalid_setting in path virtualHost method timeoutSeconds stdoutRegexMustMatch backreference character-class malformed-class character-range repetition status-range status-type status-max; do
+        ${pkgs.jq}/bin/jq --arg setting "$invalid_setting" '
+          if $setting == "path" then . else
+            .environments["blocked-prod"].deploymentVerification.checks[0] |=
+              (del(.request.path) |
+                if $setting == "method" then .request.method = ""
+                elif $setting == "virtualHost" then .request.virtualHost = "www..example.test"
+                elif $setting == "timeoutSeconds" then .request.timeoutSeconds = 10000000000000000
+                elif $setting == "backreference" then .constraints = [{rule: "stderrRegexMustNotMatch", value: "^(ERROR) \\1$"}]
+                elif $setting == "character-class" then .constraints = [{rule: "stderrRegexMustNotMatch", value: "error[[:digti:]]"}]
+                elif $setting == "malformed-class" then .constraints = [{rule: "stderrRegexMustNotMatch", value: "error[[:digit]]"}]
+                elif $setting == "character-range" then .constraints = [{rule: "stdoutRegexMustMatch", value: "[A-\u04ff]{4}"}]
+                elif $setting == "repetition" then .constraints = [{rule: "stdoutRegexMustMatch", value: "(a{100}){100}"}]
+                elif $setting == "status-range" then .constraints = [{rule: "minHttpStatus", value: 299}, {rule: "maxHttpStatus", value: 200}]
+                elif $setting == "status-type" then .constraints = [{rule: "minHttpStatus", value: "200"}]
+                elif $setting == "status-max" then .constraints = [{rule: "maxHttpStatus", value: 99}]
+                else .constraints = [{rule: $setting, value: "["}] end)
+          end
+        ' "$TMPDIR/dependent-moves.json" > generated/plan.json
+        : > "$log"
+        : > "$sshLog"
+        if PATH="$fakeBin:$PATH" NIX_LOG="$log" SSH_LOG="$sshLog" DEPENDENT_MOVES=1 SSH_ONLY_SOURCE=empty \
+          ${cliPkg}/bin/hostenv-provider deploy --signing-key-file "$TMPDIR/missing.key" \
+            --migration-source override-prod=unreachable-node > "$TMPDIR/dependent-moves.out" 2>&1; then
+          echo "deployment succeeded with an invalid health check"
+          exit 1
+        fi
+        cat "$TMPDIR/dependent-moves.out"
+        case "$invalid_setting" in
+          backreference) grep -F 'Backreferences such as \1 are unsupported' "$TMPDIR/dependent-moves.out" ;;
+          character-class) grep -F 'Unknown character class [:digti:]' "$TMPDIR/dependent-moves.out" ;;
+          malformed-class) grep -F 'Malformed character class' "$TMPDIR/dependent-moves.out" ;;
+          character-range) grep -F 'too large after expanding repetitions or character ranges' "$TMPDIR/dependent-moves.out" ;;
+          repetition) grep -F 'too large after expanding repetitions' "$TMPDIR/dependent-moves.out" ;;
+          status-*) grep -F 'minHttpStatus' "$TMPDIR/dependent-moves.out" ;;
+          *) grep -F "$invalid_setting" "$TMPDIR/dependent-moves.out" ;;
+        esac
+        grep -F '#"retired-node"."retired-prod"' "$log"
+        if grep -Fq -e '#"old-node".' -e '#"new-node".' -e '#"chain-node".' "$log" \
+          || grep -Fq -e 'demo-migrate' -e 'loginctl disable-linger' "$sshLog"; then
+          echo "deployment changed a deferred node"
+          cat "$log" "$sshLog"
+          exit 1
+        fi
+      done
+
+      # DNS or recovery state can still identify the SSH-only node as a
+      # source for an eligible move, even when another move is deferred.
+      cp "$TMPDIR/dependent-moves.json" generated/plan.json
+      for source_evidence in DNS HANDOFF; do
+        : > "$log"
+        if env PATH="$fakeBin:$PATH" NIX_LOG="$log" SSH_LOG="$sshLog" DEPENDENT_MOVES=1 "RETIRED_''${source_evidence}_STRANDED=1" \
+          ${cliPkg}/bin/hostenv-provider deploy --remote-build \
+            --migration-source override-prod=unreachable-node > "$TMPDIR/stranded-source.out" 2>&1; then
+          echo "deployment accepted an environment whose $source_evidence points at a removed source node"
+          exit 1
+        fi
+        case "$source_evidence" in
+          DNS) grep -F 'DNS for retired-prod.hosting.test points to provider node unreachable-node' "$TMPDIR/stranded-source.out" ;;
+          HANDOFF) grep -F 'Migration recovery for retired-prod still refers to unreachable-node' "$TMPDIR/stranded-source.out" ;;
+        esac
+        test ! -s "$log"
+      done
+
+      # A source can be known even when its account is missing or an override fails.
+      ${pkgs.jq}/bin/jq 'del(.environments["orphan-prod"], .environments["override-prod"], .nodes["chain-node"], .nodeConnections["unreachable-node"])' \
+        "$TMPDIR/dependent-moves.json" > generated/plan.json
+      for source_selection in automatic override unlisted bad-handoff; do
+        orphaned_acme=1
+        fail_handoff_read=0
+        case "$source_selection" in
+          automatic) source_args=() ;;
+          override) source_args=(--migration-source acme-prod=old-node) ;;
+          unlisted)
+            orphaned_acme=0
+            source_args=(--migration-source acme-prod=unreachable-node)
+            ;;
+          bad-handoff)
+            orphaned_acme=0
+            fail_handoff_read=1
+            source_args=()
+            ;;
+        esac
+        : > "$log"
+        : > "$sshLog"
+        if PATH="$fakeBin:$PATH" NIX_LOG="$log" SSH_LOG="$sshLog" ORPHANED_ACME="$orphaned_acme" \
+          FAIL_HANDOFF_READ="$fail_handoff_read" SSH_ONLY_SOURCE=empty \
+          ${cliPkg}/bin/hostenv-provider deploy --remote-build "''${source_args[@]}" > "$TMPDIR/orphaned-move.out" 2>&1; then
+          echo "deployment succeeded despite the deferred source"
+          exit 1
+        fi
+        case "$source_selection" in
+          automatic) grep -F 'the Unix account is missing' "$TMPDIR/orphaned-move.out" ;;
+          override) grep -F 'old-node does not contain the Hostenv account acme-prod' "$TMPDIR/orphaned-move.out" ;;
+          unlisted) grep -F 'which is missing from provider.nodeSystems' "$TMPDIR/orphaned-move.out" ;;
+          bad-handoff) grep -F 'Could not read the migration handoff' "$TMPDIR/orphaned-move.out" ;;
+        esac
+        grep -F '#"retired-node"."retired-prod"' "$log"
+        if grep -Fq -e '#"old-node".' -e '#"new-node".' "$log" \
+          || grep -Fq -e 'demo-migrate' -e 'loginctl disable-linger' "$sshLog"; then
+          echo "deployment changed a deferred node or started a migration backup"
+          cat "$log" "$sshLog"
+          exit 1
+        fi
+      done
+
+      # If the source is eligible, a missing account still blocks the move.
+      ${pkgs.jq}/bin/jq 'del(.environments["blocked-prod"])' generated/plan.json > "$TMPDIR/orphaned-move.json"
+      mv "$TMPDIR/orphaned-move.json" generated/plan.json
+      : > "$log"
+      if PATH="$fakeBin:$PATH" NIX_LOG="$log" SSH_LOG="$sshLog" ORPHANED_ACME=1 \
+        ${cliPkg}/bin/hostenv-provider deploy --remote-build > "$TMPDIR/orphaned-move-no-deferral.out" 2>&1; then
+        echo "deployment accepted a move with a missing source account"
+        exit 1
+      fi
+      grep -F 'the Unix account is missing' "$TMPDIR/orphaned-move-no-deferral.out"
+      test ! -s "$log"
+
+      # Once the destination is eligible, an unlisted source must still block its move.
+      ${pkgs.jq}/bin/jq 'del(.environments["blocked-prod"])' "$TMPDIR/dependent-moves.json" > generated/plan.json
+      : > "$log"
+      if PATH="$fakeBin:$PATH" NIX_LOG="$log" SSH_LOG="$sshLog" DEPENDENT_MOVES=1 SSH_ONLY_SOURCE=empty \
+        ${cliPkg}/bin/hostenv-provider deploy --remote-build \
+          --migration-source override-prod=unreachable-node > "$TMPDIR/unlisted-source.out" 2>&1; then
+        echo "deployment accepted an unlisted source override for an eligible move"
+        exit 1
+      fi
+      grep -F 'which is missing from provider.nodeSystems' "$TMPDIR/unlisted-source.out"
+      test ! -s "$log"
       mv "$TMPDIR/valid-plan.json" generated/plan.json
 
       # A source-only deployment can observe that this is a moved environment,
@@ -450,6 +984,10 @@ in
         *) handoff_file="$HANDOFF_DIR/unknown-$handoff_user" ;;
       esac
       if printf '%s\n' "$script" | ${pkgs.gnugrep}/bin/grep -Fq "sudo cat"; then
+        if [ -d "$handoff_file" ]; then
+          echo 'migration recovery path is not a regular file' >&2
+          exit 94
+        fi
         [ -f "$handoff_file" ] && cat "$handoff_file"
       elif printf '%s\n' "$script" | ${pkgs.gnugrep}/bin/grep -Fq "sudo tee"; then
         case "$script" in
@@ -665,11 +1203,12 @@ in
     fi
 
     if [ "''${VERIFY_FAIL:-0}" = 1 ]; then
-      body="broken"
+      printf '%s' broken
     else
-      body="healthy"
+      # A 64 KiB health page exercises pipe draining in the compiled CLI.
+      printf '%65529s%s' "" healthy
     fi
-    printf '%s\n__HOSTENV_PROVIDER_HTTP_STATUS__:200\n__HOSTENV_PROVIDER_EFFECTIVE_URL__:http://acme-prod.example.test/\n' "$body"
+    printf '\n__HOSTENV_PROVIDER_HTTP_STATUS__:200\n'
     EOF
     chmod +x "$fakeBin/curl"
 
@@ -681,6 +1220,41 @@ in
       mkdir -p "$HANDOFF_DIR" "$SOURCE_STATE_DIR" "$DNS_STATE_DIR"
       cp generated/state.json "$TMPDIR/state-before.json"
       cp generated/plan.json "$TMPDIR/canonical-plan.json"
+
+      handoff_file="$HANDOFF_DIR/new-node-acme-prod"
+      for bad_handoff in directory malformed whitespace; do
+        case "$bad_handoff" in
+          directory) mkdir "$handoff_file" ;;
+          malformed) printf '%s\n' 'unexpected recovery file contents' > "$handoff_file" ;;
+          whitespace) printf ' \n' > "$handoff_file" ;;
+        esac
+        : > "$nixLog"
+        : > "$sshLog"
+        : > "$eventLog"
+        if PATH="$fakeBin:$PATH" NIX_LOG="$nixLog" SSH_LOG="$sshLog" EVENT_LOG="$eventLog" \
+          ${cliPkg}/bin/hostenv-provider deploy --remote-build --skip-verification > "$TMPDIR/bad-handoff.out" 2>&1; then
+          echo "deployment accepted unreadable migration recovery state"
+          exit 1
+        fi
+        grep -F 'Could not read migration recovery state for acme-prod on new-node' "$TMPDIR/bad-handoff.out"
+        grep -F 'Keep both nodes in provider.nodeSystems' "$TMPDIR/bad-handoff.out"
+        case "$bad_handoff" in
+          directory)
+            grep -F 'not a regular file' "$TMPDIR/bad-handoff.out"
+            rmdir "$handoff_file"
+            ;;
+          malformed)
+            grep -F 'Invalid migration recovery file' "$TMPDIR/bad-handoff.out"
+            rm "$handoff_file"
+            ;;
+          whitespace)
+            grep -F 'The file contains only whitespace' "$TMPDIR/bad-handoff.out"
+            rm "$handoff_file"
+            ;;
+        esac
+        test ! -s "$nixLog"
+        test ! -s "$eventLog"
+      done
 
       # Pointing --migration-source at the destination must not suppress a
       # real observed source. --skip-migrations is the explicit no-migrate path.
@@ -1048,6 +1622,34 @@ in
       ${pkgs.gnugrep}/bin/grep -Fq 'HANDOFF_CLEAR_FAIL acme-prod' "$eventLog"
       ${pkgs.gnugrep}/bin/grep -qx 'quiesced old-node' "$HANDOFF_DIR/new-node-acme-prod"
 
+      # A failed check on the old node must not block updates on the destination
+      # once the source account and runtime have already been removed.
+      ${pkgs.jq}/bin/jq '.environments["blocked-prod"] = {
+        hostenv: {userName: "blocked-prod", runtimeDir: "/run/hostenv/user/blocked-prod", hostname: "blocked-prod.hosting.test"},
+        uid: 2002,
+        node: "old-node",
+        virtualHosts: {},
+        deploymentVerification: {checks: [{request: {virtualHost: "www.example.test", path: "/health check"}}]}
+      }' "$TMPDIR/canonical-plan.json" > generated/plan.json
+      : > "$nixLog"
+      : > "$sshLog"
+      : > "$eventLog"
+      if PATH="$fakeBin:$PATH" NIX_LOG="$nixLog" SSH_LOG="$sshLog" EVENT_LOG="$eventLog" SOURCE_REMOVED=1 \
+        ${cliPkg}/bin/hostenv-provider deploy --remote-build > "$TMPDIR/deferred-marker.out" 2>&1; then
+        echo "deploy reported success despite the invalid check on the old node"
+        exit 1
+      fi
+      grep -F '#"new-node"."system"' "$nixLog"
+      grep -F '#"new-node"."acme-prod"' "$nixLog"
+      grep -F 'Environment deployment succeeded for acme-prod on new-node' "$TMPDIR/deferred-marker.out"
+      grep -qx 'quiesced old-node' "$HANDOFF_DIR/new-node-acme-prod"
+      if grep -Fq '#"old-node".' "$nixLog" || grep -Fq -e 'HANDOFF_CLEARED' -e 'CLEANUP acme-prod' "$eventLog"; then
+        echo "deployment reconciled a deferred source or cleared its handoff"
+        cat "$nixLog" "$eventLog"
+        exit 1
+      fi
+      cp "$TMPDIR/canonical-plan.json" generated/plan.json
+
       : > "$nixLog"
       : > "$sshLog"
       : > "$eventLog"
@@ -1071,7 +1673,9 @@ in
       : > "$sshLog"
       : > "$eventLog"
       PATH="$fakeBin:$PATH" NIX_LOG="$nixLog" SSH_LOG="$sshLog" EVENT_LOG="$eventLog" ORPHAN_SOURCE=1 \
-        ${cliPkg}/bin/hostenv-provider deploy --remote-build --skip-verification | tee "$TMPDIR/move.out"
+        ${pkgs.coreutils}/bin/timeout --kill-after=5 20 \
+        ${cliPkg}/bin/hostenv-provider deploy --remote-build | tee "$TMPDIR/move.out"
+      ${pkgs.gnugrep}/bin/grep -Fq 'Verification check destination-health passed for acme-prod' "$TMPDIR/move.out"
       ${pkgs.gnugrep}/bin/grep -Fq 'Environment activation succeeded for acme-prod on new-node' "$TMPDIR/move.out"
       ${pkgs.gnugrep}/bin/grep -Fq "$completion" "$TMPDIR/move.out"
       ${pkgs.gnugrep}/bin/grep -Fq '#"old-node"."system"' "$nixLog"
@@ -1688,9 +2292,15 @@ in
     ${ghc}/bin/runghc -i${src} ${src}/TestMigrationHandoff.hs
     echo ok > "$out"
   '';
-  provider-cli-deploy-verification = pkgs.runCommand "provider-cli-deploy-verification" { } ''
+  provider-cli-deploy-verification = pkgs.runCommand "provider-cli-deploy-verification" {
+    nativeBuildInputs = [ pkgs.curl ];
+    __darwinAllowLocalNetworking = pkgs.stdenv.hostPlatform.isDarwin;
+  } ''
     set -euo pipefail
     ${ghc}/bin/runghc -i${src} ${src}/TestDeployVerification.hs
+    export CURL_HOME="$TMPDIR"
+    printf '%s\n' location > "$CURL_HOME/.curlrc"
+    ${ghc}/bin/runghc -i${src} ${src}/TestDeployVerification.hs loopback
     echo ok > "$out"
   '';
 }
