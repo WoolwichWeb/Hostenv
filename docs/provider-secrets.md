@@ -218,6 +218,4 @@ This workflow deliberately assumes:
 - the default Hostenv provider secrets path, `secrets/secrets.yaml`;
 - direct management of the encrypted file in the provider Git repository.
 
-For more advanced key-management arrangements, use the upstream SOPS and
-sops-nix documentation rather than treating this example as a complete SOPS
-reference.
+Also see upstream SOPS and sops-nix documentation.
