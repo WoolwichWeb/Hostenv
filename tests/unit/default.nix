@@ -22,3 +22,4 @@
   // (import ./php-app-migrate.nix { inherit pkgs makeHostenv; })
   // (import ./required-secret-files.nix { inherit pkgs makeHostenv; })
   // (import ./packages.nix { inherit pkgs makeHostenv; })
+  // (import ./openai-mcp-tunnel.nix { inherit pkgs makeHostenv; })
