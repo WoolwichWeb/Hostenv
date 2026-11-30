@@ -133,6 +133,8 @@ in
           newUnits = pkgs.buildEnv {
             name = "systemd-user-${config.hostenv.userName}";
             paths = mapAttrsToList writeUnit cfg.units;
+            # Keep this directory writable during postBuild, even with just one unit.
+            pathsToLink = [ "/systemd/user" ];
             # The paths above are the units, in postBuild we create those units'
             # dependencies using systemd's directory + symlink structure.
             postBuild =
