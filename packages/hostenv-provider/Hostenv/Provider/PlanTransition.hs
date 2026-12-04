@@ -276,7 +276,7 @@ validatePlanTransition ops planPath statePath newPlanRaw = do
                             ( "Cannot remove retiring node "
                                 <> T.unpack nodeName
                                 <> " because Hostenv could not confirm that it is clean: "
-                                <> T.unpack err
+                                <> T.unpack err.observationReason
                             )
                     Right (_, users) -> pure users
 
@@ -293,7 +293,7 @@ validatePlanTransition ops planPath statePath newPlanRaw = do
                             ( "Cannot remove retiring node "
                                 <> T.unpack nodeName
                                 <> " because Hostenv could not check its user runtime state: "
-                                <> T.unpack err
+                                <> T.unpack err.observationReason
                             )
                     Right (_, users) -> pure users
 

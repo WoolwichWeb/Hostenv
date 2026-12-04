@@ -8,6 +8,8 @@ build-type: Simple
 executable hostenv-provider
   main-is: cli.hs
   hs-source-dirs: .
+  -- Let the verification runner drain curl's pipes while waiting for it to exit.
+  ghc-options: -threaded
   other-modules:
     Hostenv.Provider.Dns
     Hostenv.Provider.DnsBackoff
@@ -26,11 +28,13 @@ executable hostenv-provider
     Cabal,
     containers,
     aeson,
+    async,
     bytestring,
     directory,
     filepath,
     optparse-applicative,
     process,
+    regex-tdfa >= 1.3.2,
     text,
     text-conversions,
     turtle,

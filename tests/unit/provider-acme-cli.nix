@@ -84,6 +84,8 @@ pkgs.runCommand "provider-acme-cli" { nativeBuildInputs = cli.runtimeInputs; } '
     if [ "$EXISTING_DEST" = 1 ]; then
       printf 'fresh-prod:x:3000:100::/home/fresh-prod:/bin/sh\n'
     fi
+  elif [[ "$script" == *migration-handoffs/* && "$script" == *"sudo cat"* ]]; then
+    exit 95
   elif grep -Fq hostenv-acme-deploy <<< "$script"; then
     grep -Fq "'retry' '--' 'fresh-prod.hosting.test' 'www.example.test'" <<< "$script"
     test -e "$DNS_STATE_DIR/ready"

@@ -175,7 +175,8 @@ in
         && (request.virtualHost or null) == drupalMainCanonicalHost
         && (drupalMainFrontdoorVHost.globalRedirect or null) == drupalMainCanonicalHost
         && (request.path or null) == "/user/login"
-        && (request.followRedirects or false)
+        && (request.scheme or null) == "https"
+        && !(request.followRedirects or false)
         && (request.tlsMode or null) == "insecure"
         && hasConstraintRule "allowNonZeroExitStatus" false
         && hasConstraintRule "minHttpStatus" 200
@@ -183,5 +184,5 @@ in
         && hasDrupalGeneratorConstraint;
     in
     asserts.assertTrue "provider-full-drupal-deploy-verification" verificationOk
-      "Drupal environments should emit default deployment verification with redirect-tolerant constraints and strict TLS";
+      "Drupal should check the canonical HTTPS login page directly and require a successful Drupal response";
 }

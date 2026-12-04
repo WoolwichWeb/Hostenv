@@ -9,6 +9,8 @@
 -- generic SSH abstraction.
 module Hostenv.Provider.UserLifecycle
     ( Ops (..)
+    , ObservationFailure (..)
+    , HandoffReadFailure (..)
     , clearMigrationHandoffOnNode
     , managedUserIsQuiescedOnNode
     , prepareManagedUserCleanupOnNode
@@ -16,6 +18,7 @@ module Hostenv.Provider.UserLifecycle
     , readNodeMigrationHandoffs
     , readNodeRuntimeUsers
     , readNodeUsers
+    , renderHandoffReadFailure
     , rollbackManagedUserCleanupOnNode
     , writeMigrationHandoffAccepted
     , writeMigrationHandoffQuiesced
@@ -31,14 +34,20 @@ import Data.Text qualified as T
 import Hostenv.Provider.EnvironmentState qualified as EnvironmentState
 import Hostenv.Provider.MigrationHandoff qualified as MigrationHandoff
 import System.Exit (ExitCode (..))
+import System.IO.Error (tryIOError)
 
 data Ops = Ops
     { runRemote :: Text -> [Text] -> IO ExitCode
     , runRemoteOutput :: Text -> [Text] -> IO (ExitCode, Text, Text)
     , runRemoteScriptOutput :: Text -> Text -> IO (ExitCode, Text, Text)
-    , runRemoteStrict :: Text -> [Text] -> IO Text
     , printLine :: Text -> IO ()
     , printErrLine :: Text -> IO ()
+    }
+
+data ObservationFailure = ObservationFailure
+    { observationNode :: Text
+    , observationExitStatus :: Int
+    , observationReason :: Text
     }
 
 shellEscape :: Text -> Text
@@ -50,7 +59,7 @@ shellEscape value =
 readNodeUsers ::
     Ops ->
     Text ->
-    IO (Either Text (Text, M.Map Text Integer))
+    IO (Either ObservationFailure (Text, M.Map Text Integer))
 readNodeUsers ops nodeName = do
     (code, out, err) <- ops.runRemoteOutput nodeName ["getent", "passwd"]
     case code of
@@ -59,7 +68,8 @@ readNodeUsers ops nodeName = do
         ExitFailure exitCode ->
             pure
                 ( Left
-                    ( "could not read Unix accounts on "
+                    ( ObservationFailure nodeName exitCode $
+                        "could not read Unix accounts on "
                         <> nodeName
                         <> " (exit "
                         <> T.pack (show exitCode)
@@ -72,7 +82,7 @@ readNodeRuntimeUsers ::
     Ops ->
     [(Text, Integer)] ->
     Text ->
-    IO (Either Text (Text, S.Set Text))
+    IO (Either ObservationFailure (Text, S.Set Text))
 readNodeRuntimeUsers ops identities nodeName = do
     let probeFor (userName, uid) =
             let lingerPath = "/var/lib/systemd/linger/" <> userName
@@ -124,7 +134,8 @@ readNodeRuntimeUsers ops identities nodeName = do
         ExitFailure exitCode ->
             pure
                 ( Left
-                    ( "could not inspect Hostenv runtime state on "
+                    ( ObservationFailure nodeName exitCode $
+                        "could not inspect Hostenv runtime state on "
                         <> nodeName
                         <> " (exit "
                         <> T.pack (show exitCode)
@@ -370,23 +381,45 @@ managedUserIsQuiescedOnNode ops userName uid nodeName = do
                             <> T.unpack other
                         )
 
+data HandoffReadFailure = HandoffReadFailure
+    { handoffReadReason :: Text
+    , handoffReadAdvice :: Text
+    }
+
+renderHandoffReadFailure :: HandoffReadFailure -> Text
+renderHandoffReadFailure failure =
+    failure.handoffReadReason <> " " <> failure.handoffReadAdvice
+        <> " Keep both nodes in provider.nodeSystems. See 'Recovery and exceptional deploy options' in docs/provider-reference.md."
+
 readMigrationHandoff ::
     Ops ->
     Text ->
     Integer ->
     Text ->
-    IO (Maybe MigrationHandoff.MigrationHandoff)
+    IO (Either HandoffReadFailure (Maybe MigrationHandoff.MigrationHandoff))
 readMigrationHandoff ops userName uid destinationNode = do
-    raw <- ops.runRemoteStrict destinationNode ["bash", "-lc", MigrationHandoff.readCommand uid]
-    case MigrationHandoff.parseMigrationHandoff raw of
-        Left err ->
-            error
-                ( "Invalid migration recovery state for "
-                    <> T.unpack userName
-                    <> ": "
-                    <> T.unpack err
-                )
-        Right handoff -> pure handoff
+    attempt <- tryIOError $ ops.runRemoteScriptOutput destinationNode (MigrationHandoff.readCommand uid)
+    pure $ case attempt of
+        Left err -> Left (readFailure (T.pack (show err)))
+        Right (ExitFailure code, _, err)
+            | code == MigrationHandoff.missingReadExitCode -> Right Nothing
+            | otherwise ->
+                Left (readFailure ("The command exited with status " <> T.pack (show code) <> ". " <> T.strip err))
+        Right (ExitSuccess, raw, _) ->
+            case MigrationHandoff.parseMigrationHandoff raw of
+                Left reason -> Left (invalidFile reason)
+                Right Nothing -> Left (invalidFile "The file contains only whitespace")
+                Right (Just handoff) -> Right (Just handoff)
+  where
+    context =
+        "Could not read migration recovery state for " <> userName <> " on " <> destinationNode
+            <> " at " <> MigrationHandoff.markerPath uid <> ". "
+    readFailure reason =
+        HandoffReadFailure (context <> reason)
+            "Check SSH and sudo access to the node and check that the recovery file is readable."
+    invalidFile reason =
+        HandoffReadFailure (context <> reason <> ".")
+            "Check the file against your migration records before retrying."
 
 readNodeMigrationHandoffs ::
     Ops ->
@@ -467,22 +500,24 @@ writeMigrationHandoffAccepted ::
     Integer ->
     Text ->
     Text ->
-    IO ()
+    IO (Either Text ())
 writeMigrationHandoffAccepted ops userName uid destinationNode sourceNode = do
     existing <- readMigrationHandoff ops userName uid destinationNode
     case existing of
-        Just handoff
+        Left err -> pure (Left (renderHandoffReadFailure err))
+        Right (Just handoff)
             | MigrationHandoff.handoffSourceNode handoff == sourceNode
             , MigrationHandoff.handoffPhase handoff == MigrationHandoff.HandoffQuiesced ->
-                pure ()
-        _ ->
-            writeMigrationHandoff
-                ops
-                userName
-                uid
-                destinationNode
-                sourceNode
-                MigrationHandoff.HandoffAccepted
+                pure (Right ())
+        Right _ ->
+            Right <$>
+                writeMigrationHandoff
+                    ops
+                    userName
+                    uid
+                    destinationNode
+                    sourceNode
+                    MigrationHandoff.HandoffAccepted
 
 writeMigrationHandoffQuiesced ::
     Ops ->

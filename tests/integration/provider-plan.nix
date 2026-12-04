@@ -176,17 +176,19 @@ let
       serviceResolution ? null,
       nodeAddresses ? { },
       projectHostenvOutput ? hostenvOutput,
+      projectInputName ? "org__proj",
+      projectRepo ? {
+        type = "git";
+        url = "https://example.invalid/org/proj.git";
+        ref = "main";
+      },
     }:
     let
       # Build a synthetic flake inputs set: hostenv modules + one project with lib.hostenv output.
       lockData = {
         nodes = {
-          "org__proj" = {
-            original = {
-              type = "git";
-              url = "https://example.invalid/org/proj.git";
-              ref = "main";
-            };
+          ${projectInputName} = {
+            original = projectRepo;
             locked = {
               ref = "main";
               rev = "0000000000000000000000000000000000000000";
@@ -204,7 +206,7 @@ let
       inputsEffective = {
         hostenv = mkHostenvStub "x86_64-linux";
         acme__ignored = ignoredInput;
-        org__proj = {
+        ${projectInputName} = {
           outPath = projectDir;
           __toString = self: toString projectDir;
           lib = {
@@ -997,6 +999,32 @@ in
     in
     asserts.assertTrue "provider-plan-flake-customization" ok
       "generated flake should apply extra inputs, env input overrides, and nodeModules";
+
+  provider-plan-flake-input-pin =
+    let
+      applicationRev = "1234567890123456789012345678901234567890";
+      pinned = mkPlan {
+        projectInputName = "org____proj";
+        projectRepo = {
+          type = "gitlab";
+          owner = "org";
+          repo = "proj";
+          rev = "0987654321098765432109876543210987654321";
+        };
+        generatedFlake.envInputs.extra =
+          env: lib.optionalAttrs (env.hostenv.userName == user1) { rev = applicationRev; };
+      };
+      appInputs = (import pinned.flake).inputs;
+      environments = (lib.importJSON pinned.plan).environments;
+    in
+    asserts.assertTrue "provider-plan-flake-input-pin" (
+      appInputs.${user1}.rev == applicationRev
+      && !(appInputs.${user1} ? ref)
+      && appInputs.${user2} ? ref
+      && !(appInputs.${user2} ? rev)
+      && environments.${user1}.providerInput == "org____proj"
+      && environments.${user2}.providerInput == "org____proj"
+    ) "the plan should retain the original provider input name and use explicit application revisions only for pinned environments";
 
   provider-plan-flake-inputs-quoted =
     let

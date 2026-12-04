@@ -25,11 +25,13 @@ in
         default = [
           "aeson"
           "aeson-pretty"
+          "async"
           "containers"
           "text"
           "text-conversions"
           "bytestring"
           "optparse-applicative"
+          "regex-tdfa"
           "turtle"
         ];
         description = "Haskell package names to include in the dev shell for provider tooling.";

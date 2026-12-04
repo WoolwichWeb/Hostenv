@@ -94,9 +94,171 @@ application deployments on that node. Correct the reported error and rerun
 `deploy`. For an interrupted move, see the
 [migration instructions](#moving-an-environment-to-another-node).
 
+### Fix a rejected health check
+
+If `plan` rejects a health check, the project owner should fix it in the
+project's `.hostenv/hostenv.nix`. Then, when they have committed and pushed
+the fix, run `nix flake update INPUT` in the provider directory with the
+input name from the error, then rerun `plan`.
+
+If other updates cannot wait, [pin the project temporarily](#keep-a-project-on-its-previous-revision).
+
+### Keep a project on its previous revision
+
+This workaround changes the settings for every environment in the project.
+Start from a confirmed deployment so you know which environments and commits
+are live. If you cannot establish what was deployed, fix the health check first.
+
+1. **Find the deployed commits.** In the saved `generated/plan.json`, find
+   the project's environments and their Unix account names. Match the
+   `hostenv.organisation` and `hostenv.project` fields to the project in
+   the error. This example uses input `acme__website` and accounts
+   `acme-prod` and `acme-test`.
+
+   From your provider directory, use `jq` to read the project commit from
+   the deployed `flake.lock` and each app commit from the `generated/flake.lock`
+   used for its last successful deployment. If the files were saved in Git,
+   replace `DEPLOYED_COMMIT` with the provider commit used for that deployment.
+
+   ```sh
+   locked_rev() {
+     jq -er --arg input "$2" \
+       '.nodes as $nodes | $nodes[$nodes[.root].inputs[$input]].locked.rev' "$1"
+   }
+   git show DEPLOYED_COMMIT:flake.lock | locked_rev - acme__website
+   git show DEPLOYED_COMMIT:generated/flake.lock | locked_rev - acme-prod
+   git show DEPLOYED_COMMIT:generated/flake.lock | locked_rev - acme-test
+   ```
+
+   Pass a lock file directly to `locked_rev` if you have confirmed it
+   matches the deployment record.
+
+2. **Pin the project settings and app code.** In `flake.nix`, edit the `url`
+   line inside the existing `acme__website` input. For the GitLab example, replace
+   `ref=main` with `rev=PROJECT_COMMIT`. Use the commit from `flake.lock`.
+
+   ```nix
+   url = "gitlab:acme/website?dir=.hostenv&rev=PROJECT_COMMIT";
+   ```
+
+   In the `provider = { ... }` block, pin every affected app to its own
+   commit from step 1. If you already set `extra`, add the pins to that function.
+
+   ```nix
+   generatedFlake.envInputs.extra = env:
+     let
+       pins = {
+         acme-prod = { rev = "PROD_COMMIT"; };
+         acme-test = { rev = "TEST_COMMIT"; };
+       };
+     in pins.${env.hostenv.userName} or { };
+   ```
+
+3. **Preview the changes.** If the preview rejects the check, try an earlier
+   project commit. Fix the check first if none passes.
+
+   ```sh
+   nix flake update acme__website &&
+     nix run .#hostenv-provider -- plan --dry-run
+   ```
+
+   The preview compares with the current `generated/plan.json`. Review the
+   environment removals and node changes. Stop if a live environment would
+   be removed or moved unexpectedly.
+
+4. **Generate the plan and verify the pins.**
+
+   ```sh
+   nix run .#hostenv-provider -- plan &&
+     locked_rev generated/flake.lock acme-prod &&
+     locked_rev generated/flake.lock acme-test
+   ```
+
+   If the preview used a different plan from the one you deployed, also
+   compare the `environments` and their `node` values in the new
+   `generated/plan.json` with the deployed plan. Deploy once the placement
+   changes are expected and each hash matches its pin.
+
+When the fix lands, restore the project's branch in its `url` and remove
+the temporary app pins. Then update the project input and run `plan` again.
+
+Note: the above is a temporary workaround. Future versions of Hostenv will
+automatically roll back to a known-good revision rather than making providers
+fix these issues manually.
+
+### Deployment health checks
+
+Hostenv modules like Drupal and Laravel check their health on the
+deployment node using the environment's canonical hostname. They use HTTPS
+when Let's Encrypt is enabled for that hostname. The machine running
+`deploy` needs access to the node on port 80 for HTTP or port 443 for HTTPS.
+
+Hostenv projects can provide their own checks in `.hostenv/hostenv.nix`,
+with each check requesting one URL.
+
+#### Health check limitations
+
+- When performing health checks, Hostenv does not follow redirects.
+- Built-in checks usually require a HTTP status code between 200 and 299.
+- Redirects can pass your custom checks by setting a constraint. Set
+  `{ rule = "maxHttpStatus"; value = 304; }` to its constraints.
+  See the example below for a complete health check.
+- Choose a page with a response body no larger than 1 MiB. Encode spaces in
+  the path as `%20`.
+
+#### Example health check
+
+Add the following inside the attribute set in the project's
+`.hostenv/hostenv.nix`, replacing `main`, the hostname and the path with the
+environment name and its health URL. This check accepts HTTP 200 to 299 and
+requires the destination to serve a trusted certificate for the hostname.
+
+```nix
+environments.main.deploymentVerification.checks = [
+  {
+    name = "health";
+    request = {
+      scheme = "https";
+      virtualHost = "www.example.test";
+      path = "/up";
+    };
+    constraints = [
+      { rule = "minHttpStatus"; value = 200; }
+      { rule = "maxHttpStatus"; value = 299; }
+    ];
+  }
+];
+```
+
+If you plan to move this environment, see how to
+[prepare its HTTPS health check](#prepare-a-custom-https-health-check).
+
+#### Regex checks
+
+Checks may use POSIX extended regular expressions; the attributes for this
+are named `stdoutRegexMustMatch` and `stderrRegexMustNotMatch`. These match
+using the response body and curl error output respectively.
+
+Hostenv checks each line of the response body or curl's error output
+separately. Use `|` or put patterns on separate lines to match alternatives.
+Character classes such as `[[:alpha:]]` use ASCII.
+Use `[[:space:]]` and `[[:word:]]` for whitespace and word characters.
+
+##### Regex check limitations
+
+- Hostenv rejects unsupported constructs such as backreferences (`\1`),
+  collating elements (`[[.a.]]`) and equivalence classes (`[[=a=]]`).
+- Use `*` for zero or more repetitions and `{0,2}` for zero to two.
+- Hostenv warns when it sees the GNU forms `{,}` and `{,2}`, which are
+  unsupported. If these are used in checks then they are matched as
+  literal text.
+- Each repetition count must be at most 128. Keep repeated groups small and
+  character ranges narrow so the whole pattern stays within the size limit.
+- If matching uses too much memory, Hostenv reports a failed check.
+
 ## Moving an environment to another node
 
-Change `provider.nodeFor` so that the environment type is assigned to the new node. Then run `plan` and `deploy`.
+Change `provider.nodeFor` so that the environment type is assigned to the new node.
 
 For example:
 
@@ -106,13 +268,34 @@ provider.nodeFor.production = "node-b";
 
 Hostenv discovers the existing source node from the live Hostenv account and its reserved UID. It then moves any configured backup data, deploys and verifies the destination, moves DNS, and removes the old account only after the destination is ready.
 
-Run migrations with an unfiltered deployment:
+### Prepare a custom HTTPS health check
+
+If the environment uses a custom HTTPS health check, make sure it can pass
+on the new node before you deploy. Hostenv runs the check before changing DNS.
+The new node may still serve a temporary self-signed certificate, which can
+cause the check to fail and stop the move.
+
+If the new node will serve a self-signed certificate, add
+`tlsMode = "insecure";` to the check's `request` block in the project's
+`.hostenv/hostenv.nix` before generating the plan. This skips certificate
+verification for that request. After changing DNS, Hostenv checks that the
+new node serves a trusted certificate for the HTTPS hostnames it manages.
+
+Once the destination serves a trusted certificate for the health check
+hostname, remove the override from `.hostenv/hostenv.nix` to restore strict
+certificate verification. Publish the project change, then run
+`nix flake update INPUT` in the provider directory, replacing `INPUT` with
+the project input name. Run `nix run .#hostenv-provider -- plan` again before
+the next deployment.
+
+### Run the deployment
+
+In the provider directory, generate the plan and deploy without a node filter.
 
 ```bash
+nix run .#hostenv-provider -- plan
 nix run .#hostenv-provider -- deploy
 ```
-
-Hint: Do not use `--node` for a move that involves another node.
 
 If more than one possible source is found, specify the source explicitly:
 

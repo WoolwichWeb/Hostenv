@@ -7,6 +7,7 @@ module Hostenv.Provider.MigrationHandoff
     , handoffPhase
     , handoffSourceNode
     , markerPath
+    , missingReadExitCode
     , parseHandoffListing
     , parseMigrationHandoff
     , phaseText
@@ -106,23 +107,33 @@ listCommand =
         , "fi"
         ]
 
+-- The remote shell can print to stdout even when there is no marker.
+missingReadExitCode :: Int
+missingReadExitCode = 95
+
 readCommand :: Integer -> Text
 readCommand uid =
     let path = markerPath uid
      in T.unlines
             [ "set -euo pipefail"
             , "marker_path=" <> shellQuote path
+            , "sudo -n true"
             , "if sudo test -L \"$marker_path\"; then"
             , "  echo \"migration recovery file must not be a symbolic link: $marker_path\" >&2"
             , "  exit 94"
             , "fi"
-            , "if sudo test -e \"$marker_path\"; then"
-            , "  if ! sudo test -f \"$marker_path\"; then"
-            , "    echo \"migration recovery path is not a regular file: $marker_path\" >&2"
-            , "    exit 94"
-            , "  fi"
-            , "  sudo cat \"$marker_path\""
+            , "if ! sudo test -e \"$marker_path\"; then"
+            , "  exit " <> T.pack (show missingReadExitCode)
             , "fi"
+            , "if ! sudo test -f \"$marker_path\"; then"
+            , "  echo \"migration recovery path is not a regular file: $marker_path\" >&2"
+            , "  exit 94"
+            , "fi"
+            , "if ! sudo test -s \"$marker_path\"; then"
+            , "  echo \"migration recovery file is empty: $marker_path\" >&2"
+            , "  exit 94"
+            , "fi"
+            , "sudo cat \"$marker_path\""
             ]
 
 writeAtomicCommand :: Integer -> MigrationHandoff -> Text
