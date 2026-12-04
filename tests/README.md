@@ -31,38 +31,66 @@ package for manual runs on hosts with KVM:
 nix build .#systemd-services-vm-test -L
 ```
 
-## Provider deployment VM tests
+## Deployment health checks
 
-These tests check that a failed application build leaves its previous release
-running while the system and another application update. They also check that
-both active releases and the healthy application's rollback generation survive
-Nix garbage collection. Run them from the Hostenv checkout on Linux.
+Changes to how the verifier reads check settings or decides whether a
+check passes belong in the unit tests. Changes that depend on curl's
+behaviour belong in the loopback tests, which use a local HTTP server.
+Both are in
+[TestDeployVerification.hs](../packages/hostenv-provider/TestDeployVerification.hs).
+
+The following command runs the unit and loopback tests from the repository
+root on x86-64 Linux.
 
 ```sh
-# Use the host architecture for both VMs.
+nix build --no-link -L .#checks.x86_64-linux.provider-cli-deploy-verification
+```
+
+Changes to defaults supplied by a service module belong in its Nix
+configuration tests. Changes to what `plan` or `deploy` does when a check
+fails belong in the [provider CLI tests](../packages/hostenv-provider/tests.nix).
+
+## VM tests
+
+Heavier tests run in a VM (or VMs) and allow end-to-end testing of Hostenv
+builds and deployments.
+
+These tests are not run by CI, instead they must be run manually by developers.
+
+For example:
+
+```sh
 nix build .#provider-independent-deploy-vm-test -L
 
-# Use an x86_64 controller and an ARM64 target.
+# This is designed to test running a deployment from an x86_64 controller to
+# an ARM64 target.
 nix build .#provider-arm64-deploy-vm-test -L
 ```
 
-Run the ARM64 variant on x86_64 Linux. QEMU boots the guest in software, and
-Nix needs an ARM64 builder to prepare uncached guest dependencies. To build
-locally under emulation, set `boot.binfmt.emulatedSystems = [ "aarch64-linux" ];`
-on NixOS and activate the host configuration. On Ubuntu 26.04, install
+Note that running the ARM64 test on x86_64 Linux (which is the intention),
+requires special software be installed on the machine where the test is running.
+
+### Running cross-arch tests (ARM64 target, x86_64 host)
+
+QEMU boots the guest in software emulation, and Nix needs an ARM64 builder to
+prepare uncached guest dependencies. So, we build locally under emulation.
+
+To do this on NixOS set `boot.binfmt.emulatedSystems = [ "aarch64-linux" ];`
+and activate the host configuration. On Ubuntu 26.04, install
 `qemu-user-binfmt`, add `aarch64-linux` to `extra-platforms` in
 `/etc/nix/nix.conf`, and restart `nix-daemon.service`.
 
-The test deliberately triggers a hash mismatch during deployment. A passing
-run exits successfully.
+### Running all VM checks
 
-## Provider build-independence check
+VM checks are heavy, CI usually does not have the virtualisation required
+to support them, so they are run locally be developers.
 
-From the Hostenv checkout on Linux, build the generated system and healthy
-environment and check that the failing environment reports a fixed-output hash
-mismatch.
+To run all VM checks, you may use this script:
 
 ```sh
-system=$(nix eval --impure --raw --expr builtins.currentSystem)
-nix run ".#checks.$system.provider-nixos-system-independent-build"
+set -o pipefail
+NIX_GET_COMPLETIONS=2 nix build '.#' |
+  cut -f1 |
+  grep -E '^\.#.*-vm-test$' |
+  xargs -r nix build --no-link --keep-going -L
 ```

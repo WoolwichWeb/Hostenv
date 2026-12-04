@@ -291,6 +291,7 @@ let
           else
             effectiveEnvCfg
             // {
+              providerInput = name;
               node = nodeFor.${effectiveEnvCfg.type} or nodeFor.default;
               authorizedKeys = builtins.concatMap (user: user.publicKeys or [ ]) (
                 builtins.attrValues effectiveEnvCfg.users
@@ -433,6 +434,7 @@ let
           envInputSpec =
             val:
             let
+              extra = envInputExtra val;
               lockNode = lockData.nodes.${val.hostenv.userName} or null;
               lockedRev = if lockNode != null && lockNode ? locked then lockNode.locked.rev else null;
               lockedNarHash = if lockNode != null && lockNode ? locked then lockNode.locked.narHash else null;
@@ -444,7 +446,7 @@ let
                 ref = lockedRef;
               }
               // (lib.optionalAttrs (lockedRev != null) { rev = lockedRev; })
-              // (lib.optionalAttrs (lockedNarHash != null) { narHash = lockedNarHash; })
+              // (lib.optionalAttrs (lockedNarHash != null && !(extra ? rev)) { narHash = lockedNarHash; })
               // (
                 if val.repo ? url then
                   { url = val.repo.url; }
@@ -458,9 +460,13 @@ let
               base = repoAttrs // {
                 inputs = followsAttrs;
               };
-              extra = envInputExtra val;
+              input = lib.recursiveUpdate base extra;
             in
-            lib.recursiveUpdate base extra;
+            # Forge inputs select a branch or an exact revision.
+            if extra ? rev && lib.elem input.type [ "github" "gitlab" "sourcehut" ] then
+              removeAttrs input [ "ref" ]
+            else
+              input;
 
           envInputs =
             let

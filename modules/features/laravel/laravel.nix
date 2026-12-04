@@ -163,11 +163,10 @@ in
               type = "httpHostHeaderCurl";
               request = {
                 virtualHost = envCfg.canonicalHost;
+                scheme = if envCfg.virtualHosts.${envCfg.canonicalHost}.enableLetsEncrypt then "https" else "http";
                 path = cfg.healthCheckPath;
                 method = "GET";
                 targetHostSource = "nodeConnectionHost";
-                followRedirects = true;
-                maxRedirects = 5;
                 timeoutSeconds = 15;
                 # Destination health verification may run before public DNS has
                 # moved, while nixpkgs is intentionally serving its baseline

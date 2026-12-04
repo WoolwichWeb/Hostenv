@@ -668,7 +668,18 @@ let
                                 options = {
                                   virtualHost = lib.mkOption {
                                     type = types.str;
-                                    description = "Virtual host sent in the HTTP Host header.";
+                                    example = "www.example.test";
+                                    description = ''
+                                      Hostname the check asks the deployment node to serve.
+                                      Services that supply their own checks, such as Drupal and Laravel,
+                                      set this for you.
+                                    '';
+                                  };
+
+                                  scheme = lib.mkOption {
+                                    type = types.enum [ "http" "https" ];
+                                    default = "http";
+                                    description = "Protocol used to request the health URL directly on the deployment node.";
                                   };
 
                                   path = lib.mkOption {
@@ -689,20 +700,8 @@ let
                                     description = "Source of the node host used for direct connection.";
                                   };
 
-                                  followRedirects = lib.mkOption {
-                                    type = types.bool;
-                                    default = false;
-                                    description = "Whether redirects are followed by curl.";
-                                  };
-
-                                  maxRedirects = lib.mkOption {
-                                    type = types.int;
-                                    default = 5;
-                                    description = "Maximum redirects to follow when followRedirects is enabled.";
-                                  };
-
                                   timeoutSeconds = lib.mkOption {
-                                    type = types.int;
+                                    type = types.ints.positive;
                                     default = 15;
                                     description = "Maximum request duration in seconds.";
                                   };
