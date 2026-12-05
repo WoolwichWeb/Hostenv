@@ -39,6 +39,12 @@ let
 in
 {
   provider-cli-typecheck = cliPkg;
+  provider-cli-project-updates = pkgs.runCommand "provider-cli-project-updates" {
+    nativeBuildInputs = providerCliPackage.runtimeInputs ++ [ pkgs.git pkgs.nix ];
+  } ''
+    bash ${src}/test-project-updates.sh ${cliPkg}/bin/hostenv-provider
+    echo ok > "$out"
+  '';
   provider-cli-signing-targets = pkgs.runCommand "provider-cli-signing-targets" { } ''
     set -euo pipefail
     ${ghc}/bin/runghc -i${src} ${src}/TestSigningTargets.hs
@@ -2194,11 +2200,13 @@ in
             | .providerInput = "acme____website"
             | .deploymentVerification = {
                 enforce: ($setting != "warn-only"),
-                checks: [{
-                  name: "health",
-                  request: {virtualHost: "site.example.test"},
-                  constraints: [{rule: "stdoutRegexMustMatch", value: "["}]
-                }]
+                checks: [
+                  {request: {virtualHost: "site.example.test"}},
+                  {
+                    request: {virtualHost: "site.example.test"},
+                    constraints: [{rule: "stdoutRegexMustMatch", value: "["}]
+                  }
+                ]
               }
             | if $setting == "invalid-enable" then .deploymentVerification.enable = "yes" else . end
           )' generated/plan.json > "$invalidPlan"
@@ -2214,7 +2222,11 @@ in
             "$TMPDIR/invalid-health-plan.out"
           case "$setting" in
             invalid-enable) grep -F 'deploymentVerification.enable' "$TMPDIR/invalid-health-plan.out" ;;
-            *) grep -F 'stdoutRegexMustMatch' "$TMPDIR/invalid-health-plan.out" ;;
+            *)
+              grep -F 'verification-check' "$TMPDIR/invalid-health-plan.out" \
+                | grep -F 'deploymentVerification.checks[1]' \
+                | grep -F 'stdoutRegexMustMatch'
+              ;;
           esac
           grep -F 'Plan rejected before publishing generated files' "$TMPDIR/invalid-health-plan.out"
           diff -r "$TMPDIR/previous-generated" generated

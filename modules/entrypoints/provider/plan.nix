@@ -554,6 +554,7 @@ let
               deployUser
               nodeRemoteBuild
               nodeConnections
+              projectInputs
               ;
             nodeStatus = nodeStatuses;
             nixSigning.trustedPublicKeys = nixSigning.trustedPublicKeys or [ ];

@@ -4,7 +4,7 @@
 -- hostenv-provider CLI: plan | deploy
 
 import Control.Concurrent (threadDelay)
-import Control.Exception (SomeException, displayException, finally, try)
+import Control.Exception (ErrorCall, IOException, SomeException, displayException, finally, try)
 import Control.Monad (forM, forM_, unless, when)
 import Data.Aeson ((.!=), (.:), (.:?), (.=))
 import Data.Aeson qualified as A
@@ -32,6 +32,7 @@ import Hostenv.Provider.DeployVerification qualified as Verify
 import Hostenv.Provider.EnvironmentState qualified as EnvironmentState
 import Hostenv.Provider.MigrationHandoff qualified as MigrationHandoff
 import Hostenv.Provider.PlanTransition qualified as PlanTransition
+import Hostenv.Provider.ProjectUpdates qualified as ProjectUpdates
 import Hostenv.Provider.Dns qualified as Dns
 import Hostenv.Provider.DnsBackoff (backoffDelays)
 import Hostenv.Provider.DnsTransition (
@@ -55,7 +56,7 @@ import Prelude hiding (FilePath)
 
 -- -------- CLI --------
 data Command
-    = CmdPlan {dryRun :: Bool}
+    = CmdPlan {dryRun :: Bool, projectUpdates :: Maybe [Text]}
     | CmdDeploy
         { node :: Maybe Text
         , token :: Maybe Text
@@ -146,9 +147,15 @@ cliParser :: OA.Parser CLI
 cliParser =
     CLI
         <$> OA.hsubparser
-            ( OA.command "plan" (OA.info (CmdPlan <$> dryRunOpt) (OA.progDesc "Generate the provider plan, state, and deployment flake"))
+            ( OA.command "plan" (OA.info (CmdPlan <$> dryRunOpt <*> updateProjectsOpt) (OA.progDesc "Generate the provider plan, state, and deployment flake"))
                 <> OA.command "deploy" (OA.info (CmdDeploy <$> nodeOpt <*> tokenOpt <*> zoneOpt <*> signingKeyFileOpt <*> remoteBuildOpt <*> skipVerificationOpt <*> skipMigrationsOpt <*> migrationSourceOpt <*> ignoreMigrationErrorsOpt <*> dryRunOpt) (OA.progDesc "Deploy provider nodes and environments"))
             )
+
+updateProjectsOpt :: OA.Parser (Maybe [Text])
+updateProjectsOpt =
+    OA.optional $
+        OA.flag' () (OA.long "update-projects" <> OA.help "Try each project update separately. Optionally list provider input names.")
+            *> OA.many (T.pack <$> OA.strArgument (OA.metavar "INPUT..."))
 
 cliOpts :: OA.ParserInfo CLI
 cliOpts =
@@ -860,32 +867,57 @@ ensureEnvironmentDns dnsCache mTokenOverride mZoneOverride plan envInfo items = 
                                                 )
 
 -- -------- Plan --------
+healthDiagnostics :: KM.KeyMap A.Object -> ([Text], [Text])
+healthDiagnostics environments =
+    let (warnings, errors) = unzip (map check (KM.toList environments))
+     in (concat warnings, concat errors)
+  where
+    check (key, env) =
+        let hostenv = fromMaybe KM.empty (lookupObj "hostenv" env)
+            label = "Health check for "
+                <> maybe "" (\name -> "environment " <> name <> ", ") (lookupText "environmentName" hostenv)
+                <> "Unix account " <> K.toText key
+                <> maybe "" (\input -> ", provider input " <> input) (lookupText "providerInput" env) <> ". "
+            parsed = Verify.parseEnvVerificationSpec env
+            (field, problems) = case parsed of
+                Left reason -> ("deploymentVerification", [reason])
+                Right spec -> ("deploymentVerification.checks", Verify.verificationSettingsErrors spec)
+            warnings = map (("Warning: " <> label) <>) (either (const []) Verify.verificationSettingsWarnings parsed)
+            errors = map (label <>) problems
+                <> ["Correct " <> field <> " for this environment in the project's .hostenv/hostenv.nix." | not (null problems)]
+         in (warnings, errors)
+
 checkCandidateHealthChecks :: BL.ByteString -> IO ()
 checkCandidateHealthChecks planRaw =
     case A.eitherDecode' planRaw >>= parseEither (A.withObject "provider plan" (.: "environments")) of
         Left reason -> do
             printProviderErrLine ("Could not read environments in the generated plan. " <> T.pack reason)
             Sh.exitWith (ExitFailure 1)
-        Right (environments :: KM.KeyMap A.Object) -> do
-            failures <- forM (KM.toList environments) $ \(key, env) -> do
-                let hostenv = fromMaybe KM.empty (lookupObj "hostenv" env)
-                let label = "Health check for "
-                        <> maybe "" (\name -> "environment " <> name <> ", ") (lookupText "environmentName" hostenv)
-                        <> "Unix account " <> K.toText key
-                        <> maybe "" (\input -> ", provider input " <> input) (lookupText "providerInput" env) <> ". "
-                let parsed = Verify.parseEnvVerificationSpec env
-                let (field, problems) = case parsed of
-                        Left reason -> ("deploymentVerification", [reason])
-                        Right spec -> ("deploymentVerification.checks", Verify.verificationSettingsErrors spec)
-                forM_ (either (const []) Verify.verificationSettingsWarnings parsed) $
-                    printProviderErrLine . ("Warning: " <>) . (label <>)
-                forM_ problems (printProviderErrLine . (label <>))
-                unless (null problems) $
-                    printProviderErrLine ("Correct " <> field <> " for this environment in the project's .hostenv/hostenv.nix.")
-                pure (not (null problems))
-            when (or failures) $ do
+        Right environments -> do
+            let (warnings, errors) = healthDiagnostics environments
+            mapM_ printProviderErrLine (warnings <> errors)
+            unless (null errors) $ do
                 printProviderErrLine "Plan rejected before publishing generated files. See 'Fix a rejected health check' in docs/provider-reference.md."
                 Sh.exitWith (ExitFailure 1)
+
+projectUpdateOps :: ProjectUpdates.Ops
+projectUpdateOps =
+    ProjectUpdates.Ops
+        { checkHealth = healthDiagnostics
+        , validatePlan = \candidate -> do
+            result <- try $ try $
+                PlanTransition.validatePlanTransition planTransitionOps "generated/plan.json" "generated/state.json" candidate
+            pure $ case result of
+                Left (err :: IOException) -> Left (T.pack (displayException err))
+                Right (Left (err :: ErrorCall)) -> Left (T.pack (displayException err))
+                Right (Right ()) -> Right ()
+        , formatPlan = prettyJson
+        , previewFile = \path candidate -> do
+            _ <- printDiffAgainstFile path candidate
+            pure ()
+        , report = printProviderLine
+        , reportError = printProviderErrLine
+        }
 
 runPlan :: Bool -> IO ()
 runPlan dryRun = do
@@ -2863,6 +2895,13 @@ main :: IO ()
 main = do
     CLI cmd <- OA.execParser cliOpts
     case cmd of
-        CmdPlan dryRun -> runPlan dryRun
+        CmdPlan dryRun updates -> do
+            result <- ProjectUpdates.withPlanLock $
+                case updates of
+                    Nothing -> Right <$> runPlan dryRun
+                    Just requested -> ProjectUpdates.updateProjects projectUpdateOps dryRun requested
+            case result >>= id of
+                Left reason -> printProviderErrLine reason >> Sh.exitWith (ExitFailure 1)
+                Right () -> pure ()
         CmdDeploy mNode mTok mZone mSigningKeyPath forceRemoteBuild skipVerification skipMigrations migrationSources ignoreMigrationErrors dryRun ->
             runDeploy mNode mTok mZone mSigningKeyPath forceRemoteBuild skipVerification skipMigrations migrationSources ignoreMigrationErrors dryRun

@@ -1,0 +1,264 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cli="$1"
+fixture="$(mktemp -d)"
+trap 'chmod -R u+w "$fixture"; rm -rf -- "$fixture"' EXIT
+export NIX_REMOTE="local?store=$fixture/store&state=$fixture/nix-state&log=$fixture/nix-log"
+export NIX_CONFIG="experimental-features = nix-command flakes"
+export XDG_CACHE_HOME="$fixture/cache"
+export GIT_AUTHOR_NAME=Hostenv GIT_AUTHOR_EMAIL=test@example.test
+export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
+
+set_revision() {
+  local name="$1" release="$2" repo="$fixture/$1"
+  printf '{ outputs = { self }: let release = "%s"; in\n' "$release" > "$repo/flake.nix"
+  cat >> "$repo/flake.nix" <<'EOF'
+  let
+    activation = system: builtins.derivation {
+      name = "fixture-activation";
+      inherit system;
+      builder = "/fixture-builder-must-not-run";
+    };
+  in {
+    inherit release;
+    packages.x86_64-linux = rec {
+      main = activation "x86_64-linux";
+      canary = main;
+    };
+    packages.aarch64-linux = {
+      main = activation "aarch64-linux";
+    } // (if release == "missing-activation" then {} else {
+      canary = activation "aarch64-linux";
+    });
+  };
+}
+EOF
+  git -C "$repo" add flake.nix
+  git -C "$repo" commit -qm "$name $release"
+  git -C "$repo" rev-parse HEAD
+}
+
+declare -A old latest
+for name in alpha beta zeta; do
+  git init -q -b main "$fixture/$name"
+  old[$name]="$(set_revision "$name" old)"
+done
+
+mkdir -p "$fixture/provider/generated"
+cd "$fixture/provider"
+git init -q -b main
+printf '"git+file://%s"\n' "$fixture" > repos.nix
+cat > deploy-outputs.nix <<'EOF'
+{ inputs, plan }:
+let
+  nodeSystems = { node-x86 = "x86_64-linux"; node-arm = "aarch64-linux"; };
+  onNode = node: builtins.removeAttrs plan.environments
+    (builtins.filter (name: plan.environments.${name}.node != node)
+      (builtins.attrNames plan.environments));
+in {
+  deploy.nodes = builtins.mapAttrs (node: system: {
+    profiles = builtins.mapAttrs (name: env: {
+      path = inputs.${name}.packages.${system}.${env.hostenv.environmentName};
+    }) (onNode node);
+  }) nodeSystems;
+}
+EOF
+cat > flake.nix <<EOF
+{
+  inputs.org__alpha.url = "git+file://$fixture/alpha?ref=main";
+  inputs.org__beta.url = "git+file://$fixture/beta?ref=main";
+  inputs.org__zeta.url = "git+file://$fixture/zeta?ref=main";
+EOF
+cat >> flake.nix <<'EOF'
+  outputs = { self, ... } @ inputs:
+    let
+      projects = [ "org__alpha" "org__beta" "org__zeta" ];
+      names = [ "alpha" "beta" "zeta" ];
+      byProject = f: builtins.listToAttrs (map (name: {
+        inherit name;
+        value = f name inputs."org__${name}";
+      }) names);
+      byEnvironment = f: byProject f // { beta-canary = f "beta-canary" inputs.org__beta; };
+      projectFor = name: if name == "beta-canary" then "beta" else name;
+      appInputs = byEnvironment (name: input: {
+        url = (import ./repos.nix) + "/${projectFor name}?ref=main"
+          + (if input.release == "invalid-app" then "&dir=missing" else "");
+      });
+      # Application branch locks are independent of the project locks.
+      generatedFlake = ''
+        {
+          inputs = {
+            parent.url = "path:..";
+            ${builtins.concatStringsSep "\n" (map (name:
+              ''${name}.url = ${builtins.toJSON appInputs.${name}.url};''
+            ) (builtins.attrNames appInputs))}
+          };
+          outputs = inputs: import (inputs.parent + /deploy-outputs.nix) {
+            inherit inputs;
+            plan = builtins.fromJSON (builtins.readFile ./plan.json);
+          };
+        }
+      '';
+      path = {
+        plan = builtins.toFile "plan.json" (builtins.toJSON {
+          projectInputs = projects;
+          environments = byEnvironment (name: input: {
+            release = input.release;
+            providerInput = "org__${projectFor name}";
+            node = if name == "beta-canary" then "node-arm" else "node-x86";
+            hostenv.environmentName = if name == "beta-canary" then "canary" else "main";
+            deploymentVerification.checks = [{
+              request.virtualHost = "${name}.example.test";
+              constraints = [{
+                rule = "stdoutRegexMustMatch";
+                value = if input.release == "invalid-check" then "[" else "^ready$";
+              }];
+            }];
+          });
+        });
+        flake = builtins.toFile "flake.nix" generatedFlake;
+        state = builtins.toFile "state.json" "{}";
+      };
+    in {
+      lib.provider.planPaths = builtins.listToAttrs (map (name: { inherit name; value = path; })
+        [ "aarch64-darwin" "aarch64-linux" "x86_64-darwin" "x86_64-linux" ]);
+    };
+}
+EOF
+
+git add flake.nix repos.nix deploy-outputs.nix
+nix flake lock
+git add flake.lock
+system="$(nix eval --impure --raw --expr builtins.currentSystem)"
+for output in plan flake state; do
+  suffix=json
+  if [ "$output" = flake ]; then suffix=nix; fi
+  cp "$(nix build --no-link --print-out-paths ".#lib.provider.planPaths.$system.$output")" \
+    "generated/$output.$suffix"
+done
+git add generated
+nix flake lock ./generated
+git add generated/flake.lock
+git commit -qm 'Prepare the initial provider plan'
+
+latest[alpha]="$(set_revision alpha new)"
+latest[beta]="$(set_revision beta invalid-check)"
+latest[zeta]="$(set_revision zeta new)"
+
+# Keep the configuration cases independent of the build machine's CPU count.
+export HOSTENV_TEST_REAL_NIX="$(command -v nix)"
+mkdir "$fixture/bin"
+printf '#!%s\n' "$BASH" > "$fixture/bin/nix"
+cat >> "$fixture/bin/nix" <<'EOF'
+case "$*" in
+  *'--option max-jobs auto config show max-jobs')
+    printf '%s\n' "${HOSTENV_TEST_AUTO_JOBS:-32}"
+    ;;
+  *'config show max-jobs')
+    if [ "${HOSTENV_TEST_MAX_JOBS:-1}" = fail ]; then exit 1; fi
+    printf '%s\n' "${HOSTENV_TEST_MAX_JOBS:-1}"
+    ;;
+  *) exec "$HOSTENV_TEST_REAL_NIX" "$@" ;;
+esac
+EOF
+chmod +x "$fixture/bin/nix"
+
+reject() {
+  if "$cli" plan "$@" > "$fixture/plan.log" 2>&1; then
+    echo "Plan reported success after a project update was rejected" >&2
+    cat "$fixture/plan.log" >&2
+    exit 1
+  fi
+  cat "$fixture/plan.log"
+  grep -Fq 'Kept the previous revisions for org__beta' "$fixture/plan.log"
+}
+
+assert_revision() {
+  local file="$1" input="$2" expected="$3"
+  jq -e --arg input "$input" --arg rev "$expected" \
+    '.nodes as $nodes | $nodes[$nodes[.root].inputs[$input]].locked.rev == $rev' "$file"
+}
+
+assert_partial_plan() {
+  assert_revision flake.lock org__alpha "${latest[alpha]}"
+  assert_revision flake.lock org__beta "${old[beta]}"
+  assert_revision flake.lock org__zeta "${latest[zeta]}"
+  assert_revision generated/flake.lock alpha "${latest[alpha]}"
+  assert_revision generated/flake.lock beta "${old[beta]}"
+  assert_revision generated/flake.lock beta-canary "${old[beta]}"
+  assert_revision generated/flake.lock zeta "${latest[zeta]}"
+  jq -e --arg alpha "${latest[alpha]}" --arg beta "${old[beta]}" --arg zeta "${latest[zeta]}" '
+    .nodes as $nodes | $nodes[$nodes[.root].inputs.parent].inputs as $parent
+    | [$nodes[$parent.org__alpha].locked.rev, $nodes[$parent.org__beta].locked.rev, $nodes[$parent.org__zeta].locked.rev]
+      == [$alpha, $beta, $zeta]
+  ' generated/flake.lock
+  jq -e '[.environments.alpha.release, .environments.beta.release, .environments.zeta.release]
+    == ["new", "old", "new"]' generated/plan.json
+  git diff --quiet
+}
+
+PATH="$fixture/bin:$PATH" HOSTENV_TEST_AUTO_JOBS=4 reject --update-projects org__beta
+grep -Fq 'stdoutRegexMustMatch' "$fixture/plan.log"
+! grep -Fq 'Nix max-jobs is 1' "$fixture/plan.log"
+test -z "$(git status --porcelain)"
+
+PATH="$fixture/bin:$PATH" GIT_DIR="$PWD/.git" GIT_WORK_TREE="$PWD" GIT_INDEX_FILE="$PWD/.git/index" \
+  reject --dry-run --update-projects
+grep -Fq 'Dry run: project updates ready for org__alpha, org__zeta' "$fixture/plan.log"
+grep -Fq 'generated/flake.lock (proposed)' "$fixture/plan.log"
+test "$(grep -Fc 'Nix max-jobs is 1' "$fixture/plan.log")" -eq 1
+grep -Fq 'Nix detects 32 CPUs' "$fixture/plan.log"
+grep -Fq "See 'Checking several environments at once' in docs/provider-reference.md." "$fixture/plan.log"
+test -z "$(git status --porcelain)"
+
+reject --update-projects
+assert_partial_plan
+
+# A failure while locking the app also rolls back the project's config revision.
+git restore --staged --worktree -- flake.lock generated
+latest[beta]="$(set_revision beta invalid-app)"
+reject --update-projects
+grep -Fq 'missing' "$fixture/plan.log"
+assert_partial_plan
+
+# The ARM canary package is missing even though the x86 packages evaluate.
+git restore --staged --worktree -- flake.lock generated
+latest[beta]="$(set_revision beta missing-activation)"
+reject --update-projects
+grep -Fq 'Could not evaluate the activation package for beta-canary on node-arm' "$fixture/plan.log"
+assert_partial_plan
+
+latest[beta]="$(set_revision beta fixed)"
+PATH="$fixture/bin:$PATH" HOSTENV_TEST_MAX_JOBS=fail "$cli" plan --update-projects org__beta
+assert_revision flake.lock org__beta "${latest[beta]}"
+assert_revision generated/flake.lock beta "${latest[beta]}"
+assert_revision generated/flake.lock beta-canary "${latest[beta]}"
+git diff --quiet
+
+git commit -qm 'Accept the reviewed project updates'
+
+# A named update must stage the root lock even when the trial did not change it.
+manual_beta="$(set_revision beta manually-refreshed)"
+nix flake update org__beta
+git diff --cached --quiet -- flake.lock
+"$cli" plan --update-projects org__alpha
+git show :flake.lock | assert_revision /dev/stdin org__beta "$manual_beta"
+git show :generated/plan.json | jq -e '.environments.beta.release == "manually-refreshed"'
+git show :generated/flake.lock | assert_revision /dev/stdin beta "${latest[beta]}"
+git diff --quiet
+git commit -qm 'Save the plan with the manually updated project input'
+
+# A pre-existing broken lock outside a named update still fails the final check.
+set_revision alpha next >/dev/null
+set_revision beta invalid-check >/dev/null
+nix flake update org__beta
+git add flake.lock
+git commit -qm 'Advance the beta lock manually'
+if "$cli" plan --update-projects org__alpha > "$fixture/plan.log" 2>&1; then
+  echo "Plan published an update alongside a pre-existing invalid health check" >&2
+  exit 1
+fi
+cat "$fixture/plan.log"
+grep -Fq 'The combined plan was rejected before saving updates' "$fixture/plan.log"
+test -z "$(git status --porcelain)"
