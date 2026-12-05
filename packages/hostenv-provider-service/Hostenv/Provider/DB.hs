@@ -14,6 +14,7 @@ module Hostenv.Provider.DB
   , logoutCookie
   ) where
 
+import Control.Exception (bracket)
 import Control.Monad (forM_)
 import qualified Data.ByteString as BS
 import Data.ByteString.Builder (toLazyByteString)
@@ -76,11 +77,7 @@ withDb cfg action =
   let AppConfig { appDbConnString = dbConn } = cfg
    in case dbConn of
     Nothing -> error "Provider database is not configured."
-    Just connStr -> do
-      conn <- connectPostgreSQL connStr
-      result <- action conn
-      close conn
-      pure result
+    Just connStr -> bracket (connectPostgreSQL connStr) close action
 
 ensureSchema :: AppConfig -> IO ()
 ensureSchema cfg = withDb cfg $ \conn -> do
