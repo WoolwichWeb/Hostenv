@@ -1,4 +1,5 @@
 {-# LANGUAGE DataKinds #-}
+{-# LANGUAGE MultiParamTypeClasses #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE TypeOperators #-}
 
@@ -22,12 +23,21 @@ import Hostenv.Provider.Service (WebhookResult)
 import Hostenv.Provider.Webhook (webhookHandler)
 
 
+-- GitHub signatures cover the original body bytes.
+data WebhookJSON
+
+instance Accept WebhookJSON where
+  contentTypes _ = contentTypes (Proxy :: Proxy JSON)
+
+instance MimeUnrender WebhookJSON BL.ByteString where
+  mimeUnrender _ = Right
+
 type API =
   "webhook"
     :> Capture "hash" Text
     :> Header "X-Hub-Signature-256" Text
     :> Header "X-Gitlab-Token" Text
-    :> ReqBody '[OctetStream] BL.ByteString
+    :> ReqBody '[WebhookJSON, OctetStream] BL.ByteString
     :> Post '[JSON] WebhookResult
     :<|> Raw
 
