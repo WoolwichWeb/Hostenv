@@ -79,11 +79,12 @@ nix run .#hostenv-provider -- plan --dry-run
 nix run .#hostenv-provider -- deploy --dry-run
 ```
 
-The `generated/` directory contains three files with different purposes:
+The `generated/` directory contains four files with different purposes:
 
 - `generated/state.json` contains durable environment identity and hostname reservations. **Commit this file to version control.**
 - `generated/plan.json` describes the desired provider inventory and environment placement. It is generated output rather than persistent state. Keeping a valid previous copy gives Hostenv an additional safety check when nodes are removed, but the file can be regenerated. You may choose to commit this file to version control, but doing so is optional.
 - `generated/flake.nix` is generated from the current provider and project configuration. You may choose to commit this file to version control, but doing so is optional.
+- `generated/flake.lock` records the application revisions used for deployment.
 
 A normal deployment may update DNS, move environments between nodes, verify applications, and remove obsolete environment accounts as part of the same operation.
 
@@ -94,14 +95,93 @@ application deployments on that node. Correct the reported error and rerun
 `deploy`. For an interrupted move, see the
 [migration instructions](#moving-an-environment-to-another-node).
 
+### Update project revisions
+
+From the provider directory, use the following command after preparing an
+initial plan with the current project revisions.
+
+```sh
+nix run .#hostenv-provider -- plan --update-projects
+```
+
+Hostenv tries each project input separately and checks its configuration
+and deployment packages. If a project update fails, its configuration and
+application revisions stay at their previous values. Hostenv continues
+with the other projects and validates the combined plan before saving it.
+
+To update one project, add its input name from the provider's `flake.nix`.
+Add `--dry-run` to preview the plan and lock changes without writing them.
+
+```sh
+nix run .#hostenv-provider -- plan --dry-run --update-projects acme__website
+```
+
+If some projects are rejected, the command reports them and exits with an
+error after saving any accepted updates. Hostenv stages the plan files and
+both lock files together, including any unstaged changes to `flake.lock`
+that the plan used. Check them with `git diff --cached -- flake.lock generated/`.
+You can deploy the saved plan after reviewing it, or fix the failed projects
+and retry them by name first.
+
+If an environment's package is missing, check that the project provides it
+for the node's system. Publish a revision with the correct package and retry
+that project.
+
+#### Checking several environments at once
+
+When a project has several enabled environments, Hostenv can check their
+packages at the same time during planning. Each check asks Nix to evaluate
+the package that environment would deploy.
+
+The number of environments Hostenv will check at once is determined by Nix's
+`max-jobs` setting.
+
+To check your current limit, run `nix config show max-jobs` on the machine
+where you run `plan`.
+
+A positive value limits how many checks Hostenv can run at once for a project.
+It also limits how many local builds Nix can run at once. Hostenv uses four
+checks at a time when the setting is zero or cannot be read.
+
+To change the limit for the user running Hostenv, set `max-jobs` in
+`~/.config/nix/nix.conf`. This example sets it to two.
+
+```ini
+max-jobs = 2
+```
+
+Run `nix config show max-jobs` again to check the new value, then rerun the
+plan.
+
+Choose a value that leaves enough memory for builds and evaluations on that
+machine. The value `auto` uses the CPU count.
+
+[Nix reference for max-jobs](https://nix.dev/manual/nix/stable/command-ref/conf-file#conf-max-jobs)
+
 ### Fix a rejected health check
 
-If `plan` rejects a health check, the project owner should fix it in the
-project's `.hostenv/hostenv.nix`. Then, when they have committed and pushed
-the fix, run `nix flake update INPUT` in the provider directory with the
-input name from the error, then rerun `plan`.
+Ask the project owner to fix the health check in the project's
+`.hostenv/hostenv.nix` and publish the fix. Run the following commands from
+the provider directory, replacing `INPUT` with the input name from the error.
 
-If other updates cannot wait, [pin the project temporarily](#keep-a-project-on-its-previous-revision).
+If you do not have a saved provider plan yet, or Nix cannot evaluate the
+project revision in the provider lock file, refresh the project input and
+run plain `plan`.
+
+```sh
+nix flake update INPUT &&
+  nix run .#hostenv-provider -- plan
+```
+
+If you already have a saved plan and Nix can evaluate the locked revision,
+retry the project update.
+
+```sh
+nix run .#hostenv-provider -- plan --update-projects INPUT
+```
+
+If the project has been deployed before and other updates cannot wait, you can
+[pin the project temporarily](#keep-a-project-on-its-previous-revision).
 
 ### Keep a project on its previous revision
 

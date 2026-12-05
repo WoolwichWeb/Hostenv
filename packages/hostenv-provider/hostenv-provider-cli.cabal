@@ -20,6 +20,7 @@ executable hostenv-provider
     Hostenv.Provider.EnvironmentState
     Hostenv.Provider.MigrationHandoff
     Hostenv.Provider.PlanTransition
+    Hostenv.Provider.ProjectUpdates
     Hostenv.Provider.SigningTarget
     Hostenv.Provider.TlsReadiness
     Hostenv.Provider.UserLifecycle
@@ -38,7 +39,11 @@ executable hostenv-provider
     text,
     text-conversions,
     turtle,
-    scientific
+    scientific,
+    temporary,
+    transformers,
+    typed-process,
+    unix >=2.8
   default-language:
     GHC2021
   default-extensions:
