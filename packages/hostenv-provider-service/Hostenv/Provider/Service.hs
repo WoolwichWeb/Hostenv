@@ -7,7 +7,7 @@ module Hostenv.Provider.Service
   ( verifyGitHubSignature
   , verifyGitLabToken
   , projectForHash
-  , projectHashFor
+  , projectEnvironmentPlacements
   , renderProjectInputs
   , renderFlakeTemplate
   , renderGitCredentials
@@ -111,52 +111,6 @@ projectForHash hash raw = do
       projHash <- lookupText (K.fromString "projectNameHash") hostenvObj
       pure (org, project, projHash)
     extractHostenv _ = Nothing
-
-projectHashFor :: Text -> Text -> BL.ByteString -> Either Text Text
-projectHashFor org project raw = do
-  envs <- decodeEnvironments raw
-  let matches =
-        [ ProjectCandidate envName envType projHash
-        | (kEnv, vEnv) <- KM.toList envs
-        , let envName = K.toText kEnv
-        , Just (envOrg, envProject, projHash, envType) <- [extractCandidate vEnv]
-        , envOrg == org
-        , envProject == project
-        ]
-  case chooseCandidate matches of
-    Nothing -> Left "The project is not present in generated/plan.json. Check that it defines at least one enabled environment."
-    Just candidate -> Right candidate.candidateHash
-  where
-    extractCandidate (Object envObj) = do
-      hostenvObj <- lookupObj (K.fromString "hostenv") envObj
-      envOrg <- lookupText (K.fromString "organisation") hostenvObj
-      envProject <- lookupText (K.fromString "project") hostenvObj
-      projHash <- lookupText (K.fromString "projectNameHash") hostenvObj
-      let envType = lookupText (K.fromString "type") envObj
-      pure (envOrg, envProject, projHash, envType)
-    extractCandidate _ = Nothing
-
-data ProjectCandidate = ProjectCandidate
-  { candidateEnvName :: Text
-  , candidateEnvType :: Maybe Text
-  , candidateHash :: Text
-  } deriving (Eq, Show)
-
-chooseCandidate :: [ProjectCandidate] -> Maybe ProjectCandidate
-chooseCandidate [] = Nothing
-chooseCandidate candidates =
-  let production = filter (\c -> c.candidateEnvType == Just "production") candidates
-      mainEnv = filter (\c -> c.candidateEnvName == "main") candidates
-      masterEnv = filter (\c -> c.candidateEnvName == "master") candidates
-      pick :: [ProjectCandidate] -> Maybe ProjectCandidate
-      pick xs = case sortOn (\c -> c.candidateEnvName) xs of
-        [] -> Nothing
-        (c:_) -> Just c
-   in case () of
-        _ | not (null production) -> pick production
-          | not (null mainEnv) -> pick mainEnv
-          | not (null masterEnv) -> pick masterEnv
-          | otherwise -> pick candidates
 
 decodeEnvironments :: BL.ByteString -> Either Text (KM.KeyMap Value)
 decodeEnvironments raw = do

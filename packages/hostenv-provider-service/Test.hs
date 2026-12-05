@@ -28,7 +28,6 @@ main = do
   testGitHubSig
   testGitLabToken
   testPlanParsing
-  testProjectHashSelection
   testCommandSequence
   testNodeDeployFailureIsReported
   testRemovedEnvironmentRequiresUnfilteredDeploy
@@ -157,22 +156,6 @@ recordRunner ref spec = do
   modifyIORef' ref (<> [spec])
   pure (Right (CommandOutput "" ""))
 
-
-testProjectHashSelection :: IO ()
-testProjectHashSelection = do
-  let planJson =
-        BLC.pack
-          "{\"environments\":{\"main\":{\"type\":\"production\",\"hostenv\":{\"organisation\":\"acme\",\"project\":\"site\",\"projectNameHash\":\"hash-prod\"}},\"dev\":{\"type\":\"development\",\"hostenv\":{\"organisation\":\"acme\",\"project\":\"site\",\"projectNameHash\":\"hash-dev\"}}}}"
-  case projectHashFor "acme" "site" planJson of
-    Left err -> assert False ("projectHashFor failed: " <> show err)
-    Right hash -> assert (hash == "hash-prod") "projectHashFor should prefer production"
-
-  let planJson2 =
-        BLC.pack
-          "{\"environments\":{\"main\":{\"type\":\"development\",\"hostenv\":{\"organisation\":\"acme\",\"project\":\"site\",\"projectNameHash\":\"hash-main\"}},\"feature\":{\"type\":\"development\",\"hostenv\":{\"organisation\":\"acme\",\"project\":\"site\",\"projectNameHash\":\"hash-feature\"}}}}"
-  case projectHashFor "acme" "site" planJson2 of
-    Left err -> assert False ("projectHashFor failed: " <> show err)
-    Right hash -> assert (hash == "hash-main") "projectHashFor should prefer main when no production"
 
 testTemplateRender :: IO ()
 testTemplateRender = do

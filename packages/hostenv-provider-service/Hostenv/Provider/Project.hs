@@ -25,7 +25,7 @@ import Hostenv.Provider.Command (commandErrorText, runCommand)
 import Hostenv.Provider.Config (AppConfig(..), appWorkDir, resolvePath)
 import Hostenv.Provider.DB (ProjectRow(..), SessionInfo(..), User(..), loadProjects, withDb)
 import Hostenv.Provider.Gitlab (GitlabHook(..), GitlabProject(..), createGitlabWebhook, fetchGitlabProject, updateGitlabWebhook)
-import Hostenv.Provider.Service (CommandSpec(..), projectHashFor, renderFlakeTemplate, renderGitCredentials, renderProjectInputs)
+import Hostenv.Provider.Service (CommandSpec(..), projectEnvironmentPlacements, renderFlakeTemplate, renderGitCredentials, renderProjectInputs)
 import Hostenv.Provider.Util (randomToken, sanitizeName, splitNamespace)
 import Hostenv.Provider.Webhook (loadPlan)
 
@@ -77,30 +77,31 @@ addProjectFlow cfg sess repoId orgInput projectInput = withDb cfg $ \conn -> do
                         Left err -> pure (Left (commandErrorText err))
                         Right _ -> do
                           planRaw <- loadPlan cfg
-                          case projectHashFor org proj planRaw of
+                          case projectEnvironmentPlacements org proj planRaw of
                             Left err -> pure (Left err)
-                            Right projHash -> do
-                              _ <- execute conn "UPDATE projects SET default_env_hash = ?, updated_at = now() WHERE id = ?" (projHash, projectIdVal)
-                              webhookResult <- ensureWebhook cfg conn host token repoId projectRow projHash
+                            Right [] -> pure (Left "The project is missing from generated/plan.json. Check that it defines at least one enabled environment.")
+                            Right _ -> do
+                              candidate <- ("project-" <>) <$> randomToken 24
+                              -- Keep addresses issued by earlier versions, including environment hashes.
+                              [Only address] <- query conn "UPDATE projects SET default_env_hash = COALESCE(default_env_hash, ?), updated_at = now() WHERE id = ? RETURNING default_env_hash" (candidate, projectIdVal)
+                              webhookResult <- ensureWebhook cfg conn host token repoId projectRow address
                               case webhookResult of
                                 Left msg -> pure (Left msg)
                                 Right (secret, _) -> do
-                                  maybeWriteSecret cfg projHash org proj secret
+                                  maybeWriteSecret cfg address org proj secret
                                   let AppConfig { appWebhookHost = webhookHost } = cfg
-                                  let hookUrl = "https://" <> webhookHost <> "/webhook/" <> projHash
+                                  let hookUrl = "https://" <> webhookHost <> "/webhook/" <> address
                                   pure (Right ("GitLab webhook configured at " <> hookUrl))
 
 ensureWebhook :: AppConfig -> Connection -> Text -> Text -> Int64 -> ProjectRow -> Text -> IO (Either Text (Text, Maybe Int64))
-ensureWebhook cfg conn host token repoId projectRow projHash = do
+ensureWebhook cfg conn host token repoId projectRow address = do
   let ProjectRow { projectId = projectIdVal } = projectRow
-  existing <- query conn "SELECT secret, webhook_id FROM webhooks WHERE project_id = ?" (Only projectIdVal)
-  (secret, hookId) <- case existing of
-    ((s, mId):_) -> pure (s, mId)
-    [] -> do
-      s <- randomToken 24
-      pure (s, Nothing)
+  candidate <- randomToken 24
+  [(secret, hookId)] <- query conn
+    "INSERT INTO webhooks (project_id, secret) VALUES (?, ?) ON CONFLICT (project_id) DO UPDATE SET secret = webhooks.secret RETURNING secret, webhook_id"
+    (projectIdVal, candidate)
   let AppConfig { appWebhookHost = webhookHost } = cfg
-  let url = "https://" <> webhookHost <> "/webhook/" <> projHash
+  let url = "https://" <> webhookHost <> "/webhook/" <> address
   hookResult <- case hookId of
     Just hid -> do
       updated <- updateGitlabWebhook cfg host token repoId hid url secret
@@ -111,7 +112,7 @@ ensureWebhook cfg conn host token repoId projectRow projHash = do
   case hookResult of
     Left msg -> pure (Left msg)
     Right hook -> do
-      _ <- execute conn "INSERT INTO webhooks (project_id, secret, webhook_id, webhook_url) VALUES (?, ?, ?, ?) ON CONFLICT (project_id) DO UPDATE SET secret = EXCLUDED.secret, webhook_id = EXCLUDED.webhook_id, webhook_url = EXCLUDED.webhook_url, updated_at = now()" (projectIdVal, secret, hook.glHookId, hook.glHookUrl)
+      _ <- execute conn "UPDATE webhooks SET webhook_id = ?, webhook_url = ?, updated_at = now() WHERE project_id = ?" (hook.glHookId, hook.glHookUrl, projectIdVal)
       pure (Right (secret, Just hook.glHookId))
 
 regenerateFlake :: AppConfig -> [ProjectRow] -> IO (Either Text ())

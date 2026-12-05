@@ -12,11 +12,11 @@ import Control.Monad (unless)
 import Control.Monad.IO.Class (liftIO)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
-import Data.Maybe (listToMaybe)
+import Data.Int (Int64)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
-import Database.PostgreSQL.Simple (Only (..), fromOnly, query)
+import Database.PostgreSQL.Simple (Only (..), query)
 import System.FilePath ((</>))
 import Servant
 
@@ -45,29 +45,8 @@ loadPlan cfg =
    in BL.readFile planPath
 
 webhookHandler :: MVar () -> AppConfig -> Text -> Maybe Text -> Maybe Text -> BL.ByteString -> Handler WebhookResult
-webhookHandler webhookLock cfg hash mHubSig mGitlabToken rawBody = do
-  -- Known provider-service limitation:
-  --
-  -- provider-service is still in development. Webhook URLs currently use an
-  -- environment-specific projectNameHash, and this handler resolves that hash
-  -- by looking for the environment in the current generated plan. If the
-  -- environment whose hash was chosen for the webhook is later removed, the
-  -- existing webhook URL can stop resolving even when the project still has
-  -- other environments.
-  --
-  -- Future provider-service work should give projects a stable webhook
-  -- identity, or resolve the stored webhook hash through provider-service's
-  -- project database instead of requiring the environment to remain in
-  -- plan.json. This is accepted follow-up work and is not part of MR 36.
-  planRaw <- liftIO (loadPlan cfg)
-  projectRef <-
-    case projectForHash hash planRaw of
-      Left msg ->
-        if msg == "webhook hash not found in plan.json"
-          then throwError err404
-          else throwError (errorWithBody err500 (ErrorResponse msg Nothing Nothing Nothing Nothing))
-      Right ref -> pure ref
-  secretInfo <- liftIO (resolveSecret cfg hash projectRef)
+webhookHandler webhookLock cfg address mHubSig mGitlabToken rawBody = do
+  (_, projectRef, secretInfo) <- resolveWebhook cfg address
   verifyWebhook secretInfo mHubSig mGitlabToken rawBody
   let AppConfig { appWebhookConfig = webhookCfg } = cfg
   result <- liftIO $ withMVar webhookLock (\_ -> runWebhookWith (runCommand cfg) (loadPlan cfg) webhookCfg projectRef)
@@ -82,22 +61,38 @@ webhookHandler webhookLock cfg hash mHubSig mGitlabToken rawBody = do
 
 -- Webhook signature resolution
 
-data SecretInfo = SecretInfo
-  { secretConfigured :: Bool
-  , secretValue :: Maybe BS.ByteString
-  }
+resolveWebhook :: AppConfig -> Text -> Handler (Maybe Int64, ProjectRef, Maybe BS.ByteString)
+resolveWebhook cfg address = do
+  registrations <- liftIO $ case cfg.appDbConnString of
+    Nothing -> pure []
+    Just _ -> withDb cfg $ \conn ->
+      query conn
+        "SELECT projects.id, projects.org, projects.project, webhooks.secret FROM projects LEFT JOIN webhooks ON webhooks.project_id = projects.id WHERE projects.default_env_hash = ?"
+        (Only address)
+  case registrations of
+    [(projectId, org, project, secret)] ->
+      pure (Just projectId, ProjectRef org project, TE.encodeUtf8 <$> secret)
+    []
+      | "project-" `T.isPrefixOf` address -> throwError err404
+      | otherwise -> do
+          planRaw <- liftIO (loadPlan cfg)
+          case projectForHash address planRaw of
+            Left "webhook hash not found in plan.json" -> throwError err404
+            Left msg -> throwError (errorWithBody err500 (ErrorResponse msg Nothing Nothing Nothing Nothing))
+            Right ref -> do
+              secret <- liftIO (resolveFileSecret cfg address ref)
+              pure (Nothing, ref, secret)
+    _ -> throwError (errorWithBody err500 (ErrorResponse "More than one project has this webhook address. Check the provider database before retrying." Nothing Nothing Nothing Nothing))
 
-verifyWebhook :: SecretInfo -> Maybe Text -> Maybe Text -> BL.ByteString -> Handler ()
-verifyWebhook secretInfo mHubSig mGitlabToken rawBody = do
+verifyWebhook :: Maybe BS.ByteString -> Maybe Text -> Maybe Text -> BL.ByteString -> Handler ()
+verifyWebhook secretValue mHubSig mGitlabToken rawBody = do
   let hasGitHub = mHubSig /= Nothing
   let hasGitLab = mGitlabToken /= Nothing
-  case secretInfo.secretValue of
+  case secretValue of
     Nothing ->
-      if secretInfo.secretConfigured && (hasGitHub || hasGitLab)
+      if hasGitHub || hasGitLab
         then throwError (errorWithBody err401 (ErrorResponse "Webhook secret could not be loaded." Nothing Nothing Nothing Nothing))
-        else if secretInfo.secretConfigured
-          then throwError (errorWithBody err401 (ErrorResponse "Webhook signature is missing." Nothing Nothing Nothing Nothing))
-          else pure ()
+        else throwError (errorWithBody err401 (ErrorResponse "Webhook signature is missing." Nothing Nothing Nothing Nothing))
     Just secret ->
       case (mHubSig, mGitlabToken) of
         (Nothing, Nothing) ->
@@ -108,37 +103,15 @@ verifyWebhook secretInfo mHubSig mGitlabToken rawBody = do
           unless (githubOk || gitlabOk) $
             throwError (errorWithBody err401 (ErrorResponse "Webhook signature is invalid." Nothing Nothing Nothing Nothing))
 
-resolveSecret :: AppConfig -> Text -> ProjectRef -> IO SecretInfo
-resolveSecret cfg hash ref = do
-  let AppConfig
-        { appDbConnString = dbConn
-        , appWebhookSecretsDir = secretsDir
-        , appWebhookSecretFile = secretFile
-        } = cfg
-  let configured = True
-  dbSecret <- case dbConn of
+resolveFileSecret :: AppConfig -> Text -> ProjectRef -> IO (Maybe BS.ByteString)
+resolveFileSecret cfg hash ref = do
+  fromDir <- case cfg.appWebhookSecretsDir of
     Nothing -> pure Nothing
-    Just _ -> withDb cfg $ \conn -> do
-      rows <- query conn "SELECT secret FROM webhooks JOIN projects ON webhooks.project_id = projects.id WHERE projects.default_env_hash = ?" (Only hash)
-      pure (listToMaybe (map fromOnly rows))
-  case dbSecret of
-    Just secret -> pure (SecretInfo configured (Just (TE.encodeUtf8 secret)))
-    Nothing -> do
-      fromDir <- case secretsDir of
-        Nothing -> pure Nothing
-        Just dir -> do
-          let ProjectRef { prOrg = org, prProject = project } = ref
-          let byHash = dir </> T.unpack hash
-          let byProject = dir </> T.unpack (org <> "__" <> project)
-          pickFirstExisting [byHash, byProject]
-      case fromDir of
-        Just secret -> pure (SecretInfo configured (Just secret))
-        Nothing ->
-          case secretFile of
-            Nothing -> pure (SecretInfo configured Nothing)
-            Just path -> do
-              secret <- readSecret path
-              pure (SecretInfo configured (Just secret))
+    Just dir ->
+      pickFirstExisting [dir </> T.unpack hash, dir </> T.unpack (ref.prOrg <> "__" <> ref.prProject)]
+  case fromDir of
+    Just secret -> pure (Just secret)
+    Nothing -> traverse readSecret cfg.appWebhookSecretFile
 
 
 -- Webhook error -> HTTP
