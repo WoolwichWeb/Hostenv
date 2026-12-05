@@ -47,7 +47,7 @@ executable hostenv-provider-service
     tagged,
     text,
     time,
-    turtle,
+    typed-process,
     unix,
     wai,
     warp
