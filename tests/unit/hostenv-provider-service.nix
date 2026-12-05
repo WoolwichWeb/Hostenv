@@ -15,8 +15,11 @@ let
         p.aeson
         p.bytestring
         p.cryptonite
+        p.filepath
         p.memory
+        p.temporary
         p.text
+        p.transformers
       ]);
 
 in
@@ -26,5 +29,11 @@ in
     set -euo pipefail
     ${ghc}/bin/runghc -i${src} ${src}/Test.hs
     echo ok > $out
+  '';
+  provider-webhook-queue = pkgs.runCommand "provider-webhook-queue" {
+    nativeBuildInputs = with pkgs; [ curl git jq openssl postgresql ];
+  } ''
+    bash ${src}/test-webhook-queue.sh ${servicePkg}/bin/hostenv-provider-service
+    touch "$out"
   '';
 }

@@ -8,6 +8,7 @@
   dependencyDocumentationEnabled ? true,
   haskellDeps ? [
     "aeson"
+    "async"
     "bytestring"
     "containers"
     "cookie"
@@ -23,8 +24,8 @@
     "servant"
     "servant-server"
     "text"
-    "tagged"
     "time"
+    "transformers"
     "typed-process"
     "unix"
     "wai"

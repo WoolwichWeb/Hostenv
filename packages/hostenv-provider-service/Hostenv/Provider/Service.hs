@@ -18,13 +18,17 @@ module Hostenv.Provider.Service
   , CommandSpec(..)
   , CommandOutput(..)
   , CommandError(..)
+  , DeployResult(..)
   , WebhookResult(..)
   , WebhookError(..)
   , CommandRunner
   , runWebhookWith
   ) where
 
-import Control.Monad (foldM)
+import Control.Exception (bracket, catchJust)
+import Control.Monad (unless)
+import Control.Monad.Trans.Class (lift)
+import Control.Monad.Trans.Except (ExceptT (..), runExceptT, throwE)
 import Data.Aeson (Value (..))
 import qualified Data.Aeson as A
 import qualified Data.Aeson.Key as K
@@ -39,7 +43,11 @@ import Data.List (nub, sort, sortOn)
 import Data.Maybe (catMaybes, listToMaybe, mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
+import System.Directory (makeAbsolute, removeFile, renameFile)
 import System.Exit (ExitCode (..), die)
+import System.FilePath ((</>))
+import System.IO (hClose, openBinaryTempFileWithDefaultPermissions)
+import System.IO.Error (isDoesNotExistError)
 
 import "cryptonite" Crypto.Hash (SHA256)
 import "cryptonite" Crypto.MAC.HMAC (HMAC (..), hmac)
@@ -252,83 +260,71 @@ instance A.ToJSON WebhookResult where
 data WebhookError
   = WebhookCommandError CommandError
   | WebhookPlanError Text
+  | WebhookFleetDeployRequired Text
   deriving (Eq, Show)
 
 
 type CommandRunner = CommandSpec -> IO (Either CommandError CommandOutput)
 
-runWebhookWith :: CommandRunner -> IO BL.ByteString -> WebhookConfig -> ProjectRef -> IO (Either WebhookError WebhookResult)
-runWebhookWith runner loadPlan cfg ref = do
-  previousPlanRaw <- loadPlan
-  case projectEnvironmentPlacements ref.prOrg ref.prProject previousPlanRaw of
-    Left err -> pure (Left (WebhookPlanError err))
-    Right previousEnvironments -> do
-      let inputName = ref.prOrg <> "__" <> ref.prProject
-      step runner (CommandSpec "nix" ["flake", "update", inputName] (cfg.whWorkDir)) >>= \case
-        Left err -> pure (Left err)
-        Right _ ->
-          step runner (CommandSpec "nix" ["run", ".#hostenv-provider", "--", "plan"] (cfg.whWorkDir)) >>= \case
-            Left err -> pure (Left err)
-            Right _ -> do
-              currentPlanRaw <- loadPlan
-              case projectEnvironmentPlacements ref.prOrg ref.prProject currentPlanRaw of
-                Left err -> pure (Left (WebhookPlanError err))
-                Right currentEnvironments -> do
-                  let currentNames = map fst currentEnvironments
-                  let removedNames =
-                        [ envName
-                        | (envName, _) <- previousEnvironments
-                        , envName `notElem` currentNames
-                        ]
-                  if not (null removedNames)
-                    then
-                      -- Known provider-service limitation:
-                      --
-                      -- provider-service is still in development. Removing an
-                      -- environment through a webhook is intentionally not fully
-                      -- automated yet. This check only compares the plan from
-                      -- before this webhook with the newly generated plan. The
-                      -- new plan is published before this error is returned, so a
-                      -- later webhook delivery may no longer be able to see that
-                      -- an environment was removed.
-                      --
-                      -- Do not try to infer the missing environment's live node
-                      -- here from DNS or old plan data. A partially completed
-                      -- migration may still exist on a different node. Future
-                      -- provider-service work should make removals durable until
-                      -- an unfiltered provider deploy has reconciled all live
-                      -- nodes. For now, the operator must run the unfiltered
-                      -- deploy requested by the error below.
-                      pure
-                        ( Left
-                            ( WebhookPlanError
-                                ( "Webhook deployment cannot safely remove environments: "
-                                    <> T.intercalate ", " removedNames
-                                    <> ".\n\nRun `nix run .#hostenv-provider -- deploy` from the provider repository so Hostenv can reconcile the live nodes."
-                                )
-                            )
-                        )
-                    else do
-                      let nodes = sort . nub $ map snd currentEnvironments
-                      -- The service deliberately does not infer migrations from
-                      -- DNS. The provider CLI observes live state and refuses an
-                      -- unsafe node-scoped move before activation.
-                      deploys <- foldM (deployNode runner cfg) [] nodes
-                      let ok = all (\d -> d.deploySuccess) deploys
-                      pure (Right (WebhookResult nodes deploys ok))
-  where
-    step :: CommandRunner -> CommandSpec -> IO (Either WebhookError ())
-    step run spec = do
-      res <- run spec
-      case res of
-        Left e -> pure (Left (WebhookCommandError e))
-        Right _ -> pure (Right ())
+runWebhookWith :: CommandRunner -> (FilePath -> IO BL.ByteString) -> WebhookConfig -> ProjectRef -> IO (Either WebhookError WebhookResult)
+runWebhookWith runner readPlan cfg ref = withCandidateLock cfg.whWorkDir $ \candidateLock -> runExceptT $ do
+  previous <- lift (readPlan cfg.whPlanPath)
+  previousEnvironments <- parseEnvironments previous
+  let inputName = ref.prOrg <> "__" <> ref.prProject
+  _ <- run ["flake", "update", "--output-lock-file", T.pack candidateLock, "--", inputName]
+  -- Check the candidate before the CLI publishes it. A retry after a crash
+  -- still needs the published plan to show which environments were removed.
+  system <- run (nixFlags <> ["eval", "--impure", "--raw", "--expr", "builtins.currentSystem"])
+  let planOutput = ".#lib.provider.planPaths." <> T.strip system.outStdout <> ".plan"
+  candidate <- run (nixFlags <> ["build", "--no-link", "--print-out-paths", "--no-update-lock-file", "--no-write-lock-file", "--reference-lock-file", T.pack candidateLock, planOutput])
+  candidatePath <- case T.lines (T.strip candidate.outStdout) of
+    [path] | "/" `T.isPrefixOf` path -> pure (T.unpack path)
+    _ -> throwE (WebhookPlanError "Nix did not return a single provider plan path.")
+  candidateEnvironments <- parseEnvironments =<< lift (readPlan candidatePath)
+  checkRemovals previousEnvironments candidateEnvironments
 
-    deployNode :: CommandRunner -> WebhookConfig -> [DeployResult] -> Text -> IO [DeployResult]
-    deployNode run config acc node = do
-      res <- run (CommandSpec "nix" ["run", ".#hostenv-provider", "--", "deploy", "--node", node] (config.whWorkDir))
-      case res of
-        Right out ->
-          pure (acc ++ [DeployResult node True out.outStdout out.outStderr])
-        Left err ->
-          pure (acc ++ [DeployResult node False err.errStdout err.errStderr])
+  lift (renameFile candidateLock (cfg.whWorkDir </> "flake.lock"))
+  _ <- runCommandSpec "git" ["add", "--", "flake.lock"]
+  _ <- run ["run", ".#hostenv-provider", "--", "plan"]
+  current <- lift (readPlan cfg.whPlanPath)
+  currentEnvironments <- parseEnvironments current
+  checkRemovals previousEnvironments currentEnvironments
+  placements <- ExceptT (pure (mapPlanError (projectEnvironmentPlacements ref.prOrg ref.prProject current)))
+  let nodes = sort . nub $ map snd placements
+  deploys <- lift (traverse deployNode nodes)
+  pure (WebhookResult nodes deploys (all (\result -> result.deploySuccess) deploys))
+  where
+    nixFlags = ["--extra-experimental-features", "nix-command flakes"]
+    spec = CommandSpec "nix"
+    run = runCommandSpec "nix"
+    runCommandSpec name args = ExceptT $ do
+      outcome <- runner (CommandSpec name args cfg.whWorkDir)
+      pure (either (Left . WebhookCommandError) Right outcome)
+
+    mapPlanError = either (Left . WebhookPlanError) Right
+    parseEnvironments raw = ExceptT (pure (mapPlanError (decodeEnvironments raw)))
+
+    checkRemovals previous current = do
+      let removed = filter (\key -> not (KM.member key current)) (KM.keys previous)
+      unless (null removed) $
+        throwE (WebhookFleetDeployRequired (
+          "The updated plan removes environments " <> T.intercalate ", " (map K.toText (sort removed))
+            <> ". Follow 'Handle an environment removal from a webhook' in docs/provider-reference.md. Use `nix run .#hostenv-provider -- deploy` to reconcile the fleet."))
+
+    deployNode node = do
+      outcome <- runner (spec ["run", ".#hostenv-provider", "--", "deploy", "--node", node] cfg.whWorkDir)
+      pure $ case outcome of
+        Right out -> DeployResult node True out.outStdout out.outStderr
+        Left err -> DeployResult node False err.errStdout err.errStderr
+
+withCandidateLock :: FilePath -> (FilePath -> IO a) -> IO a
+withCandidateLock workDir action =
+  bracket (openBinaryTempFileWithDefaultPermissions workDir ".hostenv-webhook.lock") cleanup $ \(path, handle) -> do
+    hClose handle
+    makeAbsolute path >>= action
+  where
+    cleanup (path, handle) = do
+      hClose handle
+      catchJust (\err -> if isDoesNotExistError err then Just () else Nothing)
+        (removeFile path)
+        (const (pure ()))

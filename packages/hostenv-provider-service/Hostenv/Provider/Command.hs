@@ -7,7 +7,6 @@ module Hostenv.Provider.Command
   , runCommandOrDie
   , renderCommand
   , commandErrorText
-  , exitCodeToInt
   ) where
 
 import qualified Data.ByteString.Lazy as BL
@@ -67,7 +66,3 @@ commandErrorText cmdErr =
           ]
             <> details
         )
-
-exitCodeToInt :: ExitCode -> Maybe Int
-exitCodeToInt ExitSuccess = Just 0
-exitCodeToInt (ExitFailure n) = Just n

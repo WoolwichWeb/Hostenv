@@ -63,6 +63,49 @@ Use `dir=.hostenv` when the project's Hostenv flake is in its standard `.hostenv
 
 After adding, removing, or changing a project input, regenerate the provider plan.
 
+### Provider-service webhooks
+
+The provider service returns HTTP 202 once it has authenticated a webhook and
+saved the deployment request in PostgreSQL. Check the service journal to see
+whether the deployment completed. Pending requests survive a restart. Several
+deliveries for the same project can share a deployment, and a delivery received
+during a deployment schedules a follow-up. The service updates the project
+input from Git when it processes the request.
+
+If planning or deployment fails, the service logs the error and retries after
+30 seconds. Check the command output with `journalctl -u hostenv-provider`,
+correct the reported problem and check the next attempt. An interrupted
+deployment may run again, so check the affected nodes if the service stopped
+partway through.
+
+If the log asks for an unfiltered deployment to complete a move, run the
+provider deploy command without `--node` from the service checkout. Follow
+the [migration instructions](#moving-an-environment-to-another-node) to
+check the source and destination first.
+
+Stop `hostenv-provider.service` before changing its checkout by hand so the
+worker cannot change the plan at the same time. Start the service again once
+the manual work is complete. It will pick up the saved requests.
+
+#### Handle an environment removal from a webhook
+
+When an update would remove an environment, the service stops the automatic
+deployment. Use the provider service's checkout, configured by
+`services.hostenv-provider.dataDir` and `flakeRoot`. Update the project input
+named in that checkout's `flake.nix`, review the proposed plan, then deploy
+without a node filter if the removal is intended.
+
+```sh
+nix flake update acme__website
+nix run .#hostenv-provider -- plan --dry-run
+nix run .#hostenv-provider -- plan
+nix run .#hostenv-provider -- deploy
+```
+
+Replace `acme__website` with the affected project input. If the removal is
+unexpected, correct the project's environment configuration and send a new
+webhook after pushing the correction.
+
 ## Planning and deployment
 
 The normal workflow is:

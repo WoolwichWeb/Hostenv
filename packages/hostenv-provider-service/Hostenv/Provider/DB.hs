@@ -6,6 +6,8 @@ module Hostenv.Provider.DB
   , SessionInfo(..)
   , ProjectRow(..)
   , withDb
+  , deploymentLockKey
+  , lockDeployment
   , ensureSchema
   , loadProjects
   , getSessionInfo
@@ -24,7 +26,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Time (UTCTime, addUTCTime, getCurrentTime)
-import Database.PostgreSQL.Simple (Connection, Only (..), Query, close, connectPostgreSQL, execute, execute_, query, query_)
+import Database.PostgreSQL.Simple (Connection, Only (..), Query, close, connectPostgreSQL, execute, execute_, query, query_, withTransaction)
 import Database.PostgreSQL.Simple.FromRow (FromRow (..), field)
 import Network.Wai (Request)
 import qualified Network.Wai as Wai
@@ -79,8 +81,18 @@ withDb cfg action =
     Nothing -> error "Provider database is not configured."
     Just connStr -> bracket (connectPostgreSQL connStr) close action
 
+-- Serialise service operations that change the shared provider checkout.
+deploymentLockKey :: Int64
+deploymentLockKey = 0x686f7374656e76
+
+lockDeployment :: Connection -> IO ()
+lockDeployment conn = do
+  _ <- query conn "SELECT TRUE FROM pg_advisory_lock(?)" (Only deploymentLockKey) :: IO [Only Bool]
+  pure ()
+
 ensureSchema :: AppConfig -> IO ()
-ensureSchema cfg = withDb cfg $ \conn -> do
+ensureSchema cfg = withDb cfg $ \conn -> withTransaction conn $ do
+  lockDeployment conn
   let migrations :: [Query]
       migrations =
         [ "DO $$ BEGIN CREATE TYPE hostenv_role AS ENUM ('admin','user'); EXCEPTION WHEN duplicate_object THEN null; END $$;"
@@ -90,6 +102,8 @@ ensureSchema cfg = withDb cfg $ \conn -> do
         , "CREATE TABLE IF NOT EXISTS projects (id SERIAL PRIMARY KEY, org TEXT NOT NULL, project TEXT NOT NULL, git_host TEXT NOT NULL, repo_id BIGINT NOT NULL, repo_url TEXT NOT NULL, repo_path TEXT NOT NULL, flake_input TEXT NOT NULL, default_env_hash TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now(), UNIQUE (git_host, repo_id), UNIQUE (org, project));"
         , "CREATE TABLE IF NOT EXISTS gitlab_tokens (id SERIAL PRIMARY KEY, user_id INTEGER REFERENCES users(id) ON DELETE SET NULL, project_id INTEGER REFERENCES projects(id) ON DELETE CASCADE, git_host TEXT NOT NULL, token TEXT NOT NULL, scopes TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now());"
         , "CREATE TABLE IF NOT EXISTS webhooks (id SERIAL PRIMARY KEY, project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE, webhook_id BIGINT, webhook_url TEXT, secret TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now(), UNIQUE (project_id));"
+        , "CREATE TABLE IF NOT EXISTS webhook_events (id BIGSERIAL PRIMARY KEY, project_id INTEGER UNIQUE REFERENCES projects(id) ON DELETE CASCADE, legacy_org TEXT, legacy_project TEXT, generation BIGINT NOT NULL DEFAULT 1, available_at TIMESTAMPTZ NOT NULL DEFAULT now(), UNIQUE (legacy_org, legacy_project), CHECK ((project_id IS NOT NULL AND legacy_org IS NULL AND legacy_project IS NULL) OR (project_id IS NULL AND legacy_org IS NOT NULL AND legacy_project IS NOT NULL)));"
+        , "CREATE INDEX IF NOT EXISTS webhook_events_available ON webhook_events (available_at, id);"
         ]
   forM_ migrations (execute_ conn)
 

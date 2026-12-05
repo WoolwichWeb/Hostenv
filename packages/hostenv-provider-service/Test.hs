@@ -15,6 +15,7 @@ import qualified Data.Text as T
 import System.Directory (getTemporaryDirectory, removeFile)
 import System.Exit (ExitCode (ExitFailure), exitFailure)
 import System.IO (hClose, openTempFile)
+import System.IO.Temp (withSystemTempDirectory)
 
 import Hostenv.Provider.Service
 
@@ -65,43 +66,45 @@ testPlanParsing = do
       assert (ref.prOrg == "acme" && ref.prProject == "site") "projectForHash should resolve org/project"
 
 testCommandSequence :: IO ()
-testCommandSequence = do
+testCommandSequence = withSystemTempDirectory "provider-webhook" $ \workDir -> do
   let planJson =
         BLC.pack
           "{\"environments\":{\"env-a\":{\"hostenv\":{\"organisation\":\"acme\",\"project\":\"site\",\"projectNameHash\":\"hash-main\"},\"node\":\"node-a\"},\"env-b\":{\"hostenv\":{\"organisation\":\"acme\",\"project\":\"site\",\"projectNameHash\":\"hash-dev\"},\"node\":\"node-b\"}}}"
   ref <- newIORef ([] :: [CommandSpec])
   let runner = recordRunner ref
-  let cfg = WebhookConfig "/tmp/provider" "/tmp/provider/generated/plan.json"
+  let cfg = WebhookConfig workDir "/published-plan.json"
   let proj = ProjectRef "acme" "site"
-  result <- runWebhookWith runner (pure planJson) cfg proj
+  result <- runWebhookWith runner (const (pure planJson)) cfg proj
   case result of
     Left err -> assert False ("webhook run failed: " <> show err)
     Right res -> do
       assert (res.webhookOk) "webhook run should succeed"
       cmds <- readIORef ref
       let expected =
-            [ CommandSpec "nix" ["flake", "update", "acme__site"] "/tmp/provider"
-            , CommandSpec "nix" ["run", ".#hostenv-provider", "--", "plan"] "/tmp/provider"
-            , CommandSpec "nix" ["run", ".#hostenv-provider", "--", "deploy", "--node", "node-a"] "/tmp/provider"
-            , CommandSpec "nix" ["run", ".#hostenv-provider", "--", "deploy", "--node", "node-b"] "/tmp/provider"
+            prepareCommands workDir <>
+            [ CommandSpec "git" ["add", "--", "flake.lock"] workDir
+            , CommandSpec "nix" ["run", ".#hostenv-provider", "--", "plan"] workDir
+            , CommandSpec "nix" ["run", ".#hostenv-provider", "--", "deploy", "--node", "node-a"] workDir
+            , CommandSpec "nix" ["run", ".#hostenv-provider", "--", "deploy", "--node", "node-b"] workDir
             ]
       assert (cmds == expected) "webhook command sequence should match"
 
 
 testNodeDeployFailureIsReported :: IO ()
-testNodeDeployFailureIsReported = do
+testNodeDeployFailureIsReported = withSystemTempDirectory "provider-webhook" $ \workDir -> do
   let planJson =
         BLC.pack
           "{\"environments\":{\"env-a\":{\"hostenv\":{\"organisation\":\"acme\",\"project\":\"site\",\"projectNameHash\":\"hash-main\"},\"node\":\"new-node\"}}}"
   ref <- newIORef ([] :: [CommandSpec])
   let runner spec = do
-        modifyIORef' ref (<> [spec])
         if spec.cmdArgs == ["run", ".#hostenv-provider", "--", "deploy", "--node", "new-node"]
-          then pure (Left (CommandError spec (ExitFailure 1) "" "node-scoped deploy refused"))
-          else pure (Right (CommandOutput "" ""))
-  let cfg = WebhookConfig "/tmp/provider" "/tmp/provider/generated/plan.json"
+          then do
+            modifyIORef' ref (<> [spec])
+            pure (Left (CommandError spec (ExitFailure 1) "" "node-scoped deploy refused"))
+          else recordRunner ref spec
+  let cfg = WebhookConfig workDir "/published-plan.json"
   let proj = ProjectRef "acme" "site"
-  result <- runWebhookWith runner (pure planJson) cfg proj
+  result <- runWebhookWith runner (const (pure planJson)) cfg proj
   case result of
     Left err -> assert False ("webhook run failed unexpectedly: " <> show err)
     Right res -> do
@@ -109,53 +112,59 @@ testNodeDeployFailureIsReported = do
       assert (res.webhookNodes == ["new-node"]) "webhook should deploy only the project's current destination node"
       cmds <- readIORef ref
       let expected =
-            [ CommandSpec "nix" ["flake", "update", "acme__site"] "/tmp/provider"
-            , CommandSpec "nix" ["run", ".#hostenv-provider", "--", "plan"] "/tmp/provider"
-            , CommandSpec "nix" ["run", ".#hostenv-provider", "--", "deploy", "--node", "new-node"] "/tmp/provider"
+            prepareCommands workDir <>
+            [ CommandSpec "git" ["add", "--", "flake.lock"] workDir
+            , CommandSpec "nix" ["run", ".#hostenv-provider", "--", "plan"] workDir
+            , CommandSpec "nix" ["run", ".#hostenv-provider", "--", "deploy", "--node", "new-node"] workDir
             ]
       assert (cmds == expected) "webhook should delegate node lifecycle safety to hostenv-provider deploy"
 
 
 testRemovedEnvironmentRequiresUnfilteredDeploy :: IO ()
-testRemovedEnvironmentRequiresUnfilteredDeploy = do
+testRemovedEnvironmentRequiresUnfilteredDeploy = withSystemTempDirectory "provider-webhook" $ \workDir -> do
   let previousPlan =
         BLC.pack
           "{\"environments\":{\"prod\":{\"hostenv\":{\"organisation\":\"acme\",\"project\":\"site\",\"projectNameHash\":\"hash-prod\"},\"node\":\"node-b\"}}}"
   let currentPlan =
         BLC.pack
           "{\"environments\":{}}"
-  plansRef <- newIORef [previousPlan, currentPlan]
-  let loadPlan = do
-        plans <- readIORef plansRef
-        case plans of
-          [] -> pure currentPlan
-          (planRaw:rest) -> do
-            modifyIORef' plansRef (const rest)
-            pure planRaw
+  let loadPlan path = pure (if path == "/published-plan.json" then previousPlan else currentPlan)
   commandsRef <- newIORef ([] :: [CommandSpec])
   let runner = recordRunner commandsRef
-  let cfg = WebhookConfig "/tmp/provider" "/tmp/provider/generated/plan.json"
+  let cfg = WebhookConfig workDir "/published-plan.json"
   let proj = ProjectRef "acme" "site"
   result <- runWebhookWith runner loadPlan cfg proj
   case result of
-    Left (WebhookPlanError err) -> do
+    Left (WebhookFleetDeployRequired err) -> do
       assert ("prod" `T.isInfixOf` err) "removal error should name the removed environment"
       assert ("nix run .#hostenv-provider -- deploy" `T.isInfixOf` err) "removal error should require an unfiltered provider deploy"
       cmds <- readIORef commandsRef
-      let expected =
-            [ CommandSpec "nix" ["flake", "update", "acme__site"] "/tmp/provider"
-            , CommandSpec "nix" ["run", ".#hostenv-provider", "--", "plan"] "/tmp/provider"
-            ]
-      assert (cmds == expected) "environment removal should stop before any node-scoped deploy"
+      assert (cmds == prepareCommands workDir) "environment removal should stop before publishing the lock or plan"
     Left err -> assert False ("unexpected webhook error: " <> show err)
     Right _ -> assert False "environment removal should fail closed instead of guessing a cleanup node"
 
 
+prepareCommands :: FilePath -> [CommandSpec]
+prepareCommands workDir =
+  [ CommandSpec "nix" ["flake", "update", "--output-lock-file", "candidate", "--", "acme__site"] workDir
+  , CommandSpec "nix" (nixFlags <> ["eval", "--impure", "--raw", "--expr", "builtins.currentSystem"]) workDir
+  , CommandSpec "nix" (nixFlags <> ["build", "--no-link", "--print-out-paths", "--no-update-lock-file", "--no-write-lock-file", "--reference-lock-file", "candidate", ".#lib.provider.planPaths.x86_64-linux.plan"]) workDir
+  ]
+
+nixFlags :: [T.Text]
+nixFlags = ["--extra-experimental-features", "nix-command flakes"]
+
 recordRunner :: IORef [CommandSpec] -> CommandRunner
 recordRunner ref spec = do
-  modifyIORef' ref (<> [spec])
-  pure (Right (CommandOutput "" ""))
-
+  let (args, output) = case spec.cmdArgs of
+        ["flake", "update", "--output-lock-file", _, "--", input] ->
+          (["flake", "update", "--output-lock-file", "candidate", "--", input], "")
+        opts | "eval" `elem` opts -> (opts, "x86_64-linux")
+        opts | (before, "--reference-lock-file":_:after) <- break (== "--reference-lock-file") opts ->
+          (before <> ["--reference-lock-file", "candidate"] <> after, "/candidate-plan.json")
+        opts -> (opts, "")
+  modifyIORef' ref (<> [spec { cmdArgs = args }])
+  pure (Right (CommandOutput output ""))
 
 testTemplateRender :: IO ()
 testTemplateRender = do
