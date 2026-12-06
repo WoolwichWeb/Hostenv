@@ -6,6 +6,7 @@ scratch=$(mktemp -d /tmp/hostenv-webhook.XXXXXX)
 checkout=$scratch/checkout
 mkdir -p "$scratch/bin" "$checkout/generated"
 export WEBHOOK_TEST_DIR="$scratch"
+export XDG_STATE_HOME="$scratch/local-state"
 
 fail() {
   printf '%s\n' "$*" >&2
@@ -70,6 +71,7 @@ touch "$scratch/deployments" "$scratch/nix.log" "$scratch/service.log"
 initdb -D "$scratch/db" --no-locale -A trust > "$scratch/init.log"
 pg_ctl -D "$scratch/db" -o "-h '' -k $scratch -c dynamic_shared_memory_type=mmap" -l "$scratch/postgres.log" -w start
 service_pid=
+peer_pid=
 stop_service() {
   if [[ -n $service_pid ]]; then
     kill "$service_pid" 2>/dev/null || true
@@ -77,7 +79,14 @@ stop_service() {
     service_pid=
   fi
 }
-trap 'rm -f "$scratch/hold"; stop_service; pg_ctl -D "$scratch/db" -m fast stop >/dev/null' EXIT
+stop_peer() {
+  if [[ -n $peer_pid ]]; then
+    kill "$peer_pid" 2>/dev/null || true
+    wait "$peer_pid" 2>/dev/null || true
+    peer_pid=
+  fi
+}
+trap 'rm -f "$scratch/hold"; stop_peer; stop_service; pg_ctl -D "$scratch/db" -m fast stop >/dev/null' EXIT
 createdb -h "$scratch" hostenv_provider
 db() { psql -X -qAt -h "$scratch" -d hostenv_provider -v ON_ERROR_STOP=1 "$@"; }
 db -c "ALTER DATABASE hostenv_provider SET idle_in_transaction_session_timeout = '500ms'"
@@ -114,6 +123,37 @@ queued_for_retry() { [[ $(db -c 'SELECT count(*) FROM webhook_events WHERE avail
 deployments() { [[ $(wc -l < "$scratch/deployments") == "$1" ]]; }
 start_service
 
+expect_checkout_rejection() {
+  local config=$1 state_dir=$2 log=$3 exit_status=0
+  XDG_STATE_HOME="$state_dir" timeout 10 "$service" --config "$config" > "$log" 2>&1 || exit_status=$?
+  if [[ $exit_status != 1 ]] || ! grep -Fq 'The webhook queue belongs to checkout' "$log"; then
+    cat "$log" >&2
+    fail "Expected the service to reject a checkout that does not own the webhook queue."
+  fi
+}
+
+jq --arg dir "$scratch" '.dataDir = ($dir + "/different-checkout") |
+  .listenSocket = ($dir + "/different.sock")' "$scratch/config.json" > "$scratch/different.json"
+expect_checkout_rejection "$scratch/different.json" "$XDG_STATE_HOME" "$scratch/different.log"
+[[ ! -e "$scratch/different.sock" && ! -e "$scratch/different-checkout/flake.nix" ]] ||
+  fail "The rejected service opened its socket or prepared its checkout."
+
+jq --arg dir "$scratch" '.listenSocket = ($dir + "/other-installation.sock")' \
+  "$scratch/config.json" > "$scratch/other-installation.json"
+expect_checkout_rejection "$scratch/other-installation.json" "$scratch/other-state" "$scratch/other-installation.log"
+
+ln -s "$checkout" "$scratch/checkout-alias"
+jq --arg dir "$scratch" '.dataDir = ($dir + "/checkout-alias") |
+  .listenSocket = ($dir + "/peer.sock")' "$scratch/config.json" > "$scratch/peer.json"
+"$service" --config "$scratch/peer.json" >> "$scratch/service.log" 2>&1 &
+peer_pid=$!
+peer_ready() {
+  kill -0 "$peer_pid" 2>/dev/null || fail "The second instance using the same checkout exited."
+  [[ $(curl --silent --max-time 3 --unix-socket "$scratch/peer.sock" --output /dev/null \
+    --write-out '%{http_code}' http://localhost/ui/login) == 200 ]]
+}
+wait_for peer_ready
+
 db <<'SQL'
 INSERT INTO projects (org, project, git_host, repo_id, repo_url, repo_path, flake_input, default_env_hash)
 VALUES ('acme','site','gitlab.test',1,'https://gitlab.test/acme/site','acme/site','acme__site','removed-env');
@@ -142,6 +182,7 @@ token_delivery 202 current-env file-token
 rm "$scratch/hold"
 wait_for queue_empty
 deployments 2 || fail "The worker should make one follow-up deployment."
+stop_peer
 
 touch "$scratch/hold"
 token_delivery 202 removed-env db-token

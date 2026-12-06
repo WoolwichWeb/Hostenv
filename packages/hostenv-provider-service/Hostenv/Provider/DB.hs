@@ -7,6 +7,7 @@ module Hostenv.Provider.DB
   , ProjectRow(..)
   , withDb
   , ensureSchema
+  , bindWebhookQueue
   , loadProjects
   , getSessionInfo
   , createSession
@@ -94,8 +95,24 @@ ensureSchema cfg = withDb cfg $ \conn -> withTransaction conn $ do
         , "CREATE TABLE IF NOT EXISTS webhooks (id SERIAL PRIMARY KEY, project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE, webhook_id BIGINT, webhook_url TEXT, secret TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now(), UNIQUE (project_id));"
         , "CREATE TABLE IF NOT EXISTS webhook_events (id BIGSERIAL PRIMARY KEY, project_id INTEGER UNIQUE REFERENCES projects(id) ON DELETE CASCADE, legacy_org TEXT, legacy_project TEXT, generation BIGINT NOT NULL DEFAULT 1, available_at TIMESTAMPTZ NOT NULL DEFAULT now(), UNIQUE (legacy_org, legacy_project), CHECK ((project_id IS NOT NULL AND legacy_org IS NULL AND legacy_project IS NULL) OR (project_id IS NULL AND legacy_org IS NOT NULL AND legacy_project IS NOT NULL)));"
         , "CREATE INDEX IF NOT EXISTS webhook_events_available ON webhook_events (available_at, id);"
+        , "CREATE TABLE IF NOT EXISTS webhook_queue_checkout (singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton), installation_id TEXT NOT NULL, checkout_path TEXT NOT NULL);"
         ]
   forM_ migrations (execute_ conn)
+
+-- A database has one webhook queue. Only instances that use the same
+-- checkout can rely on its filesystem lock to serialise deployments.
+bindWebhookQueue :: AppConfig -> Text -> Text -> IO (Either Text ())
+bindWebhookQueue cfg installation checkout = withDb cfg $ \conn -> withTransaction conn $ do
+  _ <- execute conn
+    "INSERT INTO webhook_queue_checkout (installation_id, checkout_path) VALUES (?, ?) ON CONFLICT (singleton) DO NOTHING"
+    (installation, checkout)
+  bindings <- query_ conn "SELECT installation_id, checkout_path FROM webhook_queue_checkout"
+  pure $ case bindings of
+    [(owner, path)] | owner == installation && path == checkout -> Right ()
+    [(_, path)] ->
+      Left ("The webhook queue belongs to checkout " <> path <> " on its original provider service installation. "
+        <> "Use that checkout and the provider account's original state directory. Use a separate database for a separate provider.")
+    _ -> Left "Could not determine which checkout owns the webhook queue. Check the webhook_queue_checkout table before restarting the service."
 
 loadProjects :: Connection -> IO [ProjectRow]
 loadProjects conn =

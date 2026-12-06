@@ -3,9 +3,10 @@
 module Main where
 
 import Hostenv.Provider.Config (appWorkDir, loadConfig)
-import Hostenv.Provider.DB (ensureSchema)
+import qualified Data.Text.IO as TIO
+import Hostenv.Provider.DB (bindWebhookQueue, ensureSchema)
 import Hostenv.Provider.Project (syncFlakeFromDb)
-import Hostenv.Provider.Repo (ensureGitConfig, ensureProviderRepo, withCheckoutLock)
+import Hostenv.Provider.Repo (checkoutIdentity, ensureGitConfig, ensureProviderRepo, withCheckoutLock)
 import Hostenv.Provider.Server (runServer)
 import System.Directory (createDirectoryIfMissing)
 import System.Environment (getArgs)
@@ -21,6 +22,13 @@ main = do
     cfg <- loadConfig configPath
     ensureSchema cfg
     createDirectoryIfMissing True (appWorkDir cfg)
+    (installation, checkout) <- checkoutIdentity cfg
+    binding <- bindWebhookQueue cfg installation checkout
+    case binding of
+      Left reason -> do
+        TIO.hPutStrLn stderr ("hostenv-provider-service: " <> reason)
+        exitFailure
+      Right () -> pure ()
     withCheckoutLock cfg $ do
       ensureProviderRepo cfg
       ensureGitConfig cfg

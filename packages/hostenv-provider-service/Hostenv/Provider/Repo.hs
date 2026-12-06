@@ -8,22 +8,56 @@ module Hostenv.Provider.Repo
   , openUnixSocket
   , withCheckoutLock
   , tryWithCheckoutLock
+  , checkoutIdentity
   ) where
 
+import Control.Exception (bracketOnError, finally)
+import Control.Monad (void)
 import qualified Data.ByteString.Lazy as BL
 import qualified Data.Text as T
-import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, removeFile)
+import qualified Data.Text.IO as TIO
+import System.Directory (XdgDirectory (XdgState), canonicalizePath, createDirectoryIfMissing, doesDirectoryExist, doesFileExist, getXdgDirectory, removeFile, renameFile)
 import System.Environment (setEnv)
 import System.Exit (exitFailure)
 import System.FileLock (SharedExclusive (Exclusive), withFileLock, withTryFileLock)
 import System.FilePath ((</>), takeDirectory)
-import System.IO (hPutStrLn, stderr)
+import System.IO (hClose, hPutStrLn, openTempFile, stderr)
+import System.IO.Error (isDoesNotExistError, tryIOError)
 import System.Posix.Files (setFileMode)
 import Network.Socket (Family (AF_UNIX), Socket, SocketType (Stream), SockAddr (SockAddrUnix), bind, defaultProtocol, listen, socket)
 
 import Hostenv.Provider.Command (runCommandOrDie)
 import Hostenv.Provider.Config (AppConfig(..), appWorkDir)
 import Hostenv.Provider.Service (CommandSpec(..))
+import Hostenv.Provider.Util (randomToken)
+
+-- Keep the installation identifier outside the checkout. A copy of the
+-- repository can be at the same absolute path on a different machine.
+checkoutIdentity :: AppConfig -> IO (T.Text, T.Text)
+checkoutIdentity cfg = do
+  checkout <- canonicalizePath (appWorkDir cfg)
+  stateDir <- getXdgDirectory XdgState "hostenv-provider-service"
+  createDirectoryIfMissing True stateDir
+  let identityFile = stateDir </> "installation-id"
+  installation <- withFileLock (stateDir </> "installation.lock") Exclusive $ \_ -> do
+    existing <- tryIOError (TIO.readFile identityFile)
+    case existing of
+      Right identity
+        | not (T.null (T.strip identity)) -> pure (T.strip identity)
+        | otherwise -> ioError (userError ("Provider service installation ID is empty. Restore " <> identityFile <> " before restarting."))
+      Left err
+        | isDoesNotExistError err -> do
+            identity <- randomToken 24
+            bracketOnError (openTempFile stateDir ".installation-id") cleanup $ \(path, handle) -> do
+              TIO.hPutStrLn handle identity
+              hClose handle
+              renameFile path identityFile
+            pure identity
+        | otherwise -> ioError err
+  pure (installation, T.pack checkout)
+  where
+    cleanup (path, handle) =
+      void (tryIOError (hClose handle)) `finally` void (tryIOError (removeFile path))
 
 -- All service operations that write the checkout share this file. The lock
 -- stays held if the database connection closes during a deployment.
