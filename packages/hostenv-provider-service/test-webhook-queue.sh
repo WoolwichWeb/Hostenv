@@ -72,6 +72,7 @@ stop_service() {
 trap 'rm -f "$scratch/hold"; stop_service; pg_ctl -D "$scratch/db" -m fast stop >/dev/null' EXIT
 createdb -h "$scratch" hostenv_provider
 db() { psql -X -qAt -h "$scratch" -d hostenv_provider -v ON_ERROR_STOP=1 "$@"; }
+db -c "ALTER DATABASE hostenv_provider SET idle_in_transaction_session_timeout = '500ms'"
 
 jq -n --arg dir "$scratch" '{
   dataDir: ($dir + "/checkout"), repoSource: ($dir + "/checkout"), flakeRoot: ".",
@@ -125,6 +126,11 @@ touch "$scratch/hold"
 signature=$(printf '%s' '{ "test": 1 }' | openssl dgst -sha256 -hmac db-token -hex)
 delivery 202 removed-env -H 'Content-Type: application/json' -H "X-Hub-Signature-256: sha256=${signature##* }"
 wait_for deployments 1
+# Keep the deployment running past the transaction timeout. The lock must
+# still be held, and its connection must be outside a transaction.
+sleep 1
+[[ $(db -c "SELECT count(*) FROM pg_locks JOIN pg_stat_activity USING (pid) WHERE locktype = 'advisory' AND granted AND datname = current_database() AND state = 'idle' AND xact_start IS NULL") == 1 ]] ||
+  fail "The worker did not retain the checkout lock outside a transaction."
 token_delivery 202 removed-env db-token
 token_delivery 202 current-env file-token
 [[ $(db -c 'SELECT generation FROM webhook_events') == 3 ]] || fail "Deliveries during deployment did not coalesce."
