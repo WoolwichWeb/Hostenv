@@ -73,10 +73,10 @@ during a deployment schedules a follow-up. The service updates the project
 input from Git when it processes the request.
 
 If planning or deployment fails, the service logs the error and retries after
-30 seconds. Check the command output with `journalctl -u hostenv-provider`,
-correct the reported problem and check the next attempt. An interrupted
-deployment may run again, so check the affected nodes if the service stopped
-partway through.
+30 seconds. Check the command output with
+`journalctl --user -u hostenv-provider`, correct the reported problem and
+check the next attempt. An interrupted deployment may run again, so check the
+affected nodes if the service stopped partway through.
 
 If the log asks for an unfiltered deployment to complete a move, run the
 provider deploy command without `--node` from the service checkout. Follow
