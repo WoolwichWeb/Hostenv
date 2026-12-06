@@ -266,8 +266,8 @@ data WebhookError
 
 type CommandRunner = CommandSpec -> IO (Either CommandError CommandOutput)
 
-runWebhookWith :: CommandRunner -> (FilePath -> IO BL.ByteString) -> WebhookConfig -> ProjectRef -> IO (Either WebhookError WebhookResult)
-runWebhookWith runner readPlan cfg ref = withCandidateLock cfg.whWorkDir $ \candidateLock -> runExceptT $ do
+runWebhookWith :: CommandRunner -> (DeployResult -> IO ()) -> (FilePath -> IO BL.ByteString) -> WebhookConfig -> ProjectRef -> IO (Either WebhookError WebhookResult)
+runWebhookWith runner reportDeploy readPlan cfg ref = withCandidateLock cfg.whWorkDir $ \candidateLock -> runExceptT $ do
   previous <- lift (readPlan cfg.whPlanPath)
   previousEnvironments <- parseEnvironments previous
   let inputName = ref.prOrg <> "__" <> ref.prProject
@@ -313,11 +313,14 @@ runWebhookWith runner readPlan cfg ref = withCandidateLock cfg.whWorkDir $ \cand
 
     deployNode node = do
       outcome <- lift (runner (spec ["run", ".#hostenv-provider", "--", "deploy", "--node", node] cfg.whWorkDir))
-      case outcome of
+      result <- case outcome of
         Right out -> pure (DeployResult node True out.outStdout out.outStderr)
         Left err | err.errExit == ExitFailure 3 ->
-          throwE (WebhookFleetDeployRequired (T.strip (err.errStderr <> "\n" <> err.errStdout)))
+          throwE (WebhookFleetDeployRequired ("Deployment on " <> node <> " requires an unfiltered deploy.\n"
+            <> T.strip (err.errStderr <> "\n" <> err.errStdout)))
         Left err -> pure (DeployResult node False err.errStdout err.errStderr)
+      lift (reportDeploy result)
+      pure result
 
 withCandidateLock :: FilePath -> (FilePath -> IO a) -> IO a
 withCandidateLock workDir action =

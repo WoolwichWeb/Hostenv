@@ -37,10 +37,6 @@ case " $* " in
   *' -- plan ')
     cp "$d/candidate-plan.json" generated/plan.json ;;
   *' -- deploy --node node1 ')
-    if [[ -e "$d/fleet" ]]; then
-      printf '%s\n' 'The migration source is on another node. Run an unfiltered deploy.' >&2
-      exit 3
-    fi
     printf '%s\n' 'attempt' >> "$d/deployments"
     if [[ -e "$d/fail" ]]; then
       printf '%s\n' 'Deployment failed in the fixture.' >&2
@@ -48,7 +44,13 @@ case " $* " in
     fi
     while [[ -e "$d/hold" ]]; do sleep .05; done ;;
   *' -- deploy --node node2 ')
-    printf '%s\n' 'unexpected node2 deployment' >> "$d/deployments" ;;
+    printf '%s\n' 'An earlier node failed in the fixture.' >&2
+    exit 1 ;;
+  *' -- deploy --node node3 ')
+    printf '%s\n' 'The migration source is on another node. Run an unfiltered deploy.' >&2
+    exit 3 ;;
+  *' -- deploy --node node4 ')
+    printf '%s\n' 'unexpected node4 deployment' >> "$d/deployments" ;;
   *) exit 9 ;;
 esac
 MOCK
@@ -165,22 +167,33 @@ start_service
 wait_for queue_empty
 deployments 5 || fail "The worker did not retry the saved delivery after restart."
 
-touch "$scratch/fleet"
-jq '.environments.extra = (.environments.main | .node = "node2")' \
+jq '.environments += {
+      extra: (.environments.main | .node = "node2"),
+      move: (.environments.main | .node = "node3"),
+      skipped: (.environments.main | .node = "node4")
+    }' \
   "$checkout/generated/plan.json" > "$scratch/candidate-plan.json"
+fleet_log_start=$(wc -l < "$scratch/service.log")
 token_delivery 202 removed-env db-token
 wait_for queue_empty
-grep -Fq 'The migration source is on another node. Run an unfiltered deploy.' "$scratch/service.log" ||
-  fail "The worker did not log the CLI instructions for the fleet deployment."
-deployments 5 || fail "The worker continued to the next node after the fleet deployment refusal."
-rm "$scratch/fleet"
+tail -n "+$((fleet_log_start + 1))" "$scratch/service.log" > "$scratch/fleet.log"
+awk '
+  /acme\/site on node1 succeeded/ { success = NR }
+  /acme\/site on node2 failed/ { failure = NR }
+  /An earlier node failed in the fixture/ { error = NR }
+  /Deployment on node3 requires an unfiltered deploy/ { handoff = NR }
+  /The migration source is on another node. Run an unfiltered deploy/ { guidance = NR }
+  END { exit !(success && success < failure && failure < error && error < handoff && handoff < guidance) }
+' "$scratch/fleet.log" ||
+  fail "The worker did not log earlier node results and the CLI instructions in deployment order."
+deployments 6 || fail "The worker continued to the next node after the fleet deployment refusal."
 
 cp "$checkout/flake.lock" "$scratch/accepted.lock"
 printf 'removal candidate\n' > "$scratch/lock-content"
 jq 'del(.environments.main)' "$checkout/generated/plan.json" > "$scratch/candidate-plan.json"
 token_delivery 202 removed-env db-token
 wait_for queue_empty
-deployments 5 || fail "Environment removal reached deployment."
+deployments 6 || fail "Environment removal reached deployment."
 cmp "$scratch/accepted.lock" "$checkout/flake.lock" || fail "The worker published a lock that removes an environment."
 jq -e '.environments.main' "$checkout/generated/plan.json" >/dev/null
 echo "Provider webhook queue tests passed."

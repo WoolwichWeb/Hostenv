@@ -74,7 +74,7 @@ testCommandSequence = withSystemTempDirectory "provider-webhook" $ \workDir -> d
   let runner = recordRunner ref
   let cfg = WebhookConfig workDir "/published-plan.json"
   let proj = ProjectRef "acme" "site"
-  result <- runWebhookWith runner (const (pure planJson)) cfg proj
+  result <- runWebhookWith runner (const (pure ())) (const (pure planJson)) cfg proj
   case result of
     Left err -> assert False ("webhook run failed: " <> show err)
     Right res -> do
@@ -104,7 +104,7 @@ testNodeDeployFailureIsReported = withSystemTempDirectory "provider-webhook" $ \
           else recordRunner ref spec
   let cfg = WebhookConfig workDir "/published-plan.json"
   let proj = ProjectRef "acme" "site"
-  result <- runWebhookWith runner (const (pure planJson)) cfg proj
+  result <- runWebhookWith runner (const (pure ())) (const (pure planJson)) cfg proj
   case result of
     Left err -> assert False ("webhook run failed unexpectedly: " <> show err)
     Right res -> do
@@ -133,7 +133,7 @@ testRemovedEnvironmentRequiresUnfilteredDeploy = withSystemTempDirectory "provid
   let runner = recordRunner commandsRef
   let cfg = WebhookConfig workDir "/published-plan.json"
   let proj = ProjectRef "acme" "site"
-  result <- runWebhookWith runner loadPlan cfg proj
+  result <- runWebhookWith runner (const (pure ())) loadPlan cfg proj
   case result of
     Left (WebhookFleetDeployRequired err) -> do
       assert ("prod" `T.isInfixOf` err) "removal error should name the removed environment"

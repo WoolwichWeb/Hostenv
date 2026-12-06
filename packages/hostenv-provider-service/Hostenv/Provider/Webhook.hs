@@ -145,16 +145,18 @@ runWebhookWorker cfg = forever $ do
             retry = withDb cfg $ \conn -> do
               _ <- execute conn "UPDATE webhook_events SET available_at = clock_timestamp() + interval '30 seconds' WHERE id = ?" (Only eventId)
               pure ()
-        outcome <- trySynchronous $ runWebhookWith (runCommand cfg) BL.readFile cfg.appWebhookConfig (ProjectRef org project)
+        let projectName = org <> "/" <> project
+        outcome <- trySynchronous $
+          runWebhookWith (runCommand cfg) (logNodeDeployment projectName) BL.readFile cfg.appWebhookConfig (ProjectRef org project)
         case outcome of
           Right (Right success) | success.webhookOk -> do
-            logOperator ("Finished the delivery for " <> org <> "/" <> project <> ".")
+            logOperator ("Finished the delivery for " <> projectName <> ".")
             finish
           Right (Left (WebhookFleetDeployRequired msg)) -> do
-            logOperator (org <> "/" <> project <> ". " <> msg)
+            logOperator (projectName <> ". " <> msg)
             finish
           _ -> do
-            logOperator (org <> "/" <> project <> " will be retried. " <> failureDetails outcome)
+            logOperator (projectName <> " will be retried. " <> failureDetails outcome)
             retry
         pure True
       _ -> pure False
@@ -176,9 +178,15 @@ failureDetails = \case
   Right (Left (WebhookCommandError err)) -> commandErrorText err
   Right (Left (WebhookPlanError msg)) -> msg
   Right (Left (WebhookFleetDeployRequired msg)) -> msg
-  Right (Right result) ->
-    T.unlines [deploy.deployNode <> ":\n" <> deploy.deployStdout <> "\n" <> deploy.deployStderr
-              | deploy <- result.webhookDeploys, not deploy.deploySuccess]
+  Right (Right _) -> "See the node deployment results above."
+
+logNodeDeployment :: Text -> DeployResult -> IO ()
+logNodeDeployment project deploy =
+  logOperator $
+    "Deployment command for " <> project <> " on " <> deploy.deployNode
+      <> if deploy.deploySuccess
+          then " succeeded."
+          else " failed.\n" <> T.strip (deploy.deployStdout <> "\n" <> deploy.deployStderr)
 
 logOperator :: Text -> IO ()
 logOperator message = BS.hPut stderr (TE.encodeUtf8 ("Provider webhook. " <> message <> "\n"))
