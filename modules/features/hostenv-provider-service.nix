@@ -18,8 +18,6 @@ in
         dataDir = cfg.dataDir;
         flakeRoot = cfg.flakeRoot;
         listenSocket = cfg.listenSocket;
-        webhookSecretFile = cfg.webhookSecretFile;
-        webhookSecretsDir = cfg.webhookSecretsDir;
         webhookHost = cfg.webhookHost;
         uiBasePath = cfg.uiBasePath;
         uiBaseUrl = "${cfg.uiScheme}://${cfg.uiHost}";
@@ -74,18 +72,6 @@ in
           description = "Unix socket on which the provider service listens.";
         };
 
-        webhookSecretFile = lib.mkOption {
-          type = lib.types.nullOr lib.types.str;
-          default = null;
-          description = "Path to a global webhook secret token (GitHub HMAC or GitLab token).";
-        };
-
-        webhookSecretsDir = lib.mkOption {
-          type = lib.types.nullOr lib.types.str;
-          default = null;
-          description = "Directory containing per-project webhook secrets, named by hash or org__project.";
-        };
-
         webhookHost = lib.mkOption {
           type = lib.types.str;
           default = config.hostenv.hostname;
@@ -130,13 +116,13 @@ in
 
         gitCredentialsFile = lib.mkOption {
           type = lib.types.str;
-          default = "${cfg.dataDir}/git-credentials";
-          description = "Path to the generated Git credential store.";
+          default = "${config.hostenv.stateDir}/hostenv-provider/git-credentials";
+          description = "Path outside the provider checkout for the generated Git credential store.";
         };
 
         gitConfigFile = lib.mkOption {
           type = lib.types.str;
-          default = "${cfg.dataDir}/gitconfig";
+          default = "${config.hostenv.stateDir}/hostenv-provider/gitconfig";
           description = "Path to the Git configuration file used by the provider service.";
         };
 

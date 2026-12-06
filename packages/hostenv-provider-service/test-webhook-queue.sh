@@ -67,8 +67,6 @@ git -C "$scratch/repository" -c user.name='Test' -c user.email='test@example.tes
 git clone --quiet "$scratch/repository" "$checkout"
 mkdir "$checkout/generated"
 printf '%s\n' '{"environments":{"main":{"node":"node1","hostenv":{"organisation":"acme","project":"site","projectNameHash":"current-env"}},"manual":{"node":"node1","hostenv":{"organisation":"manual","project":"site","projectNameHash":"manual-env"}},"foreign":{"node":"node1","hostenv":{"organisation":"manual","project":"site","projectNameHash":"foreign-env"}}}}' > "$scratch/candidate-plan.json"
-cp "$scratch/candidate-plan.json" "$checkout/generated/plan.json"
-printf 'file-token\n' > "$scratch/secret"
 touch "$scratch/deployments" "$scratch/nix.log" "$scratch/service.log"
 
 initdb -D "$scratch/db" --no-locale -A trust > "$scratch/init.log"
@@ -94,12 +92,34 @@ createdb -h "$scratch" hostenv_provider
 db() { psql -X -qAt -h "$scratch" -d hostenv_provider -v ON_ERROR_STOP=1 "$@"; }
 db -c "ALTER DATABASE hostenv_provider SET idle_in_transaction_session_timeout = '500ms'"
 
+db <<'SQL'
+CREATE TABLE projects (
+  id SERIAL PRIMARY KEY, org TEXT NOT NULL, project TEXT NOT NULL,
+  git_host TEXT NOT NULL, repo_id BIGINT NOT NULL, repo_url TEXT NOT NULL,
+  repo_path TEXT NOT NULL, flake_input TEXT NOT NULL, default_env_hash TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  UNIQUE (git_host, repo_id), UNIQUE (org, project)
+);
+CREATE TABLE webhook_events (
+  id BIGSERIAL PRIMARY KEY, project_id INTEGER UNIQUE REFERENCES projects(id) ON DELETE CASCADE,
+  legacy_org TEXT, legacy_project TEXT, generation BIGINT NOT NULL DEFAULT 1,
+  available_at TIMESTAMPTZ NOT NULL DEFAULT now(), UNIQUE (legacy_org, legacy_project),
+  CHECK ((project_id IS NOT NULL AND legacy_org IS NULL AND legacy_project IS NULL)
+     OR (project_id IS NULL AND legacy_org IS NOT NULL AND legacy_project IS NOT NULL))
+);
+INSERT INTO projects (org, project, git_host, repo_id, repo_url, repo_path, flake_input, default_env_hash)
+VALUES ('fixture','stable','gitlab.test',90,'https://gitlab.test/fixture/stable','fixture/stable','fixture__stable','project-' || lpad('9',48,'0')),
+       ('fixture','old','gitlab.test',91,'https://gitlab.test/fixture/old','fixture/old','fixture__old','current-env');
+INSERT INTO webhook_events (project_id, available_at) SELECT id, 'infinity' FROM projects;
+INSERT INTO webhook_events (legacy_org, legacy_project, available_at) VALUES ('fixture','file','infinity');
+SQL
+
 jq -n --arg dir "$scratch" '{
   dataDir: ($dir + "/checkout"), flakeRoot: ".",
-  listenSocket: ($dir + "/service.sock"), webhookSecretFile: ($dir + "/secret"), webhookSecretsDir: null,
+  listenSocket: ($dir + "/service.sock"),
   webhookHost: "hosting.test", uiBasePath: "/ui", uiBaseUrl: "https://hosting.test",
   dbUri: ("host=" + $dir + " dbname=hostenv_provider"), gitlabOAuthSecretsFile: null, gitlabHosts: [],
-  gitConfigFile: ($dir + "/checkout/gitconfig"), gitCredentialsFile: ($dir + "/checkout/git-credentials"),
+  gitConfigFile: ($dir + "/private files/gitconfig"), gitCredentialsFile: ($dir + "/private files/git-credentials"),
   flakeTemplate: "flake.template.nix"
 }' > "$scratch/config.json"
 http() { curl --silent --max-time 3 --unix-socket "$scratch/service.sock" --output "$scratch/response" --write-out '%{http_code}' "$@"; }
@@ -136,6 +156,31 @@ if [[ $snapshot_status != 1 ]] || ! grep -Fq 'needs a Git clone' "$scratch/snaps
   fail "Expected startup to reject an exported provider directory and ask for a Git clone."
 fi
 
+expect_startup_error() {
+  local config=$1 message=$2 log=$3 status=0
+  timeout 10 "$service" --config "$config" > "$log" 2>&1 || status=$?
+  if [[ $status != 1 ]] || ! grep -Fq "$message" "$log"; then
+    cat "$log" >&2
+    fail "Expected the service to stop with: $message"
+  fi
+}
+expect_startup_error "$scratch/config.json" 'The provider plan is missing' "$scratch/missing-plan.log"
+[[ ! -e "$scratch/service.sock" && ! -e "$checkout/generated/state.json" ]] ||
+  fail "Startup without a plan opened the socket or created empty reservations."
+[[ $(db -c "SELECT repo_id FROM webhook_events JOIN projects ON projects.id = webhook_events.project_id WHERE webhook_address = 'project-' || lpad('9',48,'0')") == 90 &&
+   $(db -c 'SELECT count(*) FROM webhook_events') == 1 ]] ||
+  fail "Removing legacy URLs did not preserve the pending project-address delivery."
+db -c 'DELETE FROM projects WHERE repo_id IN (90, 91)'
+cp "$scratch/candidate-plan.json" "$checkout/generated/plan.json"
+expect_startup_error "$scratch/config.json" 'The provider state is missing' "$scratch/missing-state.log"
+printf '{}\n' > "$checkout/generated/state.json"
+
+ln -s "$checkout" "$scratch/unsafe-credentials"
+jq --arg dir "$scratch" '.gitCredentialsFile = ($dir + "/unsafe-credentials/git-credentials")' \
+  "$scratch/config.json" > "$scratch/unsafe.json"
+expect_startup_error "$scratch/unsafe.json" 'Git credential store is inside the provider checkout' "$scratch/unsafe.log"
+[[ ! -e "$checkout/git-credentials" ]] || fail "Startup wrote credentials inside the checkout."
+
 start_service
 
 expect_checkout_rejection() {
@@ -150,8 +195,9 @@ expect_checkout_rejection() {
 jq --arg dir "$scratch" '.dataDir = ($dir + "/different-checkout") |
   .listenSocket = ($dir + "/different.sock")' "$scratch/config.json" > "$scratch/different.json"
 git clone --quiet "$scratch/repository" "$scratch/different-checkout"
+cp -R "$checkout/generated" "$scratch/different-checkout/generated"
 expect_checkout_rejection "$scratch/different.json" "$XDG_STATE_HOME" "$scratch/different.log"
-[[ ! -e "$scratch/different.sock" && ! -e "$scratch/different-checkout/generated/state.json" ]] ||
+[[ ! -e "$scratch/different.sock" && ! -e "$scratch/different-checkout/gitconfig" ]] ||
   fail "The rejected service opened its socket or prepared its checkout."
 
 jq --arg dir "$scratch" '.listenSocket = ($dir + "/other-installation.sock")' \
@@ -170,13 +216,15 @@ peer_ready() {
 }
 wait_for peer_ready
 
+address="project-$(printf '%048d' 1)"
+retry_address="project-$(printf '%048d' 2)"
 db <<'SQL'
-INSERT INTO projects (org, project, git_host, repo_id, repo_url, repo_path, flake_input, default_env_hash)
-VALUES ('acme','site','gitlab.test',1,'https://gitlab.test/acme/site','acme/site','acme__site','removed-env'),
-       ('manual','site','gitlab.test',2,'https://gitlab.test/manual/site','manual/site','manual__site','manual-env'),
-       ('wrong','site','gitlab.test',3,'https://gitlab.test/wrong/site','wrong/site','wrong__site','foreign-env'),
-       ('stable','site','gitlab.test',4,'https://gitlab.test/stable/site','stable/site','stable__site','project-stable');
-INSERT INTO webhooks (project_id, secret) SELECT id, 'db-token' FROM projects WHERE repo_id = 1;
+INSERT INTO projects (org, project, git_host, repo_id, repo_url, repo_path, flake_input, webhook_address)
+VALUES ('acme','site','gitlab.test',1,'https://gitlab.test/acme/site','acme/site','acme__site','project-' || lpad('1',48,'0')),
+       ('manual','site','gitlab.test',2,'https://gitlab.test/manual/site','manual/site','manual__site','project-' || lpad('2',48,'0'));
+INSERT INTO webhooks (project_id, secret) SELECT id, 'db-token' FROM projects;
+INSERT INTO gitlab_tokens (project_id, git_host, token, scopes)
+SELECT id, 'gitlab.test', 'fixture-oauth-token', 'read_repository' FROM projects WHERE repo_id = 1;
 INSERT INTO users (gitlab_user_id, username, name, role) VALUES (42,'admin','Admin','admin'),(43,'user','User','user');
 INSERT INTO sessions (id,user_id,csrf_token,expires_at) SELECT username,id,'csrf',now()+interval '1 day' FROM users;
 SQL
@@ -184,21 +232,20 @@ SQL
 [[ $(http --cookie hostenv_session=admin http://localhost/ui) == 200 ]] || fail "An admin could not restore their session."
 [[ $(http --cookie hostenv_session=user http://localhost/ui) == 403 ]] || fail "A regular user could open the admin page."
 
-token_delivery 401 removed-env file-token
-token_delivery 401 project-stable file-token
+token_delivery 401 "$address" wrong-token
+token_delivery 404 current-env db-token
 token_delivery 404 project-missing db-token
-token_delivery 404 foreign-env file-token
-delivery 415 removed-env -H 'Content-Type: text/plain' -H 'X-Gitlab-Token: db-token'
+delivery 415 "$address" -H 'Content-Type: text/plain' -H 'X-Gitlab-Token: db-token'
 queue_empty || fail "An unauthenticated or unsupported request entered the queue."
 
 touch "$scratch/hold"
 signature=$(printf '%s' '{ "test": 1 }' | openssl dgst -sha256 -hmac db-token -hex)
-delivery 202 removed-env -H 'Content-Type: application/json' -H "X-Hub-Signature-256: sha256=${signature##* }"
+delivery 202 "$address" -H 'Content-Type: application/json' -H "X-Hub-Signature-256: sha256=${signature##* }"
 wait_for deployments 1
 [[ $(db -c "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND state = 'idle in transaction'") == 0 ]] ||
   fail "The worker held an open transaction during deployment."
-token_delivery 202 removed-env db-token
-token_delivery 202 current-env file-token
+token_delivery 202 "$address" db-token
+token_delivery 202 "$address" db-token
 [[ $(db -c 'SELECT generation FROM webhook_events') == 3 ]] || fail "Deliveries during deployment did not coalesce."
 rm "$scratch/hold"
 wait_for queue_empty
@@ -206,7 +253,7 @@ deployments 2 || fail "The worker should make one follow-up deployment."
 stop_peer
 
 touch "$scratch/hold"
-token_delivery 202 removed-env db-token
+token_delivery 202 "$address" db-token
 wait_for deployments 3
 pg_ctl -D "$scratch/db" -m fast -w restart -l "$scratch/postgres.log"
 lock_status=0
@@ -218,7 +265,7 @@ wait_for queue_empty
 deployments 3 || fail "The worker repeated a completed deployment after PostgreSQL restarted."
 
 touch "$scratch/fail"
-delivery 202 manual-env -H 'Content-Type: application/octet-stream' -H 'X-Gitlab-Token: file-token'
+delivery 202 "$retry_address" -H 'Content-Type: application/octet-stream' -H 'X-Gitlab-Token: db-token'
 wait_for queued_for_retry
 stop_service
 [[ $(db -c "SELECT count(*) FROM webhook_events JOIN projects ON projects.id = webhook_events.project_id WHERE projects.repo_id = 2") == 1 ]] ||
@@ -228,8 +275,14 @@ db -c 'UPDATE webhook_events SET available_at = now()'
 start_service
 wait_for queue_empty
 deployments 5 || fail "The worker did not retry the saved delivery after restart."
-db -c "INSERT INTO webhooks (project_id, secret) SELECT id, 'new-db-token' FROM projects WHERE repo_id = 2"
-token_delivery 401 manual-env file-token
+credential_file="$scratch/private files/git-credentials"
+[[ $(stat -c %a "$credential_file") == 600 && ! -e "$checkout/git-credentials" ]] ||
+  fail "The generated Git credentials were missing, exposed or inside the checkout."
+if ! printf 'protocol=https\nhost=gitlab.test\n\n' |
+  GIT_CONFIG_GLOBAL="$scratch/private files/gitconfig" GIT_TERMINAL_PROMPT=0 git credential fill |
+  grep -Fxq 'password=fixture-oauth-token'; then
+  fail "Git could not read the generated OAuth credential outside the checkout."
+fi
 
 jq '.environments += {
       extra: (.environments.main | .node = "node2"),
@@ -238,7 +291,7 @@ jq '.environments += {
     }' \
   "$checkout/generated/plan.json" > "$scratch/candidate-plan.json"
 fleet_log_start=$(wc -l < "$scratch/service.log")
-token_delivery 202 removed-env db-token
+token_delivery 202 "$address" db-token
 wait_for queue_empty
 tail -n "+$((fleet_log_start + 1))" "$scratch/service.log" > "$scratch/fleet.log"
 awk '
@@ -255,7 +308,7 @@ deployments 6 || fail "The worker continued to the next node after the fleet dep
 cp "$checkout/flake.lock" "$scratch/accepted.lock"
 printf 'removal candidate\n' > "$scratch/lock-content"
 jq 'del(.environments.main)' "$checkout/generated/plan.json" > "$scratch/candidate-plan.json"
-token_delivery 202 removed-env db-token
+token_delivery 202 "$address" db-token
 wait_for queue_empty
 deployments 6 || fail "Environment removal reached deployment."
 cmp "$scratch/accepted.lock" "$checkout/flake.lock" || fail "The worker published a lock that removes an environment."

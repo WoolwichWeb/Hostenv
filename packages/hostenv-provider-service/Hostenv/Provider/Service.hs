@@ -6,7 +6,6 @@
 module Hostenv.Provider.Service
   ( verifyGitHubSignature
   , verifyGitLabToken
-  , projectForHash
   , projectEnvironmentPlacements
   , renderProjectInputs
   , renderFlakeTemplate
@@ -96,29 +95,6 @@ projectEnvironmentPlacements org project raw = do
             pure (K.toText kEnv, node)
           else Nothing
       _ -> Nothing
-
-projectForHash :: Text -> BL.ByteString -> Either Text ProjectRef
-projectForHash hash raw = do
-  envs <- decodeEnvironments raw
-  let matches =
-        [ ProjectRef org project
-        | (_kEnv, vEnv) <- KM.toList envs
-        , Just (org, project, projHash) <- [extractHostenv vEnv]
-        , projHash == hash
-        ]
-      uniqueMatches = nub matches
-  case uniqueMatches of
-    [] -> Left "webhook hash not found in plan.json"
-    [ref] -> Right ref
-    _ -> Left "The webhook URL matches more than one project."
-  where
-    extractHostenv (Object envObj) = do
-      hostenvObj <- lookupObj (K.fromString "hostenv") envObj
-      org <- lookupText (K.fromString "organisation") hostenvObj
-      project <- lookupText (K.fromString "project") hostenvObj
-      projHash <- lookupText (K.fromString "projectNameHash") hostenvObj
-      pure (org, project, projHash)
-    extractHostenv _ = Nothing
 
 decodeEnvironments :: BL.ByteString -> Either Text (KM.KeyMap Value)
 decodeEnvironments raw = do

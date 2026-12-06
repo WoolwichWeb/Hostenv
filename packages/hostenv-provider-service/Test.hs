@@ -28,7 +28,6 @@ main :: IO ()
 main = do
   testGitHubSig
   testGitLabToken
-  testPlanParsing
   testCommandSequence
   testNodeDeployFailureIsReported
   testRemovedEnvironmentRequiresUnfilteredDeploy
@@ -54,16 +53,6 @@ testGitLabToken = do
   assert (verifyGitLabToken "token" "token") "gitlab token should validate"
   assert (not (verifyGitLabToken "token" "bad")) "gitlab token should reject invalid"
 
-
-testPlanParsing :: IO ()
-testPlanParsing = do
-  let planJson =
-        BLC.pack
-          "{\"environments\":{\"env-a\":{\"hostenv\":{\"organisation\":\"acme\",\"project\":\"site\",\"projectNameHash\":\"hash-main\"},\"node\":\"node-a\"},\"env-b\":{\"hostenv\":{\"organisation\":\"acme\",\"project\":\"site\",\"projectNameHash\":\"hash-dev\"},\"node\":\"node-b\"},\"env-c\":{\"hostenv\":{\"organisation\":\"other\",\"project\":\"x\",\"projectNameHash\":\"hash-x\"},\"node\":\"node-c\"}}}"
-  case projectForHash "hash-main" planJson of
-    Left err -> assert False ("projectForHash failed: " <> show err)
-    Right ref ->
-      assert (ref.prOrg == "acme" && ref.prProject == "site") "projectForHash should resolve org/project"
 
 testCommandSequence :: IO ()
 testCommandSequence = withSystemTempDirectory "provider-webhook" $ \workDir -> do

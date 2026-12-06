@@ -14,18 +14,15 @@ import Data.Int (Int64)
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
-import qualified Data.Text.Encoding as TE
-import qualified Data.ByteString.Char8 as BSC
 import Database.PostgreSQL.Simple (Connection, Only (..), execute, query, query_)
-import System.Directory (createDirectoryIfMissing, doesFileExist)
-import System.FilePath ((</>), takeDirectory)
-import System.Posix.Files (setFileMode)
+import System.Directory (doesFileExist)
+import System.FilePath ((</>))
 
 import Hostenv.Provider.Command (commandErrorText, runCommand)
 import Hostenv.Provider.Config (AppConfig(..), appWorkDir, resolvePath)
 import Hostenv.Provider.DB (ProjectRow(..), SessionInfo(..), User(..), loadProjects, withDb)
 import Hostenv.Provider.Gitlab (GitlabHook(..), GitlabProject(..), createGitlabWebhook, fetchGitlabProject, updateGitlabWebhook)
-import Hostenv.Provider.Repo (withCheckoutLock)
+import Hostenv.Provider.Repo (checkGitCredentialsPath, withCheckoutLock, writePrivateFile)
 import Hostenv.Provider.Service (CommandSpec(..), projectEnvironmentPlacements, renderFlakeTemplate, renderGitCredentials, renderProjectInputs)
 import Hostenv.Provider.Util (randomToken, sanitizeName, splitNamespace)
 import Hostenv.Provider.Webhook (loadPlan)
@@ -59,7 +56,7 @@ addProjectFlow cfg sess repoId orgInput projectInput = withCheckoutLock cfg $ wi
             else do
               let flakeInput = org <> "__" <> proj
               [projectRow] <- query conn
-                "INSERT INTO projects (org, project, git_host, repo_id, repo_url, repo_path, flake_input) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (git_host, repo_id) DO UPDATE SET org = EXCLUDED.org, project = EXCLUDED.project, repo_url = EXCLUDED.repo_url, repo_path = EXCLUDED.repo_path, flake_input = EXCLUDED.flake_input, updated_at = now() RETURNING id, org, project, git_host, repo_id, repo_url, repo_path, flake_input, default_env_hash"
+                "INSERT INTO projects (org, project, git_host, repo_id, repo_url, repo_path, flake_input) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (git_host, repo_id) DO UPDATE SET org = EXCLUDED.org, project = EXCLUDED.project, repo_url = EXCLUDED.repo_url, repo_path = EXCLUDED.repo_path, flake_input = EXCLUDED.flake_input, updated_at = now() RETURNING id, org, project, git_host, repo_id, repo_url, repo_path, flake_input"
                 (org, proj, host, repo.glProjectId, repo.glProjectHttpUrl, repo.glProjectPath, flakeInput)
               let ProjectRow { projectId = projectIdVal } = projectRow
               _ <- execute conn "DELETE FROM gitlab_tokens WHERE project_id = ?" (Only projectIdVal)
@@ -83,18 +80,16 @@ addProjectFlow cfg sess repoId orgInput projectInput = withCheckoutLock cfg $ wi
                             Right [] -> pure (Left "The project is missing from generated/plan.json. Check that it defines at least one enabled environment.")
                             Right _ -> do
                               candidate <- ("project-" <>) <$> randomToken 24
-                              -- Keep addresses issued by earlier versions, including environment hashes.
-                              [Only address] <- query conn "UPDATE projects SET default_env_hash = COALESCE(default_env_hash, ?), updated_at = now() WHERE id = ? RETURNING default_env_hash" (candidate, projectIdVal)
+                              [Only address] <- query conn "UPDATE projects SET webhook_address = COALESCE(webhook_address, ?), updated_at = now() WHERE id = ? RETURNING webhook_address" (candidate, projectIdVal)
                               webhookResult <- ensureWebhook cfg conn host token repoId projectRow address
                               case webhookResult of
                                 Left msg -> pure (Left msg)
-                                Right (secret, _) -> do
-                                  maybeWriteSecret cfg address org proj secret
+                                Right () -> do
                                   let AppConfig { appWebhookHost = webhookHost } = cfg
                                   let hookUrl = "https://" <> webhookHost <> "/webhook/" <> address
                                   pure (Right ("GitLab webhook configured at " <> hookUrl))
 
-ensureWebhook :: AppConfig -> Connection -> Text -> Text -> Int64 -> ProjectRow -> Text -> IO (Either Text (Text, Maybe Int64))
+ensureWebhook :: AppConfig -> Connection -> Text -> Text -> Int64 -> ProjectRow -> Text -> IO (Either Text ())
 ensureWebhook cfg conn host token repoId projectRow address = do
   let ProjectRow { projectId = projectIdVal } = projectRow
   candidate <- randomToken 24
@@ -114,7 +109,7 @@ ensureWebhook cfg conn host token repoId projectRow address = do
     Left msg -> pure (Left msg)
     Right hook -> do
       _ <- execute conn "UPDATE webhooks SET webhook_id = ?, webhook_url = ?, updated_at = now() WHERE project_id = ?" (hook.glHookId, hook.glHookUrl, projectIdVal)
-      pure (Right (secret, Just hook.glHookId))
+      pure (Right ())
 
 regenerateFlake :: AppConfig -> [ProjectRow] -> IO (Either Text ())
 regenerateFlake cfg projects = do
@@ -145,29 +140,11 @@ writeGitCredentials cfg =
         pure rows
       let credsText = renderGitCredentials entries
       let AppConfig { appGitCredentialsPath = credsPath } = cfg
-      createDirectoryIfMissing True (takeDirectory credsPath)
-      writeFile credsPath (T.unpack credsText)
-      setFileMode credsPath 0o640
+      checkGitCredentialsPath cfg
+      writePrivateFile credsPath credsText
 
 projectInputUrl :: ProjectRow -> Text
 projectInputUrl p =
   let ProjectRow { projectGitHost = gitHost, projectRepoPath = repoPath } = p
       base = if gitHost == "gitlab.com" then "gitlab:" else "gitlab:" <> gitHost <> "/"
    in base <> repoPath <> "?dir=.hostenv"
-
-maybeWriteSecret :: AppConfig -> Text -> Text -> Text -> Text -> IO ()
-maybeWriteSecret cfg hash org proj secret =
-  let AppConfig { appWebhookSecretsDir = secretsDir } = cfg
-   in case secretsDir of
-    Nothing -> pure ()
-    Just dir -> do
-      createDirectoryIfMissing True dir
-      let byHash = dir </> T.unpack hash
-      let byProject = dir </> T.unpack (org <> "__" <> proj)
-      writeSecretFile byHash secret
-      writeSecretFile byProject secret
-
-writeSecretFile :: FilePath -> Text -> IO ()
-writeSecretFile path secret = do
-  BSC.writeFile path (TE.encodeUtf8 secret)
-  setFileMode path 0o640

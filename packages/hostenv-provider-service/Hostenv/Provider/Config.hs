@@ -21,7 +21,7 @@ import qualified Data.Text as T
 import GHC.Generics (Generic)
 import Network.HTTP.Client (Manager, newManager)
 import Network.HTTP.Client.TLS (tlsManagerSettings)
-import System.Directory (doesFileExist)
+import System.Directory (doesFileExist, makeAbsolute)
 import System.Exit (exitFailure)
 import System.IO (hPutStrLn, stderr)
 import System.FilePath ((</>), isAbsolute)
@@ -34,8 +34,6 @@ data AppConfig = AppConfig
   { appDataDir :: FilePath
   , appFlakeRoot :: FilePath
   , appListenSocket :: FilePath
-  , appWebhookSecretFile :: Maybe FilePath
-  , appWebhookSecretsDir :: Maybe FilePath
   , appWebhookConfig :: WebhookConfig
   , appUiBasePath :: Text
   , appUiBaseUrl :: Text
@@ -53,8 +51,6 @@ data ProviderConfigFile = ProviderConfigFile
   { dataDir :: FilePath
   , flakeRoot :: FilePath
   , listenSocket :: FilePath
-  , webhookSecretFile :: Maybe FilePath
-  , webhookSecretsDir :: Maybe FilePath
   , webhookHost :: Text
   , uiBasePath :: Text
   , uiBaseUrl :: Text
@@ -98,6 +94,8 @@ loadConfig configPath = do
     Just path -> Just <$> readGitlabSecrets path
 
   manager <- Just <$> newManager tlsManagerSettings
+  gitConfigPath <- makeAbsolute providerCfg.gitConfigFile
+  gitCredentialsPath <- makeAbsolute providerCfg.gitCredentialsFile
 
   let workDir = providerCfg.dataDir </> providerCfg.flakeRoot
   let planPath = workDir </> "generated" </> "plan.json"
@@ -108,8 +106,6 @@ loadConfig configPath = do
       { appDataDir = providerCfg.dataDir
       , appFlakeRoot = providerCfg.flakeRoot
       , appListenSocket = providerCfg.listenSocket
-      , appWebhookSecretFile = providerCfg.webhookSecretFile
-      , appWebhookSecretsDir = providerCfg.webhookSecretsDir
       , appWebhookConfig = webhookCfg
       , appUiBasePath = normalizeBasePath providerCfg.uiBasePath
       , appUiBaseUrl = T.dropWhileEnd (== '/') providerCfg.uiBaseUrl
@@ -117,8 +113,8 @@ loadConfig configPath = do
       , appDbConnString = Just (BSC.pack providerCfg.dbUri)
       , appGitlabSecrets = secrets
       , appGitlabHosts = if null providerCfg.gitlabHosts then ["gitlab.com"] else providerCfg.gitlabHosts
-      , appGitConfigPath = providerCfg.gitConfigFile
-      , appGitCredentialsPath = providerCfg.gitCredentialsFile
+      , appGitConfigPath = gitConfigPath
+      , appGitCredentialsPath = gitCredentialsPath
       , appFlakeTemplate = providerCfg.flakeTemplate
       , appHttpManager = manager
       }

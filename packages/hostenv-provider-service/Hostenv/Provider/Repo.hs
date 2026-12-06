@@ -4,8 +4,10 @@
 
 module Hostenv.Provider.Repo
   ( checkProviderCheckout
-  , ensureProviderState
+  , checkProviderPlan
+  , checkGitCredentialsPath
   , ensureGitConfig
+  , writePrivateFile
   , openUnixSocket
   , withCheckoutLock
   , tryWithCheckoutLock
@@ -14,14 +16,13 @@ module Hostenv.Provider.Repo
 
 import Control.Exception (bracketOnError, finally)
 import Control.Monad (unless, void)
-import qualified Data.ByteString.Lazy as BL
 import qualified Data.Text as T
 import qualified Data.Text.IO as TIO
 import System.Directory (XdgDirectory (XdgState), canonicalizePath, createDirectoryIfMissing, doesFileExist, getXdgDirectory, removeFile, renameFile)
 import System.Environment (setEnv)
 import System.Exit (exitFailure)
 import System.FileLock (SharedExclusive (Exclusive), withFileLock, withTryFileLock)
-import System.FilePath ((</>), takeDirectory)
+import System.FilePath ((</>), isAbsolute, makeRelative, takeDirectory)
 import System.IO (hClose, openTempFile, stderr)
 import System.IO.Error (isDoesNotExistError, tryIOError)
 import System.Posix.Files (setFileMode)
@@ -49,16 +50,10 @@ checkoutIdentity cfg = do
       Left err
         | isDoesNotExistError err -> do
             identity <- randomToken 24
-            bracketOnError (openTempFile stateDir ".installation-id") cleanup $ \(path, handle) -> do
-              TIO.hPutStrLn handle identity
-              hClose handle
-              renameFile path identityFile
+            writePrivateFile identityFile (identity <> "\n")
             pure identity
         | otherwise -> ioError err
   pure (installation, T.pack checkout)
-  where
-    cleanup (path, handle) =
-      void (tryIOError (hClose handle)) `finally` void (tryIOError (removeFile path))
 
 -- All service operations that write the checkout share this file. The lock
 -- stays held if the database connection closes during a deployment.
@@ -92,22 +87,54 @@ checkProviderCheckout cfg = do
         <> ". Clone the provider repository there as the provider account before starting the service. " <> message)
       exitFailure
 
-ensureProviderState :: AppConfig -> IO ()
-ensureProviderState cfg = do
-  createDirectoryIfMissing True (appWorkDir cfg </> "generated")
-  let statePath = appWorkDir cfg </> "generated" </> "state.json"
+checkProviderPlan :: AppConfig -> IO ()
+checkProviderPlan cfg = do
+  let generated = appWorkDir cfg </> "generated"
+  let planPath = generated </> "plan.json"
+  let statePath = generated </> "state.json"
+  hasPlan <- doesFileExist planPath
+  unless hasPlan $
+    startError ("The provider plan is missing at " <> T.pack planPath
+      <> ". Restore it or run `nix run .#hostenv-provider -- plan` from "
+      <> T.pack (appWorkDir cfg) <> " as the provider account before starting the service.")
   hasState <- doesFileExist statePath
-  unless hasState (BL.writeFile statePath "{}\n")
+  unless hasState $
+    startError ("The provider state is missing at " <> T.pack statePath
+      <> ". Restore the state that belongs to the saved plan before starting the service.")
+
+checkGitCredentialsPath :: AppConfig -> IO ()
+checkGitCredentialsPath cfg = do
+  checkout <- canonicalizePath cfg.appDataDir
+  destination <- canonicalizePath (takeDirectory cfg.appGitCredentialsPath)
+  unless (isAbsolute (makeRelative checkout destination)) $
+    startError "The Git credential store is inside the provider checkout. Set gitCredentialsFile to a path outside the checkout before starting the service."
+
+writePrivateFile :: FilePath -> T.Text -> IO ()
+writePrivateFile destination contents = do
+  let directory = takeDirectory destination
+  createDirectoryIfMissing True directory
+  bracketOnError (openTempFile directory ".hostenv-private") cleanup $ \(path, handle) -> do
+    TIO.hPutStr handle contents
+    hClose handle
+    renameFile path destination
+  where
+    cleanup (path, handle) =
+      void (tryIOError (hClose handle)) `finally` void (tryIOError (removeFile path))
+
+startError :: T.Text -> IO a
+startError message = do
+  TIO.hPutStrLn stderr ("hostenv-provider-service: " <> message)
+  exitFailure
 
 ensureGitConfig :: AppConfig -> IO ()
 ensureGitConfig cfg = do
   let AppConfig { appGitConfigPath = gitConfigPath, appGitCredentialsPath = credsPath } = cfg
   createDirectoryIfMissing True (takeDirectory gitConfigPath)
-  let content = unlines
-        [ "[credential]"
-        , "\thelper = store --file " <> credsPath
-        ]
-  writeFile gitConfigPath content
+  let helper = "store --file '" <> T.replace "'" "'\"'\"'" (T.pack credsPath) <> "'"
+  result <- runCommand cfg (CommandSpec "git" ["config", "--file", T.pack gitConfigPath, "--replace-all", "credential.helper", helper] (appWorkDir cfg))
+  case result of
+    Left err -> startError (commandErrorText err)
+    Right _ -> pure ()
   setEnv "GIT_CONFIG_GLOBAL" gitConfigPath
   setEnv "GIT_TERMINAL_PROMPT" "0"
 

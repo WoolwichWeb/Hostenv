@@ -20,7 +20,6 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Database.PostgreSQL.Simple (Only (..), execute, query, query_, withTransaction)
-import System.FilePath ((</>))
 import System.IO (stderr)
 import Servant
 
@@ -35,12 +34,10 @@ import Hostenv.Provider.Service
   , WebhookConfig(..)
   , WebhookError(..)
   , WebhookResult(..)
-  , projectForHash
   , runWebhookWith
   , verifyGitHubSignature
   , verifyGitLabToken
   )
-import Hostenv.Provider.Util (pickFirstExisting, readSecret)
 
 
 loadPlan :: AppConfig -> IO BL.ByteString
@@ -50,103 +47,31 @@ loadPlan cfg =
 
 webhookHandler :: AppConfig -> Text -> Maybe Text -> Maybe Text -> BL.ByteString -> Handler NoContent
 webhookHandler cfg address mHubSig mGitlabToken rawBody = do
-  (credential, ref, secret) <- resolveWebhook cfg address
-  verifyWebhook secret mHubSig mGitlabToken rawBody
-  saved <- liftIO $ withDb cfg $ \conn -> case credential of
-    DatabaseSecret pid ->
-      execute conn
-        "INSERT INTO webhook_events (project_id) SELECT projects.id FROM projects JOIN webhooks ON webhooks.project_id = projects.id WHERE projects.id = ? AND projects.default_env_hash = ? AND webhooks.secret = ? FOR KEY SHARE OF projects, webhooks ON CONFLICT (project_id) DO UPDATE SET generation = webhook_events.generation + 1"
-        (pid, address, TE.decodeUtf8 <$> secret)
-    LegacyFileSecret (Just pid) -> withTransaction conn $ do
-      -- Serialise with insertion of the project's database credential.
-      matches <- query conn
-        "SELECT id FROM projects WHERE id = ? AND default_env_hash = ? AND org = ? AND project = ? FOR UPDATE"
-        (pid, address, ref.prOrg, ref.prProject)
-      if matches == [Only pid]
-        then execute conn
-          "INSERT INTO webhook_events (project_id) SELECT ? WHERE NOT EXISTS (SELECT FROM webhooks WHERE project_id = ?) ON CONFLICT (project_id) DO UPDATE SET generation = webhook_events.generation + 1"
-          (pid, pid)
-        else pure 0
-    LegacyFileSecret Nothing -> withTransaction conn $ do
-      registrations <- query conn "SELECT id FROM projects WHERE org = ? AND project = ? FOR KEY SHARE" (ref.prOrg, ref.prProject)
-      case registrations of
-        [Only pid] ->
-          execute conn
-            "INSERT INTO webhook_events (project_id) VALUES (?) ON CONFLICT (project_id) DO UPDATE SET generation = webhook_events.generation + 1"
-            (Only (pid :: Int64))
-        _ ->
-          execute conn
-            "INSERT INTO webhook_events (legacy_org, legacy_project) VALUES (?, ?) ON CONFLICT (legacy_org, legacy_project) DO UPDATE SET generation = webhook_events.generation + 1"
-            (ref.prOrg, ref.prProject)
-  unless (saved == 1) (throwError err404)
-  pure NoContent
-
-
--- Webhook signature resolution
-
-data WebhookCredential = DatabaseSecret Int64 | LegacyFileSecret (Maybe Int64)
-
-resolveWebhook :: AppConfig -> Text -> Handler (WebhookCredential, ProjectRef, Maybe BS.ByteString)
-resolveWebhook cfg address = do
-  registrations <- liftIO $ case cfg.appDbConnString of
-    Nothing -> pure []
-    Just _ -> withDb cfg $ \conn ->
-      query conn
-        "SELECT projects.id, projects.org, projects.project, webhooks.secret FROM projects LEFT JOIN webhooks ON webhooks.project_id = projects.id WHERE projects.default_env_hash = ?"
-        (Only address)
+  registrations <- liftIO $ withDb cfg $ \conn ->
+    query conn
+      "SELECT projects.id, webhooks.secret FROM projects JOIN webhooks ON webhooks.project_id = projects.id WHERE projects.webhook_address = ?"
+      (Only address)
   case registrations of
-    [(projectId, org, project, Just secret)] ->
-      pure (DatabaseSecret projectId, ProjectRef org project, Just (TE.encodeUtf8 secret))
-    [(projectId, org, project, Nothing)]
-      | isStableAddress -> pure (DatabaseSecret projectId, ProjectRef org project, Nothing)
-      | otherwise -> do
-          ref <- resolvePlanAddress
-          unless (ref == ProjectRef org project) (throwError err404)
-          fileCredential (Just projectId) ref
-    []
-      | isStableAddress -> throwError err404
-      | otherwise -> resolvePlanAddress >>= fileCredential Nothing
-    _ -> throwError (errorWithBody err500 (ErrorResponse "More than one project has this webhook address. Check the provider database before retrying." Nothing Nothing Nothing Nothing))
-  where
-    isStableAddress = "project-" `T.isPrefixOf` address
-    resolvePlanAddress = do
-      planRaw <- liftIO (loadPlan cfg)
-      case projectForHash address planRaw of
-        Left "webhook hash not found in plan.json" -> throwError err404
-        Left msg -> throwError (errorWithBody err500 (ErrorResponse msg Nothing Nothing Nothing Nothing))
-        Right ref -> pure ref
-    fileCredential projectId ref = do
-      secret <- liftIO (resolveFileSecret cfg address ref)
-      pure (LegacyFileSecret projectId, ref, secret)
+    [(pid, secret)] -> do
+      verifyWebhook (TE.encodeUtf8 secret) mHubSig mGitlabToken rawBody
+      saved <- liftIO $ withDb cfg $ \conn ->
+        execute conn
+          "INSERT INTO webhook_events (project_id) SELECT projects.id FROM projects JOIN webhooks ON webhooks.project_id = projects.id WHERE projects.id = ? AND projects.webhook_address = ? AND webhooks.secret = ? FOR KEY SHARE OF projects, webhooks ON CONFLICT (project_id) DO UPDATE SET generation = webhook_events.generation + 1"
+          (pid :: Int64, address, secret)
+      unless (saved == 1) (throwError err404)
+      pure NoContent
+    _ -> throwError err404
 
-verifyWebhook :: Maybe BS.ByteString -> Maybe Text -> Maybe Text -> BL.ByteString -> Handler ()
-verifyWebhook secretValue mHubSig mGitlabToken rawBody = do
-  let hasGitHub = mHubSig /= Nothing
-  let hasGitLab = mGitlabToken /= Nothing
-  case secretValue of
-    Nothing ->
-      if hasGitHub || hasGitLab
-        then throwError (errorWithBody err401 (ErrorResponse "Webhook secret could not be loaded." Nothing Nothing Nothing Nothing))
-        else throwError (errorWithBody err401 (ErrorResponse "Webhook signature is missing." Nothing Nothing Nothing Nothing))
-    Just secret ->
-      case (mHubSig, mGitlabToken) of
-        (Nothing, Nothing) ->
-          throwError (errorWithBody err401 (ErrorResponse "Webhook signature is missing." Nothing Nothing Nothing Nothing))
-        _ -> do
-          let githubOk = maybe False (\sigText -> verifyGitHubSignature secret rawBody (TE.encodeUtf8 sigText)) mHubSig
-          let gitlabOk = maybe False (\tokText -> verifyGitLabToken secret (TE.encodeUtf8 tokText)) mGitlabToken
-          unless (githubOk || gitlabOk) $
-            throwError (errorWithBody err401 (ErrorResponse "Webhook signature is invalid." Nothing Nothing Nothing Nothing))
-
-resolveFileSecret :: AppConfig -> Text -> ProjectRef -> IO (Maybe BS.ByteString)
-resolveFileSecret cfg hash ref = do
-  fromDir <- case cfg.appWebhookSecretsDir of
-    Nothing -> pure Nothing
-    Just dir ->
-      pickFirstExisting [dir </> T.unpack hash, dir </> T.unpack (ref.prOrg <> "__" <> ref.prProject)]
-  case fromDir of
-    Just secret -> pure (Just secret)
-    Nothing -> traverse readSecret cfg.appWebhookSecretFile
+verifyWebhook :: BS.ByteString -> Maybe Text -> Maybe Text -> BL.ByteString -> Handler ()
+verifyWebhook secret mHubSig mGitlabToken rawBody =
+  case (mHubSig, mGitlabToken) of
+    (Nothing, Nothing) ->
+      throwError (errorWithBody err401 (ErrorResponse "Webhook signature is missing." Nothing Nothing Nothing Nothing))
+    _ -> do
+      let githubOk = maybe False (verifyGitHubSignature secret rawBody . TE.encodeUtf8) mHubSig
+      let gitlabOk = maybe False (verifyGitLabToken secret . TE.encodeUtf8) mGitlabToken
+      unless (githubOk || gitlabOk) $
+        throwError (errorWithBody err401 (ErrorResponse "Webhook signature is invalid." Nothing Nothing Nothing Nothing))
 
 
 -- Hold the checkout lock until the outcome is recorded. Close the read
@@ -155,7 +80,7 @@ runWebhookWorker :: AppConfig -> IO ()
 runWebhookWorker cfg = forever $ do
   result <- trySynchronous $ tryWithCheckoutLock cfg $ do
     rows <- withDb cfg $ \conn -> query_ conn
-      "SELECT event.id, event.generation, COALESCE(project.org, event.legacy_org), COALESCE(project.project, event.legacy_project) FROM webhook_events AS event LEFT JOIN projects AS project ON project.id = event.project_id WHERE event.available_at <= now() ORDER BY event.available_at, event.id LIMIT 1"
+      "SELECT event.id, event.generation, project.org, project.project FROM webhook_events AS event JOIN projects AS project ON project.id = event.project_id WHERE event.available_at <= now() ORDER BY event.available_at, event.id LIMIT 1"
     case rows of
       [(eventId, generation, org, project)] -> do
         let finish = withDb cfg $ \conn -> withTransaction conn $ do

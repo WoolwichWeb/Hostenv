@@ -66,11 +66,10 @@ data ProjectRow = ProjectRow
   , projectRepoUrl :: Text
   , projectRepoPath :: Text
   , projectFlakeInput :: Text
-  , projectHash :: Maybe Text
   }
 
 instance FromRow ProjectRow where
-  fromRow = ProjectRow <$> field <*> field <*> field <*> field <*> field <*> field <*> field <*> field <*> field
+  fromRow = ProjectRow <$> field <*> field <*> field <*> field <*> field <*> field <*> field <*> field
 
 
 withDb :: AppConfig -> (Connection -> IO a) -> IO a
@@ -90,10 +89,12 @@ ensureSchema cfg = withDb cfg $ \conn -> withTransaction conn $ do
         , "CREATE TABLE IF NOT EXISTS users (id SERIAL PRIMARY KEY, gitlab_user_id BIGINT UNIQUE NOT NULL, username TEXT NOT NULL, name TEXT NOT NULL, role hostenv_role NOT NULL DEFAULT 'user', created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now());"
         , "CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, csrf_token TEXT NOT NULL, expires_at TIMESTAMPTZ NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now());"
         , "CREATE TABLE IF NOT EXISTS oauth_states (state TEXT PRIMARY KEY, git_host TEXT NOT NULL, expires_at TIMESTAMPTZ NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now());"
-        , "CREATE TABLE IF NOT EXISTS projects (id SERIAL PRIMARY KEY, org TEXT NOT NULL, project TEXT NOT NULL, git_host TEXT NOT NULL, repo_id BIGINT NOT NULL, repo_url TEXT NOT NULL, repo_path TEXT NOT NULL, flake_input TEXT NOT NULL, default_env_hash TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now(), UNIQUE (git_host, repo_id), UNIQUE (org, project));"
+        , "CREATE TABLE IF NOT EXISTS projects (id SERIAL PRIMARY KEY, org TEXT NOT NULL, project TEXT NOT NULL, git_host TEXT NOT NULL, repo_id BIGINT NOT NULL, repo_url TEXT NOT NULL, repo_path TEXT NOT NULL, flake_input TEXT NOT NULL, webhook_address TEXT UNIQUE CHECK (webhook_address ~ '^project-[0-9a-f]{48}$'), created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now(), UNIQUE (git_host, repo_id), UNIQUE (org, project));"
         , "CREATE TABLE IF NOT EXISTS gitlab_tokens (id SERIAL PRIMARY KEY, user_id INTEGER REFERENCES users(id) ON DELETE SET NULL, project_id INTEGER REFERENCES projects(id) ON DELETE CASCADE, git_host TEXT NOT NULL, token TEXT NOT NULL, scopes TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now());"
         , "CREATE TABLE IF NOT EXISTS webhooks (id SERIAL PRIMARY KEY, project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE, webhook_id BIGINT, webhook_url TEXT, secret TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now(), UNIQUE (project_id));"
-        , "CREATE TABLE IF NOT EXISTS webhook_events (id BIGSERIAL PRIMARY KEY, project_id INTEGER UNIQUE REFERENCES projects(id) ON DELETE CASCADE, legacy_org TEXT, legacy_project TEXT, generation BIGINT NOT NULL DEFAULT 1, available_at TIMESTAMPTZ NOT NULL DEFAULT now(), UNIQUE (legacy_org, legacy_project), CHECK ((project_id IS NOT NULL AND legacy_org IS NULL AND legacy_project IS NULL) OR (project_id IS NULL AND legacy_org IS NOT NULL AND legacy_project IS NOT NULL)));"
+        , "CREATE TABLE IF NOT EXISTS webhook_events (id BIGSERIAL PRIMARY KEY, project_id INTEGER NOT NULL UNIQUE REFERENCES projects(id) ON DELETE CASCADE, generation BIGINT NOT NULL DEFAULT 1, available_at TIMESTAMPTZ NOT NULL DEFAULT now());"
+        , "DO $$ BEGIN IF EXISTS (SELECT FROM pg_attribute WHERE attrelid = 'projects'::regclass AND attname = 'default_env_hash' AND NOT attisdropped) THEN ALTER TABLE projects ADD COLUMN webhook_address TEXT UNIQUE CHECK (webhook_address ~ '^project-[0-9a-f]{48}$'); UPDATE projects SET webhook_address = default_env_hash WHERE default_env_hash ~ '^project-[0-9a-f]{48}$'; ALTER TABLE projects DROP COLUMN default_env_hash; END IF; END $$;"
+        , "DO $$ BEGIN IF EXISTS (SELECT FROM pg_attribute WHERE attrelid = 'webhook_events'::regclass AND attname = 'legacy_org' AND NOT attisdropped) THEN DELETE FROM webhook_events AS event WHERE NOT EXISTS (SELECT FROM projects WHERE id = event.project_id AND webhook_address IS NOT NULL); ALTER TABLE webhook_events ALTER COLUMN project_id SET NOT NULL, DROP COLUMN legacy_org, DROP COLUMN legacy_project; END IF; END $$;"
         , "CREATE INDEX IF NOT EXISTS webhook_events_available ON webhook_events (available_at, id);"
         , "CREATE TABLE IF NOT EXISTS webhook_queue_checkout (singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton), installation_id TEXT NOT NULL, checkout_path TEXT NOT NULL);"
         ]
@@ -116,7 +117,7 @@ bindWebhookQueue cfg installation checkout = withDb cfg $ \conn -> withTransacti
 
 loadProjects :: Connection -> IO [ProjectRow]
 loadProjects conn =
-  query_ conn "SELECT id, org, project, git_host, repo_id, repo_url, repo_path, flake_input, default_env_hash FROM projects ORDER BY org, project"
+  query_ conn "SELECT id, org, project, git_host, repo_id, repo_url, repo_path, flake_input FROM projects ORDER BY org, project"
 
 getSessionInfo :: AppConfig -> Request -> IO (Maybe SessionInfo)
 getSessionInfo cfg req = do

@@ -65,6 +65,9 @@ After adding, removing, or changing a project input, regenerate the provider pla
 
 ### Provider-service webhooks
 
+Before starting the service, run `nix run .#hostenv-provider -- plan` as the
+provider account from the service checkout, or restore its saved plan and state.
+
 The provider service returns HTTP 202 once it has authenticated a webhook and
 saved the deployment request in PostgreSQL. Check the service journal to see
 whether the deployment completed. Pending requests survive a restart. Several

@@ -6,7 +6,7 @@ import Hostenv.Provider.Config (loadConfig)
 import qualified Data.Text.IO as TIO
 import Hostenv.Provider.DB (bindWebhookQueue, ensureSchema)
 import Hostenv.Provider.Project (syncFlakeFromDb)
-import Hostenv.Provider.Repo (checkProviderCheckout, checkoutIdentity, ensureGitConfig, ensureProviderState, withCheckoutLock)
+import Hostenv.Provider.Repo (checkGitCredentialsPath, checkProviderCheckout, checkProviderPlan, checkoutIdentity, ensureGitConfig, withCheckoutLock)
 import Hostenv.Provider.Server (runServer)
 import System.Environment (getArgs)
 import System.Exit (exitFailure)
@@ -20,16 +20,17 @@ main = do
       _ -> dieWithUsage
     cfg <- loadConfig configPath
     checkProviderCheckout cfg
+    checkGitCredentialsPath cfg
     ensureSchema cfg
-    (installation, checkout) <- checkoutIdentity cfg
-    binding <- bindWebhookQueue cfg installation checkout
-    case binding of
-      Left reason -> do
-        TIO.hPutStrLn stderr ("hostenv-provider-service: " <> reason)
-        exitFailure
-      Right () -> pure ()
     withCheckoutLock cfg $ do
-      ensureProviderState cfg
+      checkProviderPlan cfg
+      (installation, checkout) <- checkoutIdentity cfg
+      binding <- bindWebhookQueue cfg installation checkout
+      case binding of
+        Left reason -> do
+          TIO.hPutStrLn stderr ("hostenv-provider-service: " <> reason)
+          exitFailure
+        Right () -> pure ()
       ensureGitConfig cfg
       syncFlakeFromDb cfg
     runServer cfg
