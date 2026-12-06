@@ -37,12 +37,18 @@ case " $* " in
   *' -- plan ')
     cp "$d/candidate-plan.json" generated/plan.json ;;
   *' -- deploy --node node1 ')
+    if [[ -e "$d/fleet" ]]; then
+      printf '%s\n' 'The migration source is on another node. Run an unfiltered deploy.' >&2
+      exit 3
+    fi
     printf '%s\n' 'attempt' >> "$d/deployments"
     if [[ -e "$d/fail" ]]; then
       printf '%s\n' 'Deployment failed in the fixture.' >&2
       exit 1
     fi
     while [[ -e "$d/hold" ]]; do sleep .05; done ;;
+  *' -- deploy --node node2 ')
+    printf '%s\n' 'unexpected node2 deployment' >> "$d/deployments" ;;
   *) exit 9 ;;
 esac
 MOCK
@@ -126,14 +132,19 @@ touch "$scratch/hold"
 signature=$(printf '%s' '{ "test": 1 }' | openssl dgst -sha256 -hmac db-token -hex)
 delivery 202 removed-env -H 'Content-Type: application/json' -H "X-Hub-Signature-256: sha256=${signature##* }"
 wait_for deployments 1
-# Keep the deployment running past the transaction timeout. The lock must
-# still be held, and its connection must be outside a transaction.
+# Keep the deployment running past the transaction timeout.
 sleep 1
-[[ $(db -c "SELECT count(*) FROM pg_locks JOIN pg_stat_activity USING (pid) WHERE locktype = 'advisory' AND granted AND datname = current_database() AND state = 'idle' AND xact_start IS NULL") == 1 ]] ||
-  fail "The worker did not retain the checkout lock outside a transaction."
+[[ $(db -c "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND state = 'idle in transaction'") == 0 ]] ||
+  fail "The worker held an open transaction during deployment."
 token_delivery 202 removed-env db-token
 token_delivery 202 current-env file-token
 [[ $(db -c 'SELECT generation FROM webhook_events') == 3 ]] || fail "Deliveries during deployment did not coalesce."
+
+pg_ctl -D "$scratch/db" -m fast -w restart -l "$scratch/postgres.log"
+lock_status=0
+flock -n -E 75 "$checkout/.hostenv-provider-service.lock" true || lock_status=$?
+[[ $lock_status == 75 ]] || fail "The checkout became available to another writer after PostgreSQL restarted."
+
 rm "$scratch/hold"
 wait_for queue_empty
 deployments 2 || fail "The worker should make one follow-up deployment."
@@ -149,6 +160,16 @@ db -c 'UPDATE webhook_events SET available_at = now()'
 start_service
 wait_for queue_empty
 deployments 4 || fail "The worker did not retry the saved delivery after restart."
+
+touch "$scratch/fleet"
+jq '.environments.extra = (.environments.main | .node = "node2")' \
+  "$checkout/generated/plan.json" > "$scratch/candidate-plan.json"
+token_delivery 202 removed-env db-token
+wait_for queue_empty
+grep -Fq 'The migration source is on another node. Run an unfiltered deploy.' "$scratch/service.log" ||
+  fail "The worker did not log the CLI instructions for the fleet deployment."
+deployments 4 || fail "The worker continued to the next node after the fleet deployment refusal."
+rm "$scratch/fleet"
 
 cp "$checkout/flake.lock" "$scratch/accepted.lock"
 printf 'removal candidate\n' > "$scratch/lock-content"

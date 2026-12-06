@@ -1288,11 +1288,16 @@ in
       : > "$nixLog"
       : > "$sshLog"
       : > "$eventLog"
-      if PATH="$fakeBin:$PATH" NIX_LOG="$nixLog" SSH_LOG="$sshLog" EVENT_LOG="$eventLog" \
-        ${cliPkg}/bin/hostenv-provider deploy --node new-node --remote-build --skip-verification; then
-        echo "destination-only filtered migration was reported as success"
+      moveStatus=0
+      PATH="$fakeBin:$PATH" NIX_LOG="$nixLog" SSH_LOG="$sshLog" EVENT_LOG="$eventLog" \
+        ${cliPkg}/bin/hostenv-provider deploy --node new-node --remote-build --skip-verification \
+        > "$TMPDIR/filtered-move.out" 2>&1 || moveStatus=$?
+      if [[ $moveStatus != 3 ]]; then
+        cat "$TMPDIR/filtered-move.out"
+        echo "destination-only filtered migration should request an unfiltered deploy with exit status 3, got $moveStatus"
         exit 1
       fi
+      grep -F 'run an unfiltered deploy' "$TMPDIR/filtered-move.out"
       test ! -s "$nixLog"
       ! ${pkgs.gnugrep}/bin/grep -Fq 'snapshots --latest 1' "$sshLog"
       ! ${pkgs.gnugrep}/bin/grep -Fq 'CLEANUP acme-prod' "$eventLog"

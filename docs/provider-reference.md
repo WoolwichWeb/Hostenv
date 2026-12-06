@@ -72,20 +72,24 @@ deliveries for the same project can share a deployment, and a delivery received
 during a deployment schedules a follow-up. The service updates the project
 input from Git when it processes the request.
 
-If planning or deployment fails, the service logs the error and retries after
-30 seconds. Check the command output with `journalctl -u hostenv-provider`,
-correct the reported problem and check the next attempt. An interrupted
-deployment may run again, so check the affected nodes if the service stopped
-partway through.
+The service retries temporary planning and deployment failures after 30
+seconds. Run `journalctl --user -u hostenv-provider.service` as the provider
+account to read the command output. Correct the reported problem and check
+the next attempt. If the service stops or loses its database connection before
+recording the result, the deployment can run again. Check the affected nodes
+after an interruption.
 
-If the log asks for an unfiltered deployment to complete a move, run the
-provider deploy command without `--node` from the service checkout. Follow
-the [migration instructions](#moving-an-environment-to-another-node) to
-check the source and destination first.
+When the provider CLI reports that a move requires an unfiltered deployment
+(exit status 3), the service logs the reason and stops retrying that delivery.
+Update the Hostenv input in the service checkout if its CLI still reports the
+move as a generic failure. Follow the
+[migration instructions](#moving-an-environment-to-another-node) to check the
+source and destination, then deploy without `--node` from the service checkout.
 
-Stop `hostenv-provider.service` before changing its checkout by hand so the
-worker cannot change the plan at the same time. Start the service again once
-the manual work is complete. It will pick up the saved requests.
+As the provider account, run `systemctl --user stop hostenv-provider.service`
+before changing its checkout by hand. Once the manual work is complete, run
+`systemctl --user start hostenv-provider.service` to resume saved requests.
+Leave `.hostenv-provider-service.lock` in place while the service is running.
 
 #### Handle an environment removal from a webhook
 
@@ -95,16 +99,25 @@ deployment. Use the provider service's checkout, configured by
 named in that checkout's `flake.nix`, review the proposed plan, then deploy
 without a node filter if the removal is intended.
 
+Replace `acme__website` with the affected project input and preview the plan.
+
 ```sh
-nix flake update acme__website
-nix run .#hostenv-provider -- plan --dry-run
-nix run .#hostenv-provider -- plan
-nix run .#hostenv-provider -- deploy
+nix flake update acme__website &&
+  nix run .#hostenv-provider -- plan --dry-run
 ```
 
-Replace `acme__website` with the affected project input. If the removal is
+Review the environments and nodes in the preview. If the removal is
 unexpected, correct the project's environment configuration and send a new
-webhook after pushing the correction.
+webhook after pushing the correction. If the preview succeeds and shows only
+the intended changes, publish the plan and deploy.
+
+```sh
+nix run .#hostenv-provider -- plan &&
+  nix run .#hostenv-provider -- deploy
+```
+
+If planning fails, check `generated/plan.json` and `generated/flake.lock`
+before retrying. Planning can replace one before it finishes writing the other.
 
 ## Planning and deployment
 

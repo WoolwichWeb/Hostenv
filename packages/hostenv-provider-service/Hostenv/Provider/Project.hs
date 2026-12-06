@@ -23,8 +23,9 @@ import System.Posix.Files (setFileMode)
 
 import Hostenv.Provider.Command (commandErrorText, runCommand)
 import Hostenv.Provider.Config (AppConfig(..), appWorkDir, resolvePath)
-import Hostenv.Provider.DB (ProjectRow(..), SessionInfo(..), User(..), loadProjects, lockDeployment, withDb)
+import Hostenv.Provider.DB (ProjectRow(..), SessionInfo(..), User(..), loadProjects, withDb)
 import Hostenv.Provider.Gitlab (GitlabHook(..), GitlabProject(..), createGitlabWebhook, fetchGitlabProject, updateGitlabWebhook)
+import Hostenv.Provider.Repo (withCheckoutLock)
 import Hostenv.Provider.Service (CommandSpec(..), projectEnvironmentPlacements, renderFlakeTemplate, renderGitCredentials, renderProjectInputs)
 import Hostenv.Provider.Util (randomToken, sanitizeName, splitNamespace)
 import Hostenv.Provider.Webhook (loadPlan)
@@ -38,8 +39,7 @@ syncFlakeFromDb cfg = do
   pure ()
 
 addProjectFlow :: AppConfig -> SessionInfo -> Int64 -> Maybe Text -> Maybe Text -> IO (Either Text Text)
-addProjectFlow cfg sess repoId orgInput projectInput = withDb cfg $ \conn -> do
-  lockDeployment conn
+addProjectFlow cfg sess repoId orgInput projectInput = withCheckoutLock cfg $ withDb cfg $ \conn -> do
   let SessionInfo { sessionUser = User { userId = userIdVal } } = sess
   tokenRows <- query conn "SELECT git_host, token FROM gitlab_tokens WHERE user_id = ? AND project_id IS NULL ORDER BY created_at DESC LIMIT 1" (Only userIdVal)
   case tokenRows of

@@ -35,6 +35,7 @@ executable hostenv-provider-service
     cookie,
     cryptonite,
     directory,
+    filelock,
     filepath,
     http-client,
     http-client-tls,
