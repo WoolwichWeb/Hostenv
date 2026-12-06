@@ -6,8 +6,6 @@ module Hostenv.Provider.Repo
   ( ensureProviderRepo
   , ensureGitConfig
   , openUnixSocket
-  , withCheckoutLock
-  , tryWithCheckoutLock
   ) where
 
 import qualified Data.ByteString.Lazy as BL
@@ -15,7 +13,6 @@ import qualified Data.Text as T
 import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, removeFile)
 import System.Environment (setEnv)
 import System.Exit (exitFailure)
-import System.FileLock (SharedExclusive (Exclusive), withFileLock, withTryFileLock)
 import System.FilePath ((</>), takeDirectory)
 import System.IO (hPutStrLn, stderr)
 import System.Posix.Files (setFileMode)
@@ -24,19 +21,6 @@ import Network.Socket (Family (AF_UNIX), Socket, SocketType (Stream), SockAddr (
 import Hostenv.Provider.Command (runCommandOrDie)
 import Hostenv.Provider.Config (AppConfig(..), appWorkDir)
 import Hostenv.Provider.Service (CommandSpec(..))
-
--- All service operations that write the checkout share this file. The lock
--- stays held if the database connection closes during a deployment.
-checkoutLockPath :: AppConfig -> FilePath
-checkoutLockPath cfg = appWorkDir cfg </> ".hostenv-provider-service.lock"
-
-withCheckoutLock :: AppConfig -> IO a -> IO a
-withCheckoutLock cfg action =
-  withFileLock (checkoutLockPath cfg) Exclusive (const action)
-
-tryWithCheckoutLock :: AppConfig -> IO a -> IO (Maybe a)
-tryWithCheckoutLock cfg action =
-  withTryFileLock (checkoutLockPath cfg) Exclusive (const action)
 
 ensureProviderRepo :: AppConfig -> IO ()
 ensureProviderRepo cfg = do

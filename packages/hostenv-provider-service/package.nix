@@ -13,7 +13,6 @@
     "containers"
     "cookie"
     "cryptonite"
-    "filelock"
     "http-client"
     "http-client-tls"
     "http-types"

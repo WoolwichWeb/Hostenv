@@ -6,6 +6,8 @@ module Hostenv.Provider.DB
   , SessionInfo(..)
   , ProjectRow(..)
   , withDb
+  , deploymentLockKey
+  , lockDeployment
   , ensureSchema
   , loadProjects
   , getSessionInfo
@@ -79,10 +81,18 @@ withDb cfg action =
     Nothing -> error "Provider database is not configured."
     Just connStr -> bracket (connectPostgreSQL connStr) close action
 
+-- Serialise service operations that change the shared provider checkout.
+deploymentLockKey :: Int64
+deploymentLockKey = 0x686f7374656e76
+
+lockDeployment :: Connection -> IO ()
+lockDeployment conn = do
+  _ <- query conn "SELECT TRUE FROM pg_advisory_lock(?)" (Only deploymentLockKey) :: IO [Only Bool]
+  pure ()
+
 ensureSchema :: AppConfig -> IO ()
 ensureSchema cfg = withDb cfg $ \conn -> withTransaction conn $ do
-  -- Serialise schema creation when two services start against the same database.
-  _ <- query conn "SELECT TRUE FROM pg_advisory_xact_lock(?)" (Only (0x686f7374656e76 :: Int64)) :: IO [Only Bool]
+  lockDeployment conn
   let migrations :: [Query]
       migrations =
         [ "DO $$ BEGIN CREATE TYPE hostenv_role AS ENUM ('admin','user'); EXCEPTION WHEN duplicate_object THEN null; END $$;"

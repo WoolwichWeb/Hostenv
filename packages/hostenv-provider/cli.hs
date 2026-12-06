@@ -2096,8 +2096,7 @@ runDeploy mNode mCfTokenOverride mCfZoneOverride mSigningKeyPath forceRemoteBuil
                                     <> sourceNode
                                     <> " also needs to be finalised; run an unfiltered deploy"
                                 )
-                        -- The provider service treats this status as requiring operator action.
-                        Sh.exitWith (ExitFailure 3)
+                        Sh.exitWith (ExitFailure 1)
 
             let remoteBuildMap = planNodeRemoteBuild plan
             let usesRemoteBuild nodeName = forceRemoteBuild || nodeUsesRemoteBuild remoteBuildMap nodeName

@@ -2,12 +2,11 @@
 
 module Main where
 
-import Hostenv.Provider.Config (appWorkDir, loadConfig)
-import Hostenv.Provider.DB (ensureSchema)
+import Hostenv.Provider.Config (loadConfig)
+import Hostenv.Provider.DB (ensureSchema, lockDeployment, withDb)
 import Hostenv.Provider.Project (syncFlakeFromDb)
-import Hostenv.Provider.Repo (ensureGitConfig, ensureProviderRepo, withCheckoutLock)
+import Hostenv.Provider.Repo (ensureGitConfig, ensureProviderRepo)
 import Hostenv.Provider.Server (runServer)
-import System.Directory (createDirectoryIfMissing)
 import System.Environment (getArgs)
 import System.Exit (exitFailure)
 import System.IO (hPutStrLn, stderr)
@@ -20,8 +19,8 @@ main = do
       _ -> dieWithUsage
     cfg <- loadConfig configPath
     ensureSchema cfg
-    createDirectoryIfMissing True (appWorkDir cfg)
-    withCheckoutLock cfg $ do
+    withDb cfg $ \conn -> do
+      lockDeployment conn
       ensureProviderRepo cfg
       ensureGitConfig cfg
       syncFlakeFromDb cfg

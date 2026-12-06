@@ -291,7 +291,7 @@ runWebhookWith runner readPlan cfg ref = withCandidateLock cfg.whWorkDir $ \cand
   checkRemovals previousEnvironments currentEnvironments
   placements <- ExceptT (pure (mapPlanError (projectEnvironmentPlacements ref.prOrg ref.prProject current)))
   let nodes = sort . nub $ map snd placements
-  deploys <- traverse deployNode nodes
+  deploys <- lift (traverse deployNode nodes)
   pure (WebhookResult nodes deploys (all (\result -> result.deploySuccess) deploys))
   where
     nixFlags = ["--extra-experimental-features", "nix-command flakes"]
@@ -312,12 +312,10 @@ runWebhookWith runner readPlan cfg ref = withCandidateLock cfg.whWorkDir $ \cand
             <> ". Follow 'Handle an environment removal from a webhook' in docs/provider-reference.md. Use `nix run .#hostenv-provider -- deploy` to reconcile the fleet."))
 
     deployNode node = do
-      outcome <- lift (runner (spec ["run", ".#hostenv-provider", "--", "deploy", "--node", node] cfg.whWorkDir))
-      case outcome of
-        Right out -> pure (DeployResult node True out.outStdout out.outStderr)
-        Left err | err.errExit == ExitFailure 3 ->
-          throwE (WebhookFleetDeployRequired (T.strip (err.errStderr <> "\n" <> err.errStdout)))
-        Left err -> pure (DeployResult node False err.errStdout err.errStderr)
+      outcome <- runner (spec ["run", ".#hostenv-provider", "--", "deploy", "--node", node] cfg.whWorkDir)
+      pure $ case outcome of
+        Right out -> DeployResult node True out.outStdout out.outStderr
+        Left err -> DeployResult node False err.errStdout err.errStderr
 
 withCandidateLock :: FilePath -> (FilePath -> IO a) -> IO a
 withCandidateLock workDir action =

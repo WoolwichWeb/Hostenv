@@ -26,8 +26,7 @@ import Servant
 
 import Hostenv.Provider.Command (commandErrorText, runCommand)
 import Hostenv.Provider.Config (AppConfig(..))
-import Hostenv.Provider.DB (withDb)
-import Hostenv.Provider.Repo (tryWithCheckoutLock)
+import Hostenv.Provider.DB (deploymentLockKey, withDb)
 import Hostenv.Provider.Http (ErrorResponse(..), errorWithBody)
 import Hostenv.Provider.Service
   ( DeployResult(..)
@@ -127,43 +126,48 @@ resolveFileSecret cfg hash ref = do
     Nothing -> traverse readSecret cfg.appWebhookSecretFile
 
 
--- Hold the checkout lock until the outcome is recorded. Keep the queue
--- transaction short so deliveries can still schedule a follow-up.
+-- The connection holds the checkout lock until the attempt is recorded.
+-- Run the deployment outside a transaction so PostgreSQL's idle transaction
+-- timeout cannot release the lock while commands are still running.
 runWebhookWorker :: AppConfig -> IO ()
 runWebhookWorker cfg = forever $ do
-  result <- trySynchronous $ tryWithCheckoutLock cfg $ withDb cfg $ \conn -> do
-    rows <- query_ conn
-      "SELECT event.id, event.generation, COALESCE(project.org, event.legacy_org), COALESCE(project.project, event.legacy_project) FROM webhook_events AS event LEFT JOIN projects AS project ON project.id = event.project_id WHERE event.available_at <= now() ORDER BY event.available_at, event.id LIMIT 1"
-    case rows of
-      [(eventId, generation, org, project)] -> do
-        let finish = withTransaction conn $ do
-              deleted <- execute conn "DELETE FROM webhook_events WHERE id = ? AND generation = ?" (eventId :: Int64, generation :: Int64)
-              -- A newer delivery goes behind the other ready projects.
-              when (deleted == 0) $ do
-                _ <- execute conn "UPDATE webhook_events SET available_at = clock_timestamp() WHERE id = ?" (Only eventId)
-                pure ()
-            retry = do
-              _ <- execute conn "UPDATE webhook_events SET available_at = clock_timestamp() + interval '30 seconds' WHERE id = ?" (Only eventId)
-              pure ()
-        outcome <- trySynchronous $ runWebhookWith (runCommand cfg) BL.readFile cfg.appWebhookConfig (ProjectRef org project)
-        case outcome of
-          Right (Right success) | success.webhookOk -> do
-            logOperator ("Finished the delivery for " <> org <> "/" <> project <> ".")
-            finish
-          Right (Left (WebhookFleetDeployRequired msg)) -> do
-            logOperator (org <> "/" <> project <> ". " <> msg)
-            finish
-          _ -> do
-            logOperator (org <> "/" <> project <> " will be retried. " <> failureDetails outcome)
-            retry
-        pure True
+  result <- trySynchronous $ withDb cfg $ \conn -> do
+    locks <- query conn "SELECT pg_try_advisory_lock(?)" (Only deploymentLockKey)
+    case locks of
+      [Only True] -> do
+        rows <- query_ conn
+          "SELECT event.id, event.generation, COALESCE(project.org, event.legacy_org), COALESCE(project.project, event.legacy_project) FROM webhook_events AS event LEFT JOIN projects AS project ON project.id = event.project_id WHERE event.available_at <= now() ORDER BY event.available_at, event.id LIMIT 1"
+        case rows of
+          [(eventId, generation, org, project)] -> do
+            let finish = withTransaction conn $ do
+                  deleted <- execute conn "DELETE FROM webhook_events WHERE id = ? AND generation = ?" (eventId :: Int64, generation :: Int64)
+                  -- A newer delivery goes behind the other ready projects.
+                  when (deleted == 0) $ do
+                    _ <- execute conn "UPDATE webhook_events SET available_at = clock_timestamp() WHERE id = ?" (Only eventId)
+                    pure ()
+                retry = do
+                  _ <- execute conn "UPDATE webhook_events SET available_at = clock_timestamp() + interval '30 seconds' WHERE id = ?" (Only eventId)
+                  pure ()
+            outcome <- trySynchronous $ runWebhookWith (runCommand cfg) BL.readFile cfg.appWebhookConfig (ProjectRef org project)
+            case outcome of
+              Right (Right success) | success.webhookOk -> do
+                logOperator ("Finished the delivery for " <> org <> "/" <> project <> ".")
+                finish
+              Right (Left (WebhookFleetDeployRequired msg)) -> do
+                logOperator (org <> "/" <> project <> ". " <> msg)
+                finish
+              _ -> do
+                logOperator (org <> "/" <> project <> " will be retried. " <> failureDetails outcome)
+                retry
+            pure True
+          _ -> pure False
       _ -> pure False
   case result of
     Left err -> do
       logOperator ("Could not process a saved delivery. " <> T.pack (displayException err))
       threadDelay 5000000
-    Right (Just True) -> pure ()
-    Right _ -> threadDelay 1000000
+    Right False -> threadDelay 1000000
+    Right True -> pure ()
 
 trySynchronous :: IO a -> IO (Either SomeException a)
 trySynchronous = tryJust $ \err -> case fromException err :: Maybe SomeAsyncException of
