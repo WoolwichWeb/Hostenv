@@ -50,14 +50,24 @@ loadPlan cfg =
 
 webhookHandler :: AppConfig -> Text -> Maybe Text -> Maybe Text -> BL.ByteString -> Handler NoContent
 webhookHandler cfg address mHubSig mGitlabToken rawBody = do
-  (projectId, ref, secret) <- resolveWebhook cfg address
+  (credential, ref, secret) <- resolveWebhook cfg address
   verifyWebhook secret mHubSig mGitlabToken rawBody
-  saved <- liftIO $ withDb cfg $ \conn -> case projectId of
-    Just pid ->
+  saved <- liftIO $ withDb cfg $ \conn -> case credential of
+    DatabaseSecret pid ->
       execute conn
         "INSERT INTO webhook_events (project_id) SELECT projects.id FROM projects JOIN webhooks ON webhooks.project_id = projects.id WHERE projects.id = ? AND projects.default_env_hash = ? AND webhooks.secret = ? FOR KEY SHARE OF projects, webhooks ON CONFLICT (project_id) DO UPDATE SET generation = webhook_events.generation + 1"
         (pid, address, TE.decodeUtf8 <$> secret)
-    Nothing -> withTransaction conn $ do
+    LegacyFileSecret (Just pid) -> withTransaction conn $ do
+      -- Serialise with insertion of the project's database credential.
+      matches <- query conn
+        "SELECT id FROM projects WHERE id = ? AND default_env_hash = ? AND org = ? AND project = ? FOR UPDATE"
+        (pid, address, ref.prOrg, ref.prProject)
+      if matches == [Only pid]
+        then execute conn
+          "INSERT INTO webhook_events (project_id) SELECT ? WHERE NOT EXISTS (SELECT FROM webhooks WHERE project_id = ?) ON CONFLICT (project_id) DO UPDATE SET generation = webhook_events.generation + 1"
+          (pid, pid)
+        else pure 0
+    LegacyFileSecret Nothing -> withTransaction conn $ do
       registrations <- query conn "SELECT id FROM projects WHERE org = ? AND project = ? FOR KEY SHARE" (ref.prOrg, ref.prProject)
       case registrations of
         [Only pid] ->
@@ -74,7 +84,9 @@ webhookHandler cfg address mHubSig mGitlabToken rawBody = do
 
 -- Webhook signature resolution
 
-resolveWebhook :: AppConfig -> Text -> Handler (Maybe Int64, ProjectRef, Maybe BS.ByteString)
+data WebhookCredential = DatabaseSecret Int64 | LegacyFileSecret (Maybe Int64)
+
+resolveWebhook :: AppConfig -> Text -> Handler (WebhookCredential, ProjectRef, Maybe BS.ByteString)
 resolveWebhook cfg address = do
   registrations <- liftIO $ case cfg.appDbConnString of
     Nothing -> pure []
@@ -83,19 +95,29 @@ resolveWebhook cfg address = do
         "SELECT projects.id, projects.org, projects.project, webhooks.secret FROM projects LEFT JOIN webhooks ON webhooks.project_id = projects.id WHERE projects.default_env_hash = ?"
         (Only address)
   case registrations of
-    [(projectId, org, project, secret)] ->
-      pure (Just projectId, ProjectRef org project, TE.encodeUtf8 <$> secret)
-    []
-      | "project-" `T.isPrefixOf` address -> throwError err404
+    [(projectId, org, project, Just secret)] ->
+      pure (DatabaseSecret projectId, ProjectRef org project, Just (TE.encodeUtf8 secret))
+    [(projectId, org, project, Nothing)]
+      | isStableAddress -> pure (DatabaseSecret projectId, ProjectRef org project, Nothing)
       | otherwise -> do
-          planRaw <- liftIO (loadPlan cfg)
-          case projectForHash address planRaw of
-            Left "webhook hash not found in plan.json" -> throwError err404
-            Left msg -> throwError (errorWithBody err500 (ErrorResponse msg Nothing Nothing Nothing Nothing))
-            Right ref -> do
-              secret <- liftIO (resolveFileSecret cfg address ref)
-              pure (Nothing, ref, secret)
+          ref <- resolvePlanAddress
+          unless (ref == ProjectRef org project) (throwError err404)
+          fileCredential (Just projectId) ref
+    []
+      | isStableAddress -> throwError err404
+      | otherwise -> resolvePlanAddress >>= fileCredential Nothing
     _ -> throwError (errorWithBody err500 (ErrorResponse "More than one project has this webhook address. Check the provider database before retrying." Nothing Nothing Nothing Nothing))
+  where
+    isStableAddress = "project-" `T.isPrefixOf` address
+    resolvePlanAddress = do
+      planRaw <- liftIO (loadPlan cfg)
+      case projectForHash address planRaw of
+        Left "webhook hash not found in plan.json" -> throwError err404
+        Left msg -> throwError (errorWithBody err500 (ErrorResponse msg Nothing Nothing Nothing Nothing))
+        Right ref -> pure ref
+    fileCredential projectId ref = do
+      secret <- liftIO (resolveFileSecret cfg address ref)
+      pure (LegacyFileSecret projectId, ref, secret)
 
 verifyWebhook :: Maybe BS.ByteString -> Maybe Text -> Maybe Text -> BL.ByteString -> Handler ()
 verifyWebhook secretValue mHubSig mGitlabToken rawBody = do

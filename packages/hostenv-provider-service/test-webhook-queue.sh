@@ -4,7 +4,7 @@ set -euo pipefail
 service=$1
 scratch=$(mktemp -d /tmp/hostenv-webhook.XXXXXX)
 checkout=$scratch/checkout
-mkdir -p "$scratch/bin" "$checkout/generated"
+mkdir -p "$scratch/bin" "$scratch/repository"
 export WEBHOOK_TEST_DIR="$scratch"
 export XDG_STATE_HOME="$scratch/local-state"
 
@@ -58,12 +58,15 @@ MOCK
 chmod +x "$scratch/bin/nix"
 export PATH="$scratch/bin:$PATH"
 
-printf '{}\n' > "$checkout/flake.nix"
-printf 'original\n' > "$checkout/flake.lock"
+printf '{}\n' > "$scratch/repository/flake.nix"
+printf 'original\n' > "$scratch/repository/flake.lock"
 printf 'candidate\n' > "$scratch/lock-content"
-git -C "$checkout" init -q
-git -C "$checkout" add -f flake.nix flake.lock
-printf '%s\n' '{"environments":{"main":{"node":"node1","hostenv":{"organisation":"acme","project":"site","projectNameHash":"current-env"}},"manual":{"node":"node1","hostenv":{"organisation":"manual","project":"site","projectNameHash":"manual-env"}}}}' > "$scratch/candidate-plan.json"
+git -C "$scratch/repository" init -q
+git -C "$scratch/repository" add -- flake.nix flake.lock
+git -C "$scratch/repository" -c user.name='Test' -c user.email='test@example.test' commit -qm 'Create provider fixture.'
+git clone --quiet "$scratch/repository" "$checkout"
+mkdir "$checkout/generated"
+printf '%s\n' '{"environments":{"main":{"node":"node1","hostenv":{"organisation":"acme","project":"site","projectNameHash":"current-env"}},"manual":{"node":"node1","hostenv":{"organisation":"manual","project":"site","projectNameHash":"manual-env"}},"foreign":{"node":"node1","hostenv":{"organisation":"manual","project":"site","projectNameHash":"foreign-env"}}}}' > "$scratch/candidate-plan.json"
 cp "$scratch/candidate-plan.json" "$checkout/generated/plan.json"
 printf 'file-token\n' > "$scratch/secret"
 touch "$scratch/deployments" "$scratch/nix.log" "$scratch/service.log"
@@ -92,7 +95,7 @@ db() { psql -X -qAt -h "$scratch" -d hostenv_provider -v ON_ERROR_STOP=1 "$@"; }
 db -c "ALTER DATABASE hostenv_provider SET idle_in_transaction_session_timeout = '500ms'"
 
 jq -n --arg dir "$scratch" '{
-  dataDir: ($dir + "/checkout"), repoSource: ($dir + "/checkout"), flakeRoot: ".",
+  dataDir: ($dir + "/checkout"), flakeRoot: ".",
   listenSocket: ($dir + "/service.sock"), webhookSecretFile: ($dir + "/secret"), webhookSecretsDir: null,
   webhookHost: "hosting.test", uiBasePath: "/ui", uiBaseUrl: "https://hosting.test",
   dbUri: ("host=" + $dir + " dbname=hostenv_provider"), gitlabOAuthSecretsFile: null, gitlabHosts: [],
@@ -121,6 +124,18 @@ token_delivery() {
 queue_empty() { [[ $(db -c 'SELECT count(*) FROM webhook_events') == 0 ]]; }
 queued_for_retry() { [[ $(db -c 'SELECT count(*) FROM webhook_events WHERE available_at > now()') == 1 ]]; }
 deployments() { [[ $(wc -l < "$scratch/deployments") == "$1" ]]; }
+
+mkdir "$scratch/snapshot"
+git -C "$scratch/repository" archive HEAD | tar -x -C "$scratch/snapshot"
+jq --arg dir "$scratch" '.dataDir = ($dir + "/snapshot") |
+  .listenSocket = ($dir + "/snapshot.sock")' "$scratch/config.json" > "$scratch/snapshot.json"
+snapshot_status=0
+timeout 10 "$service" --config "$scratch/snapshot.json" > "$scratch/snapshot.log" 2>&1 || snapshot_status=$?
+if [[ $snapshot_status != 1 ]] || ! grep -Fq 'needs a Git clone' "$scratch/snapshot.log" || [[ -e "$scratch/snapshot.sock" ]]; then
+  cat "$scratch/snapshot.log" >&2
+  fail "Expected startup to reject an exported provider directory and ask for a Git clone."
+fi
+
 start_service
 
 expect_checkout_rejection() {
@@ -134,8 +149,9 @@ expect_checkout_rejection() {
 
 jq --arg dir "$scratch" '.dataDir = ($dir + "/different-checkout") |
   .listenSocket = ($dir + "/different.sock")' "$scratch/config.json" > "$scratch/different.json"
+git clone --quiet "$scratch/repository" "$scratch/different-checkout"
 expect_checkout_rejection "$scratch/different.json" "$XDG_STATE_HOME" "$scratch/different.log"
-[[ ! -e "$scratch/different.sock" && ! -e "$scratch/different-checkout/flake.nix" ]] ||
+[[ ! -e "$scratch/different.sock" && ! -e "$scratch/different-checkout/generated/state.json" ]] ||
   fail "The rejected service opened its socket or prepared its checkout."
 
 jq --arg dir "$scratch" '.listenSocket = ($dir + "/other-installation.sock")' \
@@ -156,8 +172,11 @@ wait_for peer_ready
 
 db <<'SQL'
 INSERT INTO projects (org, project, git_host, repo_id, repo_url, repo_path, flake_input, default_env_hash)
-VALUES ('acme','site','gitlab.test',1,'https://gitlab.test/acme/site','acme/site','acme__site','removed-env');
-INSERT INTO webhooks (project_id, secret) SELECT id, 'db-token' FROM projects;
+VALUES ('acme','site','gitlab.test',1,'https://gitlab.test/acme/site','acme/site','acme__site','removed-env'),
+       ('manual','site','gitlab.test',2,'https://gitlab.test/manual/site','manual/site','manual__site','manual-env'),
+       ('wrong','site','gitlab.test',3,'https://gitlab.test/wrong/site','wrong/site','wrong__site','foreign-env'),
+       ('stable','site','gitlab.test',4,'https://gitlab.test/stable/site','stable/site','stable__site','project-stable');
+INSERT INTO webhooks (project_id, secret) SELECT id, 'db-token' FROM projects WHERE repo_id = 1;
 INSERT INTO users (gitlab_user_id, username, name, role) VALUES (42,'admin','Admin','admin'),(43,'user','User','user');
 INSERT INTO sessions (id,user_id,csrf_token,expires_at) SELECT username,id,'csrf',now()+interval '1 day' FROM users;
 SQL
@@ -166,7 +185,9 @@ SQL
 [[ $(http --cookie hostenv_session=user http://localhost/ui) == 403 ]] || fail "A regular user could open the admin page."
 
 token_delivery 401 removed-env file-token
+token_delivery 401 project-stable file-token
 token_delivery 404 project-missing db-token
+token_delivery 404 foreign-env file-token
 delivery 415 removed-env -H 'Content-Type: text/plain' -H 'X-Gitlab-Token: db-token'
 queue_empty || fail "An unauthenticated or unsupported request entered the queue."
 
@@ -200,13 +221,15 @@ touch "$scratch/fail"
 delivery 202 manual-env -H 'Content-Type: application/octet-stream' -H 'X-Gitlab-Token: file-token'
 wait_for queued_for_retry
 stop_service
-[[ $(db -c "SELECT count(*) FROM webhook_events WHERE legacy_org = 'manual' AND legacy_project = 'site'") == 1 ]] ||
+[[ $(db -c "SELECT count(*) FROM webhook_events JOIN projects ON projects.id = webhook_events.project_id WHERE projects.repo_id = 2") == 1 ]] ||
   fail "The failed delivery did not survive shutdown."
 rm "$scratch/fail"
 db -c 'UPDATE webhook_events SET available_at = now()'
 start_service
 wait_for queue_empty
 deployments 5 || fail "The worker did not retry the saved delivery after restart."
+db -c "INSERT INTO webhooks (project_id, secret) SELECT id, 'new-db-token' FROM projects WHERE repo_id = 2"
+token_delivery 401 manual-env file-token
 
 jq '.environments += {
       extra: (.environments.main | .node = "node2"),

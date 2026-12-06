@@ -32,7 +32,6 @@ import Hostenv.Provider.Service (GitlabSecrets, WebhookConfig(..), readGitlabSec
 
 data AppConfig = AppConfig
   { appDataDir :: FilePath
-  , appRepoSource :: FilePath
   , appFlakeRoot :: FilePath
   , appListenSocket :: FilePath
   , appWebhookSecretFile :: Maybe FilePath
@@ -52,7 +51,6 @@ data AppConfig = AppConfig
 
 data ProviderConfigFile = ProviderConfigFile
   { dataDir :: FilePath
-  , repoSource :: FilePath
   , flakeRoot :: FilePath
   , listenSocket :: FilePath
   , webhookSecretFile :: Maybe FilePath
@@ -108,7 +106,6 @@ loadConfig configPath = do
   pure
     AppConfig
       { appDataDir = providerCfg.dataDir
-      , appRepoSource = providerCfg.repoSource
       , appFlakeRoot = providerCfg.flakeRoot
       , appListenSocket = providerCfg.listenSocket
       , appWebhookSecretFile = providerCfg.webhookSecretFile

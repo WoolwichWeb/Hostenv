@@ -3,7 +3,8 @@
 {-# LANGUAGE OverloadedStrings #-}
 
 module Hostenv.Provider.Repo
-  ( ensureProviderRepo
+  ( checkProviderCheckout
+  , ensureProviderState
   , ensureGitConfig
   , openUnixSocket
   , withCheckoutLock
@@ -12,23 +13,23 @@ module Hostenv.Provider.Repo
   ) where
 
 import Control.Exception (bracketOnError, finally)
-import Control.Monad (void)
+import Control.Monad (unless, void)
 import qualified Data.ByteString.Lazy as BL
 import qualified Data.Text as T
 import qualified Data.Text.IO as TIO
-import System.Directory (XdgDirectory (XdgState), canonicalizePath, createDirectoryIfMissing, doesDirectoryExist, doesFileExist, getXdgDirectory, removeFile, renameFile)
+import System.Directory (XdgDirectory (XdgState), canonicalizePath, createDirectoryIfMissing, doesFileExist, getXdgDirectory, removeFile, renameFile)
 import System.Environment (setEnv)
 import System.Exit (exitFailure)
 import System.FileLock (SharedExclusive (Exclusive), withFileLock, withTryFileLock)
 import System.FilePath ((</>), takeDirectory)
-import System.IO (hClose, hPutStrLn, openTempFile, stderr)
+import System.IO (hClose, openTempFile, stderr)
 import System.IO.Error (isDoesNotExistError, tryIOError)
 import System.Posix.Files (setFileMode)
 import Network.Socket (Family (AF_UNIX), Socket, SocketType (Stream), SockAddr (SockAddrUnix), bind, defaultProtocol, listen, socket)
 
-import Hostenv.Provider.Command (runCommandOrDie)
+import Hostenv.Provider.Command (commandErrorText, runCommand)
 import Hostenv.Provider.Config (AppConfig(..), appWorkDir)
-import Hostenv.Provider.Service (CommandSpec(..))
+import Hostenv.Provider.Service (CommandOutput(..), CommandSpec(..))
 import Hostenv.Provider.Util (randomToken)
 
 -- Keep the installation identifier outside the checkout. A copy of the
@@ -72,29 +73,31 @@ tryWithCheckoutLock :: AppConfig -> IO a -> IO (Maybe a)
 tryWithCheckoutLock cfg action =
   withTryFileLock (checkoutLockPath cfg) Exclusive (const action)
 
-ensureProviderRepo :: AppConfig -> IO ()
-ensureProviderRepo cfg = do
-  let AppConfig { appDataDir = dataDir, appRepoSource = repoSource } = cfg
-  createDirectoryIfMissing True dataDir
+checkProviderCheckout :: AppConfig -> IO ()
+checkProviderCheckout cfg = do
+  let workDir = appWorkDir cfg
+  result <- runCommand cfg (CommandSpec "git" ["rev-parse", "--show-toplevel"] workDir)
+  case result of
+    Left err -> failCheckout (commandErrorText err)
+    Right out -> do
+      root <- canonicalizePath cfg.appDataDir
+      unless (T.pack root == T.dropWhileEnd (== '\n') out.outStdout) $
+        failCheckout ("Git found a checkout rooted at " <> T.strip out.outStdout <> ".")
+  hasFlake <- doesFileExist (workDir </> "flake.nix")
+  unless hasFlake $
+    failCheckout ("There is no flake.nix in " <> T.pack workDir <> ". Check flakeRoot in the service configuration.")
+  where
+    failCheckout message = do
+      TIO.hPutStrLn stderr ("The provider service needs a Git clone in " <> T.pack cfg.appDataDir
+        <> ". Clone the provider repository there as the provider account before starting the service. " <> message)
+      exitFailure
+
+ensureProviderState :: AppConfig -> IO ()
+ensureProviderState cfg = do
   createDirectoryIfMissing True (appWorkDir cfg </> "generated")
-  let flakePath = appWorkDir cfg </> "flake.nix"
   let statePath = appWorkDir cfg </> "generated" </> "state.json"
-  hasFlake <- doesFileExist flakePath
-  if hasFlake
-    then pure ()
-    else do
-      srcExists <- doesDirectoryExist repoSource
-      if srcExists
-        then do
-          let srcContents = repoSource </> "."
-          runCommandOrDie cfg (CommandSpec "cp" ["-a", "-n", T.pack srcContents, T.pack dataDir] dataDir)
-        else do
-          hPutStrLn stderr ("hostenv-provider-service: provider repository source not found: " <> repoSource)
-          exitFailure
   hasState <- doesFileExist statePath
-  if hasState
-    then pure ()
-    else BL.writeFile statePath "{}\n"
+  unless hasState (BL.writeFile statePath "{}\n")
 
 ensureGitConfig :: AppConfig -> IO ()
 ensureGitConfig cfg = do

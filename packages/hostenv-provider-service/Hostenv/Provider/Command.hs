@@ -4,7 +4,6 @@
 
 module Hostenv.Provider.Command
   ( runCommand
-  , runCommandOrDie
   , renderCommand
   , commandErrorText
   ) where
@@ -13,8 +12,7 @@ import qualified Data.ByteString.Lazy as BL
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Text.Encoding.Error (lenientDecode)
-import System.Exit (ExitCode (..), exitFailure)
-import System.IO (hPutStrLn, stderr)
+import System.Exit (ExitCode (..))
 import System.IO.Error (tryIOError)
 import qualified System.Process.Typed as Proc
 
@@ -34,16 +32,6 @@ runCommand _ spec = do
     Right (code, out, err) -> Left (Service.CommandError spec code (decode out) (decode err))
   where
     decode = TE.decodeUtf8With lenientDecode . BL.toStrict
-
-runCommandOrDie :: AppConfig -> CommandSpec -> IO ()
-runCommandOrDie cfg spec = do
-  res <- runCommand cfg spec
-  case res of
-    Right _ -> pure ()
-    Left err -> do
-      hPutStrLn stderr ("hostenv-provider-service: command failed: " <> T.unpack (renderCommand err.errSpec))
-      hPutStrLn stderr (T.unpack err.errStderr)
-      exitFailure
 
 renderCommand :: CommandSpec -> T.Text
 renderCommand spec = T.unwords (spec.cmdName : spec.cmdArgs)

@@ -96,15 +96,19 @@ named in that checkout's `flake.nix`, review the proposed plan, then deploy
 without a node filter if the removal is intended.
 
 ```sh
-nix flake update acme__website
-nix run .#hostenv-provider -- plan --dry-run
-nix run .#hostenv-provider -- plan
-nix run .#hostenv-provider -- deploy
+nix flake update acme__website &&
+  nix run .#hostenv-provider -- plan --dry-run
 ```
 
 Replace `acme__website` with the affected project input. If the removal is
 unexpected, correct the project's environment configuration and send a new
-webhook after pushing the correction.
+webhook after pushing the correction. If planning succeeds and the preview
+shows the intended removal, publish the plan and deploy.
+
+```sh
+nix run .#hostenv-provider -- plan &&
+  nix run .#hostenv-provider -- deploy
+```
 
 ## Planning and deployment
 

@@ -16,7 +16,6 @@ in
       proxySocket = "http://unix:${cfg.listenSocket}:/";
       configFile = pkgs.writeText "hostenv-provider-config.json" (builtins.toJSON {
         dataDir = cfg.dataDir;
-        repoSource = toString cfg.repoSource;
         flakeRoot = cfg.flakeRoot;
         listenSocket = cfg.listenSocket;
         webhookSecretFile = cfg.webhookSecretFile;
@@ -66,7 +65,7 @@ in
         dataDir = lib.mkOption {
           type = lib.types.str;
           default = "${config.hostenv.dataDir}/hostenv-provider";
-          description = "Working directory used by the provider service.";
+          description = "Directory containing the provider's Git clone, owned by the provider account.";
         };
 
         listenSocket = lib.mkOption {
@@ -147,16 +146,10 @@ in
           description = "Path to the flake template (relative to flakeRoot if not absolute).";
         };
 
-        repoSource = lib.mkOption {
-          type = lib.types.oneOf [ lib.types.path lib.types.str ];
-          default = config.hostenv.root;
-          description = "Provider repository to copy into dataDir when the working copy is missing.";
-        };
-
         flakeRoot = lib.mkOption {
           type = lib.types.str;
           default = ".";
-          description = "Subdirectory within repoSource that contains flake.nix.";
+          description = "Subdirectory within the Git clone that contains flake.nix.";
         };
       };
 

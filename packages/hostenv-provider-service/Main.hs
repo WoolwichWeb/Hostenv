@@ -2,13 +2,12 @@
 
 module Main where
 
-import Hostenv.Provider.Config (appWorkDir, loadConfig)
+import Hostenv.Provider.Config (loadConfig)
 import qualified Data.Text.IO as TIO
 import Hostenv.Provider.DB (bindWebhookQueue, ensureSchema)
 import Hostenv.Provider.Project (syncFlakeFromDb)
-import Hostenv.Provider.Repo (checkoutIdentity, ensureGitConfig, ensureProviderRepo, withCheckoutLock)
+import Hostenv.Provider.Repo (checkProviderCheckout, checkoutIdentity, ensureGitConfig, ensureProviderState, withCheckoutLock)
 import Hostenv.Provider.Server (runServer)
-import System.Directory (createDirectoryIfMissing)
 import System.Environment (getArgs)
 import System.Exit (exitFailure)
 import System.IO (hPutStrLn, stderr)
@@ -20,8 +19,8 @@ main = do
       ["--config", path] -> pure path
       _ -> dieWithUsage
     cfg <- loadConfig configPath
+    checkProviderCheckout cfg
     ensureSchema cfg
-    createDirectoryIfMissing True (appWorkDir cfg)
     (installation, checkout) <- checkoutIdentity cfg
     binding <- bindWebhookQueue cfg installation checkout
     case binding of
@@ -30,7 +29,7 @@ main = do
         exitFailure
       Right () -> pure ()
     withCheckoutLock cfg $ do
-      ensureProviderRepo cfg
+      ensureProviderState cfg
       ensureGitConfig cfg
       syncFlakeFromDb cfg
     runServer cfg
