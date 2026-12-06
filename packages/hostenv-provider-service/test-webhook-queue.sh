@@ -132,14 +132,18 @@ touch "$scratch/hold"
 signature=$(printf '%s' '{ "test": 1 }' | openssl dgst -sha256 -hmac db-token -hex)
 delivery 202 removed-env -H 'Content-Type: application/json' -H "X-Hub-Signature-256: sha256=${signature##* }"
 wait_for deployments 1
-# Keep the deployment running past the transaction timeout.
-sleep 1
 [[ $(db -c "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND state = 'idle in transaction'") == 0 ]] ||
   fail "The worker held an open transaction during deployment."
 token_delivery 202 removed-env db-token
 token_delivery 202 current-env file-token
 [[ $(db -c 'SELECT generation FROM webhook_events') == 3 ]] || fail "Deliveries during deployment did not coalesce."
+rm "$scratch/hold"
+wait_for queue_empty
+deployments 2 || fail "The worker should make one follow-up deployment."
 
+touch "$scratch/hold"
+token_delivery 202 removed-env db-token
+wait_for deployments 3
 pg_ctl -D "$scratch/db" -m fast -w restart -l "$scratch/postgres.log"
 lock_status=0
 flock -n -E 75 "$checkout/.hostenv-provider-service.lock" true || lock_status=$?
@@ -147,7 +151,7 @@ flock -n -E 75 "$checkout/.hostenv-provider-service.lock" true || lock_status=$?
 
 rm "$scratch/hold"
 wait_for queue_empty
-deployments 2 || fail "The worker should make one follow-up deployment."
+deployments 3 || fail "The worker repeated a completed deployment after PostgreSQL restarted."
 
 touch "$scratch/fail"
 delivery 202 manual-env -H 'Content-Type: application/octet-stream' -H 'X-Gitlab-Token: file-token'
@@ -159,7 +163,7 @@ rm "$scratch/fail"
 db -c 'UPDATE webhook_events SET available_at = now()'
 start_service
 wait_for queue_empty
-deployments 4 || fail "The worker did not retry the saved delivery after restart."
+deployments 5 || fail "The worker did not retry the saved delivery after restart."
 
 touch "$scratch/fleet"
 jq '.environments.extra = (.environments.main | .node = "node2")' \
@@ -168,7 +172,7 @@ token_delivery 202 removed-env db-token
 wait_for queue_empty
 grep -Fq 'The migration source is on another node. Run an unfiltered deploy.' "$scratch/service.log" ||
   fail "The worker did not log the CLI instructions for the fleet deployment."
-deployments 4 || fail "The worker continued to the next node after the fleet deployment refusal."
+deployments 5 || fail "The worker continued to the next node after the fleet deployment refusal."
 rm "$scratch/fleet"
 
 cp "$checkout/flake.lock" "$scratch/accepted.lock"
@@ -176,7 +180,7 @@ printf 'removal candidate\n' > "$scratch/lock-content"
 jq 'del(.environments.main)' "$checkout/generated/plan.json" > "$scratch/candidate-plan.json"
 token_delivery 202 removed-env db-token
 wait_for queue_empty
-deployments 4 || fail "Environment removal reached deployment."
+deployments 5 || fail "Environment removal reached deployment."
 cmp "$scratch/accepted.lock" "$checkout/flake.lock" || fail "The worker published a lock that removes an environment."
 jq -e '.environments.main' "$checkout/generated/plan.json" >/dev/null
 echo "Provider webhook queue tests passed."

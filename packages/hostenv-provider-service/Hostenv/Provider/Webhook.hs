@@ -127,22 +127,22 @@ resolveFileSecret cfg hash ref = do
     Nothing -> traverse readSecret cfg.appWebhookSecretFile
 
 
--- Hold the checkout lock until the outcome is recorded. Keep the queue
--- transaction short so deliveries can still schedule a follow-up.
+-- Hold the checkout lock until the outcome is recorded. Close the read
+-- connection before running commands and open a fresh one for the result.
 runWebhookWorker :: AppConfig -> IO ()
 runWebhookWorker cfg = forever $ do
-  result <- trySynchronous $ tryWithCheckoutLock cfg $ withDb cfg $ \conn -> do
-    rows <- query_ conn
+  result <- trySynchronous $ tryWithCheckoutLock cfg $ do
+    rows <- withDb cfg $ \conn -> query_ conn
       "SELECT event.id, event.generation, COALESCE(project.org, event.legacy_org), COALESCE(project.project, event.legacy_project) FROM webhook_events AS event LEFT JOIN projects AS project ON project.id = event.project_id WHERE event.available_at <= now() ORDER BY event.available_at, event.id LIMIT 1"
     case rows of
       [(eventId, generation, org, project)] -> do
-        let finish = withTransaction conn $ do
+        let finish = withDb cfg $ \conn -> withTransaction conn $ do
               deleted <- execute conn "DELETE FROM webhook_events WHERE id = ? AND generation = ?" (eventId :: Int64, generation :: Int64)
               -- A newer delivery goes behind the other ready projects.
               when (deleted == 0) $ do
                 _ <- execute conn "UPDATE webhook_events SET available_at = clock_timestamp() WHERE id = ?" (Only eventId)
                 pure ()
-            retry = do
+            retry = withDb cfg $ \conn -> do
               _ <- execute conn "UPDATE webhook_events SET available_at = clock_timestamp() + interval '30 seconds' WHERE id = ?" (Only eventId)
               pure ()
         outcome <- trySynchronous $ runWebhookWith (runCommand cfg) BL.readFile cfg.appWebhookConfig (ProjectRef org project)
