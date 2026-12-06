@@ -31,7 +31,7 @@ in
     echo ok > $out
   '';
   provider-webhook-queue = pkgs.runCommand "provider-webhook-queue" {
-    nativeBuildInputs = with pkgs; [ curl git jq openssl postgresql ];
+    nativeBuildInputs = with pkgs; [ curl git jq openssl postgresql util-linux ];
   } ''
     bash ${src}/test-webhook-queue.sh ${servicePkg}/bin/hostenv-provider-service
     touch "$out"
