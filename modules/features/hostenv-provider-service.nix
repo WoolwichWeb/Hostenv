@@ -16,11 +16,8 @@ in
       proxySocket = "http://unix:${cfg.listenSocket}:/";
       configFile = pkgs.writeText "hostenv-provider-config.json" (builtins.toJSON {
         dataDir = cfg.dataDir;
-        repoSource = toString cfg.repoSource;
         flakeRoot = cfg.flakeRoot;
         listenSocket = cfg.listenSocket;
-        webhookSecretFile = cfg.webhookSecretFile;
-        webhookSecretsDir = cfg.webhookSecretsDir;
         webhookHost = cfg.webhookHost;
         uiBasePath = cfg.uiBasePath;
         uiBaseUrl = "${cfg.uiScheme}://${cfg.uiHost}";
@@ -66,25 +63,13 @@ in
         dataDir = lib.mkOption {
           type = lib.types.str;
           default = "${config.hostenv.dataDir}/hostenv-provider";
-          description = "Working directory used by the provider service.";
+          description = "Directory containing the provider's Git clone, owned by the provider account.";
         };
 
         listenSocket = lib.mkOption {
           type = lib.types.str;
           default = "${config.hostenv.runtimeDir}/hostenv-provider.sock";
           description = "Unix socket on which the provider service listens.";
-        };
-
-        webhookSecretFile = lib.mkOption {
-          type = lib.types.nullOr lib.types.str;
-          default = null;
-          description = "Path to a global webhook secret token (GitHub HMAC or GitLab token).";
-        };
-
-        webhookSecretsDir = lib.mkOption {
-          type = lib.types.nullOr lib.types.str;
-          default = null;
-          description = "Directory containing per-project webhook secrets, named by hash or org__project.";
         };
 
         webhookHost = lib.mkOption {
@@ -131,13 +116,13 @@ in
 
         gitCredentialsFile = lib.mkOption {
           type = lib.types.str;
-          default = "${cfg.dataDir}/git-credentials";
-          description = "Path to the generated Git credential store.";
+          default = "${config.hostenv.stateDir}/hostenv-provider/git-credentials";
+          description = "Path outside the provider checkout for the generated Git credential store.";
         };
 
         gitConfigFile = lib.mkOption {
           type = lib.types.str;
-          default = "${cfg.dataDir}/gitconfig";
+          default = "${config.hostenv.stateDir}/hostenv-provider/gitconfig";
           description = "Path to the Git configuration file used by the provider service.";
         };
 
@@ -147,16 +132,10 @@ in
           description = "Path to the flake template (relative to flakeRoot if not absolute).";
         };
 
-        repoSource = lib.mkOption {
-          type = lib.types.oneOf [ lib.types.path lib.types.str ];
-          default = config.hostenv.root;
-          description = "Provider repository to copy into dataDir when the working copy is missing.";
-        };
-
         flakeRoot = lib.mkOption {
           type = lib.types.str;
           default = ".";
-          description = "Subdirectory within repoSource that contains flake.nix.";
+          description = "Subdirectory within the Git clone that contains flake.nix.";
         };
       };
 

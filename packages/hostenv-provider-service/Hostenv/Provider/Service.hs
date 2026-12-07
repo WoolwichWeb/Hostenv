@@ -1,4 +1,3 @@
-{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedRecordDot #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE PackageImports #-}
@@ -6,25 +5,25 @@
 module Hostenv.Provider.Service
   ( verifyGitHubSignature
   , verifyGitLabToken
-  , projectForHash
-  , projectHashFor
+  , projectEnvironmentPlacements
   , renderProjectInputs
   , renderFlakeTemplate
   , renderGitCredentials
   , GitlabSecrets(..)
   , readGitlabSecrets
   , WebhookConfig(..)
-  , ProjectRef(..)
   , CommandSpec(..)
   , CommandOutput(..)
   , CommandError(..)
+  , DeployResult(..)
   , WebhookResult(..)
   , WebhookError(..)
   , CommandRunner
   , runWebhookWith
   ) where
 
-import Control.Monad (foldM)
+import Control.Monad.Trans.Class (lift)
+import Control.Monad.Trans.Except (ExceptT (..), runExceptT, throwE)
 import Data.Aeson (Value (..))
 import qualified Data.Aeson as A
 import qualified Data.Aeson.Key as K
@@ -35,10 +34,11 @@ import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BSC
 import qualified Data.ByteString.Lazy as BL
 import Data.Char (toLower)
-import Data.List (nub, sort, sortOn)
+import Data.List (sortOn)
 import Data.Maybe (catMaybes, listToMaybe, mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
 import System.Exit (ExitCode (..), die)
 
 import "cryptonite" Crypto.Hash (SHA256)
@@ -88,75 +88,6 @@ projectEnvironmentPlacements org project raw = do
             pure (K.toText kEnv, node)
           else Nothing
       _ -> Nothing
-
-projectForHash :: Text -> BL.ByteString -> Either Text ProjectRef
-projectForHash hash raw = do
-  envs <- decodeEnvironments raw
-  let matches =
-        [ ProjectRef org project
-        | (_kEnv, vEnv) <- KM.toList envs
-        , Just (org, project, projHash) <- [extractHostenv vEnv]
-        , projHash == hash
-        ]
-      uniqueMatches = nub matches
-  case uniqueMatches of
-    [] -> Left "webhook hash not found in plan.json"
-    [ref] -> Right ref
-    _ -> Left "The webhook URL matches more than one project."
-  where
-    extractHostenv (Object envObj) = do
-      hostenvObj <- lookupObj (K.fromString "hostenv") envObj
-      org <- lookupText (K.fromString "organisation") hostenvObj
-      project <- lookupText (K.fromString "project") hostenvObj
-      projHash <- lookupText (K.fromString "projectNameHash") hostenvObj
-      pure (org, project, projHash)
-    extractHostenv _ = Nothing
-
-projectHashFor :: Text -> Text -> BL.ByteString -> Either Text Text
-projectHashFor org project raw = do
-  envs <- decodeEnvironments raw
-  let matches =
-        [ ProjectCandidate envName envType projHash
-        | (kEnv, vEnv) <- KM.toList envs
-        , let envName = K.toText kEnv
-        , Just (envOrg, envProject, projHash, envType) <- [extractCandidate vEnv]
-        , envOrg == org
-        , envProject == project
-        ]
-  case chooseCandidate matches of
-    Nothing -> Left "The project is not present in generated/plan.json. Check that it defines at least one enabled environment."
-    Just candidate -> Right candidate.candidateHash
-  where
-    extractCandidate (Object envObj) = do
-      hostenvObj <- lookupObj (K.fromString "hostenv") envObj
-      envOrg <- lookupText (K.fromString "organisation") hostenvObj
-      envProject <- lookupText (K.fromString "project") hostenvObj
-      projHash <- lookupText (K.fromString "projectNameHash") hostenvObj
-      let envType = lookupText (K.fromString "type") envObj
-      pure (envOrg, envProject, projHash, envType)
-    extractCandidate _ = Nothing
-
-data ProjectCandidate = ProjectCandidate
-  { candidateEnvName :: Text
-  , candidateEnvType :: Maybe Text
-  , candidateHash :: Text
-  } deriving (Eq, Show)
-
-chooseCandidate :: [ProjectCandidate] -> Maybe ProjectCandidate
-chooseCandidate [] = Nothing
-chooseCandidate candidates =
-  let production = filter (\c -> c.candidateEnvType == Just "production") candidates
-      mainEnv = filter (\c -> c.candidateEnvName == "main") candidates
-      masterEnv = filter (\c -> c.candidateEnvName == "master") candidates
-      pick :: [ProjectCandidate] -> Maybe ProjectCandidate
-      pick xs = case sortOn (\c -> c.candidateEnvName) xs of
-        [] -> Nothing
-        (c:_) -> Just c
-   in case () of
-        _ | not (null production) -> pick production
-          | not (null mainEnv) -> pick mainEnv
-          | not (null masterEnv) -> pick masterEnv
-          | otherwise -> pick candidates
 
 decodeEnvironments :: BL.ByteString -> Either Text (KM.KeyMap Value)
 decodeEnvironments raw = do
@@ -236,12 +167,6 @@ data WebhookConfig = WebhookConfig
   , whPlanPath :: FilePath
   } deriving (Eq, Show)
 
-data ProjectRef = ProjectRef
-  { prOrg :: Text
-  , prProject :: Text
-  } deriving (Eq, Show)
-
-
 data CommandSpec = CommandSpec
   { cmdName :: Text
   , cmdArgs :: [Text]
@@ -298,83 +223,46 @@ instance A.ToJSON WebhookResult where
 data WebhookError
   = WebhookCommandError CommandError
   | WebhookPlanError Text
+  | WebhookFleetDeployRequired Text
+  | WebhookProjectUnavailable Text
   deriving (Eq, Show)
 
 
 type CommandRunner = CommandSpec -> IO (Either CommandError CommandOutput)
 
-runWebhookWith :: CommandRunner -> IO BL.ByteString -> WebhookConfig -> ProjectRef -> IO (Either WebhookError WebhookResult)
-runWebhookWith runner loadPlan cfg ref = do
-  previousPlanRaw <- loadPlan
-  case projectEnvironmentPlacements ref.prOrg ref.prProject previousPlanRaw of
-    Left err -> pure (Left (WebhookPlanError err))
-    Right previousEnvironments -> do
-      let inputName = ref.prOrg <> "__" <> ref.prProject
-      step runner (CommandSpec "nix" ["flake", "update", inputName] (cfg.whWorkDir)) >>= \case
-        Left err -> pure (Left err)
-        Right _ ->
-          step runner (CommandSpec "nix" ["run", ".#hostenv-provider", "--", "plan"] (cfg.whWorkDir)) >>= \case
-            Left err -> pure (Left err)
-            Right _ -> do
-              currentPlanRaw <- loadPlan
-              case projectEnvironmentPlacements ref.prOrg ref.prProject currentPlanRaw of
-                Left err -> pure (Left (WebhookPlanError err))
-                Right currentEnvironments -> do
-                  let currentNames = map fst currentEnvironments
-                  let removedNames =
-                        [ envName
-                        | (envName, _) <- previousEnvironments
-                        , envName `notElem` currentNames
-                        ]
-                  if not (null removedNames)
-                    then
-                      -- Known provider-service limitation:
-                      --
-                      -- provider-service is still in development. Removing an
-                      -- environment through a webhook is intentionally not fully
-                      -- automated yet. This check only compares the plan from
-                      -- before this webhook with the newly generated plan. The
-                      -- new plan is published before this error is returned, so a
-                      -- later webhook delivery may no longer be able to see that
-                      -- an environment was removed.
-                      --
-                      -- Do not try to infer the missing environment's live node
-                      -- here from DNS or old plan data. A partially completed
-                      -- migration may still exist on a different node. Future
-                      -- provider-service work should make removals durable until
-                      -- an unfiltered provider deploy has reconciled all live
-                      -- nodes. For now, the operator must run the unfiltered
-                      -- deploy requested by the error below.
-                      pure
-                        ( Left
-                            ( WebhookPlanError
-                                ( "Webhook deployment cannot safely remove environments: "
-                                    <> T.intercalate ", " removedNames
-                                    <> ".\n\nRun `nix run .#hostenv-provider -- deploy` from the provider repository so Hostenv can reconcile the live nodes."
-                                )
-                            )
-                        )
-                    else do
-                      let nodes = sort . nub $ map snd currentEnvironments
-                      -- The service deliberately does not infer migrations from
-                      -- DNS. The provider CLI observes live state and refuses an
-                      -- unsafe node-scoped move before activation.
-                      deploys <- foldM (deployNode runner cfg) [] nodes
-                      let ok = all (\d -> d.deploySuccess) deploys
-                      pure (Right (WebhookResult nodes deploys ok))
+runWebhookWith :: CommandRunner -> (DeployResult -> IO ()) -> WebhookConfig -> Text -> IO (Either WebhookError WebhookResult)
+runWebhookWith runner reportDeploy cfg inputName = runExceptT $ do
+  planned <- lift (runner (spec ["run", ".#hostenv-provider", "--", "plan", "--update-projects", inputName, "--webhook-project", inputName]))
+  nodes <- case planned of
+    Left err | err.errExit == ExitFailure 2 -> throwE (WebhookProjectUnavailable (commandDetails err))
+    Left err | err.errExit == ExitFailure 3 -> throwE (WebhookFleetDeployRequired (commandDetails err))
+    Left err -> throwE (WebhookCommandError err)
+    Right out -> either (throwE . WebhookPlanError) pure (planTargets out.outStdout)
+  deploys <- traverse deployNode nodes
+  pure (WebhookResult nodes deploys (all (\result -> result.deploySuccess) deploys))
   where
-    step :: CommandRunner -> CommandSpec -> IO (Either WebhookError ())
-    step run spec = do
-      res <- run spec
-      case res of
-        Left e -> pure (Left (WebhookCommandError e))
-        Right _ -> pure (Right ())
+    spec args = CommandSpec "nix" args cfg.whWorkDir
 
-    deployNode :: CommandRunner -> WebhookConfig -> [DeployResult] -> Text -> IO [DeployResult]
-    deployNode run config acc node = do
-      res <- run (CommandSpec "nix" ["run", ".#hostenv-provider", "--", "deploy", "--node", node] (config.whWorkDir))
-      case res of
-        Right out ->
-          pure (acc ++ [DeployResult node True out.outStdout out.outStderr])
-        Left err ->
-          pure (acc ++ [DeployResult node False err.errStdout err.errStderr])
+    commandDetails :: CommandError -> Text
+    commandDetails err = T.strip (err.errStderr <> "\n" <> err.errStdout)
+
+    deployNode node = do
+      outcome <- lift (runner (spec ["run", ".#hostenv-provider", "--", "deploy", "--node", node]))
+      result <- case outcome of
+        Right out -> pure (DeployResult node True out.outStdout out.outStderr)
+        Left err | err.errExit == ExitFailure 3 ->
+          throwE (WebhookFleetDeployRequired ("Deployment on " <> node <> " requires an unfiltered deploy.\n"
+            <> commandDetails err))
+        Left err -> pure (DeployResult node False err.errStdout err.errStderr)
+      lift (reportDeploy result)
+      pure result
+
+-- The CLI writes its node list as the last line after a successful webhook plan.
+planTargets :: Text -> Either Text [Text]
+planTargets output =
+  case listToMaybe (reverse (T.lines (T.stripEnd output))) of
+    Nothing -> Left "The provider CLI did not return deployment nodes."
+    Just line -> case A.eitherDecodeStrict' (TE.encodeUtf8 line) of
+      Left err -> Left ("Could not read deployment nodes from the provider CLI. " <> T.pack err)
+      Right [] -> Left "The provider CLI returned an empty deployment node list."
+      Right nodes -> Right nodes

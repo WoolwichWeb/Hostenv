@@ -7,6 +7,7 @@ build-type: Simple
 
 executable hostenv-provider-service
   main-is: Main.hs
+  ghc-options: -threaded
   hs-source-dirs: .
   other-modules:
     Hostenv.Provider.Command
@@ -28,11 +29,13 @@ executable hostenv-provider-service
   build-depends:
     base >=4.14 && <5,
     aeson,
+    async,
     bytestring,
     containers,
     cookie,
     cryptonite,
     directory,
+    filelock,
     filepath,
     http-client,
     http-client-tls,
@@ -44,10 +47,10 @@ executable hostenv-provider-service
     process,
     servant,
     servant-server,
-    tagged,
     text,
     time,
-    turtle,
+    transformers,
+    typed-process,
     unix,
     wai,
     warp
@@ -66,4 +69,5 @@ test-suite hostenv-provider-service-tests
     cryptonite,
     directory,
     memory,
-    text
+    text,
+    transformers

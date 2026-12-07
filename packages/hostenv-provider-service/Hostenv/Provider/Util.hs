@@ -10,24 +10,18 @@ module Hostenv.Provider.Util
   , escapeHtml
   , sanitizeName
   , splitNamespace
-  , readSecret
-  , pickFirstExisting
   ) where
 
 import "cryptonite" Crypto.Random (getRandomBytes)
 import qualified Data.ByteArray.Encoding as BAE
 import qualified Data.ByteString as BS
-import qualified Data.ByteString.Char8 as BSC
 import qualified Data.ByteString.Lazy as BL
-import Data.Char (isAlphaNum, isSpace)
+import Data.Char (isAlphaNum)
 import Data.Int (Int64)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Network.HTTP.Types.URI (parseQuery)
-import System.Directory (doesFileExist)
-import System.Exit (exitFailure)
-import System.IO (hPutStrLn, stderr)
 
 randomToken :: Int -> IO Text
 randomToken bytes = do
@@ -72,25 +66,3 @@ splitNamespace path =
 
 sanitizeName :: Text -> Text
 sanitizeName = T.filter isAlphaNum . T.toLower
-
-readSecret :: FilePath -> IO BS.ByteString
-readSecret path = do
-  raw <- BS.readFile path
-  let trimmed = BSC.dropWhile isSpace (BSC.dropWhileEnd isSpace raw)
-  if BS.null trimmed
-    then dieWith "Webhook secret file is empty."
-    else pure trimmed
-
-pickFirstExisting :: [FilePath] -> IO (Maybe BS.ByteString)
-pickFirstExisting [] = pure Nothing
-pickFirstExisting (p:ps) = do
-  exists <- doesFileExist p
-  if exists
-    then Just <$> readSecret p
-    else pickFirstExisting ps
-
-
-dieWith :: String -> IO a
-dieWith msg = do
-  hPutStrLn stderr ("hostenv-provider-service: " <> msg)
-  exitFailure

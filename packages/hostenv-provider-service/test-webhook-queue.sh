@@ -1,0 +1,338 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+service=$1
+scratch=$(mktemp -d /tmp/hostenv-webhook.XXXXXX)
+checkout=$scratch/checkout
+mkdir -p "$scratch/bin" "$scratch/repository"
+export WEBHOOK_TEST_DIR="$scratch"
+export XDG_STATE_HOME="$scratch/local-state"
+
+fail() {
+  printf '%s\n' "$*" >&2
+  cat "$scratch/service.log" "$scratch/nix.log" "$scratch/postgres.log" >&2
+  exit 1
+}
+
+wait_for() {
+  for ((attempt=0; attempt<150; attempt++)); do
+    if "$@"; then return; fi
+    sleep .1
+  done
+  fail "Timed out waiting for $*."
+}
+
+printf '#!%s\n' "$BASH" > "$scratch/bin/nix"
+cat >> "$scratch/bin/nix" <<'MOCK'
+set -euo pipefail
+d=$WEBHOOK_TEST_DIR
+printf '%s\n' "$*" >> "$d/nix.log"
+test "$PWD" = "$d/checkout"
+case " $* " in
+  ' run .#hostenv-provider -- plan --update-projects '*)
+    test "$7" = --webhook-project
+    test "$6" = "$8"
+    case "$6" in
+      acme__site) org=acme ;;
+      manual__site) org=manual ;;
+      *) exit 9 ;;
+    esac
+    if [[ -e "$d/missing-input" ]]; then
+      printf 'Provider input %s is missing from flake.nix.\n' "$6" >&2
+      exit 2
+    fi
+    if [[ -e "$d/removal" ]]; then
+      printf '%s\n' 'The updated plan removes environments main. Run an unfiltered deploy after reviewing the removal.' >&2
+      exit 3
+    fi
+    cp "$d/candidate-plan.json" generated/plan.json
+    cp "$d/lock-content" flake.lock
+    jq -c --arg org "$org" '[.environments[] | select(.hostenv.organisation == $org) | .node] | unique' generated/plan.json ;;
+  *' -- deploy --node node1 ')
+    printf '%s\n' 'attempt' >> "$d/deployments"
+    if [[ -e "$d/fail" ]]; then
+      printf '%s\n' 'Deployment failed in the fixture.' >&2
+      exit 1
+    fi
+    while [[ -e "$d/hold" ]]; do sleep .05; done ;;
+  *' -- deploy --node node2 ')
+    printf '%s\n' 'An earlier node failed in the fixture.' >&2
+    exit 1 ;;
+  *' -- deploy --node node3 ')
+    printf '%s\n' 'The migration source is on another node. Run an unfiltered deploy.' >&2
+    exit 3 ;;
+  *' -- deploy --node node4 ')
+    printf '%s\n' 'unexpected node4 deployment' >> "$d/deployments" ;;
+  *) exit 9 ;;
+esac
+MOCK
+chmod +x "$scratch/bin/nix"
+export PATH="$scratch/bin:$PATH"
+
+printf '{}\n' > "$scratch/repository/flake.nix"
+printf 'original\n' > "$scratch/repository/flake.lock"
+printf '%s\n' '{"root":"root","nodes":{"root":{"inputs":{"acme__site":"acme","manual__site":"manual"}}}}' > "$scratch/lock-content"
+git -C "$scratch/repository" init -q
+git -C "$scratch/repository" add -- flake.nix flake.lock
+git -C "$scratch/repository" -c user.name='Test' -c user.email='test@example.test' commit -qm 'Create provider fixture.'
+git clone --quiet "$scratch/repository" "$checkout"
+mkdir "$checkout/generated"
+printf '%s\n' '{"environments":{"main":{"node":"node1","hostenv":{"organisation":"acme","project":"site","projectNameHash":"current-env"}},"manual":{"node":"node1","hostenv":{"organisation":"manual","project":"site","projectNameHash":"manual-env"}},"foreign":{"node":"node1","hostenv":{"organisation":"manual","project":"site","projectNameHash":"foreign-env"}}}}' > "$scratch/candidate-plan.json"
+touch "$scratch/deployments" "$scratch/nix.log" "$scratch/service.log"
+
+initdb -D "$scratch/db" --no-locale -A trust > "$scratch/init.log"
+pg_ctl -D "$scratch/db" -o "-h '' -k $scratch -c dynamic_shared_memory_type=mmap" -l "$scratch/postgres.log" -w start
+service_pid=
+peer_pid=
+stop_service() {
+  if [[ -n $service_pid ]]; then
+    kill "$service_pid" 2>/dev/null || true
+    wait "$service_pid" 2>/dev/null || true
+    service_pid=
+  fi
+}
+stop_peer() {
+  if [[ -n $peer_pid ]]; then
+    kill "$peer_pid" 2>/dev/null || true
+    wait "$peer_pid" 2>/dev/null || true
+    peer_pid=
+  fi
+}
+trap 'rm -f "$scratch/hold"; stop_peer; stop_service; pg_ctl -D "$scratch/db" -m fast stop >/dev/null' EXIT
+createdb -h "$scratch" hostenv_provider
+db() { psql -X -qAt -h "$scratch" -d hostenv_provider -v ON_ERROR_STOP=1 "$@"; }
+db -c "ALTER DATABASE hostenv_provider SET idle_in_transaction_session_timeout = '500ms'"
+
+db <<'SQL'
+CREATE TABLE projects (
+  id SERIAL PRIMARY KEY, org TEXT NOT NULL, project TEXT NOT NULL,
+  git_host TEXT NOT NULL, repo_id BIGINT NOT NULL, repo_url TEXT NOT NULL,
+  repo_path TEXT NOT NULL, flake_input TEXT NOT NULL, default_env_hash TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  UNIQUE (git_host, repo_id), UNIQUE (org, project)
+);
+CREATE TABLE webhook_events (
+  id BIGSERIAL PRIMARY KEY, project_id INTEGER UNIQUE REFERENCES projects(id) ON DELETE CASCADE,
+  legacy_org TEXT, legacy_project TEXT, generation BIGINT NOT NULL DEFAULT 1,
+  available_at TIMESTAMPTZ NOT NULL DEFAULT now(), UNIQUE (legacy_org, legacy_project),
+  CHECK ((project_id IS NOT NULL AND legacy_org IS NULL AND legacy_project IS NULL)
+     OR (project_id IS NULL AND legacy_org IS NOT NULL AND legacy_project IS NOT NULL))
+);
+INSERT INTO projects (org, project, git_host, repo_id, repo_url, repo_path, flake_input, default_env_hash)
+VALUES ('fixture','stable','gitlab.test',90,'https://gitlab.test/fixture/stable','fixture/stable','fixture__stable','project-' || lpad('9',48,'0')),
+       ('fixture','old','gitlab.test',91,'https://gitlab.test/fixture/old','fixture/old','fixture__old','current-env');
+INSERT INTO webhook_events (project_id, available_at) SELECT id, 'infinity' FROM projects;
+INSERT INTO webhook_events (legacy_org, legacy_project, available_at) VALUES ('fixture','file','infinity');
+SQL
+
+jq -n --arg dir "$scratch" '{
+  dataDir: ($dir + "/checkout"), flakeRoot: ".",
+  listenSocket: ($dir + "/service.sock"),
+  webhookHost: "hosting.test", uiBasePath: "/ui", uiBaseUrl: "https://hosting.test",
+  dbUri: ("host=" + $dir + " dbname=hostenv_provider"), gitlabOAuthSecretsFile: null, gitlabHosts: [],
+  gitConfigFile: ($dir + "/private files/gitconfig"), gitCredentialsFile: ($dir + "/private files/git-credentials"),
+  flakeTemplate: "flake.template.nix"
+}' > "$scratch/config.json"
+http() { curl --silent --max-time 3 --unix-socket "$scratch/service.sock" --output "$scratch/response" --write-out '%{http_code}' "$@"; }
+start_service() {
+  "$service" --config "$scratch/config.json" >> "$scratch/service.log" 2>&1 &
+  service_pid=$!
+  wait_for service_ready
+}
+service_ready() {
+  kill -0 "$service_pid" 2>/dev/null || fail "The provider service exited."
+  [[ $(http http://localhost/ui/login) == 200 ]]
+}
+delivery() {
+  local expected=$1 address=$2 actual
+  shift 2
+  actual=$(http --data-binary '{ "test": 1 }' "$@" "http://localhost/webhook/$address")
+  [[ $actual == "$expected" ]] || fail "Expected HTTP $expected for $address, got $actual."
+}
+token_delivery() {
+  delivery "$1" "$2" -H 'Content-Type: application/json; charset=utf-8' -H "X-Gitlab-Token: $3"
+}
+queue_empty() { [[ $(db -c 'SELECT count(*) FROM webhook_events') == 0 ]]; }
+queued_for_retry() { [[ $(db -c 'SELECT count(*) FROM webhook_events WHERE available_at > now()') == 1 ]]; }
+deployments() { [[ $(wc -l < "$scratch/deployments") == "$1" ]]; }
+
+mkdir "$scratch/snapshot"
+git -C "$scratch/repository" archive HEAD | tar -x -C "$scratch/snapshot"
+jq --arg dir "$scratch" '.dataDir = ($dir + "/snapshot") |
+  .listenSocket = ($dir + "/snapshot.sock")' "$scratch/config.json" > "$scratch/snapshot.json"
+snapshot_status=0
+timeout 10 "$service" --config "$scratch/snapshot.json" > "$scratch/snapshot.log" 2>&1 || snapshot_status=$?
+if [[ $snapshot_status != 1 ]] || ! grep -Fq 'needs a Git clone' "$scratch/snapshot.log" || [[ -e "$scratch/snapshot.sock" ]]; then
+  cat "$scratch/snapshot.log" >&2
+  fail "Expected startup to reject an exported provider directory and ask for a Git clone."
+fi
+
+expect_startup_error() {
+  local config=$1 message=$2 log=$3 status=0
+  timeout 10 "$service" --config "$config" > "$log" 2>&1 || status=$?
+  if [[ $status != 1 ]] || ! grep -Fq "$message" "$log"; then
+    cat "$log" >&2
+    fail "Expected the service to stop with: $message"
+  fi
+}
+expect_startup_error "$scratch/config.json" 'The provider plan is missing' "$scratch/missing-plan.log"
+[[ ! -e "$scratch/service.sock" && ! -e "$checkout/generated/state.json" ]] ||
+  fail "Startup without a plan opened the socket or created empty reservations."
+[[ $(db -c "SELECT repo_id FROM webhook_events JOIN projects ON projects.id = webhook_events.project_id WHERE webhook_address = 'project-' || lpad('9',48,'0')") == 90 &&
+   $(db -c 'SELECT count(*) FROM webhook_events') == 1 ]] ||
+  fail "Removing legacy URLs did not preserve the pending project-address delivery."
+db -c 'DELETE FROM projects WHERE repo_id IN (90, 91)'
+cp "$scratch/candidate-plan.json" "$checkout/generated/plan.json"
+expect_startup_error "$scratch/config.json" 'The provider state is missing' "$scratch/missing-state.log"
+printf '{}\n' > "$checkout/generated/state.json"
+
+ln -s "$checkout" "$scratch/unsafe-credentials"
+jq --arg dir "$scratch" '.gitCredentialsFile = ($dir + "/unsafe-credentials/git-credentials")' \
+  "$scratch/config.json" > "$scratch/unsafe.json"
+expect_startup_error "$scratch/unsafe.json" 'Git credential store is inside the provider checkout' "$scratch/unsafe.log"
+[[ ! -e "$checkout/git-credentials" ]] || fail "Startup wrote credentials inside the checkout."
+
+start_service
+
+expect_checkout_rejection() {
+  local config=$1 state_dir=$2 log=$3 exit_status=0
+  XDG_STATE_HOME="$state_dir" timeout 10 "$service" --config "$config" > "$log" 2>&1 || exit_status=$?
+  if [[ $exit_status != 1 ]] || ! grep -Fq 'The webhook queue belongs to checkout' "$log"; then
+    cat "$log" >&2
+    fail "Expected the service to reject a checkout that does not own the webhook queue."
+  fi
+}
+
+jq --arg dir "$scratch" '.dataDir = ($dir + "/different-checkout") |
+  .listenSocket = ($dir + "/different.sock")' "$scratch/config.json" > "$scratch/different.json"
+git clone --quiet "$scratch/repository" "$scratch/different-checkout"
+cp -R "$checkout/generated" "$scratch/different-checkout/generated"
+expect_checkout_rejection "$scratch/different.json" "$XDG_STATE_HOME" "$scratch/different.log"
+[[ ! -e "$scratch/different.sock" && ! -e "$scratch/different-checkout/gitconfig" ]] ||
+  fail "The rejected service opened its socket or prepared its checkout."
+
+jq --arg dir "$scratch" '.listenSocket = ($dir + "/other-installation.sock")' \
+  "$scratch/config.json" > "$scratch/other-installation.json"
+expect_checkout_rejection "$scratch/other-installation.json" "$scratch/other-state" "$scratch/other-installation.log"
+
+ln -s "$checkout" "$scratch/checkout-alias"
+jq --arg dir "$scratch" '.dataDir = ($dir + "/checkout-alias") |
+  .listenSocket = ($dir + "/peer.sock")' "$scratch/config.json" > "$scratch/peer.json"
+"$service" --config "$scratch/peer.json" >> "$scratch/service.log" 2>&1 &
+peer_pid=$!
+peer_ready() {
+  kill -0 "$peer_pid" 2>/dev/null || fail "The second instance using the same checkout exited."
+  [[ $(curl --silent --max-time 3 --unix-socket "$scratch/peer.sock" --output /dev/null \
+    --write-out '%{http_code}' http://localhost/ui/login) == 200 ]]
+}
+wait_for peer_ready
+
+address="project-$(printf '%048d' 1)"
+retry_address="project-$(printf '%048d' 2)"
+db <<'SQL'
+INSERT INTO projects (org, project, git_host, repo_id, repo_url, repo_path, flake_input, webhook_address)
+VALUES ('acme','site','gitlab.test',1,'https://gitlab.test/acme/site','acme/site','acme__site','project-' || lpad('1',48,'0')),
+       ('manual','site','gitlab.test',2,'https://gitlab.test/manual/site','manual/site','manual__site','project-' || lpad('2',48,'0'));
+INSERT INTO webhooks (project_id, secret) SELECT id, 'db-token' FROM projects;
+INSERT INTO gitlab_tokens (project_id, git_host, token, scopes)
+SELECT id, 'gitlab.test', 'fixture-oauth-token', 'read_repository' FROM projects WHERE repo_id = 1;
+INSERT INTO users (gitlab_user_id, username, name, role) VALUES (42,'admin','Admin','admin'),(43,'user','User','user');
+INSERT INTO sessions (id,user_id,csrf_token,expires_at) SELECT username,id,'csrf',now()+interval '1 day' FROM users;
+SQL
+
+[[ $(http --cookie hostenv_session=admin http://localhost/ui) == 200 ]] || fail "An admin could not restore their session."
+[[ $(http --cookie hostenv_session=user http://localhost/ui) == 403 ]] || fail "A regular user could open the admin page."
+
+token_delivery 401 "$address" wrong-token
+token_delivery 404 current-env db-token
+token_delivery 404 project-missing db-token
+delivery 415 "$address" -H 'Content-Type: text/plain' -H 'X-Gitlab-Token: db-token'
+queue_empty || fail "An unauthenticated or unsupported request entered the queue."
+
+touch "$scratch/hold"
+signature=$(printf '%s' '{ "test": 1 }' | openssl dgst -sha256 -hmac db-token -hex)
+delivery 202 "$address" -H 'Content-Type: application/json' -H "X-Hub-Signature-256: sha256=${signature##* }"
+wait_for deployments 1
+[[ $(db -c "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND state = 'idle in transaction'") == 0 ]] ||
+  fail "The worker held an open transaction during deployment."
+token_delivery 202 "$address" db-token
+token_delivery 202 "$address" db-token
+[[ $(db -c 'SELECT generation FROM webhook_events') == 3 ]] || fail "Deliveries during deployment did not coalesce."
+rm "$scratch/hold"
+wait_for queue_empty
+deployments 2 || fail "The worker should make one follow-up deployment."
+stop_peer
+
+touch "$scratch/hold"
+token_delivery 202 "$address" db-token
+wait_for deployments 3
+pg_ctl -D "$scratch/db" -m fast -w restart -l "$scratch/postgres.log"
+lock_status=0
+flock -n -E 75 "$checkout/.hostenv-provider-service.lock" true || lock_status=$?
+[[ $lock_status == 75 ]] || fail "The checkout became available to another writer after PostgreSQL restarted."
+
+rm "$scratch/hold"
+wait_for queue_empty
+deployments 3 || fail "The worker repeated a completed deployment after PostgreSQL restarted."
+
+touch "$scratch/fail"
+delivery 202 "$retry_address" -H 'Content-Type: application/octet-stream' -H 'X-Gitlab-Token: db-token'
+wait_for queued_for_retry
+stop_service
+[[ $(db -c "SELECT count(*) FROM webhook_events JOIN projects ON projects.id = webhook_events.project_id WHERE projects.repo_id = 2") == 1 ]] ||
+  fail "The failed delivery did not survive shutdown."
+rm "$scratch/fail"
+db -c 'UPDATE webhook_events SET available_at = now()'
+start_service
+wait_for queue_empty
+deployments 5 || fail "The worker did not retry the saved delivery after restart."
+credential_file="$scratch/private files/git-credentials"
+[[ $(stat -c %a "$credential_file") == 600 && ! -e "$checkout/git-credentials" ]] ||
+  fail "The generated Git credentials were missing, exposed or inside the checkout."
+if ! printf 'protocol=https\nhost=gitlab.test\n\n' |
+  GIT_CONFIG_GLOBAL="$scratch/private files/gitconfig" GIT_TERMINAL_PROMPT=0 git credential fill |
+  grep -Fxq 'password=fixture-oauth-token'; then
+  fail "Git could not read the generated OAuth credential outside the checkout."
+fi
+
+jq '.environments += {
+      extra: (.environments.main | .node = "node2"),
+      move: (.environments.main | .node = "node3"),
+      skipped: (.environments.main | .node = "node4")
+    }' \
+  "$checkout/generated/plan.json" > "$scratch/candidate-plan.json"
+fleet_log_start=$(wc -l < "$scratch/service.log")
+token_delivery 202 "$address" db-token
+wait_for queue_empty
+tail -n "+$((fleet_log_start + 1))" "$scratch/service.log" > "$scratch/fleet.log"
+awk '
+  /acme\/site on node1 succeeded/ { success = NR }
+  /acme\/site on node2 failed/ { failure = NR }
+  /An earlier node failed in the fixture/ { error = NR }
+  /Deployment on node3 requires an unfiltered deploy/ { handoff = NR }
+  /The migration source is on another node. Run an unfiltered deploy/ { guidance = NR }
+  END { exit !(success && success < failure && failure < error && error < handoff && handoff < guidance) }
+' "$scratch/fleet.log" ||
+  fail "The worker did not log earlier node results and the CLI instructions in deployment order."
+deployments 6 || fail "The worker continued to the next node after the fleet deployment refusal."
+
+cp "$checkout/flake.lock" "$scratch/accepted.lock"
+jq '.fixture = "removal candidate"' "$scratch/accepted.lock" > "$scratch/lock-content"
+touch "$scratch/removal"
+token_delivery 202 "$address" db-token
+wait_for queue_empty
+deployments 6 || fail "Environment removal reached deployment."
+cmp "$scratch/accepted.lock" "$checkout/flake.lock" || fail "The worker published a lock that removes an environment."
+jq -e '.environments.main' "$checkout/generated/plan.json" >/dev/null
+
+rm "$scratch/removal"
+touch "$scratch/missing-input"
+: > "$scratch/nix.log"
+token_delivery 202 "$address" db-token
+wait_for queue_empty
+grep -Fq 'Provider input acme__site is missing from flake.nix' "$scratch/service.log" ||
+  fail "The worker did not report the missing project input."
+[[ $(wc -l < "$scratch/nix.log") == 1 ]] ||
+  fail "The worker continued planning or deploying after finding that the project input was missing."
+cmp "$scratch/accepted.lock" "$checkout/flake.lock" || fail "The worker published a lock for a missing project input."
+echo "Provider webhook queue tests passed."

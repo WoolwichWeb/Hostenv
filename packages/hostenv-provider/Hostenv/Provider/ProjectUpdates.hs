@@ -1,5 +1,7 @@
 module Hostenv.Provider.ProjectUpdates
     ( Ops (..)
+    , UpdateRequest (..)
+    , UpdateError (..)
     , withPlanLock
     , updateProjects
     ) where
@@ -10,11 +12,11 @@ import Control.Exception (bracket, bracket_, finally, mask_, onException)
 import Control.Monad (foldM, forM, forM_, unless, when)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Except (ExceptT (..), runExceptT, throwE, withExceptT)
-import Data.Aeson ((.:))
+import Data.Aeson ((.!=), (.:), (.:?))
 import Data.Aeson qualified as A
 import Data.Aeson.Key qualified as K
 import Data.Aeson.KeyMap qualified as KM
-import Data.Aeson.Types (parseEither)
+import Data.Aeson.Types (Parser, parseEither)
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as BL
 import Data.List (sort)
@@ -130,7 +132,7 @@ lockSources bytes = either (Left . T.pack) Right $ do
         nodes <- o .: "nodes"
         let node key = maybe (fail ("Missing lock node " <> T.unpack key)) pure (KM.lookup (K.fromText key) nodes)
         rootNode <- node root
-        inputs <- rootNode .: "inputs"
+        inputs <- rootNode .:? "inputs" .!= KM.empty
         fmap M.fromList $ forM (KM.toList inputs) $ \(key, input) -> do
             source <- case input of
                 A.String ref -> do
@@ -266,52 +268,82 @@ pathIsLink path = do
         Left err -> ioError err
         Right link -> pure link
 
-updateProjects :: Ops -> Bool -> [Text] -> IO (Either Text ())
-updateProjects ops dryRun requested =
+data UpdateRequest = ManualUpdate Bool [Text] | WebhookUpdate Text
+
+data UpdateError
+    = UpdateFailed Text
+    | WebhookProjectUnavailable Text
+    | WebhookFleetDeployRequired Text
+
+updateProjects :: Ops -> UpdateRequest -> IO (Either UpdateError [Text])
+updateProjects ops request =
     withSystemTempDirectory "hostenv-project-updates" $ \directory -> runExceptT $ do
-        forM_ ("generated" : planFiles) $ \path -> do
-            symlink <- io ("Could not inspect " <> T.pack path) (pathIsLink path)
-            when symlink $ throwE ("Use a regular file or directory for " <> T.pack path <> " before updating projects.")
-        original <- forM planFiles $ \path -> do
-            exists <- io ("Could not inspect " <> T.pack path) (Dir.doesFileExist path)
-            content <- if exists then Just <$> readBytes path else pure Nothing
-            pure (path, content)
-        when (any (\path -> isNothing (lookup path original >>= id)) trialFiles) $
-            throwE "Prepare a plan with the current project revisions before running plan --update-projects. The provider lock and generated state and lock files are needed to retain previous revisions."
-        snapshot directory
-        io "Could not copy the current plan into the planning directory" $ do
-            Dir.createDirectoryIfMissing True (directory </> "generated")
-            forM_ original $ \(name, content) ->
-                forM_ content (BL.writeFile (directory </> name))
-        -- Nix needs the checkout root in order to resolve generated/flake.nix's
-        -- relative parent input. The temporary Git index contains the snapshot.
-        _ <- run directory "git" ["init", "--quiet"]
-        _ <- run directory "git" ["add", "--force", "--", "."]
-        system <- T.unpack . T.strip <$> nix directory ["eval", "--impure", "--raw", "--expr", "builtins.currentSystem"]
-        baseline <- buildCandidate directory system
-        io "Could not prepare the baseline deployment plan" $
-            BL.writeFile (directory </> "generated/plan.json") baseline.rawPlan
-        _ <- run directory "git" ["add", "--force", "--", "generated/plan.json"]
+        original <- checked $ do
+            forM_ ("generated" : planFiles) $ \path -> do
+                symlink <- io ("Could not inspect " <> T.pack path) (pathIsLink path)
+                when symlink $ throwE ("Use a regular file or directory for " <> T.pack path <> " before updating projects.")
+            forM planFiles $ \path -> do
+                exists <- io ("Could not inspect " <> T.pack path) (Dir.doesFileExist path)
+                content <- if exists then Just <$> readBytes path else pure Nothing
+                pure (path, content)
+        checked $ do
+            when (any (\path -> isNothing (lookup path original >>= id)) trialFiles) $
+                throwE "Prepare a plan with the current project revisions before running plan --update-projects. The provider lock and generated state and lock files are needed to retain previous revisions."
+            snapshot directory
+            io "Could not copy the current plan into the planning directory" $ do
+                Dir.createDirectoryIfMissing True (directory </> "generated")
+                forM_ original $ \(name, content) ->
+                    forM_ content (BL.writeFile (directory </> name))
+            -- Keep the checkout root in the scratch Git index for the generated flake's relative parent.
+            _ <- run directory "git" ["init", "--quiet"]
+            _ <- run directory "git" ["add", "--force", "--", "."]
+            pure ()
+
+        forM_ webhookProject $ \input -> do
+            -- An edited flake can have a stale lock. Ask Nix for the current
+            -- input names without saving a new lock, even if no projects remain.
+            metadata <- checked (nix directory ["flake", "metadata", "--json", "--no-write-lock-file", "."])
+            locks <- either (throwE . UpdateFailed . ("Could not read provider flake metadata. " <>) . T.pack) pure $
+                A.eitherDecodeStrict' (TE.encodeUtf8 metadata) >>= parseEither (A.withObject "flake metadata" (.: "locks"))
+            inputs <- either (throwE . UpdateFailed . ("Could not read the provider input list. " <>)) pure $
+                lockSources (A.encode (A.Object locks))
+            unless (M.member input inputs) $
+                throwE (WebhookProjectUnavailable ("Provider input " <> input <> " is missing from flake.nix. Restore the input before sending another webhook."))
+
+        system <- checked $ T.unpack . T.strip <$> nix directory ["eval", "--impure", "--raw", "--expr", "builtins.currentSystem"]
+        baseline <- checked (buildCandidate directory system)
+        checked $ do
+            io "Could not prepare the baseline deployment plan" $
+                BL.writeFile (directory </> "generated/plan.json") baseline.rawPlan
+            _ <- run directory "git" ["add", "--force", "--", "generated/plan.json"]
+            pure ()
         let selected = if null requested then baseline.projects else S.fromList requested
         let unknown = selected S.\\ baseline.projects
         unless (S.null unknown) $
-            throwE ("Unknown provider project input: " <> T.intercalate ", " (S.toList unknown) <> ".")
+            throwE $ case webhookProject of
+                Nothing -> UpdateFailed ("Unknown provider project input: " <> T.intercalate ", " (S.toList unknown) <> ".")
+                Just input -> WebhookProjectUnavailable ("Provider input " <> input <> " is not a Hostenv project. Check its flake before sending another webhook.")
         slots <- lift (activationEvaluationLimit ops directory >>= newQSem)
-        (accepted, rejected) <- foldM (tryProject slots directory system) (baseline, []) (S.toList selected)
+        (accepted, rejected) <- checked (foldM (tryProject slots directory system) (baseline, []) (S.toList selected))
         let saved = selected S.\\ S.fromList rejected
-        unless (S.null saved) $ do
-            final <- buildCandidate directory system
-            finalFlake <- buildOutput directory system "flake"
-            preparedFlake <- readBytes (directory </> "generated/flake.nix")
-            unless (accepted.plan == final.plan && finalFlake == preparedFlake) $
-                throwE "The combined plan changed after saving environment reservations. Review the provider configuration and retry."
-            let (warnings, errors) = ops.checkHealth final.environments
-            lift (mapM_ ops.reportError warnings)
-            unless (null errors) $
-                throwE (T.unlines errors <> "The combined plan was rejected before saving updates. See 'Fix a rejected health check' in docs/provider-reference.md.")
-            pretty <- lift (ops.formatPlan final.rawPlan)
-            ExceptT (ops.validatePlan pretty)
-            if dryRun
+        targets <- if S.null saved then pure [] else do
+            (final, pretty) <- checked $ do
+                final <- buildCandidate directory system
+                finalFlake <- buildOutput directory system "flake"
+                preparedFlake <- readBytes (directory </> "generated/flake.nix")
+                unless (accepted.plan == final.plan && finalFlake == preparedFlake) $
+                    throwE "The combined plan changed after saving environment reservations. Review the provider configuration and retry."
+                let (warnings, errors) = ops.checkHealth final.environments
+                lift (mapM_ ops.reportError warnings)
+                unless (null errors) $
+                    throwE (T.unlines errors <> "The combined plan was rejected before saving updates. See 'Fix a rejected health check' in docs/provider-reference.md.")
+                pretty <- lift (ops.formatPlan final.rawPlan)
+                pure (final, pretty)
+            targets <- case webhookProject of
+                Just input -> either throwE pure (webhookTargets input (lookup "generated/plan.json" original >>= id) final)
+                Nothing -> pure []
+            checked (ExceptT (ops.validatePlan pretty))
+            checked $ if dryRun
                 then do
                     forM_ ["flake.lock", "generated/flake.lock"] $ \path -> do
                         bytes <- readBytes (directory </> path)
@@ -323,10 +355,19 @@ updateProjects ops dryRun requested =
                     trial <- traverse (readBytes . (directory </>)) trialFiles
                     publish original (zip planFiles (trial <> [pretty]))
                     lift (ops.report ("Prepared project updates for " <> T.intercalate ", " (S.toList saved) <> "."))
+            pure targets
         unless (null rejected) $
-            throwE ("Kept the previous revisions for " <> T.intercalate ", " (reverse rejected)
-                <> ". See 'Update project revisions' in docs/provider-reference.md.")
+            throwE (UpdateFailed ("Kept the previous revisions for " <> T.intercalate ", " (reverse rejected)
+                <> ". See 'Update project revisions' in docs/provider-reference.md."))
+        pure targets
   where
+    checked :: Planning a -> ExceptT UpdateError IO a
+    checked = withExceptT UpdateFailed
+
+    (dryRun, requested, webhookProject) = case request of
+        ManualUpdate preview inputs -> (preview, inputs, Nothing)
+        WebhookUpdate input -> (False, [input], Just input)
+
     tryProject slots directory system (previous, rejected) project = do
         backups <- traverse (readBytes . (directory </>)) planFiles
         outcome <- lift (runExceptT (prepareProject ops slots directory system previous project))
@@ -337,6 +378,21 @@ updateProjects ops dryRun requested =
                     sequence_ (zipWith (BL.writeFile . (directory </>)) planFiles backups)
                 lift (ops.reportError ("Could not prepare update for " <> project <> ". " <> reason))
                 pure (previous, project : rejected)
+
+webhookTargets :: Text -> Maybe BL.ByteString -> Candidate -> Either UpdateError [Text]
+webhookTargets input previous candidate = do
+    previousBytes <- maybe (Left (UpdateFailed "Restore generated/plan.json or run plan before processing a webhook.")) Right previous
+    previousEnvironments <- either (Left . UpdateFailed . ("Could not read the saved provider plan. " <>) . T.pack) Right $
+        A.eitherDecode' previousBytes >>= parseEither (A.withObject "provider plan" (\plan -> plan .: "environments" :: Parser A.Object))
+    let removed = sort (KM.keys (KM.difference previousEnvironments candidate.environments))
+    unless (null removed) $
+        Left (WebhookFleetDeployRequired ("The updated plan removes environments " <> T.intercalate ", " (map K.toText removed)
+            <> ". Follow 'Handle an environment removal from a webhook' in docs/provider-reference.md."))
+    nodes <- either (\err -> Left (UpdateFailed ("Could not read deployment nodes for " <> input <> ". " <> T.pack err))) Right $
+        parseEither (traverse (.: "node")) (filter ((== Just input) . owner) (KM.elems candidate.environments))
+    if null nodes
+        then Left (WebhookProjectUnavailable ("Provider input " <> input <> " has no enabled environments to deploy. Check the project configuration before sending another webhook."))
+        else Right (S.toList (S.fromList nodes))
 
 publish :: [(FilePath, Maybe BL.ByteString)] -> [(FilePath, BL.ByteString)] -> Planning ()
 publish original files = do

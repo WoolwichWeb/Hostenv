@@ -9,7 +9,6 @@ import qualified Data.ByteArray as BA
 import qualified Data.ByteArray.Encoding as BAE
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
-import qualified Data.ByteString.Lazy.Char8 as BLC
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
 import qualified Data.Text as T
 import System.Directory (getTemporaryDirectory, removeFile)
@@ -27,11 +26,10 @@ main :: IO ()
 main = do
   testGitHubSig
   testGitLabToken
-  testPlanParsing
-  testProjectHashSelection
   testCommandSequence
   testNodeDeployFailureIsReported
   testRemovedEnvironmentRequiresUnfilteredDeploy
+  testProjectWithoutDeploymentTargets
   testTemplateRender
   testGitCredentials
   testReadGitlabSecrets
@@ -55,124 +53,68 @@ testGitLabToken = do
   assert (not (verifyGitLabToken "token" "bad")) "gitlab token should reject invalid"
 
 
-testPlanParsing :: IO ()
-testPlanParsing = do
-  let planJson =
-        BLC.pack
-          "{\"environments\":{\"env-a\":{\"hostenv\":{\"organisation\":\"acme\",\"project\":\"site\",\"projectNameHash\":\"hash-main\"},\"node\":\"node-a\"},\"env-b\":{\"hostenv\":{\"organisation\":\"acme\",\"project\":\"site\",\"projectNameHash\":\"hash-dev\"},\"node\":\"node-b\"},\"env-c\":{\"hostenv\":{\"organisation\":\"other\",\"project\":\"x\",\"projectNameHash\":\"hash-x\"},\"node\":\"node-c\"}}}"
-  case projectForHash "hash-main" planJson of
-    Left err -> assert False ("projectForHash failed: " <> show err)
-    Right ref ->
-      assert (ref.prOrg == "acme" && ref.prProject == "site") "projectForHash should resolve org/project"
-
 testCommandSequence :: IO ()
 testCommandSequence = do
-  let planJson =
-        BLC.pack
-          "{\"environments\":{\"env-a\":{\"hostenv\":{\"organisation\":\"acme\",\"project\":\"site\",\"projectNameHash\":\"hash-main\"},\"node\":\"node-a\"},\"env-b\":{\"hostenv\":{\"organisation\":\"acme\",\"project\":\"site\",\"projectNameHash\":\"hash-dev\"},\"node\":\"node-b\"}}}"
-  ref <- newIORef ([] :: [CommandSpec])
-  let runner = recordRunner ref
-  let cfg = WebhookConfig "/tmp/provider" "/tmp/provider/generated/plan.json"
-  let proj = ProjectRef "acme" "site"
-  result <- runWebhookWith runner (pure planJson) cfg proj
+  commands <- newIORef []
+  let runner = recordRunner commands (Right (CommandOutput "Prepared project updates.\n[\"node-a\",\"node-b\"]\n" ""))
+  result <- runWebhookWith runner (const (pure ())) webhookConfig "acme__site"
   case result of
+    Right res -> assert res.webhookOk "webhook run should succeed"
     Left err -> assert False ("webhook run failed: " <> show err)
-    Right res -> do
-      assert (res.webhookOk) "webhook run should succeed"
-      cmds <- readIORef ref
-      let expected =
-            [ CommandSpec "nix" ["flake", "update", "acme__site"] "/tmp/provider"
-            , CommandSpec "nix" ["run", ".#hostenv-provider", "--", "plan"] "/tmp/provider"
-            , CommandSpec "nix" ["run", ".#hostenv-provider", "--", "deploy", "--node", "node-a"] "/tmp/provider"
-            , CommandSpec "nix" ["run", ".#hostenv-provider", "--", "deploy", "--node", "node-b"] "/tmp/provider"
-            ]
-      assert (cmds == expected) "webhook command sequence should match"
-
+  cmds <- readIORef commands
+  assert (cmds == [webhookPlanCommand, deployCommand "node-a", deployCommand "node-b"])
+    "the worker should deploy only the nodes returned by the planner"
 
 testNodeDeployFailureIsReported :: IO ()
 testNodeDeployFailureIsReported = do
-  let planJson =
-        BLC.pack
-          "{\"environments\":{\"env-a\":{\"hostenv\":{\"organisation\":\"acme\",\"project\":\"site\",\"projectNameHash\":\"hash-main\"},\"node\":\"new-node\"}}}"
-  ref <- newIORef ([] :: [CommandSpec])
-  let runner spec = do
-        modifyIORef' ref (<> [spec])
-        if spec.cmdArgs == ["run", ".#hostenv-provider", "--", "deploy", "--node", "new-node"]
-          then pure (Left (CommandError spec (ExitFailure 1) "" "node-scoped deploy refused"))
-          else pure (Right (CommandOutput "" ""))
-  let cfg = WebhookConfig "/tmp/provider" "/tmp/provider/generated/plan.json"
-  let proj = ProjectRef "acme" "site"
-  result <- runWebhookWith runner (pure planJson) cfg proj
+  let runner spec
+        | spec == webhookPlanCommand = pure (Right (CommandOutput "[\"new-node\"]" ""))
+        | otherwise = pure (Left (CommandError spec (ExitFailure 1) "" "node-scoped deploy refused"))
+  result <- runWebhookWith runner (const (pure ())) webhookConfig "acme__site"
   case result of
     Left err -> assert False ("webhook run failed unexpectedly: " <> show err)
     Right res -> do
       assert (not res.webhookOk) "failed node-scoped deploy should make the webhook fail"
-      assert (res.webhookNodes == ["new-node"]) "webhook should deploy only the project's current destination node"
-      cmds <- readIORef ref
-      let expected =
-            [ CommandSpec "nix" ["flake", "update", "acme__site"] "/tmp/provider"
-            , CommandSpec "nix" ["run", ".#hostenv-provider", "--", "plan"] "/tmp/provider"
-            , CommandSpec "nix" ["run", ".#hostenv-provider", "--", "deploy", "--node", "new-node"] "/tmp/provider"
-            ]
-      assert (cmds == expected) "webhook should delegate node lifecycle safety to hostenv-provider deploy"
-
+      assert (res.webhookNodes == ["new-node"]) "the failed deployment should identify its node"
 
 testRemovedEnvironmentRequiresUnfilteredDeploy :: IO ()
 testRemovedEnvironmentRequiresUnfilteredDeploy = do
-  let previousPlan =
-        BLC.pack
-          "{\"environments\":{\"prod\":{\"hostenv\":{\"organisation\":\"acme\",\"project\":\"site\",\"projectNameHash\":\"hash-prod\"},\"node\":\"node-b\"}}}"
-  let currentPlan =
-        BLC.pack
-          "{\"environments\":{}}"
-  plansRef <- newIORef [previousPlan, currentPlan]
-  let loadPlan = do
-        plans <- readIORef plansRef
-        case plans of
-          [] -> pure currentPlan
-          (planRaw:rest) -> do
-            modifyIORef' plansRef (const rest)
-            pure planRaw
-  commandsRef <- newIORef ([] :: [CommandSpec])
-  let runner = recordRunner commandsRef
-  let cfg = WebhookConfig "/tmp/provider" "/tmp/provider/generated/plan.json"
-  let proj = ProjectRef "acme" "site"
-  result <- runWebhookWith runner loadPlan cfg proj
+  commands <- newIORef []
+  let message = "The updated plan removes environments prod."
+  let runner = recordRunner commands (Left (CommandError webhookPlanCommand (ExitFailure 3) "" message))
+  result <- runWebhookWith runner (const (pure ())) webhookConfig "acme__site"
   case result of
-    Left (WebhookPlanError err) -> do
-      assert ("prod" `T.isInfixOf` err) "removal error should name the removed environment"
-      assert ("nix run .#hostenv-provider -- deploy" `T.isInfixOf` err) "removal error should require an unfiltered provider deploy"
-      cmds <- readIORef commandsRef
-      let expected =
-            [ CommandSpec "nix" ["flake", "update", "acme__site"] "/tmp/provider"
-            , CommandSpec "nix" ["run", ".#hostenv-provider", "--", "plan"] "/tmp/provider"
-            ]
-      assert (cmds == expected) "environment removal should stop before any node-scoped deploy"
-    Left err -> assert False ("unexpected webhook error: " <> show err)
-    Right _ -> assert False "environment removal should fail closed instead of guessing a cleanup node"
+    Left (WebhookFleetDeployRequired reason) -> assert (reason == message) "keep the planner's fleet-deploy guidance"
+    _ -> assert False ("expected a fleet-deploy refusal from the planner, got " <> show result)
+  cmds <- readIORef commands
+  assert (cmds == [webhookPlanCommand]) "the worker must stop when the planner asks for a fleet deployment"
 
+testProjectWithoutDeploymentTargets :: IO ()
+testProjectWithoutDeploymentTargets = do
+  commands <- newIORef []
+  let message = "The project has no enabled environments."
+  let runner = recordRunner commands (Left (CommandError webhookPlanCommand (ExitFailure 2) "" message))
+  result <- runWebhookWith runner (const (pure ())) webhookConfig "acme__site"
+  case result of
+    Left (WebhookProjectUnavailable reason) -> assert (reason == message) "keep the planner's missing-target guidance"
+    _ -> assert False ("expected to report that the project has no deployment targets, got " <> show result)
+  cmds <- readIORef commands
+  assert (cmds == [webhookPlanCommand]) "the worker must stop when the planner reports no deployment targets"
 
-recordRunner :: IORef [CommandSpec] -> CommandRunner
-recordRunner ref spec = do
+webhookConfig :: WebhookConfig
+webhookConfig = WebhookConfig "/provider" "/provider/generated/plan.json"
+
+webhookPlanCommand :: CommandSpec
+webhookPlanCommand =
+  CommandSpec "nix" ["run", ".#hostenv-provider", "--", "plan", "--update-projects", "acme__site", "--webhook-project", "acme__site"] webhookConfig.whWorkDir
+
+deployCommand :: T.Text -> CommandSpec
+deployCommand node = CommandSpec "nix" ["run", ".#hostenv-provider", "--", "deploy", "--node", node] webhookConfig.whWorkDir
+
+recordRunner :: IORef [CommandSpec] -> Either CommandError CommandOutput -> CommandRunner
+recordRunner ref planResult spec = do
   modifyIORef' ref (<> [spec])
-  pure (Right (CommandOutput "" ""))
-
-
-testProjectHashSelection :: IO ()
-testProjectHashSelection = do
-  let planJson =
-        BLC.pack
-          "{\"environments\":{\"main\":{\"type\":\"production\",\"hostenv\":{\"organisation\":\"acme\",\"project\":\"site\",\"projectNameHash\":\"hash-prod\"}},\"dev\":{\"type\":\"development\",\"hostenv\":{\"organisation\":\"acme\",\"project\":\"site\",\"projectNameHash\":\"hash-dev\"}}}}"
-  case projectHashFor "acme" "site" planJson of
-    Left err -> assert False ("projectHashFor failed: " <> show err)
-    Right hash -> assert (hash == "hash-prod") "projectHashFor should prefer production"
-
-  let planJson2 =
-        BLC.pack
-          "{\"environments\":{\"main\":{\"type\":\"development\",\"hostenv\":{\"organisation\":\"acme\",\"project\":\"site\",\"projectNameHash\":\"hash-main\"}},\"feature\":{\"type\":\"development\",\"hostenv\":{\"organisation\":\"acme\",\"project\":\"site\",\"projectNameHash\":\"hash-feature\"}}}}"
-  case projectHashFor "acme" "site" planJson2 of
-    Left err -> assert False ("projectHashFor failed: " <> show err)
-    Right hash -> assert (hash == "hash-main") "projectHashFor should prefer main when no production"
+  pure (if spec == webhookPlanCommand then planResult else Right (CommandOutput "" ""))
 
 testTemplateRender :: IO ()
 testTemplateRender = do

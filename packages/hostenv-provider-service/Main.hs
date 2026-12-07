@@ -2,13 +2,12 @@
 
 module Main where
 
-import Hostenv.Provider.Command (runCommandOrDie)
-import Hostenv.Provider.Config (appWorkDir, loadConfig)
-import Hostenv.Provider.DB (ensureSchema)
+import Hostenv.Provider.Config (loadConfig)
+import qualified Data.Text.IO as TIO
+import Hostenv.Provider.DB (bindWebhookQueue, ensureSchema)
 import Hostenv.Provider.Project (syncFlakeFromDb)
-import Hostenv.Provider.Repo (ensureGitConfig, ensureProviderRepo)
+import Hostenv.Provider.Repo (checkGitCredentialsPath, checkProviderCheckout, checkProviderPlan, checkoutIdentity, ensureGitConfig, withCheckoutLock)
 import Hostenv.Provider.Server (runServer)
-import Hostenv.Provider.Service (CommandSpec (..))
 import System.Environment (getArgs)
 import System.Exit (exitFailure)
 import System.IO (hPutStrLn, stderr)
@@ -20,11 +19,20 @@ main = do
       ["--config", path] -> pure path
       _ -> dieWithUsage
     cfg <- loadConfig configPath
-    ensureProviderRepo cfg
-    ensureGitConfig cfg
+    checkProviderCheckout cfg
+    checkGitCredentialsPath cfg
     ensureSchema cfg
-    syncFlakeFromDb cfg
-    runCommandOrDie cfg (CommandSpec "nix" ["flake", "update"] (appWorkDir cfg))
+    withCheckoutLock cfg $ do
+      checkProviderPlan cfg
+      (installation, checkout) <- checkoutIdentity cfg
+      binding <- bindWebhookQueue cfg installation checkout
+      case binding of
+        Left reason -> do
+          TIO.hPutStrLn stderr ("hostenv-provider-service: " <> reason)
+          exitFailure
+        Right () -> pure ()
+      ensureGitConfig cfg
+      syncFlakeFromDb cfg
     runServer cfg
 
 dieWithUsage :: IO a
