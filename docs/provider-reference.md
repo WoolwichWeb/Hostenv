@@ -63,56 +63,6 @@ Use `dir=.hostenv` when the project's Hostenv flake is in its standard `.hostenv
 
 After adding, removing, or changing a project input, regenerate the provider plan.
 
-### Provider-service webhooks
-
-Before starting the service, run `nix run .#hostenv-provider -- plan` as the
-provider account from the service checkout, or restore its saved plan and state.
-
-The provider service returns HTTP 202 once it has authenticated a webhook and
-saved the deployment request in PostgreSQL. Check the service journal to see
-whether the deployment completed. Pending requests survive a restart. Several
-deliveries for the same project can share a deployment, and a delivery received
-during a deployment schedules a follow-up. The service updates the project
-input from Git when it processes the request.
-
-If planning or deployment fails, the service logs the error and retries after
-30 seconds. Check the command output with
-`journalctl --user -u hostenv-provider`, correct the reported problem and
-check the next attempt. An interrupted deployment may run again, so check the
-affected nodes if the service stopped partway through.
-
-If the log asks for an unfiltered deployment to complete a move, run the
-provider deploy command without `--node` from the service checkout. Follow
-the [migration instructions](#moving-an-environment-to-another-node) to
-check the source and destination first.
-
-Before changing the checkout by hand or running a manual fleet deployment,
-stop every `hostenv-provider.service` instance using that checkout. Start them
-again afterwards to resume saved requests.
-
-#### Handle an environment removal from a webhook
-
-When an update would remove an environment, the service stops the automatic
-deployment. Use the provider service's checkout, configured by
-`services.hostenv-provider.dataDir` and `flakeRoot`. Update the project input
-named in that checkout's `flake.nix`, review the proposed plan, then deploy
-without a node filter if the removal is intended.
-
-```sh
-nix flake update acme__website &&
-  nix run .#hostenv-provider -- plan --dry-run
-```
-
-Replace `acme__website` with the affected project input. If the removal is
-unexpected, correct the project's environment configuration and send a new
-webhook after pushing the correction. If planning succeeds and the preview
-shows the intended removal, publish the plan and deploy.
-
-```sh
-nix run .#hostenv-provider -- plan &&
-  nix run .#hostenv-provider -- deploy
-```
-
 ## Planning and deployment
 
 The normal workflow is:
@@ -525,3 +475,91 @@ The following options are intended for exceptional cases:
 - `--node NODE` restricts deployment to one node. It is useful for ordinary node-scoped work, but not for migrations that need another node to participate.
 
 When in doubt during a failed or interrupted migration, keep both nodes in `provider.nodeSystems` and rerun an unfiltered deployment rather than deleting state or manually removing Hostenv accounts.
+
+## Provider-service webhooks
+
+A GitLab webhook tells the provider service to fetch the latest project
+revision and deploy to the nodes that host its environments. The service
+uses the Git clone in `services.hostenv-provider.dataDir`. If you need to
+create the clone, do so as the account that runs the service.
+
+Before starting the service, check that `generated/plan.json` and
+`generated/state.json` exist under the directory containing `flake.nix`
+(set by `services.hostenv-provider.flakeRoot`). For an existing provider,
+restore any missing state from version control. If the plan is missing,
+run `nix run .#hostenv-provider -- plan` from that directory as the service
+account.
+
+### Check a webhook deployment
+
+Check **Recent events** in the GitLab webhook settings for the response.
+HTTP 202 means the service accepted the request. The deployment runs
+afterwards. To see whether it succeeded, check the journal as the account
+that runs the service.
+
+```sh
+journalctl --user -u hostenv-provider.service
+```
+
+If the log says the service will retry, fix the reported problem and check
+again after 30 seconds. If the service stops before recording the result,
+it may repeat the deployment. Check the affected nodes after an interruption.
+
+If the log says the project input is missing or has no enabled environments,
+the service stops retrying that request. If the project should still be
+deployed, correct its configuration and send a new webhook. The service
+also stops retrying when a move or removal needs a deployment across nodes.
+Follow the steps below to handle it.
+
+### Stop the service for manual work
+
+Before editing the provider checkout or deploying from it by hand, stop
+every service instance using that checkout. Run this command as the account
+that runs each instance.
+
+```sh
+systemctl --user stop hostenv-provider.service
+```
+
+If the log asks you to finish a move, follow the
+[migration instructions](#moving-an-environment-to-another-node) and deploy
+without `--node` from the service checkout. For a removal, use the steps below.
+
+### Handle an environment removal from a webhook
+
+The service stops automatic deployment if an update would remove an
+environment. With the service stopped, preview the project update from the
+directory containing the service's `flake.nix`. Replace `acme__website` with
+the input name from that file.
+
+```sh
+nix run .#hostenv-provider -- plan --dry-run --update-projects acme__website
+```
+
+Review which environments would be removed. If a removal is unexpected,
+ask the project owner to correct the configuration. Once the fix is pushed,
+restart the service and send a new webhook.
+
+If the removal is intended, save the updated plan and review the staged
+changes. The project revision may have changed since the preview.
+
+```sh
+nix run .#hostenv-provider -- plan --update-projects acme__website &&
+  git diff --cached -- flake.lock generated/
+```
+
+Once planning has succeeded and you have confirmed that the saved plan
+contains the intended changes, deploy across all nodes.
+
+```sh
+nix run .#hostenv-provider -- deploy
+```
+
+### Resume webhook processing
+
+Once the manual work is complete, start each instance again as its service
+account to resume saved requests.
+
+```sh
+systemctl --user start hostenv-provider.service
+```
