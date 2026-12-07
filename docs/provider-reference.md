@@ -86,9 +86,9 @@ provider deploy command without `--node` from the service checkout. Follow
 the [migration instructions](#moving-an-environment-to-another-node) to
 check the source and destination first.
 
-Stop `hostenv-provider.service` before changing its checkout by hand so the
-worker cannot change the plan at the same time. Start the service again once
-the manual work is complete. It will pick up the saved requests.
+Before changing the checkout by hand or running a manual fleet deployment,
+stop every `hostenv-provider.service` instance using that checkout. Start them
+again afterwards to resume saved requests.
 
 #### Handle an environment removal from a webhook
 
