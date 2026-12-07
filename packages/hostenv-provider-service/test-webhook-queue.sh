@@ -60,7 +60,7 @@ export PATH="$scratch/bin:$PATH"
 
 printf '{}\n' > "$scratch/repository/flake.nix"
 printf 'original\n' > "$scratch/repository/flake.lock"
-printf 'candidate\n' > "$scratch/lock-content"
+printf '%s\n' '{"root":"root","nodes":{"root":{"inputs":{"acme__site":"acme","manual__site":"manual"}}}}' > "$scratch/lock-content"
 git -C "$scratch/repository" init -q
 git -C "$scratch/repository" add -- flake.nix flake.lock
 git -C "$scratch/repository" -c user.name='Test' -c user.email='test@example.test' commit -qm 'Create provider fixture.'
@@ -306,11 +306,24 @@ awk '
 deployments 6 || fail "The worker continued to the next node after the fleet deployment refusal."
 
 cp "$checkout/flake.lock" "$scratch/accepted.lock"
-printf 'removal candidate\n' > "$scratch/lock-content"
+jq '.fixture = "removal candidate"' "$scratch/accepted.lock" > "$scratch/lock-content"
 jq 'del(.environments.main)' "$checkout/generated/plan.json" > "$scratch/candidate-plan.json"
 token_delivery 202 "$address" db-token
 wait_for queue_empty
 deployments 6 || fail "Environment removal reached deployment."
 cmp "$scratch/accepted.lock" "$checkout/flake.lock" || fail "The worker published a lock that removes an environment."
 jq -e '.environments.main' "$checkout/generated/plan.json" >/dev/null
+
+jq 'del(.nodes.root.inputs.acme__site)' "$scratch/accepted.lock" > "$scratch/lock-content"
+jq '.environments |= with_entries(select(.value.hostenv.organisation != "acme"))' \
+  "$checkout/generated/plan.json" > "$scratch/candidate-plan.json"
+cp "$scratch/candidate-plan.json" "$checkout/generated/plan.json"
+: > "$scratch/nix.log"
+token_delivery 202 "$address" db-token
+wait_for queue_empty
+grep -Fq 'Provider input acme__site is missing from flake.nix' "$scratch/service.log" ||
+  fail "The worker did not report the missing project input."
+[[ $(wc -l < "$scratch/nix.log") == 1 ]] ||
+  fail "The worker continued planning or deploying after finding that the project input was missing."
+cmp "$scratch/accepted.lock" "$checkout/flake.lock" || fail "The worker published a lock for a missing project input."
 echo "Provider webhook queue tests passed."

@@ -31,6 +31,7 @@ main = do
   testCommandSequence
   testNodeDeployFailureIsReported
   testRemovedEnvironmentRequiresUnfilteredDeploy
+  testProjectWithoutDeploymentTargets
   testTemplateRender
   testGitCredentials
   testReadGitlabSecrets
@@ -62,7 +63,7 @@ testCommandSequence = withSystemTempDirectory "provider-webhook" $ \workDir -> d
   ref <- newIORef ([] :: [CommandSpec])
   let runner = recordRunner ref
   let cfg = WebhookConfig workDir "/published-plan.json"
-  let proj = ProjectRef "acme" "site"
+  let proj = ProjectRef "acme" "site" "acme__site"
   result <- runWebhookWith runner (const (pure ())) (const (pure planJson)) cfg proj
   case result of
     Left err -> assert False ("webhook run failed: " <> show err)
@@ -92,7 +93,7 @@ testNodeDeployFailureIsReported = withSystemTempDirectory "provider-webhook" $ \
             pure (Left (CommandError spec (ExitFailure 1) "" "node-scoped deploy refused"))
           else recordRunner ref spec
   let cfg = WebhookConfig workDir "/published-plan.json"
-  let proj = ProjectRef "acme" "site"
+  let proj = ProjectRef "acme" "site" "acme__site"
   result <- runWebhookWith runner (const (pure ())) (const (pure planJson)) cfg proj
   case result of
     Left err -> assert False ("webhook run failed unexpectedly: " <> show err)
@@ -121,7 +122,7 @@ testRemovedEnvironmentRequiresUnfilteredDeploy = withSystemTempDirectory "provid
   commandsRef <- newIORef ([] :: [CommandSpec])
   let runner = recordRunner commandsRef
   let cfg = WebhookConfig workDir "/published-plan.json"
-  let proj = ProjectRef "acme" "site"
+  let proj = ProjectRef "acme" "site" "acme__site"
   result <- runWebhookWith runner (const (pure ())) loadPlan cfg proj
   case result of
     Left (WebhookFleetDeployRequired err) -> do
@@ -131,6 +132,18 @@ testRemovedEnvironmentRequiresUnfilteredDeploy = withSystemTempDirectory "provid
       assert (cmds == prepareCommands workDir) "environment removal should stop before publishing the lock or plan"
     Left err -> assert False ("unexpected webhook error: " <> show err)
     Right _ -> assert False "environment removal should fail closed instead of guessing a cleanup node"
+
+testProjectWithoutDeploymentTargets :: IO ()
+testProjectWithoutDeploymentTargets = withSystemTempDirectory "provider-webhook" $ \workDir -> do
+  commands <- newIORef []
+  let cfg = WebhookConfig workDir "/published-plan.json"
+  let proj = ProjectRef "acme" "site" "acme__site"
+  result <- runWebhookWith (recordRunner commands) (const (pure ())) (const (pure "{\"environments\":{}}")) cfg proj
+  case result of
+    Left (WebhookProjectUnavailable _) -> do
+      cmds <- readIORef commands
+      assert (cmds == prepareCommands workDir) "a project without deployment targets should stop before publication"
+    _ -> assert False ("expected to report that the project has no deployment targets, got " <> show result)
 
 
 prepareCommands :: FilePath -> [CommandSpec]
@@ -145,6 +158,10 @@ nixFlags = ["--extra-experimental-features", "nix-command flakes"]
 
 recordRunner :: IORef [CommandSpec] -> CommandRunner
 recordRunner ref spec = do
+  case spec.cmdArgs of
+    ["flake", "update", "--output-lock-file", candidate, "--", _] ->
+      BLC.writeFile (T.unpack candidate) "{\"root\":\"root\",\"nodes\":{\"root\":{\"inputs\":{\"acme__site\":\"acme\"}}}}"
+    _ -> pure ()
   let (args, output) = case spec.cmdArgs of
         ["flake", "update", "--output-lock-file", _, "--", input] ->
           (["flake", "update", "--output-lock-file", "candidate", "--", input], "")

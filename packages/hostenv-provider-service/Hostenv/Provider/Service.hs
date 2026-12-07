@@ -32,6 +32,7 @@ import Data.Aeson (Value (..))
 import qualified Data.Aeson as A
 import qualified Data.Aeson.Key as K
 import qualified Data.Aeson.KeyMap as KM
+import Data.Aeson.Types (parseEither)
 import qualified Data.ByteArray as BA
 import qualified Data.ByteArray.Encoding as BAE
 import qualified Data.ByteString as BS
@@ -177,6 +178,7 @@ data WebhookConfig = WebhookConfig
 data ProjectRef = ProjectRef
   { prOrg :: Text
   , prProject :: Text
+  , prInput :: Text
   } deriving (Eq, Show)
 
 
@@ -237,6 +239,7 @@ data WebhookError
   = WebhookCommandError CommandError
   | WebhookPlanError Text
   | WebhookFleetDeployRequired Text
+  | WebhookProjectUnavailable Text
   deriving (Eq, Show)
 
 
@@ -246,8 +249,12 @@ runWebhookWith :: CommandRunner -> (DeployResult -> IO ()) -> (FilePath -> IO BL
 runWebhookWith runner reportDeploy readPlan cfg ref = withCandidateLock cfg.whWorkDir $ \candidateLock -> runExceptT $ do
   previous <- lift (readPlan cfg.whPlanPath)
   previousEnvironments <- parseEnvironments previous
-  let inputName = ref.prOrg <> "__" <> ref.prProject
+  let inputName = ref.prInput
   _ <- run ["flake", "update", "--output-lock-file", T.pack candidateLock, "--", inputName]
+  candidateInputs <- ExceptT (mapPlanError . lockInputs <$> BL.readFile candidateLock)
+  unless (KM.member (K.fromText inputName) candidateInputs) $
+    throwE (WebhookProjectUnavailable ("Provider input " <> inputName
+      <> " is missing from flake.nix. Restore the input before sending another webhook."))
   -- Check the candidate before the CLI publishes it. A retry after a crash
   -- still needs the published plan to show which environments were removed.
   system <- run (nixFlags <> ["eval", "--impure", "--raw", "--expr", "builtins.currentSystem"])
@@ -256,8 +263,10 @@ runWebhookWith runner reportDeploy readPlan cfg ref = withCandidateLock cfg.whWo
   candidatePath <- case T.lines (T.strip candidate.outStdout) of
     [path] | "/" `T.isPrefixOf` path -> pure (T.unpack path)
     _ -> throwE (WebhookPlanError "Nix did not return a single provider plan path.")
-  candidateEnvironments <- parseEnvironments =<< lift (readPlan candidatePath)
+  candidatePlan <- lift (readPlan candidatePath)
+  candidateEnvironments <- parseEnvironments candidatePlan
   checkRemovals previousEnvironments candidateEnvironments
+  _ <- deploymentNodes candidatePlan
 
   lift (renameFile candidateLock (cfg.whWorkDir </> "flake.lock"))
   _ <- runCommandSpec "git" ["add", "--", "flake.lock"]
@@ -265,8 +274,7 @@ runWebhookWith runner reportDeploy readPlan cfg ref = withCandidateLock cfg.whWo
   current <- lift (readPlan cfg.whPlanPath)
   currentEnvironments <- parseEnvironments current
   checkRemovals previousEnvironments currentEnvironments
-  placements <- ExceptT (pure (mapPlanError (projectEnvironmentPlacements ref.prOrg ref.prProject current)))
-  let nodes = sort . nub $ map snd placements
+  nodes <- deploymentNodes current
   deploys <- traverse deployNode nodes
   pure (WebhookResult nodes deploys (all (\result -> result.deploySuccess) deploys))
   where
@@ -279,6 +287,13 @@ runWebhookWith runner reportDeploy readPlan cfg ref = withCandidateLock cfg.whWo
 
     mapPlanError = either (Left . WebhookPlanError) Right
     parseEnvironments raw = ExceptT (pure (mapPlanError (decodeEnvironments raw)))
+
+    deploymentNodes plan = do
+      placements <- ExceptT (pure (mapPlanError (projectEnvironmentPlacements ref.prOrg ref.prProject plan)))
+      case sort . nub $ map snd placements of
+        [] -> throwE (WebhookProjectUnavailable ("Provider input " <> ref.prInput
+          <> " has no enabled environments to deploy. Check the project configuration before sending another webhook."))
+        nodes -> pure nodes
 
     checkRemovals previous current = do
       let removed = filter (\key -> not (KM.member key current)) (KM.keys previous)
@@ -297,6 +312,17 @@ runWebhookWith runner reportDeploy readPlan cfg ref = withCandidateLock cfg.whWo
         Left err -> pure (DeployResult node False err.errStdout err.errStderr)
       lift (reportDeploy result)
       pure result
+
+lockInputs :: BL.ByteString -> Either Text A.Object
+lockInputs raw =
+  either (Left . ("Could not read the candidate provider lock. " <>) . T.pack) Right $
+    A.eitherDecode' raw >>= parseEither parseInputs
+  where
+    parseInputs = A.withObject "flake.lock" $ \lock -> do
+      root <- lock A..: "root"
+      nodes <- lock A..: "nodes"
+      rootNode <- nodes A..: root
+      rootNode A..:? "inputs" A..!= KM.empty
 
 withCandidateLock :: FilePath -> (FilePath -> IO a) -> IO a
 withCandidateLock workDir action =

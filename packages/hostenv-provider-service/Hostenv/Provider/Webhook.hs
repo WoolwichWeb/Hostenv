@@ -80,9 +80,9 @@ runWebhookWorker :: AppConfig -> IO ()
 runWebhookWorker cfg = forever $ do
   result <- trySynchronous $ tryWithCheckoutLock cfg $ do
     rows <- withDb cfg $ \conn -> query_ conn
-      "SELECT event.id, event.generation, project.org, project.project FROM webhook_events AS event JOIN projects AS project ON project.id = event.project_id WHERE event.available_at <= now() ORDER BY event.available_at, event.id LIMIT 1"
+      "SELECT event.id, event.generation, project.org, project.project, project.flake_input FROM webhook_events AS event JOIN projects AS project ON project.id = event.project_id WHERE event.available_at <= now() ORDER BY event.available_at, event.id LIMIT 1"
     case rows of
-      [(eventId, generation, org, project)] -> do
+      [(eventId, generation, org, project, input)] -> do
         let finish = withDb cfg $ \conn -> withTransaction conn $ do
               deleted <- execute conn "DELETE FROM webhook_events WHERE id = ? AND generation = ?" (eventId :: Int64, generation :: Int64)
               -- A newer delivery goes behind the other ready projects.
@@ -94,12 +94,15 @@ runWebhookWorker cfg = forever $ do
               pure ()
         let projectName = org <> "/" <> project
         outcome <- trySynchronous $
-          runWebhookWith (runCommand cfg) (logNodeDeployment projectName) BL.readFile cfg.appWebhookConfig (ProjectRef org project)
+          runWebhookWith (runCommand cfg) (logNodeDeployment projectName) BL.readFile cfg.appWebhookConfig (ProjectRef org project input)
         case outcome of
           Right (Right success) | success.webhookOk -> do
             logOperator ("Finished the delivery for " <> projectName <> ".")
             finish
           Right (Left (WebhookFleetDeployRequired msg)) -> do
+            logOperator (projectName <> ". " <> msg)
+            finish
+          Right (Left (WebhookProjectUnavailable msg)) -> do
             logOperator (projectName <> ". " <> msg)
             finish
           _ -> do
@@ -125,6 +128,7 @@ failureDetails = \case
   Right (Left (WebhookCommandError err)) -> commandErrorText err
   Right (Left (WebhookPlanError msg)) -> msg
   Right (Left (WebhookFleetDeployRequired msg)) -> msg
+  Right (Left (WebhookProjectUnavailable msg)) -> msg
   Right (Right _) -> "See the node deployment results above."
 
 logNodeDeployment :: Text -> DeployResult -> IO ()
