@@ -30,7 +30,6 @@ import Hostenv.Provider.Repo (tryWithCheckoutLock)
 import Hostenv.Provider.Http (ErrorResponse(..), errorWithBody)
 import Hostenv.Provider.Service
   ( DeployResult(..)
-  , ProjectRef(..)
   , WebhookConfig(..)
   , WebhookError(..)
   , WebhookResult(..)
@@ -94,7 +93,7 @@ runWebhookWorker cfg = forever $ do
               pure ()
         let projectName = org <> "/" <> project
         outcome <- trySynchronous $
-          runWebhookWith (runCommand cfg) (logNodeDeployment projectName) BL.readFile cfg.appWebhookConfig (ProjectRef org project input)
+          runWebhookWith (runCommand cfg) (logNodeDeployment projectName) cfg.appWebhookConfig input
         case outcome of
           Right (Right success) | success.webhookOk -> do
             logOperator ("Finished the delivery for " <> projectName <> ".")

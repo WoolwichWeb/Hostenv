@@ -68,8 +68,6 @@ test-suite hostenv-provider-service-tests
     bytestring,
     cryptonite,
     directory,
-    filepath,
     memory,
-    temporary,
     text,
     transformers

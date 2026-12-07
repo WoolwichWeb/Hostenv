@@ -29,14 +29,25 @@ d=$WEBHOOK_TEST_DIR
 printf '%s\n' "$*" >> "$d/nix.log"
 test "$PWD" = "$d/checkout"
 case " $* " in
-  ' flake update --output-lock-file '*)
-    cp "$d/lock-content" "$4" ;;
-  *' eval '*)
-    printf 'x86_64-linux\n' ;;
-  *' build '*)
-    printf '%s\n' "$d/candidate-plan.json" ;;
-  *' -- plan ')
-    cp "$d/candidate-plan.json" generated/plan.json ;;
+  ' run .#hostenv-provider -- plan --update-projects '*)
+    test "$7" = --webhook-project
+    test "$6" = "$8"
+    case "$6" in
+      acme__site) org=acme ;;
+      manual__site) org=manual ;;
+      *) exit 9 ;;
+    esac
+    if [[ -e "$d/missing-input" ]]; then
+      printf 'Provider input %s is missing from flake.nix.\n' "$6" >&2
+      exit 2
+    fi
+    if [[ -e "$d/removal" ]]; then
+      printf '%s\n' 'The updated plan removes environments main. Run an unfiltered deploy after reviewing the removal.' >&2
+      exit 3
+    fi
+    cp "$d/candidate-plan.json" generated/plan.json
+    cp "$d/lock-content" flake.lock
+    jq -c --arg org "$org" '[.environments[] | select(.hostenv.organisation == $org) | .node] | unique' generated/plan.json ;;
   *' -- deploy --node node1 ')
     printf '%s\n' 'attempt' >> "$d/deployments"
     if [[ -e "$d/fail" ]]; then
@@ -307,17 +318,15 @@ deployments 6 || fail "The worker continued to the next node after the fleet dep
 
 cp "$checkout/flake.lock" "$scratch/accepted.lock"
 jq '.fixture = "removal candidate"' "$scratch/accepted.lock" > "$scratch/lock-content"
-jq 'del(.environments.main)' "$checkout/generated/plan.json" > "$scratch/candidate-plan.json"
+touch "$scratch/removal"
 token_delivery 202 "$address" db-token
 wait_for queue_empty
 deployments 6 || fail "Environment removal reached deployment."
 cmp "$scratch/accepted.lock" "$checkout/flake.lock" || fail "The worker published a lock that removes an environment."
 jq -e '.environments.main' "$checkout/generated/plan.json" >/dev/null
 
-jq 'del(.nodes.root.inputs.acme__site)' "$scratch/accepted.lock" > "$scratch/lock-content"
-jq '.environments |= with_entries(select(.value.hostenv.organisation != "acme"))' \
-  "$checkout/generated/plan.json" > "$scratch/candidate-plan.json"
-cp "$scratch/candidate-plan.json" "$checkout/generated/plan.json"
+rm "$scratch/removal"
+touch "$scratch/missing-input"
 : > "$scratch/nix.log"
 token_delivery 202 "$address" db-token
 wait_for queue_empty

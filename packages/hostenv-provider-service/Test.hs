@@ -9,13 +9,11 @@ import qualified Data.ByteArray as BA
 import qualified Data.ByteArray.Encoding as BAE
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
-import qualified Data.ByteString.Lazy.Char8 as BLC
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
 import qualified Data.Text as T
 import System.Directory (getTemporaryDirectory, removeFile)
 import System.Exit (ExitCode (ExitFailure), exitFailure)
 import System.IO (hClose, openTempFile)
-import System.IO.Temp (withSystemTempDirectory)
 
 import Hostenv.Provider.Service
 
@@ -56,121 +54,67 @@ testGitLabToken = do
 
 
 testCommandSequence :: IO ()
-testCommandSequence = withSystemTempDirectory "provider-webhook" $ \workDir -> do
-  let planJson =
-        BLC.pack
-          "{\"environments\":{\"env-a\":{\"hostenv\":{\"organisation\":\"acme\",\"project\":\"site\",\"projectNameHash\":\"hash-main\"},\"node\":\"node-a\"},\"env-b\":{\"hostenv\":{\"organisation\":\"acme\",\"project\":\"site\",\"projectNameHash\":\"hash-dev\"},\"node\":\"node-b\"}}}"
-  ref <- newIORef ([] :: [CommandSpec])
-  let runner = recordRunner ref
-  let cfg = WebhookConfig workDir "/published-plan.json"
-  let proj = ProjectRef "acme" "site" "acme__site"
-  result <- runWebhookWith runner (const (pure ())) (const (pure planJson)) cfg proj
+testCommandSequence = do
+  commands <- newIORef []
+  let runner = recordRunner commands (Right (CommandOutput "Prepared project updates.\n[\"node-a\",\"node-b\"]\n" ""))
+  result <- runWebhookWith runner (const (pure ())) webhookConfig "acme__site"
   case result of
+    Right res -> assert res.webhookOk "webhook run should succeed"
     Left err -> assert False ("webhook run failed: " <> show err)
-    Right res -> do
-      assert (res.webhookOk) "webhook run should succeed"
-      cmds <- readIORef ref
-      let expected =
-            prepareCommands workDir <>
-            [ CommandSpec "git" ["add", "--", "flake.lock"] workDir
-            , CommandSpec "nix" ["run", ".#hostenv-provider", "--", "plan"] workDir
-            , CommandSpec "nix" ["run", ".#hostenv-provider", "--", "deploy", "--node", "node-a"] workDir
-            , CommandSpec "nix" ["run", ".#hostenv-provider", "--", "deploy", "--node", "node-b"] workDir
-            ]
-      assert (cmds == expected) "webhook command sequence should match"
-
+  cmds <- readIORef commands
+  assert (cmds == [webhookPlanCommand, deployCommand "node-a", deployCommand "node-b"])
+    "the worker should deploy only the nodes returned by the planner"
 
 testNodeDeployFailureIsReported :: IO ()
-testNodeDeployFailureIsReported = withSystemTempDirectory "provider-webhook" $ \workDir -> do
-  let planJson =
-        BLC.pack
-          "{\"environments\":{\"env-a\":{\"hostenv\":{\"organisation\":\"acme\",\"project\":\"site\",\"projectNameHash\":\"hash-main\"},\"node\":\"new-node\"}}}"
-  ref <- newIORef ([] :: [CommandSpec])
-  let runner spec = do
-        if spec.cmdArgs == ["run", ".#hostenv-provider", "--", "deploy", "--node", "new-node"]
-          then do
-            modifyIORef' ref (<> [spec])
-            pure (Left (CommandError spec (ExitFailure 1) "" "node-scoped deploy refused"))
-          else recordRunner ref spec
-  let cfg = WebhookConfig workDir "/published-plan.json"
-  let proj = ProjectRef "acme" "site" "acme__site"
-  result <- runWebhookWith runner (const (pure ())) (const (pure planJson)) cfg proj
+testNodeDeployFailureIsReported = do
+  let runner spec
+        | spec == webhookPlanCommand = pure (Right (CommandOutput "[\"new-node\"]" ""))
+        | otherwise = pure (Left (CommandError spec (ExitFailure 1) "" "node-scoped deploy refused"))
+  result <- runWebhookWith runner (const (pure ())) webhookConfig "acme__site"
   case result of
     Left err -> assert False ("webhook run failed unexpectedly: " <> show err)
     Right res -> do
       assert (not res.webhookOk) "failed node-scoped deploy should make the webhook fail"
-      assert (res.webhookNodes == ["new-node"]) "webhook should deploy only the project's current destination node"
-      cmds <- readIORef ref
-      let expected =
-            prepareCommands workDir <>
-            [ CommandSpec "git" ["add", "--", "flake.lock"] workDir
-            , CommandSpec "nix" ["run", ".#hostenv-provider", "--", "plan"] workDir
-            , CommandSpec "nix" ["run", ".#hostenv-provider", "--", "deploy", "--node", "new-node"] workDir
-            ]
-      assert (cmds == expected) "webhook should delegate node lifecycle safety to hostenv-provider deploy"
-
+      assert (res.webhookNodes == ["new-node"]) "the failed deployment should identify its node"
 
 testRemovedEnvironmentRequiresUnfilteredDeploy :: IO ()
-testRemovedEnvironmentRequiresUnfilteredDeploy = withSystemTempDirectory "provider-webhook" $ \workDir -> do
-  let previousPlan =
-        BLC.pack
-          "{\"environments\":{\"prod\":{\"hostenv\":{\"organisation\":\"acme\",\"project\":\"site\",\"projectNameHash\":\"hash-prod\"},\"node\":\"node-b\"}}}"
-  let currentPlan =
-        BLC.pack
-          "{\"environments\":{}}"
-  let loadPlan path = pure (if path == "/published-plan.json" then previousPlan else currentPlan)
-  commandsRef <- newIORef ([] :: [CommandSpec])
-  let runner = recordRunner commandsRef
-  let cfg = WebhookConfig workDir "/published-plan.json"
-  let proj = ProjectRef "acme" "site" "acme__site"
-  result <- runWebhookWith runner (const (pure ())) loadPlan cfg proj
+testRemovedEnvironmentRequiresUnfilteredDeploy = do
+  commands <- newIORef []
+  let message = "The updated plan removes environments prod."
+  let runner = recordRunner commands (Left (CommandError webhookPlanCommand (ExitFailure 3) "" message))
+  result <- runWebhookWith runner (const (pure ())) webhookConfig "acme__site"
   case result of
-    Left (WebhookFleetDeployRequired err) -> do
-      assert ("prod" `T.isInfixOf` err) "removal error should name the removed environment"
-      assert ("nix run .#hostenv-provider -- deploy" `T.isInfixOf` err) "removal error should require an unfiltered provider deploy"
-      cmds <- readIORef commandsRef
-      assert (cmds == prepareCommands workDir) "environment removal should stop before publishing the lock or plan"
-    Left err -> assert False ("unexpected webhook error: " <> show err)
-    Right _ -> assert False "environment removal should fail closed instead of guessing a cleanup node"
+    Left (WebhookFleetDeployRequired reason) -> assert (reason == message) "keep the planner's fleet-deploy guidance"
+    _ -> assert False ("expected a fleet-deploy refusal from the planner, got " <> show result)
+  cmds <- readIORef commands
+  assert (cmds == [webhookPlanCommand]) "the worker must stop when the planner asks for a fleet deployment"
 
 testProjectWithoutDeploymentTargets :: IO ()
-testProjectWithoutDeploymentTargets = withSystemTempDirectory "provider-webhook" $ \workDir -> do
+testProjectWithoutDeploymentTargets = do
   commands <- newIORef []
-  let cfg = WebhookConfig workDir "/published-plan.json"
-  let proj = ProjectRef "acme" "site" "acme__site"
-  result <- runWebhookWith (recordRunner commands) (const (pure ())) (const (pure "{\"environments\":{}}")) cfg proj
+  let message = "The project has no enabled environments."
+  let runner = recordRunner commands (Left (CommandError webhookPlanCommand (ExitFailure 2) "" message))
+  result <- runWebhookWith runner (const (pure ())) webhookConfig "acme__site"
   case result of
-    Left (WebhookProjectUnavailable _) -> do
-      cmds <- readIORef commands
-      assert (cmds == prepareCommands workDir) "a project without deployment targets should stop before publication"
+    Left (WebhookProjectUnavailable reason) -> assert (reason == message) "keep the planner's missing-target guidance"
     _ -> assert False ("expected to report that the project has no deployment targets, got " <> show result)
+  cmds <- readIORef commands
+  assert (cmds == [webhookPlanCommand]) "the worker must stop when the planner reports no deployment targets"
 
+webhookConfig :: WebhookConfig
+webhookConfig = WebhookConfig "/provider" "/provider/generated/plan.json"
 
-prepareCommands :: FilePath -> [CommandSpec]
-prepareCommands workDir =
-  [ CommandSpec "nix" ["flake", "update", "--output-lock-file", "candidate", "--", "acme__site"] workDir
-  , CommandSpec "nix" (nixFlags <> ["eval", "--impure", "--raw", "--expr", "builtins.currentSystem"]) workDir
-  , CommandSpec "nix" (nixFlags <> ["build", "--no-link", "--print-out-paths", "--no-update-lock-file", "--no-write-lock-file", "--reference-lock-file", "candidate", ".#lib.provider.planPaths.x86_64-linux.plan"]) workDir
-  ]
+webhookPlanCommand :: CommandSpec
+webhookPlanCommand =
+  CommandSpec "nix" ["run", ".#hostenv-provider", "--", "plan", "--update-projects", "acme__site", "--webhook-project", "acme__site"] webhookConfig.whWorkDir
 
-nixFlags :: [T.Text]
-nixFlags = ["--extra-experimental-features", "nix-command flakes"]
+deployCommand :: T.Text -> CommandSpec
+deployCommand node = CommandSpec "nix" ["run", ".#hostenv-provider", "--", "deploy", "--node", node] webhookConfig.whWorkDir
 
-recordRunner :: IORef [CommandSpec] -> CommandRunner
-recordRunner ref spec = do
-  case spec.cmdArgs of
-    ["flake", "update", "--output-lock-file", candidate, "--", _] ->
-      BLC.writeFile (T.unpack candidate) "{\"root\":\"root\",\"nodes\":{\"root\":{\"inputs\":{\"acme__site\":\"acme\"}}}}"
-    _ -> pure ()
-  let (args, output) = case spec.cmdArgs of
-        ["flake", "update", "--output-lock-file", _, "--", input] ->
-          (["flake", "update", "--output-lock-file", "candidate", "--", input], "")
-        opts | "eval" `elem` opts -> (opts, "x86_64-linux")
-        opts | (before, "--reference-lock-file":_:after) <- break (== "--reference-lock-file") opts ->
-          (before <> ["--reference-lock-file", "candidate"] <> after, "/candidate-plan.json")
-        opts -> (opts, "")
-  modifyIORef' ref (<> [spec { cmdArgs = args }])
-  pure (Right (CommandOutput output ""))
+recordRunner :: IORef [CommandSpec] -> Either CommandError CommandOutput -> CommandRunner
+recordRunner ref planResult spec = do
+  modifyIORef' ref (<> [spec])
+  pure (if spec == webhookPlanCommand then planResult else Right (CommandOutput "" ""))
 
 testTemplateRender :: IO ()
 testTemplateRender = do

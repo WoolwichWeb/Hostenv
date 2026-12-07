@@ -79,7 +79,9 @@ cat >> flake.nix <<'EOF'
         inherit name;
         value = f name inputs."org__${name}";
       }) names);
-      byEnvironment = f: byProject f // { beta-canary = f "beta-canary" inputs.org__beta; };
+      byEnvironment = f: byProject f // (if inputs.org__beta.release == "remove-canary" then {} else {
+        beta-canary = f "beta-canary" inputs.org__beta;
+      });
       projectFor = name: if name == "beta-canary" then "beta" else name;
       appInputs = byEnvironment (name: input: {
         url = (import ./repos.nix) + "/${projectFor name}?ref=main"
@@ -248,6 +250,41 @@ git show :generated/plan.json | jq -e '.environments.beta.release == "manually-r
 git show :generated/flake.lock | assert_revision /dev/stdin beta "${latest[beta]}"
 git diff --quiet
 git commit -qm 'Save the plan with the manually updated project input'
+
+# A rejected webhook must leave both locks and the saved plan intact.
+set_revision beta invalid-check >/dev/null
+if "$cli" plan --update-projects org__beta --webhook-project org__beta > "$fixture/plan.log" 2>&1; then
+  echo "The webhook planned a project with an invalid health check." >&2
+  exit 1
+fi
+grep -Fq 'Kept the previous revisions for org__beta' "$fixture/plan.log"
+test -z "$(git status --porcelain)"
+
+# A later webhook can still update a different project.
+webhook_alpha="$(set_revision alpha webhook-update)"
+"$cli" plan --update-projects org__alpha --webhook-project org__alpha > "$fixture/plan.log"
+tail -n 1 "$fixture/plan.log" | jq -e '. == ["node-x86"]'
+assert_revision flake.lock org__alpha "$webhook_alpha"
+assert_revision flake.lock org__beta "$manual_beta"
+assert_revision generated/flake.lock beta "${latest[beta]}"
+git commit -qm 'Save the accepted webhook update'
+
+# Evaluate the removal in the scratch checkout and refuse it before publishing.
+set_revision beta remove-canary >/dev/null
+status=0
+"$cli" plan --update-projects org__beta --webhook-project org__beta > "$fixture/plan.log" 2>&1 || status=$?
+if [[ $status != 3 ]]; then cat "$fixture/plan.log" >&2; exit 1; fi
+grep -Fq 'The updated plan removes environments beta-canary' "$fixture/plan.log"
+test -z "$(git status --porcelain)"
+
+# Removing the input can leave the old pin in flake.lock until the next manual plan.
+sed -i '/inputs\.org__beta\.url/d' flake.nix
+status=0
+"$cli" plan --update-projects org__beta --webhook-project org__beta > "$fixture/plan.log" 2>&1 || status=$?
+if [[ $status != 2 ]]; then cat "$fixture/plan.log" >&2; exit 1; fi
+grep -Fq 'Provider input org__beta is missing from flake.nix' "$fixture/plan.log"
+git diff --exit-code HEAD -- flake.lock generated/
+git show HEAD:flake.nix > flake.nix
 
 # A pre-existing broken lock outside a named update still fails the final check.
 set_revision alpha next >/dev/null

@@ -15,9 +15,7 @@ let
         p.aeson
         p.bytestring
         p.cryptonite
-        p.filepath
         p.memory
-        p.temporary
         p.text
         p.transformers
       ]);

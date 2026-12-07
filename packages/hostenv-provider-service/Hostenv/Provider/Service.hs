@@ -1,4 +1,3 @@
-{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedRecordDot #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE PackageImports #-}
@@ -13,7 +12,6 @@ module Hostenv.Provider.Service
   , GitlabSecrets(..)
   , readGitlabSecrets
   , WebhookConfig(..)
-  , ProjectRef(..)
   , CommandSpec(..)
   , CommandOutput(..)
   , CommandError(..)
@@ -24,30 +22,24 @@ module Hostenv.Provider.Service
   , runWebhookWith
   ) where
 
-import Control.Exception (bracket, catchJust)
-import Control.Monad (unless)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Except (ExceptT (..), runExceptT, throwE)
 import Data.Aeson (Value (..))
 import qualified Data.Aeson as A
 import qualified Data.Aeson.Key as K
 import qualified Data.Aeson.KeyMap as KM
-import Data.Aeson.Types (parseEither)
 import qualified Data.ByteArray as BA
 import qualified Data.ByteArray.Encoding as BAE
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BSC
 import qualified Data.ByteString.Lazy as BL
 import Data.Char (toLower)
-import Data.List (nub, sort, sortOn)
+import Data.List (sortOn)
 import Data.Maybe (catMaybes, listToMaybe, mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
-import System.Directory (makeAbsolute, removeFile, renameFile)
+import qualified Data.Text.Encoding as TE
 import System.Exit (ExitCode (..), die)
-import System.FilePath ((</>))
-import System.IO (hClose, openBinaryTempFileWithDefaultPermissions)
-import System.IO.Error (isDoesNotExistError)
 
 import "cryptonite" Crypto.Hash (SHA256)
 import "cryptonite" Crypto.MAC.HMAC (HMAC (..), hmac)
@@ -175,13 +167,6 @@ data WebhookConfig = WebhookConfig
   , whPlanPath :: FilePath
   } deriving (Eq, Show)
 
-data ProjectRef = ProjectRef
-  { prOrg :: Text
-  , prProject :: Text
-  , prInput :: Text
-  } deriving (Eq, Show)
-
-
 data CommandSpec = CommandSpec
   { cmdName :: Text
   , cmdArgs :: [Text]
@@ -245,93 +230,39 @@ data WebhookError
 
 type CommandRunner = CommandSpec -> IO (Either CommandError CommandOutput)
 
-runWebhookWith :: CommandRunner -> (DeployResult -> IO ()) -> (FilePath -> IO BL.ByteString) -> WebhookConfig -> ProjectRef -> IO (Either WebhookError WebhookResult)
-runWebhookWith runner reportDeploy readPlan cfg ref = withCandidateLock cfg.whWorkDir $ \candidateLock -> runExceptT $ do
-  previous <- lift (readPlan cfg.whPlanPath)
-  previousEnvironments <- parseEnvironments previous
-  let inputName = ref.prInput
-  _ <- run ["flake", "update", "--output-lock-file", T.pack candidateLock, "--", inputName]
-  candidateInputs <- ExceptT (mapPlanError . lockInputs <$> BL.readFile candidateLock)
-  unless (KM.member (K.fromText inputName) candidateInputs) $
-    throwE (WebhookProjectUnavailable ("Provider input " <> inputName
-      <> " is missing from flake.nix. Restore the input before sending another webhook."))
-  -- Check the candidate before the CLI publishes it. A retry after a crash
-  -- still needs the published plan to show which environments were removed.
-  system <- run (nixFlags <> ["eval", "--impure", "--raw", "--expr", "builtins.currentSystem"])
-  let planOutput = ".#lib.provider.planPaths." <> T.strip system.outStdout <> ".plan"
-  candidate <- run (nixFlags <> ["build", "--no-link", "--print-out-paths", "--no-update-lock-file", "--no-write-lock-file", "--reference-lock-file", T.pack candidateLock, planOutput])
-  candidatePath <- case T.lines (T.strip candidate.outStdout) of
-    [path] | "/" `T.isPrefixOf` path -> pure (T.unpack path)
-    _ -> throwE (WebhookPlanError "Nix did not return a single provider plan path.")
-  candidatePlan <- lift (readPlan candidatePath)
-  candidateEnvironments <- parseEnvironments candidatePlan
-  checkRemovals previousEnvironments candidateEnvironments
-  _ <- deploymentNodes candidatePlan
-
-  lift (renameFile candidateLock (cfg.whWorkDir </> "flake.lock"))
-  _ <- runCommandSpec "git" ["add", "--", "flake.lock"]
-  _ <- run ["run", ".#hostenv-provider", "--", "plan"]
-  current <- lift (readPlan cfg.whPlanPath)
-  currentEnvironments <- parseEnvironments current
-  checkRemovals previousEnvironments currentEnvironments
-  nodes <- deploymentNodes current
+runWebhookWith :: CommandRunner -> (DeployResult -> IO ()) -> WebhookConfig -> Text -> IO (Either WebhookError WebhookResult)
+runWebhookWith runner reportDeploy cfg inputName = runExceptT $ do
+  planned <- lift (runner (spec ["run", ".#hostenv-provider", "--", "plan", "--update-projects", inputName, "--webhook-project", inputName]))
+  nodes <- case planned of
+    Left err | err.errExit == ExitFailure 2 -> throwE (WebhookProjectUnavailable (commandDetails err))
+    Left err | err.errExit == ExitFailure 3 -> throwE (WebhookFleetDeployRequired (commandDetails err))
+    Left err -> throwE (WebhookCommandError err)
+    Right out -> either (throwE . WebhookPlanError) pure (planTargets out.outStdout)
   deploys <- traverse deployNode nodes
   pure (WebhookResult nodes deploys (all (\result -> result.deploySuccess) deploys))
   where
-    nixFlags = ["--extra-experimental-features", "nix-command flakes"]
-    spec = CommandSpec "nix"
-    run = runCommandSpec "nix"
-    runCommandSpec name args = ExceptT $ do
-      outcome <- runner (CommandSpec name args cfg.whWorkDir)
-      pure (either (Left . WebhookCommandError) Right outcome)
+    spec args = CommandSpec "nix" args cfg.whWorkDir
 
-    mapPlanError = either (Left . WebhookPlanError) Right
-    parseEnvironments raw = ExceptT (pure (mapPlanError (decodeEnvironments raw)))
-
-    deploymentNodes plan = do
-      placements <- ExceptT (pure (mapPlanError (projectEnvironmentPlacements ref.prOrg ref.prProject plan)))
-      case sort . nub $ map snd placements of
-        [] -> throwE (WebhookProjectUnavailable ("Provider input " <> ref.prInput
-          <> " has no enabled environments to deploy. Check the project configuration before sending another webhook."))
-        nodes -> pure nodes
-
-    checkRemovals previous current = do
-      let removed = filter (\key -> not (KM.member key current)) (KM.keys previous)
-      unless (null removed) $
-        throwE (WebhookFleetDeployRequired (
-          "The updated plan removes environments " <> T.intercalate ", " (map K.toText (sort removed))
-            <> ". Follow 'Handle an environment removal from a webhook' in docs/provider-reference.md. Use `nix run .#hostenv-provider -- deploy` to reconcile the fleet."))
+    commandDetails :: CommandError -> Text
+    commandDetails err = T.strip (err.errStderr <> "\n" <> err.errStdout)
 
     deployNode node = do
-      outcome <- lift (runner (spec ["run", ".#hostenv-provider", "--", "deploy", "--node", node] cfg.whWorkDir))
+      outcome <- lift (runner (spec ["run", ".#hostenv-provider", "--", "deploy", "--node", node]))
       result <- case outcome of
         Right out -> pure (DeployResult node True out.outStdout out.outStderr)
         Left err | err.errExit == ExitFailure 3 ->
           throwE (WebhookFleetDeployRequired ("Deployment on " <> node <> " requires an unfiltered deploy.\n"
-            <> T.strip (err.errStderr <> "\n" <> err.errStdout)))
+            <> commandDetails err))
         Left err -> pure (DeployResult node False err.errStdout err.errStderr)
       lift (reportDeploy result)
       pure result
 
-lockInputs :: BL.ByteString -> Either Text A.Object
-lockInputs raw =
-  either (Left . ("Could not read the candidate provider lock. " <>) . T.pack) Right $
-    A.eitherDecode' raw >>= parseEither parseInputs
-  where
-    parseInputs = A.withObject "flake.lock" $ \lock -> do
-      root <- lock A..: "root"
-      nodes <- lock A..: "nodes"
-      rootNode <- nodes A..: root
-      rootNode A..:? "inputs" A..!= KM.empty
-
-withCandidateLock :: FilePath -> (FilePath -> IO a) -> IO a
-withCandidateLock workDir action =
-  bracket (openBinaryTempFileWithDefaultPermissions workDir ".hostenv-webhook.lock") cleanup $ \(path, handle) -> do
-    hClose handle
-    makeAbsolute path >>= action
-  where
-    cleanup (path, handle) = do
-      hClose handle
-      catchJust (\err -> if isDoesNotExistError err then Just () else Nothing)
-        (removeFile path)
-        (const (pure ()))
+-- The CLI writes its node list as the last line after a successful webhook plan.
+planTargets :: Text -> Either Text [Text]
+planTargets output =
+  case listToMaybe (reverse (T.lines (T.stripEnd output))) of
+    Nothing -> Left "The provider CLI did not return deployment nodes."
+    Just line -> case A.eitherDecodeStrict' (TE.encodeUtf8 line) of
+      Left err -> Left ("Could not read deployment nodes from the provider CLI. " <> T.pack err)
+      Right [] -> Left "The provider CLI returned an empty deployment node list."
+      Right nodes -> Right nodes

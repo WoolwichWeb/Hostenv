@@ -56,7 +56,7 @@ import Prelude hiding (FilePath)
 
 -- -------- CLI --------
 data Command
-    = CmdPlan {dryRun :: Bool, projectUpdates :: Maybe [Text]}
+    = CmdPlan {dryRun :: Bool, projectUpdates :: Maybe [Text], webhookProject :: Maybe Text}
     | CmdDeploy
         { node :: Maybe Text
         , token :: Maybe Text
@@ -147,7 +147,7 @@ cliParser :: OA.Parser CLI
 cliParser =
     CLI
         <$> OA.hsubparser
-            ( OA.command "plan" (OA.info (CmdPlan <$> dryRunOpt <*> updateProjectsOpt) (OA.progDesc "Generate the provider plan, state, and deployment flake"))
+            ( OA.command "plan" (OA.info (CmdPlan <$> dryRunOpt <*> updateProjectsOpt <*> webhookProjectOpt) (OA.progDesc "Generate the provider plan, state, and deployment flake"))
                 <> OA.command "deploy" (OA.info (CmdDeploy <$> nodeOpt <*> tokenOpt <*> zoneOpt <*> signingKeyFileOpt <*> remoteBuildOpt <*> skipVerificationOpt <*> skipMigrationsOpt <*> migrationSourceOpt <*> ignoreMigrationErrorsOpt <*> dryRunOpt) (OA.progDesc "Deploy provider nodes and environments"))
             )
 
@@ -156,6 +156,10 @@ updateProjectsOpt =
     OA.optional $
         OA.flag' () (OA.long "update-projects" <> OA.help "Try each project update separately. Optionally list provider input names.")
             *> OA.many (T.pack <$> OA.strArgument (OA.metavar "INPUT..."))
+
+webhookProjectOpt :: OA.Parser (Maybe Text)
+webhookProjectOpt =
+    OA.optional (T.pack <$> OA.strOption (OA.long "webhook-project" <> OA.internal))
 
 cliOpts :: OA.ParserInfo CLI
 cliOpts =
@@ -2896,13 +2900,24 @@ main :: IO ()
 main = do
     CLI cmd <- OA.execParser cliOpts
     case cmd of
-        CmdPlan dryRun updates -> do
+        CmdPlan dryRun updates webhookProject -> do
+            update <- case (updates, webhookProject) of
+                (Just [input], Just project) | input == project && not dryRun ->
+                    pure (Just (ProjectUpdates.WebhookUpdate project))
+                (_, Just _) -> planFailure 1 "Use --webhook-project with a single matching --update-projects input and without --dry-run."
+                (Just requested, Nothing) -> pure (Just (ProjectUpdates.ManualUpdate dryRun requested))
+                (Nothing, Nothing) -> pure Nothing
             result <- ProjectUpdates.withPlanLock $
-                case updates of
-                    Nothing -> Right <$> runPlan dryRun
-                    Just requested -> ProjectUpdates.updateProjects projectUpdateOps dryRun requested
-            case result >>= id of
-                Left reason -> printProviderErrLine reason >> Sh.exitWith (ExitFailure 1)
-                Right () -> pure ()
+                case update of
+                    Nothing -> runPlan dryRun >> pure (Right [])
+                    Just request -> ProjectUpdates.updateProjects projectUpdateOps request
+            case result of
+                Left reason -> planFailure 1 reason
+                Right (Left (ProjectUpdates.UpdateFailed reason)) -> planFailure 1 reason
+                Right (Left (ProjectUpdates.WebhookProjectUnavailable reason)) -> planFailure 2 reason
+                Right (Left (ProjectUpdates.WebhookFleetDeployRequired reason)) -> planFailure 3 reason
+                Right (Right targets) -> forM_ webhookProject $ \_ -> BLC.putStrLn (A.encode targets)
         CmdDeploy mNode mTok mZone mSigningKeyPath forceRemoteBuild skipVerification skipMigrations migrationSources ignoreMigrationErrors dryRun ->
             runDeploy mNode mTok mZone mSigningKeyPath forceRemoteBuild skipVerification skipMigrations migrationSources ignoreMigrationErrors dryRun
+  where
+    planFailure status reason = printProviderErrLine reason >> Sh.exitWith (ExitFailure status)
