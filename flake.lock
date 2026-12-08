@@ -421,17 +421,17 @@
         ]
       },
       "locked": {
-        "lastModified": 1796677856,
-        "narHash": "sha256-SPS/RdtY+7N1+vQ5CxN0OypdSR2kgLACaOS/3FKYdRE=",
+        "lastModified": 1796767589,
+        "narHash": "sha256-OGjsESbMKNHjbLPV06Nx6q4ZArnDemQkwfKUllPgn54=",
         "owner": "liammcdermott",
         "repo": "tack",
-        "rev": "5d744ba29233a1f04a3dafb41c18641de8787061",
+        "rev": "87889731189603716e306923288dcda963a24849",
         "type": "github"
       },
       "original": {
         "owner": "liammcdermott",
-        "ref": "main",
         "repo": "tack",
+        "rev": "87889731189603716e306923288dcda963a24849",
         "type": "github"
       }
     },
