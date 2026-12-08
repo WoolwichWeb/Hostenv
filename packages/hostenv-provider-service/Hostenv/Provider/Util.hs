@@ -13,7 +13,7 @@ module Hostenv.Provider.Util
   ) where
 
 import "cryptonite" Crypto.Random (getRandomBytes)
-import qualified Data.ByteArray.Encoding as BAE
+import qualified "memory" Data.ByteArray.Encoding as BAE
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
 import Data.Char (isAlphaNum)
