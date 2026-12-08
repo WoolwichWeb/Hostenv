@@ -25,6 +25,8 @@ let
   fallbackServerName = builtins.tryEval env.config.services.nginx.virtualHosts."example.test".serverName;
   nginxPreStart = builtins.tryEval env.config.systemd.services.nginx.preStart;
   expectedHost = env.config.hostenv.hostname;
+  locations = env.config.services.nginx.virtualHosts.${expectedHost}.locations;
+  proxySocket = "http://unix:${env.config.services.hostenv-provider.listenSocket}:";
   servicePath = env.config.systemd.services.hostenv-provider.path;
   tackOnPath = lib.any (pkg: (pkg.pname or "") == "tack") servicePath;
   providerOnPath = lib.any (pkg: lib.getName pkg == "hostenv-provider") servicePath;
@@ -34,9 +36,11 @@ let
     && fallbackServerName.success
     && fallbackServerName.value == "example.test"
     && nginxPreStart.success
+    && locations."/ui".proxyPass == proxySocket
+    && locations."~ ^/webhook/".proxyPass == proxySocket
     && tackOnPath
     && providerOnPath;
 in
 asserts.assertTrue "provider-service-module-eval"
   ok
-  "Provider-service should use the nginx vhost defaults and include Tack and the provider CLI in the service path."
+  "Provider-service should preserve UI and webhook request paths, use the nginx vhost defaults and include Tack and the provider CLI in the service path."
