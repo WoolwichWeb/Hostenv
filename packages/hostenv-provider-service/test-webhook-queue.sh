@@ -32,7 +32,7 @@ if [[ $* == 'eval --json --no-update-lock-file .#lib.provider.tackProjects' ]]; 
     printf 'Fixture Tack evaluation failed.\n' >&2
     exit 2
   fi
-  printf '%s\n' '{"fixture__original":{"url":"git+https://gitlab.test/unrelated/project.git"}}'
+  cat "$d/tack-projects.json"
   exit
 fi
 test "$PWD" = "$d/checkout"
@@ -75,6 +75,7 @@ case " $* " in
   *) exit 9 ;;
 esac
 MOCK
+printf '%s\n' '{}' > "$scratch/tack-projects.json"
 chmod +x "$scratch/bin/nix"
 export PATH="$scratch/bin:$PATH"
 
@@ -115,24 +116,51 @@ stop_peer() {
 }
 trap 'rm -f "$scratch/hold"; stop_peer; stop_service; if [[ -n $gitlab_pid ]]; then kill "$gitlab_pid" 2>/dev/null || true; fi; pg_ctl -D "$scratch/db" -m fast stop >/dev/null' EXIT
 
-mkdir -p "$scratch/gitlab/api/v4/projects"
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \
   -addext subjectAltName=DNS:localhost -keyout "$scratch/gitlab.key" -out "$scratch/gitlab.crt" >/dev/null 2>&1
 export SSL_CERT_FILE="$scratch/gitlab.crt"
-(
-  cd "$scratch/gitlab"
-  exec openssl s_server -accept 127.0.0.1:0 -cert "$scratch/gitlab.crt" -key "$scratch/gitlab.key" -HTTP
-) </dev/null >"$scratch/gitlab.log" 2>&1 &
+node - "$scratch" >"$scratch/gitlab.log" 2>&1 <<'JS' &
+const fs = require('node:fs');
+const https = require('node:https');
+const dir = process.argv[2];
+const server = https.createServer({
+  key: fs.readFileSync(dir + '/gitlab.key'),
+  cert: fs.readFileSync(dir + '/gitlab.crt'),
+}, (req, res) => {
+  const imported = { id: 701, path_with_namespace: 'fixture/subgroup/imported', name: 'Imported' };
+  const original = { id: 700, path_with_namespace: 'fixture/original', name: 'Original' };
+  const results = {
+    'GET /api/v4/projects/700': original,
+    'GET /api/v4/projects/fixture%2Fsubgroup%2Fimported': imported,
+    'POST /api/v4/projects/701/hooks': { id: 801, url: 'https://hosting.test/webhook/fixture' },
+  };
+  const request = req.method + ' ' + req.url;
+  const result = results[request];
+  console.log(request);
+  if (req.headers.authorization !== 'Bearer fixture-token') {
+    res.writeHead(401).end();
+  } else if (result) {
+    if (result.path_with_namespace) {
+      result.http_url_to_repo = 'https://localhost:' + server.address().port + '/' + result.path_with_namespace + '.git';
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(result));
+  } else {
+    res.writeHead(404).end();
+  }
+});
+server.listen(0, '127.0.0.1', () => console.log('port ' + server.address().port));
+JS
 gitlab_pid=$!
 gitlab_listening() {
-  gitlab_port=$(sed -n 's/^ACCEPT 127\.0\.0\.1://p' "$scratch/gitlab.log")
+  gitlab_port=$(sed -n 's/^port //p' "$scratch/gitlab.log")
   [[ -n $gitlab_port ]]
 }
 wait_for gitlab_listening
 gitlab_host="localhost:$gitlab_port"
-printf 'HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n' > "$scratch/gitlab/api/v4/projects/700"
-jq -nc --arg url "https://$gitlab_host/fixture/original.git" \
-  '{id:700,path_with_namespace:"fixture/original",http_url_to_repo:$url,name:"Original"}' >> "$scratch/gitlab/api/v4/projects/700"
+jq -nc --arg host "$gitlab_host" '{
+  fixture__original: { url: "git+https://gitlab.test/unrelated/project.git" },
+  imported__alias: { source: { type: "gitlab", host: $host, owner: "fixture/subgroup", repo: "imported" } }
+}' > "$scratch/tack-projects.json"
 createdb -h "$scratch" hostenv_provider
 db() { psql -X -qAt -h "$scratch" -d hostenv_provider -v ON_ERROR_STOP=1 "$@"; }
 db -c "ALTER DATABASE hostenv_provider SET idle_in_transaction_session_timeout = '500ms'"
@@ -159,11 +187,11 @@ INSERT INTO webhook_events (project_id, available_at) SELECT id, 'infinity' FROM
 INSERT INTO webhook_events (legacy_org, legacy_project, available_at) VALUES ('fixture','file','infinity');
 SQL
 
-jq -n --arg dir "$scratch" '{
+jq -n --arg dir "$scratch" --arg gitlab "$gitlab_host" '{
   dataDir: ($dir + "/checkout"), flakeRoot: ".",
   listenSocket: ($dir + "/service.sock"),
   webhookHost: "hosting.test", uiBasePath: "/ui", uiBaseUrl: "https://hosting.test",
-  dbUri: ("host=" + $dir + " dbname=hostenv_provider"), gitlabOAuthSecretsFile: null, gitlabHosts: [],
+  dbUri: ("host=" + $dir + " dbname=hostenv_provider"), gitlabOAuthSecretsFile: null, gitlabHosts: [$gitlab],
   gitConfigFile: ($dir + "/private files/gitconfig"), gitCredentialsFile: ($dir + "/private files/git-credentials")
 }' > "$scratch/config.json"
 http() { curl --silent --max-time 3 --unix-socket "$scratch/service.sock" --output "$scratch/response" --write-out '%{http_code}' "$@"; }
@@ -313,6 +341,42 @@ original_route=$(db -c "$route_query")
 [[ $(db -c "$route_query") == "$original_route" ]] ||
   fail "Rejecting a registration changed the existing webhook route."
 db -c 'DELETE FROM projects WHERE repo_id = 700'
+
+# A migrated project is visible and can be registered using its actual pin.
+[[ $(http --cookie hostenv_session=admin http://localhost/ui) == 200 ]] &&
+  grep -Fq 'imported__alias' "$scratch/response" &&
+  grep -Fq 'Not registered' "$scratch/response" ||
+  fail "The imported project was missing from the project list."
+register_url=http://localhost/ui/register-project
+[[ $(http --cookie hostenv_session=user "$register_url?pin=imported__alias") == 403 ]] ||
+  fail "A regular user could open the registration confirmation."
+[[ $(http --cookie hostenv_session=admin "$register_url?pin=imported__alias") == 200 ]] &&
+  grep -Fq 'fixture/subgroup/imported' "$scratch/response" ||
+  fail "The registration confirmation did not show the repository from Tack."
+[[ $(db -c 'SELECT count(*) FROM projects WHERE repo_id = 701') == 0 ]] ||
+  fail "Opening the confirmation page registered the project."
+form="pin=imported__alias&host=$gitlab_host&repository=fixture/subgroup/imported"
+[[ $(http --cookie hostenv_session=admin --data "$form" "$register_url") == 403 ]] ||
+  fail "An unconfirmed request passed the CSRF check."
+[[ $(http --cookie hostenv_session=admin --data "csrf=csrf&$form-changed" "$register_url") == 500 ]] ||
+  fail "A stale confirmation could register a different repository."
+jq '.environments.imported = {providerInput: "imported__alias", node: "node1", hostenv: {organisation: "acme", project: "imported"}}' \
+  "$checkout/generated/plan.json" > "$scratch/imported-plan.json"
+cp "$scratch/imported-plan.json" "$checkout/generated/plan.json"
+cp "$checkout/.tack/pins.toml" "$scratch/imported-manifest"
+cp "$checkout/.tack/pins.lock.json" "$scratch/imported-lock"
+[[ $(http --cookie hostenv_session=admin --data "csrf=csrf&$form" "$register_url") == 200 ]] ||
+  fail "The imported project could not be registered."
+[[ $(db -c 'SELECT org, project, flake_input, webhook_id FROM projects JOIN webhooks ON project_id = projects.id WHERE repo_id = 701') == 'acme|imported|imported__alias|801' ]] ||
+  fail "Registration did not preserve the pin and plan identity or save the GitLab webhook."
+cmp "$checkout/.tack/pins.toml" "$scratch/imported-manifest" &&
+  cmp "$checkout/.tack/pins.lock.json" "$scratch/imported-lock" &&
+  cmp "$checkout/generated/plan.json" "$scratch/imported-plan.json" ||
+  fail "Registration changed the accepted plan or Tack pins."
+[[ $(http --cookie hostenv_session=admin http://localhost/ui) == 200 ]] &&
+  grep -Fq '<td>Enabled</td>' "$scratch/response" &&
+  [[ $(grep -o '<code>imported__alias</code>' "$scratch/response" | wc -l) == 1 ]] ||
+  fail "The registered project was duplicated or did not show automatic updates as enabled."
 
 token_delivery 401 "$address" wrong-token
 token_delivery 404 current-env db-token

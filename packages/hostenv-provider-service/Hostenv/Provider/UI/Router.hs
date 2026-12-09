@@ -19,6 +19,7 @@ import Hostenv.Provider.UI.Handlers
   ( handleAddProjectGet
   , handleAddProjectPost
   , handleIndex
+  , handleRegisterProject
   , handleLogin
   , handleLogout
   , handleMigration
@@ -69,6 +70,8 @@ routeUi cfg active migration segments req respond =
         _ -> respond (responseLBS status404 [] "")
     ["migration"] | Just (job, activate) <- migration ->
       handleMigration cfg job activate req respond
+    ["register-project"] | active, Wai.requestMethod req `elem` [methodGet, methodPost] ->
+      handleRegisterProject cfg req respond
     ["add-project"] | active ->
       case Wai.requestMethod req of
         m | m == methodPost -> handleAddProjectPost cfg req respond

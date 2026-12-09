@@ -5,6 +5,7 @@
 module Hostenv.Provider.Service
   ( verifyGitHubSignature
   , verifyGitLabToken
+  , projectIdentityForPin
   , projectEnvironmentPlacements
   , renderProjectPin
   , renderGitCredentials
@@ -34,7 +35,7 @@ import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BSC
 import qualified Data.ByteString.Lazy as BL
 import Data.Char (toLower)
-import Data.List (sortOn)
+import Data.List (nub, sortOn)
 import Data.Maybe (catMaybes, listToMaybe, mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -88,6 +89,23 @@ projectEnvironmentPlacements org project raw = do
             pure (K.toText kEnv, node)
           else Nothing
       _ -> Nothing
+
+projectIdentityForPin :: Text -> BL.ByteString -> Either Text (Text, Text)
+projectIdentityForPin pin raw = do
+  environments <- decodeEnvironments raw
+  let identities = nub $ mapMaybe identity (KM.elems environments)
+  case identities of
+    [result] -> Right result
+    [] -> Left "This pin has no enabled environments in generated/plan.json. Check the project and regenerate the plan before setting up automatic updates."
+    _ -> Left "This pin has more than one project identity in generated/plan.json. Review the project before setting up automatic updates."
+  where
+    identity (Object env) = do
+      owner <- lookupText "providerInput" env
+      if owner == pin then do
+        hostenv <- lookupObj "hostenv" env
+        (,) <$> lookupText "organisation" hostenv <*> lookupText "project" hostenv
+      else Nothing
+    identity _ = Nothing
 
 decodeEnvironments :: BL.ByteString -> Either Text (KM.KeyMap Value)
 decodeEnvironments raw = do
