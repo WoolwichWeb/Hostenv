@@ -21,7 +21,7 @@ import qualified Data.Aeson as A
 import qualified Data.Aeson.Key as K
 import qualified Data.Aeson.KeyMap as KM
 import Data.Aeson.Types (Parser)
-import qualified Data.ByteArray.Encoding as BAE
+import qualified "memory" Data.ByteArray.Encoding as BAE
 import qualified Data.ByteString as BS
 import Data.Char (isAsciiLower, isAsciiUpper, isDigit)
 import Data.List (nub, sort)

@@ -7,11 +7,12 @@ module Hostenv.Provider.Webhook
   ( webhookHandler
   , loadPlan
   , runWebhookWorker
+  , runWebhookWorkerWhile
   ) where
 
 import Control.Concurrent (threadDelay)
 import Control.Exception (SomeAsyncException, SomeException, displayException, fromException, tryJust)
-import Control.Monad (forever, unless, when)
+import Control.Monad (unless, when)
 import Control.Monad.IO.Class (liftIO)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
@@ -34,7 +35,7 @@ import Hostenv.Provider.Service
   , WebhookConfig(..)
   , WebhookError(..)
   , WebhookResult(..)
-  , runWebhookWith
+  , runWebhookWithProfile
   , verifyGitHubSignature
   , verifyGitLabToken
   )
@@ -77,7 +78,19 @@ verifyWebhook secret mHubSig mGitlabToken rawBody =
 -- Hold the checkout lock until the outcome is recorded. Close the read
 -- connection before running commands and open a fresh one for the result.
 runWebhookWorker :: AppConfig -> IO ()
-runWebhookWorker cfg = forever $ do
+runWebhookWorker cfg = runWebhookWorkerWhile cfg (pure True)
+
+-- Check the generation between deliveries so a service update never
+-- interrupts a deployment that this process is already recording.
+runWebhookWorkerWhile :: AppConfig -> IO Bool -> IO ()
+runWebhookWorkerWhile cfg keepRunning = do
+  running <- keepRunning
+  when running $ do
+    runWebhookIteration cfg
+    runWebhookWorkerWhile cfg keepRunning
+
+runWebhookIteration :: AppConfig -> IO ()
+runWebhookIteration cfg = do
   result <- trySynchronous $ tryWithCheckoutLock cfg $ do
     rows <- withDb cfg $ \conn -> query_ conn
       "SELECT event.id, event.generation, project.org, project.project, project.flake_input FROM webhook_events AS event JOIN projects AS project ON project.id = event.project_id WHERE NOT event.waiting_for_host_key AND event.available_at <= now() ORDER BY event.available_at, event.id LIMIT 1"
@@ -94,7 +107,7 @@ runWebhookWorker cfg = forever $ do
               pure ()
         let projectName = org <> "/" <> project
         outcome <- trySynchronous $
-          runWebhookWith (runCommand cfg) (logNodeDeployment projectName) cfg.appWebhookConfig input
+          runWebhookWithProfile (runCommand cfg) (logNodeDeployment projectName) cfg.appWebhookConfig cfg.appServiceProfile input
         case outcome of
           Right (Right success) | success.webhookOk -> do
             logOperator ("Finished the delivery for " <> projectName <> ".")

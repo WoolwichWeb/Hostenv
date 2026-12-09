@@ -89,7 +89,7 @@ service instance using that clone. On each server, run this as the
 account that runs the service.
 
 ```sh
-systemctl --user stop hostenv-provider.service
+systemctl --user stop hostenv-provider.service hostenv-provider-worker.service
 ```
 
 ### Review changes and update the provider checkout
@@ -121,6 +121,26 @@ reconcile them before restarting the service. Check that the clone still
 has the plan and state for the reviewed configuration, then restart the
 service and check its log.
 [Resume webhook processing](#resume-webhook-processing)
+
+### Deploy the provider-service environment from a webhook
+
+Register the project that defines the provider-service environment in the
+same way as other projects. When a webhook updates that project, the worker
+deploys the existing provider-service profile on its current node. A move
+to another node, an account change or additional profiles in the same
+project need a full provider deployment.
+
+The deployment queue runs in the separate `hostenv-provider-worker.service`
+user unit. The activation hook restarts the HTTP service when its
+configuration changes and checks its Unix socket before activation
+completes. The worker records the deployment outcome before switching to the
+new generation. Use the worker’s journal for deployment outcomes.
+
+The project can update its own Hostenv configuration. If its `hostenv`
+input follows the provider’s infrastructure pin, update that pin to upgrade
+the provider-service code. Install the separate worker and update the
+planning checkout to a Hostenv revision that provides `deploy-profile`
+before registering the service’s own project.
 
 ### Renew GitLab credentials
 

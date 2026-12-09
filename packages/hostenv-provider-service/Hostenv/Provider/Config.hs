@@ -43,6 +43,8 @@ data AppConfig = AppConfig
   , appGitConfigPath :: FilePath
   , appGitCredentialsPath :: FilePath
   , appHttpManager :: Maybe Manager
+  , appWorkerGenerationFile :: Maybe FilePath
+  , appServiceProfile :: Maybe Text
   }
 
 data ProviderConfigFile = ProviderConfigFile
@@ -57,6 +59,8 @@ data ProviderConfigFile = ProviderConfigFile
   , gitlabHosts :: [Text]
   , gitConfigFile :: FilePath
   , gitCredentialsFile :: FilePath
+  , workerGenerationFile :: Maybe FilePath
+  , serviceProfile :: Maybe Text
   } deriving (Eq, Show, Generic)
 
 instance A.FromJSON ProviderConfigFile
@@ -109,6 +113,8 @@ loadConfig configPath = do
       , appGitConfigPath = gitConfigPath
       , appGitCredentialsPath = gitCredentialsPath
       , appHttpManager = manager
+      , appWorkerGenerationFile = providerCfg.workerGenerationFile
+      , appServiceProfile = providerCfg.serviceProfile
       }
 
 readProviderConfig :: FilePath -> IO ProviderConfigFile

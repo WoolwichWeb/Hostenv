@@ -11,6 +11,37 @@ let
   phpSocket = cfg.services.phpfpm.pools.smoke.socket;
   nginxSocket = "${cfg.hostenv.upstreamRuntimeDir}/in.sock";
 
+  providerSocket = "${cfg.hostenv.runtimeDir}/hostenv-provider-fixture.sock";
+  providerProfile =
+    version:
+    let
+      response = pkgs.writeShellScript "provider-http-${version}" ''
+        printf 'HTTP/1.1 200 OK\r\nContent-Length: %s\r\nConnection: close\r\n\r\n%s' \
+          ${toString (builtins.stringLength version)} ${version}
+      '';
+      service = pkgs.writeShellScriptBin "hostenv-provider-service" ''
+        if [ "$1" = --worker ]; then
+          exec ${pkgs.coreutils}/bin/sleep infinity
+        fi
+        exec ${pkgs.socat}/bin/socat \
+          UNIX-LISTEN:${providerSocket},fork,unlink-early EXEC:${response}
+      '';
+    in
+    (env.extendModules {
+      modules = [
+        {
+          services.hostenv-provider = {
+            enable = true;
+            package = service;
+            dataDir = home;
+            listenSocket = providerSocket;
+          };
+        }
+      ];
+    }).config.activatePackage;
+  providerOld = providerProfile "old";
+  providerNew = providerProfile "new";
+
   phpScript = pkgs.writeText "hostenv-service-smoke.php" "<?php echo 'hostenv-php-ready';";
   phpRequest = pkgs.writeShellScript "hostenv-service-php-request" ''
     export SCRIPT_FILENAME=${phpScript}
@@ -33,6 +64,7 @@ pkgs.testers.runNixOSTest {
     users.groups.nginx = { };
 
     environment.systemPackages = [ profile ];
+    virtualisation.additionalPaths = [ providerOld providerNew ];
 
     virtualisation = {
       cores = 2;
@@ -200,5 +232,24 @@ pkgs.testers.runNixOSTest {
             ("nginx.service", nginx_probe),
         ]:
             ready(unit, probe)
+
+    with subtest("provider activation restarts HTTP while preserving the deployment worker"):
+        def provider_http(version):
+            return as_user(
+                "${pkgs.curl}/bin/curl --noproxy '*' --fail --silent --unix-socket ${providerSocket} "
+                "http://localhost/ui/login | grep -Fxq " + version
+            )
+
+        machine.succeed(as_user("${providerOld}/bin/activate"))
+        ready("hostenv-provider.service", provider_http("old"))
+        wait_active("hostenv-provider-worker.service")
+        worker_pid = machine.succeed(control("show -P MainPID hostenv-provider-worker.service")).strip()
+        http_pid = machine.succeed(control("show -P MainPID hostenv-provider.service")).strip()
+        machine.succeed(as_user("${providerNew}/bin/activate"))
+        machine.succeed(provider_http("new"))
+        worker_after = machine.succeed(control("show -P MainPID hostenv-provider-worker.service")).strip()
+        http_after = machine.succeed(control("show -P MainPID hostenv-provider.service")).strip()
+        assert worker_after == worker_pid, ("deployment worker was restarted by activation", worker_pid, worker_after)
+        assert http_after not in ("0", http_pid), ("HTTP service did not restart", http_pid, http_after)
   '';
 }

@@ -21,6 +21,7 @@ module Hostenv.Provider.Service
   , WebhookError(..)
   , CommandRunner
   , runWebhookWith
+  , runWebhookWithProfile
   ) where
 
 import Control.Monad.Trans.Class (lift)
@@ -255,23 +256,50 @@ data WebhookError
 type CommandRunner = CommandSpec -> IO (Either CommandError CommandOutput)
 
 runWebhookWith :: CommandRunner -> (DeployResult -> IO ()) -> WebhookConfig -> Text -> IO (Either WebhookError WebhookResult)
-runWebhookWith runner reportDeploy cfg inputName = runExceptT $ do
+runWebhookWith runner reportDeploy cfg = runWebhookWithProfile runner reportDeploy cfg Nothing
+
+runWebhookWithProfile :: CommandRunner -> (DeployResult -> IO ()) -> WebhookConfig -> Maybe Text -> Text -> IO (Either WebhookError WebhookResult)
+runWebhookWithProfile runner reportDeploy cfg profile inputName = runExceptT $ do
+  selfTarget <- case profile of
+    Nothing -> pure Nothing
+    Just name -> do
+      envs <- environments
+      case lookupObj (K.fromText name) envs of
+        Just env | lookupText "providerInput" env == Just inputName -> do
+          node <- maybe (throwE (WebhookPlanError "The provider-service profile has no node in the saved plan.")) pure (lookupText "node" env)
+          pure (Just (node, name))
+        _ -> pure Nothing
   planned <- lift (runner (spec ["run", ".#hostenv-provider", "--", "plan", "--update-projects", inputName, "--webhook-project", inputName]))
   nodes <- case planned of
     Left err | err.errExit == ExitFailure 2 -> throwE (WebhookProjectUnavailable (commandDetails err))
     Left err | err.errExit == ExitFailure 3 -> throwE (WebhookFleetDeployRequired (commandDetails err))
     Left err -> throwE (WebhookCommandError err)
     Right out -> either (throwE . WebhookPlanError) pure (planTargets out.outStdout)
-  deploys <- traverse deployNode nodes
+  deploys <- case selfTarget of
+    Nothing -> traverse (deployNode Nothing) nodes
+    Just (node, name)
+      | nodes == [node] -> do
+          envs <- environments
+          let profiles = [key | (key, Object env) <- KM.toList envs, lookupText "providerInput" env == Just inputName]
+          if profiles == [K.fromText name]
+            then (:[]) <$> deployNode (Just name) node
+            else throwE (WebhookFleetDeployRequired "The provider-service project defines another profile. Review the saved plan and deploy it manually.")
+      | otherwise -> throwE (WebhookFleetDeployRequired "The provider-service project changed deployment nodes. Review the saved plan and deploy it manually.")
   pure (WebhookResult nodes deploys (all (\result -> result.deploySuccess) deploys))
   where
+    environments = do
+      raw <- lift (BL.readFile cfg.whPlanPath)
+      either (throwE . WebhookPlanError) pure (decodeEnvironments raw)
     spec args = CommandSpec "nix" args cfg.whWorkDir
 
     commandDetails :: CommandError -> Text
     commandDetails err = T.strip (err.errStderr <> "\n" <> err.errStdout)
 
-    deployNode node = do
-      outcome <- lift (runner (spec ["run", ".#hostenv-provider", "--", "deploy", "--node", node]))
+    deployNode requestedProfile node = do
+      let args = case requestedProfile of
+            Nothing -> ["deploy", "--node", node]
+            Just name -> ["deploy-profile", "--node", node, "--environment", name]
+      outcome <- lift (runner (spec (["run", ".#hostenv-provider", "--"] <> args)))
       result <- case outcome of
         Right out -> pure (DeployResult node True out.outStdout out.outStderr)
         Left err | err.errExit == ExitFailure 3 ->

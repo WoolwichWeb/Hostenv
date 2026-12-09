@@ -73,6 +73,7 @@ data Command
         , ignoreMigrationErrors :: Bool
         , dryRun :: Bool
         }
+    | CmdDeployProfile Text Text (Maybe Text)
 
 data TackMigrationMode = PreviewTack | ApplyTack | ApplyTackJson
     deriving (Eq)
@@ -157,6 +158,7 @@ cliParser =
             ( OA.command "plan" (OA.info (CmdPlan <$> dryRunOpt <*> updateProjectsOpt <*> webhookProjectOpt) (OA.progDesc "Generate the provider plan, state, and deployment flake"))
                 <> OA.command "migrate-tack" (OA.info migrateTackParser (OA.progDesc "Convert this provider checkout to Tack"))
                 <> OA.command "deploy" (OA.info (CmdDeploy <$> nodeOpt <*> tokenOpt <*> zoneOpt <*> signingKeyFileOpt <*> remoteBuildOpt <*> skipVerificationOpt <*> skipMigrationsOpt <*> migrationSourceOpt <*> ignoreMigrationErrorsOpt <*> dryRunOpt) (OA.progDesc "Deploy provider nodes and environments"))
+                <> OA.command "deploy-profile" (OA.info profileParser (OA.progDesc "Deploy one existing environment profile"))
             )
 
 migrateTackParser :: OA.Parser Command
@@ -167,6 +169,13 @@ migrateTackParser =
                 <|> OA.flag' ApplyTackJson (OA.long "json" <> OA.internal)
                 <|> pure ApplyTack
             )
+
+profileParser :: OA.Parser Command
+profileParser =
+    CmdDeployProfile
+        <$> (T.pack <$> OA.strOption (OA.long "node" <> OA.metavar "NODE"))
+        <*> (T.pack <$> OA.strOption (OA.long "environment" <> OA.metavar "ENVIRONMENT"))
+        <*> signingKeyFileOpt
 
 updateProjectsOpt :: OA.Parser (Maybe [Text])
 updateProjectsOpt =
@@ -2906,6 +2915,53 @@ runDeploy mNode mCfTokenOverride mCfZoneOverride mSigningKeyPath forceRemoteBuil
             let failures = deploymentFailures || verificationFailures
             Sh.exitWith $ if failures then ExitFailure 1 else ExitSuccess
 
+-- Profile-only deployments are for existing accounts. The full deploy
+-- command handles placement, system profiles and environment migrations.
+runDeployProfile :: Text -> Text -> Maybe Text -> IO ()
+runDeployProfile nodeName profile mSigningKeyPath = do
+    unless (validName nodeName && validName profile && profile /= "system") $
+        failed 1 "Specify a deployment node and an environment profile name."
+    raw <- BL.readFile "generated/plan.json"
+    plan <- either (failed 1 . ("Could not read generated/plan.json. " <>) . T.pack) pure (A.eitherDecode' raw)
+    let env = lookupObj "environments" plan >>= KM.lookup (K.fromText profile)
+    environment <- case env of
+        Just value -> case A.fromJSON value :: A.Result EnvInfo of
+            A.Success info | info.node == nodeName && info.userName == profile -> pure info
+            _ -> failed 3 "The environment is missing from this node in generated/plan.json. Review the plan and run a full deployment."
+        Nothing -> failed 3 "The environment is missing from generated/plan.json. Review the plan and run a full deployment."
+    host <- maybe (failed 1 "generated/plan.json is missing hostenvHostname. Regenerate the plan.") pure (lookupText "hostenvHostname" plan)
+    let flakeRef = "generated/."
+        target = nodeName <> "." <> profile
+        path = deployProfilePathInstallableAt flakeRef nodeName profile
+        resolveNode = nodeConnectionFor plan host
+        user = PlanTransition.planDeployUser plan
+        useRemote = nodeUsesRemoteBuild (planNodeRemoteBuild plan) nodeName
+    -- Evaluation checks the accepted plan against its Tack pins before SSH.
+    Sh.procs "nix" ["eval", "--raw", "--no-update-lock-file", "--no-write-lock-file", path <> ".drvPath"] Sh.empty
+
+    (code, out, err) <- runRemoteOutput (mkSshTarget user (resolveNode nodeName)) ["id", "-u", "--", profile]
+    unless (code == ExitSuccess) $
+        failed 1 ("Could not check the account for " <> profile <> " on " <> nodeName <> ". Check SSH access and whether the account exists. " <> T.strip err)
+    unless (T.strip out == T.pack (show environment.uid)) $
+        failed 3 "The existing account UID differs from generated/plan.json. Review the placement and run a full deployment."
+
+    key <- if useRemote then pure Nothing else Just <$> ensureSigningKeyInfo host mSigningKeyPath
+    forM_ key $ \signingKey ->
+        unless (signingKey.publicKey `elem` planTrustedPublicKeys plan) $
+            failed 1 "The local signing key is absent from provider.nixSigning.trustedPublicKeys. Configure a trusted key before deploying."
+    preflight <- runNodeDeployPreflight resolveNode user nodeName (not useRemote) ((.publicKey) <$> key)
+    forM_ preflight $ \failure -> do
+        printProviderErrLine ("Preflight check failed on " <> failure.failureNode <> ". " <> failure.failureReason)
+        printRemediationBlock failure.failureRemediation
+        Sh.exitWith (ExitFailure 1)
+    forM_ key $ \signingKey -> do
+        result <- signInstallable signingKey path target
+        unless (result == ExitSuccess) (Sh.exitWith result)
+    Sh.procs "nix" ["run", flakeRef <> "#deploy-rs", "--", "--checksigs", flakeRef <> "#" <> quoteDeployTarget target] Sh.empty
+  where
+    validName name = not (T.null name) && T.all (\c -> isAlphaNum c || c == '-' || c == '_') name
+    failed status reason = printProviderErrLine reason >> Sh.exitWith (ExitFailure status)
+
 quoteDeployTarget :: Text -> Text
 quoteDeployTarget deployTarget =
     case T.breakOn "." deployTarget of
@@ -2969,6 +3025,7 @@ main = do
                 Right (Left (ProjectUpdates.WebhookFleetDeployRequired reason)) -> planFailure 3 reason
                 Right (Right targets) -> forM_ webhookProject $ \_ -> BLC.putStrLn (A.encode targets)
         CmdMigrateTack importOnly mode -> runTackMigration importOnly mode
+        CmdDeployProfile nodeName profile mSigningKeyPath -> runDeployProfile nodeName profile mSigningKeyPath
         CmdDeploy mNode mTok mZone mSigningKeyPath forceRemoteBuild skipVerification skipMigrations migrationSources ignoreMigrationErrors dryRun ->
             runDeploy mNode mTok mZone mSigningKeyPath forceRemoteBuild skipVerification skipMigrations migrationSources ignoreMigrationErrors dryRun
   where
