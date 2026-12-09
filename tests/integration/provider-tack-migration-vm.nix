@@ -442,6 +442,12 @@ pkgs.testers.runNixOSTest {
     """)
     controller.wait_until_succeeds("curl --fail --silent --unix-socket /run/hostenv-provider.sock -b hostenv_session=admin http://localhost/ui | grep -F 'Add project from GitLab'")
     controller.wait_until_succeeds(migration_page + " | grep -F 'Open projects'")
+    controller.succeed("""
+      curl --fail --silent --unix-socket /run/hostenv-provider.sock -b hostenv_session=admin http://localhost/ui > /root/projects.html
+      grep -Fq fixture__site /root/projects.html
+      grep -Fq fixture__other /root/projects.html
+      grep -Fq 'Not registered' /root/projects.html
+    """)
     controller.succeed(migration_page + " | grep -F 'hostenv.inputs.nixpkgs.url'")
     controller.succeed("""
       set -eu

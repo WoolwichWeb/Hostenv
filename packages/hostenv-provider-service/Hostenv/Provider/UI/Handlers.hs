@@ -7,6 +7,7 @@ module Hostenv.Provider.UI.Handlers
   , handleLogout
   , handleMigration
   , handleIndex
+  , handleRegisterProject
   , handleAddProjectGet
   , handleAddProjectPost
   , handleOauthStart
@@ -26,11 +27,11 @@ import Network.Wai (strictRequestBody)
 import Hostenv.Provider.Config (AppConfig(..), uiPath)
 import Hostenv.Provider.DB (SessionInfo(..), User(..), getSessionInfo, loadProjects, logoutCookie, renderSessionCookie, withDb)
 import Hostenv.Provider.Gitlab (GitlabTokenResponse(..), consumeOauthState, createOauthState, exchangeOAuthCode, fetchGitlabUser, loadUserProjects, oauthRedirectUri, requireSecrets, selectGitlabHost, upsertUserSession)
-import Hostenv.Provider.Project (addProjectFlow)
+import Hostenv.Provider.Project (PinnedProject(..), addProjectFlow, loadPinnedProjects, registerPinnedProject)
 import Hostenv.Provider.Migration (Migration, migrationState, prepareMigration, publishMigration)
 import Hostenv.Provider.Service (GitlabSecrets(..))
 import Hostenv.Provider.UI.Helpers (respondHtml, respondHtmlWithHeaders, respondRedirect)
-import Hostenv.Provider.UI.Views (accessDeniedPage, addProjectPage, errorPage, indexPage, loginPage, migrationPage, successPage)
+import Hostenv.Provider.UI.Views (accessDeniedPage, addProjectPage, errorPage, indexPage, loginPage, migrationPage, registerProjectPage, successPage)
 import Hostenv.Provider.Util (lookupParam, parseForm, readInt64)
 
 
@@ -78,7 +79,35 @@ handleIndex cfg req respond = do
         then respondHtml respond status403 (accessDeniedPage cfg)
         else do
           projects <- withDb cfg (\conn -> loadProjects conn)
-          respondHtml respond status200 (indexPage cfg sess projects)
+          pins <- loadPinnedProjects cfg
+          respondHtml respond status200 (indexPage cfg sess projects pins)
+
+handleRegisterProject :: AppConfig -> Wai.Request -> (Wai.Response -> IO a) -> IO a
+handleRegisterProject cfg req respond = do
+  session <- getSessionInfo cfg req
+  case session of
+    Nothing -> respondRedirect respond cfg "/login"
+    Just sess
+      | sess.sessionUser.userRole /= "admin" -> respondHtml respond status403 (accessDeniedPage cfg)
+      | Wai.requestMethod req == methodGet -> do
+          let name = lookup "pin" (Wai.queryString req) >>= id >>= either (const Nothing) Just . TE.decodeUtf8'
+          pins <- loadPinnedProjects cfg
+          case pins of
+            Left msg -> respondHtml respond status500 (errorPage cfg msg)
+            Right projects -> case [(pin.pinName, repo) | pin <- projects, Just pin.pinName == name, Just repo <- [pin.pinGitlabRepository]] of
+              [(pin, repo)] -> respondHtml respond status200 (registerProjectPage cfg sess pin repo)
+              _ -> respondHtml respond status404 (errorPage cfg "No GitLab project is available for this pin. Open the projects page and review the current pins.")
+      | otherwise -> do
+          params <- parseForm <$> strictRequestBody req
+          if lookupParam csrfFieldName params /= Just sess.sessionCsrf
+            then respondHtml respond status403 (errorPage cfg "This form is no longer valid. Open the projects page and try again.")
+            else case (lookupParam "pin" params, lookupParam "host" params, lookupParam "repository" params) of
+              (Just pin, Just host, Just repo) -> do
+                result <- registerPinnedProject cfg sess pin (host, repo)
+                case result of
+                  Left msg -> respondHtml respond status500 (errorPage cfg msg)
+                  Right msg -> respondHtml respond status200 (successPage cfg msg)
+              _ -> respondHtml respond status400 (errorPage cfg "Open the projects page and choose a project to set up.")
 
 handleAddProjectGet :: AppConfig -> Wai.Request -> (Wai.Response -> IO a) -> IO a
 handleAddProjectGet cfg req respond = do

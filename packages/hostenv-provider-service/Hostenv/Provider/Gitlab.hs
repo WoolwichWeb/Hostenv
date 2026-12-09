@@ -16,6 +16,7 @@ module Hostenv.Provider.Gitlab
   , loadUserProjects
   , fetchGitlabProjects
   , fetchGitlabProject
+  , fetchGitlabProjectByPath
   , createGitlabWebhook
   , updateGitlabWebhook
   , upsertUserSession
@@ -33,7 +34,7 @@ import Data.Time (addUTCTime, getCurrentTime)
 import Database.PostgreSQL.Simple (Only (..), execute, query)
 import Network.HTTP.Client (Manager, Request (..), RequestBody (..), httpLbs, parseRequest, responseBody, responseStatus)
 import Network.HTTP.Types (Status, methodPost, statusCode)
-import Network.HTTP.Types.URI (renderSimpleQuery)
+import Network.HTTP.Types.URI (renderSimpleQuery, urlEncode)
 import qualified Network.Wai as Wai
 
 import Hostenv.Provider.Config (AppConfig(..), uiPath)
@@ -156,9 +157,17 @@ fetchGitlabProjects cfg host token = do
     else pure (Left "Could not load your GitLab projects. Try again.")
 
 fetchGitlabProject :: AppConfig -> Text -> Text -> Int64 -> IO (Either Text GitlabProject)
-fetchGitlabProject cfg host token repoId = do
+fetchGitlabProject cfg host token repoId =
+  fetchGitlabProjectAt cfg host token (T.pack (show repoId))
+
+fetchGitlabProjectByPath :: AppConfig -> Text -> Text -> Text -> IO (Either Text GitlabProject)
+fetchGitlabProjectByPath cfg host token path =
+  fetchGitlabProjectAt cfg host token (TE.decodeUtf8 (urlEncode False (TE.encodeUtf8 path)))
+
+fetchGitlabProjectAt :: AppConfig -> Text -> Text -> Text -> IO (Either Text GitlabProject)
+fetchGitlabProjectAt cfg host token projectRef = do
   manager <- requireManager cfg
-  req <- parseRequest (T.unpack ("https://" <> host <> "/api/v4/projects/" <> T.pack (show repoId)))
+  req <- parseRequest (T.unpack ("https://" <> host <> "/api/v4/projects/" <> projectRef))
   let req' = req { requestHeaders = [("Authorization", TE.encodeUtf8 ("Bearer " <> token))] }
   resp <- httpLbs req' manager
   if isSuccessStatus (responseStatus resp)

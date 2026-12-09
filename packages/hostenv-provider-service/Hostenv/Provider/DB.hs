@@ -25,7 +25,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Time (UTCTime, addUTCTime, getCurrentTime)
-import Database.PostgreSQL.Simple (Connection, Only (..), Query, close, connectPostgreSQL, execute, execute_, query, query_, withTransaction)
+import Database.PostgreSQL.Simple (Connection, Only (..), (:.) (..), Query, close, connectPostgreSQL, execute, execute_, query, query_, withTransaction)
 import Database.PostgreSQL.Simple.FromRow (FromRow (..), field)
 import Network.Wai (Request)
 import qualified Network.Wai as Wai
@@ -115,9 +115,10 @@ bindWebhookQueue cfg installation checkout = withDb cfg $ \conn -> withTransacti
         <> "Use that checkout and the provider account's original state directory. Use a separate database for a separate provider.")
     _ -> Left "Could not determine which checkout owns the webhook queue. Check the webhook_queue_checkout table before restarting the service."
 
-loadProjects :: Connection -> IO [ProjectRow]
-loadProjects conn =
-  query_ conn "SELECT id, org, project, git_host, repo_id, repo_url, repo_path, flake_input FROM projects ORDER BY org, project"
+loadProjects :: Connection -> IO [(ProjectRow, Bool)]
+loadProjects conn = do
+  rows <- query_ conn "SELECT id, org, project, git_host, repo_id, repo_url, repo_path, flake_input, EXISTS (SELECT FROM webhooks WHERE project_id = projects.id AND webhook_id IS NOT NULL) FROM projects"
+  pure [(project, configured) | project :. Only configured <- rows]
 
 getSessionInfo :: AppConfig -> Request -> IO (Maybe SessionInfo)
 getSessionInfo cfg req = do

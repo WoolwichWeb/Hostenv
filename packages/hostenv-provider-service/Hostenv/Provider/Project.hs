@@ -4,6 +4,9 @@
 
 module Hostenv.Provider.Project
   ( addProjectFlow
+  , PinnedProject(..)
+  , loadPinnedProjects
+  , registerPinnedProject
   , ensureWebhook
   , writeGitCredentials
   ) where
@@ -29,9 +32,9 @@ import System.IO.Error (tryIOError)
 import Hostenv.Provider.Command (commandErrorText, runCommand)
 import Hostenv.Provider.Config (AppConfig(..), appWorkDir)
 import Hostenv.Provider.DB (ProjectRow(..), SessionInfo(..), User(..), withDb)
-import Hostenv.Provider.Gitlab (GitlabHook(..), GitlabProject(..), createGitlabWebhook, fetchGitlabProject, updateGitlabWebhook)
+import Hostenv.Provider.Gitlab (GitlabHook(..), GitlabProject(..), createGitlabWebhook, fetchGitlabProject, fetchGitlabProjectByPath, updateGitlabWebhook)
 import Hostenv.Provider.Repo (checkGitCredentialsPath, withCheckoutLock, writePrivateFile)
-import Hostenv.Provider.Service (CommandOutput(..), CommandSpec(..), projectEnvironmentPlacements, renderGitAuthConfig, renderGitCredentials, renderProjectPin)
+import Hostenv.Provider.Service (CommandOutput(..), CommandSpec(..), projectEnvironmentPlacements, projectIdentityForPin, renderGitAuthConfig, renderGitCredentials, renderProjectPin)
 import Hostenv.Provider.Util (randomToken, sanitizeName, splitNamespace)
 import Hostenv.Provider.Webhook (loadPlan)
 
@@ -56,34 +59,92 @@ addProjectFlow cfg sess repoId orgInput projectInput = withCheckoutLock cfg $ wi
             then pure (Left "Hostenv could not determine a valid organisation and project name. Enter both values and try again.")
             else if not (("https://" <> host <> "/") `T.isPrefixOf` repo.glProjectHttpUrl)
               then pure (Left "GitLab returned a clone URL outside the sign-in host. Check the GitLab host and try registering the project again.")
-              else registerProject cfg conn userIdVal host token repo org proj
+              else registerProject cfg conn userIdVal host token repo org proj (org <> "__" <> proj) $ do
+                ExceptT (ensureProjectPin cfg (org <> "__" <> proj) host repo)
+                planResult <- lift (runCommand cfg (CommandSpec "nix" ["run", ".#hostenv-provider", "--", "plan"] (appWorkDir cfg)))
+                case planResult of
+                  Left err -> throwE ("The project pin is available. Check the generated plan and lock before retrying registration.\n" <> commandErrorText err)
+                  Right _ -> pure ()
+                planRaw <- lift (loadPlan cfg)
+                placements <- either throwE pure (projectEnvironmentPlacements org proj planRaw)
+                when (null placements) $
+                  throwE "The project is missing from generated/plan.json. Check that it defines at least one enabled environment."
 
-registerProject :: AppConfig -> Connection -> Int -> Text -> Text -> GitlabProject -> Text -> Text -> IO (Either Text Text)
-registerProject cfg conn userIdVal host token repo org proj = flip finally (writeGitCredentials cfg) $ runExceptT $ do
-  let flakeInput = org <> "__" <> proj
-      url = repo.glProjectHttpUrl
+-- A pin can be listed even when its source cannot receive a GitLab webhook.
+data PinnedProject = PinnedProject
+  { pinName :: Text
+  , pinGitlabRepository :: Maybe (Text, Text)
+  }
+
+loadTackProjects :: AppConfig -> IO (Either Text A.Object)
+loadTackProjects cfg = runExceptT $ do
+  output <- ExceptT $ fmap (either (Left . commandErrorText) (Right . outStdout)) $
+    runCommand cfg (CommandSpec "nix" ["eval", "--json", "--no-update-lock-file", ".#lib.provider.tackProjects"] (appWorkDir cfg))
+  either (throwE . ("Could not read the provider's Tack project group. " <>) . T.pack) pure $
+    A.eitherDecodeStrict' (TE.encodeUtf8 output)
+
+loadPinnedProjects :: AppConfig -> IO (Either Text [PinnedProject])
+loadPinnedProjects cfg = fmap (map toProject . KM.toList) <$> loadTackProjects cfg
+  where
+    toProject (name, A.Object pin) = PinnedProject (K.toText name) (gitlabRepository cfg pin)
+    toProject (name, _) = PinnedProject (K.toText name) Nothing
+
+gitlabRepository :: AppConfig -> A.Object -> Maybe (Text, Text)
+gitlabRepository cfg pin = do
+  (host, path) <- case KM.lookup "source" pin of
+    Just (A.Object source) | KM.lookup "type" source == Just (A.String "gitlab") -> do
+      owner <- textField "owner" source
+      repo <- textField "repo" source
+      pure (fromMaybe "gitlab.com" (textField "host" source), owner <> "/" <> repo)
+    _ -> do
+      url <- textField "url" pin
+      address <- T.stripPrefix "git+https://" url
+      let (host, suffix) = T.breakOn "/" address
+          path = T.dropWhileEnd (== '/') (T.takeWhile (\c -> c /= '?' && c /= '#') (T.drop 1 suffix))
+      pure (host, fromMaybe path (T.stripSuffix ".git" path))
+  if host `elem` cfg.appGitlabHosts && length (T.splitOn "/" path) >= 2 && all (not . T.null) (T.splitOn "/" path)
+    then Just (host, path)
+    else Nothing
+  where
+    textField key obj = case KM.lookup key obj of
+      Just (A.String value) -> Just value
+      _ -> Nothing
+
+registerPinnedProject :: AppConfig -> SessionInfo -> Text -> (Text, Text) -> IO (Either Text Text)
+registerPinnedProject cfg sess name (host, path) = withCheckoutLock cfg $ runExceptT $ do
+  pins <- ExceptT (loadPinnedProjects cfg)
+  unless (any (\pin -> pin.pinName == name && pin.pinGitlabRepository == Just (host, path)) pins) $
+    throwE "This Tack pin has changed. Open the projects page and review it again."
+  plan <- lift (loadPlan cfg)
+  (org, project) <- either throwE pure (projectIdentityForPin name plan)
+  let user = sess.sessionUser.userId
+  ExceptT $ withDb cfg $ \conn -> runExceptT $ do
+    tokens <- lift (query conn "SELECT token FROM gitlab_tokens WHERE user_id = ? AND git_host = ? AND project_id IS NULL ORDER BY created_at DESC LIMIT 1" (user, host))
+    token <- case tokens of
+      [Only value] -> pure value
+      _ -> throwE ("Sign in with " <> host <> " to set up automatic updates for this project.")
+    repo <- ExceptT (fetchGitlabProjectByPath cfg host token path)
+    unless (repo.glProjectPath == path && ("https://" <> host <> "/") `T.isPrefixOf` repo.glProjectHttpUrl) $
+      throwE "GitLab returned a different repository. Check the Tack pin and try again."
+    ExceptT (registerProject cfg conn user host token repo org project name (pure ()))
+
+registerProject :: AppConfig -> Connection -> Int -> Text -> Text -> GitlabProject -> Text -> Text -> Text -> ExceptT Text IO () -> IO (Either Text Text)
+registerProject cfg conn userIdVal host token repo org proj flakeInput prepare = flip finally (writeGitCredentials cfg) $ runExceptT $ do
+  let url = repo.glProjectHttpUrl
   existing <- lift (query conn
-    "SELECT org, project FROM projects WHERE git_host = ? AND repo_id = ?"
+    "SELECT flake_input FROM projects WHERE git_host = ? AND repo_id = ?"
     (host, repo.glProjectId))
-  forM_ existing $ \(oldOrg, oldProject) ->
-    unless ((oldOrg, oldProject) == (org, proj)) $
-      throwE ("This repository is already registered as " <> oldOrg <> "__" <> oldProject <> ". Use that name to update its registration.")
+  forM_ existing $ \(Only oldInput) ->
+    unless (oldInput == flakeInput) $
+      throwE ("This repository is already registered as " <> oldInput <> ". Use that name to update its registration.")
   collisions <- lift (query conn
-    "SELECT EXISTS (SELECT FROM projects WHERE org = ? AND project = ? AND (git_host, repo_id) <> (?, ?))"
-    (org, proj, host, repo.glProjectId))
+    "SELECT EXISTS (SELECT FROM projects WHERE ((org, project) = (?, ?) OR flake_input = ?) AND (git_host, repo_id) <> (?, ?))"
+    (org, proj, flakeInput, host, repo.glProjectId))
   unless (collisions == [Only False]) $
     throwE "This project name is already registered to another repository. Choose another name."
   entries <- lift (projectGitCredentials conn)
   lift (writeCredentials cfg ((url, token) : filter ((/= url) . fst) entries))
-  ExceptT (ensureProjectPin cfg flakeInput host repo)
-  planResult <- lift (runCommand cfg (CommandSpec "nix" ["run", ".#hostenv-provider", "--", "plan"] (appWorkDir cfg)))
-  case planResult of
-    Left err -> throwE ("The project pin is available. Check the generated plan and lock before retrying registration.\n" <> commandErrorText err)
-    Right _ -> pure ()
-  planRaw <- lift (loadPlan cfg)
-  placements <- either throwE pure (projectEnvironmentPlacements org proj planRaw)
-  when (null placements) $
-    throwE "The project is missing from generated/plan.json. Check that it defines at least one enabled environment."
+  prepare
   candidate <- lift (("project-" <>) <$> randomToken 24)
   (projectRow, address) <- ExceptT $ withTransaction conn $ do
     rows <- query conn
@@ -150,8 +211,7 @@ ensureProjectPin cfg name host repo = do
     decode location = either (throwE . (("Could not read " <> location <> ". ") <>) . T.pack) pure . A.eitherDecode
 
     ensure = do
-      output <- run "nix" ["eval", "--json", "--no-update-lock-file", ".#lib.provider.tackProjects"]
-      projects <- decode "the provider's Tack project group" (BL.fromStrict (TE.encodeUtf8 output))
+      projects <- ExceptT (loadTackProjects cfg)
       newPin <- case KM.lookup key projects of
         Just (A.Object project)
           | sameRepository project -> pure False

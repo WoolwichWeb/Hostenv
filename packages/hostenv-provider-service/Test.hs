@@ -30,6 +30,7 @@ main = do
   testNodeDeployFailureIsReported
   testRemovedEnvironmentRequiresUnfilteredDeploy
   testProjectWithoutDeploymentTargets
+  testProjectIdentityForPin
   testTemplateRender
   testGitCredentials
   testReadGitlabSecrets
@@ -100,6 +101,14 @@ testProjectWithoutDeploymentTargets = do
     _ -> assert False ("expected to report that the project has no deployment targets, got " <> show result)
   cmds <- readIORef commands
   assert (cmds == [webhookPlanCommand]) "the worker must stop when the planner reports no deployment targets"
+
+testProjectIdentityForPin :: IO ()
+testProjectIdentityForPin = do
+  let plan = "{\"environments\":{\"first\":{\"providerInput\":\"imported__alias\",\"hostenv\":{\"organisation\":\"acme\",\"project\":\"site\"}},\"second\":{\"providerInput\":\"imported__alias\",\"hostenv\":{\"organisation\":\"acme\",\"project\":\"site\"}}}}"
+  assert (projectIdentityForPin "imported__alias" plan == Right ("acme", "site"))
+    "a migrated pin should use the deployment plan's project identity"
+  assert (either (const True) (const False) (projectIdentityForPin "acme__site" plan))
+    "registration should require an environment owned by the actual pin"
 
 webhookConfig :: WebhookConfig
 webhookConfig = WebhookConfig "/provider" "/provider/generated/plan.json"

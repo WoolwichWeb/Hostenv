@@ -7,6 +7,7 @@ module Hostenv.Provider.UI.Views
   , migrationPage
   , accessDeniedPage
   , indexPage
+  , registerProjectPage
   , addProjectPage
   , successPage
   , errorPage
@@ -15,12 +16,15 @@ module Hostenv.Provider.UI.Views
 import Data.List (sortOn)
 import Data.Text (Text)
 import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
+import Network.HTTP.Types.URI (renderSimpleQuery)
 import Lucid
 
 import Hostenv.Provider.Config (AppConfig(..), uiPath)
 import Hostenv.Provider.DB (ProjectRow(..), SessionInfo(..), User(..))
 import Hostenv.Provider.Gitlab (GitlabProject(..))
 import Hostenv.Provider.Migration (MigrationState(..), Preview(..))
+import Hostenv.Provider.Project (PinnedProject(..))
 
 
 loginPage :: AppConfig -> Maybe Text -> Html ()
@@ -90,45 +94,76 @@ migrationPage cfg csrf migration =
       maybe mempty (\tree -> input_ [type_ "hidden", name_ "tree", value_ tree]) reviewed
       button_ [class_ "btn", type_ "submit"] (toHtml label)
 
-indexPage :: AppConfig -> SessionInfo -> [ProjectRow] -> Html ()
-indexPage cfg sess projects =
+indexPage :: AppConfig -> SessionInfo -> [(ProjectRow, Bool)] -> Either Text [PinnedProject] -> Html ()
+indexPage cfg sess projects pins =
   page cfg "Projects" $ do
     div_ [class_ "header"] $ do
       h1_ "Projects"
       div_ [class_ "actions"] $ do
         span_ [class_ "user"] (toHtml username)
         a_ [class_ "btn subtle", href_ (uiPath cfg "/logout")] "Sign out"
-    projectListHtml projects
+    case pins of
+      Left reason -> do
+        alertBox ("Could not list the Tack project pins. " <> reason)
+        projectListHtml cfg projects []
+      Right pinned -> projectListHtml cfg projects pinned
     div_ [class_ "footer"] $
       a_ [class_ "btn", href_ (uiPath cfg "/add-project")] "Add project from GitLab"
   where
     SessionInfo { sessionUser = User { userUsername = username } } = sess
 
-projectListHtml :: [ProjectRow] -> Html ()
-projectListHtml projects =
-  if null projects
+projectListHtml :: AppConfig -> [(ProjectRow, Bool)] -> [PinnedProject] -> Html ()
+projectListHtml cfg projects pins =
+  if null rows
     then p_ "No projects have been added."
-    else
-      let rows = mconcat (map renderProject (sortOn (\ProjectRow { projectFlakeInput = input } -> input) projects))
-       in table_ $ do
-            thead_ $
-              tr_ $ do
-                th_ "Flake input"
-                th_ "Repository"
-                th_ "GitLab host"
-            tbody_ rows
+    else table_ $ do
+      thead_ $ tr_ $ do
+        th_ "Tack pin"
+        th_ "Repository"
+        th_ "GitLab host"
+        th_ "Automatic updates"
+      tbody_ $ mapM_ renderProject (sortOn (\(name, _, _, _) -> name) rows)
   where
-    renderProject :: ProjectRow -> Html ()
-    renderProject p =
-      let ProjectRow
-            { projectFlakeInput = flakeInput
-            , projectRepoPath = repoPath
-            , projectGitHost = gitHost
-            } = p
-       in tr_ $ do
-            td_ $ code_ (toHtml flakeInput)
-            td_ (toHtml repoPath)
-            td_ (toHtml gitHost)
+    rows =
+      [(p.projectFlakeInput, p.projectRepoPath, p.projectGitHost, if configured then "Enabled" else pending p.projectFlakeInput "Setup incomplete")
+        | (p, configured) <- projects]
+      <> [(pin.pinName, repo, host, pending pin.pinName "Not registered")
+         | pin <- pins
+         , all (\(p, _) -> p.projectFlakeInput /= pin.pinName) projects
+         , let (host, repo) = maybe ("", "") id pin.pinGitlabRepository]
+    pending :: Text -> Text -> Html ()
+    pending name status = do
+      toHtml status
+      if any (\pin -> pin.pinName == name && pin.pinGitlabRepository /= Nothing) pins
+        then do
+          br_ []
+          let query = TE.decodeUtf8 (renderSimpleQuery True [("pin", TE.encodeUtf8 name)])
+          a_ [href_ (uiPath cfg ("/register-project" <> query))] "Set up automatic updates"
+        else p_ "Setup requires a pin for a configured GitLab host."
+    renderProject :: (Text, Text, Text, Html ()) -> Html ()
+    renderProject (name, repo, host, status) = tr_ $ do
+      td_ $ code_ (toHtml name)
+      td_ (toHtml repo)
+      td_ (toHtml host)
+      td_ status
+
+registerProjectPage :: AppConfig -> SessionInfo -> Text -> (Text, Text) -> Html ()
+registerProjectPage cfg sess name (host, repo) =
+  page cfg "Set up automatic updates" $ do
+    h1_ "Set up automatic updates"
+    p_ $ do
+      "Create a GitLab webhook for "
+      strong_ (toHtml (host <> "/" <> repo))
+      " using the existing Tack pin "
+      code_ (toHtml name)
+      ". Future pushes can trigger deployments."
+    form_ [method_ "post", action_ (uiPath cfg "/register-project"), class_ "card"] $ do
+      input_ [type_ "hidden", name_ "csrf", value_ sess.sessionCsrf]
+      input_ [type_ "hidden", name_ "pin", value_ name]
+      input_ [type_ "hidden", name_ "host", value_ host]
+      input_ [type_ "hidden", name_ "repository", value_ repo]
+      button_ [class_ "btn", type_ "submit"] "Create GitLab webhook"
+      a_ [href_ (uiPath cfg "/")] "Cancel"
 
 addProjectPage :: AppConfig -> SessionInfo -> [GitlabProject] -> Html ()
 addProjectPage cfg sess repos =

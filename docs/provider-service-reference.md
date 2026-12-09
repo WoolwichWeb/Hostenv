@@ -337,6 +337,12 @@ remote must have one push destination. If a private dependency uses a
    the provider checkout.
    [Deploy to your server](provider-quickstart.md#6-deploy)
 
+On the **Projects** page, migrated GitLab projects start as **Not registered**.
+Select **Set up automatic updates**, review the repository and confirm to
+create its GitLab webhook. This uses the existing project pin and deployment
+plan. If GitLab refuses to create the webhook, check that your GitLab account
+can manage webhooks for the repository, then retry from **Projects**.
+
 If publication fails, read the migration log to see whether the service
 created the commit, pushed it or updated its clone. Compare
 `git rev-parse HEAD` in the service's clone with the commit on the branch
