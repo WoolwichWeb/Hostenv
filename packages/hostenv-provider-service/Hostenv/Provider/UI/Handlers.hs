@@ -28,7 +28,7 @@ import Network.Wai (strictRequestBody)
 import Hostenv.Provider.Config (AppConfig(..), uiPath)
 import Hostenv.Provider.DB (SessionInfo(..), User(..), getSessionInfo, loadProjects, logoutCookie, renderSessionCookie, withDb)
 import Hostenv.Provider.Gitlab (GitlabTokenResponse(..), consumeOauthState, createOauthState, exchangeOAuthCode, fetchGitlabUser, loadUserProjects, oauthRedirectUri, requireSecrets, selectGitlabHost, upsertUserSession)
-import Hostenv.Provider.HostKeys (checkHostKeys, resumeSshDeployments, sshDeploymentsWaiting, trustHostKey)
+import Hostenv.Provider.HostKeys (checkHostKeys, deploymentIdentity, generateDeploymentIdentity, resumeSshDeployments, sshDeploymentsWaiting, trustHostKey)
 import Hostenv.Provider.Repo (withCheckoutLock)
 import Hostenv.Provider.Project (PinnedProject(..), addProjectFlow, loadPinnedProjects, registerPinnedProject)
 import Hostenv.Provider.Migration (Migration, migrationState, prepareMigration, publishMigration)
@@ -100,18 +100,22 @@ handleHostKeys cfg req respond = do
             then respondHtml respond status403 (errorPage cfg "This form is no longer valid. Open SSH host keys and try again.")
             else do
               result <- withCheckoutLock cfg $ case lookupParam "action" params of
-                Just "retry" -> resumeSshDeployments cfg
+                Just "retry" -> retry
+                Just "generate-identity" ->
+                  fmap (fmap (const "Deployment key ready. Authorise the public key on the nodes, then check access again.")) (generateDeploymentIdentity cfg)
                 Just "approve" -> case (lookupParam "node" params, lookupParam "address" params, lookupParam "previous" params, lookupParam "fingerprint" params) of
                   (Just node, Just address, Just previous, Just fingerprint) -> do
                     approved <- trustHostKey cfg node address previous fingerprint
-                    either (pure . Left) (const (resumeSshDeployments cfg)) approved
+                    either (pure . Left) (const retry) approved
                   _ -> pure (Left "Open SSH host keys and review the key before approving it.")
-                _ -> pure (Left "Choose a key to approve or check SSH access again.")
-              showKeys sess (Just (either id resumed result))
+                _ -> pure (Left "Choose a host key to approve, set up a deployment key or check SSH access again.")
+              showKeys sess (Just (either id id result))
   where
     showKeys sess message = do
       keys <- checkHostKeys cfg
-      respondHtml respond status200 (hostKeysPage cfg sess message keys)
+      identity <- deploymentIdentity cfg
+      respondHtml respond status200 (hostKeysPage cfg sess message keys identity)
+    retry = fmap (fmap resumed) (resumeSshDeployments cfg)
     resumed count
       | count == 0 = "SSH access verified. No deliveries are waiting for host keys."
       | otherwise = "SSH access verified. Queued deployments can now retry."
