@@ -56,17 +56,29 @@ project again under its existing name so the service updates its webhook.
 
 For private repositories listed with a `gitlab:` URL, use a version of Nix
 that supports those URLs. Set `access-tokens` in the Nix configuration
-read by the account running Tack. For the web service, this is the Linux
-account that runs the service.
+read by the account running Tack. For the web service, use the service
+account's `~/.config/nix/nix.conf`.
 [Example of the Nix access token setting](provider-secrets.md#4-create-the-secrets-file)
 
 From the provider directory, use `TACK_NIX_CONF_TOKENS=1 tack update`
 when updating these revisions by hand. For automatic updates and
 migration through the web page, add this setting to the service project's
-`.hostenv/hostenv.nix` and redeploy it.
+`.hostenv/hostenv.nix` and redeploy it. This allows Tack to use tokens and
+`netrc-file` credentials from Nix configuration when contacting Git hosts.
+The deployment worker inherits this setting from the web service.
 
 ```nix
 systemd.services.hostenv-provider.environment.TACK_NIX_CONF_TOKENS = "1";
+```
+
+If the service account's Nix settings are in a separate file, set
+`NIX_USER_CONF_FILES` to that file's path for both units. For example, in a
+module that takes `{ config, ... }`, use the following for a file in the
+service account's state directory.
+
+```nix
+systemd.services.hostenv-provider.environment.NIX_USER_CONF_FILES =
+  "${config.hostenv.stateDir}/hostenv-provider/nix.conf";
 ```
 
 ## Run and maintain the service
