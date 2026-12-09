@@ -25,6 +25,12 @@ let
   fallbackServerName = builtins.tryEval env.config.services.nginx.virtualHosts."example.test".serverName;
   nginxPreStart = builtins.tryEval env.config.systemd.services.nginx.preStart;
   expectedHost = env.config.hostenv.hostname;
+  canonicalEnv = env.extendModules {
+    modules = [ { environments.main.virtualHosts."console.example.test".canonical = true; } ];
+  };
+  explicitHostEnv = canonicalEnv.extendModules {
+    modules = [ { services.hostenv-provider.webhookHost = "hooks.example.test"; } ];
+  };
   locations = env.config.services.nginx.virtualHosts.${expectedHost}.locations;
   proxySocket = "http://unix:${env.config.services.hostenv-provider.listenSocket}:";
   servicePath = env.config.systemd.services.hostenv-provider.path;
@@ -39,6 +45,10 @@ let
     && nginxPreStart.success
     && locations."/ui".proxyPass == proxySocket
     && locations."~ ^/webhook/".proxyPass == proxySocket
+    && canonicalEnv.config.services.hostenv-provider.webhookHost == "console.example.test"
+    && canonicalEnv.config.services.hostenv-provider.uiHost == "console.example.test"
+    && canonicalEnv.config.services.nginx.virtualHosts."console.example.test".locations."~ ^/webhook/".proxyPass == proxySocket
+    && explicitHostEnv.config.services.hostenv-provider.uiHost == "hooks.example.test"
     && tackOnPath
     && providerOnPath
     && !worker.restartIfChanged

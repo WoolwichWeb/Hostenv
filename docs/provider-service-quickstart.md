@@ -43,7 +43,7 @@ nix flake init -t "gitlab:woolwichweb/hostenv/HOSTENV_REF#project"
 
 Replace the contents of the service project's `.hostenv/hostenv.nix` with
 the example below. It deploys a single environment from the `main` branch.
-Replace `provider.example.com` in both places with the hostname you have
+Replace `provider.example.com` with the hostname you have
 chosen. Point its DNS records to the server that will run the service.
 If you use Hostenv's Let's Encrypt setup, Hostenv uses this hostname to
 request the HTTPS certificate.
@@ -53,12 +53,11 @@ request the HTTPS certificate.
 {
   environments.main = {
     enable = true;
-    virtualHosts."provider.example.com" = { };
+    virtualHosts."provider.example.com".canonical = true;
   };
 
   services.hostenv-provider = {
     enable = true;
-    webhookHost = "provider.example.com";
     gitlabOAuthSecretsFile =
       "${config.hostenv.stateDir}/hostenv-provider/gitlab-oauth";
   };

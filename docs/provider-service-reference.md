@@ -34,7 +34,7 @@ again and restart `hostenv-provider.service` as the service account.
 | --- | --- |
 | `dataDir` | The path to the provider repository clone. It defaults to `$HOME/.local/share/hostenv-provider` for the service account. |
 | `flakeRoot` | The directory within that clone containing the provider's `flake.nix`. It defaults to `.`. |
-| `webhookHost` | The hostname for GitLab webhooks and the web interface. It defaults to the service environment's hostname. |
+| `webhookHost` | The hostname for GitLab webhooks and the web interface. It defaults to the environment's canonical public hostname, which falls back to the generated Hostenv hostname. Set this explicitly to serve the provider on a different virtual host or keep an existing webhook address when the environment's canonical hostname changes. |
 | `uiBasePath` | The web interface path. It defaults to `/ui`. |
 | `uiHost` and `uiScheme` | The hostname and scheme used for the GitLab sign-in redirect. They default to `webhookHost` and `https`. |
 | `gitlabHosts` | The GitLab hosts allowed for sign-in. The default is `[ "gitlab.com" ]`. |

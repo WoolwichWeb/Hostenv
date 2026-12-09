@@ -89,7 +89,7 @@ in
 
         webhookHost = lib.mkOption {
           type = lib.types.str;
-          default = config.hostenv.hostname;
+          default = config.environments.${config.hostenv.environmentName}.canonicalHost;
           description = "Hostname that serves provider webhooks and the administration interface.";
         };
 
