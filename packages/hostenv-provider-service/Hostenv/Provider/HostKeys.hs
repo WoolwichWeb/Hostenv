@@ -30,6 +30,8 @@ import qualified "memory" Data.ByteArray.Encoding as BAE
 import qualified Data.ByteString as BS
 import Data.Char (isAsciiLower, isAsciiUpper, isDigit)
 import Data.List (nub, sort)
+import Data.List.NonEmpty (NonEmpty)
+import qualified Data.List.NonEmpty as NE
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -68,7 +70,7 @@ data HostKey = HostKey
 
 data NodeTrust
   = Connected Text
-  | ReviewKey Text Text [HostKey] [HostKey]
+  | ReviewKey Text Text [HostKey] (NonEmpty HostKey)
   | ConnectionProblem Text Text
 
 instance A.FromJSON Connection where
@@ -135,7 +137,7 @@ readKnownHosts path = do
   exists <- doesFileExist path
   if exists then TIO.readFile path else pure ""
 
-inspectKeys :: AppConfig -> Connection -> Bool -> IO (Either Text (Text, [HostKey], [HostKey]))
+inspectKeys :: AppConfig -> Connection -> Bool -> IO (Either Text (Text, [HostKey], NonEmpty HostKey))
 inspectKeys cfg conn changed = do
   settings <- ssh cfg conn ["-G"]
   path <- knownHostsPath
@@ -155,13 +157,16 @@ inspectKeys cfg conn changed = do
         let knownLines = filter (not . T.isPrefixOf "#") (T.lines matched)
             old = [key | line <- knownLines, [name, kind, raw] <- [T.words line], name == address, Just key <- [parseKey kind raw]]
             offered = nub [key | line <- T.lines scan.outStdout, [_, kind, raw] <- [T.words line], Just key <- [parseKey kind raw]]
+            preferred = orderHostKeys output.outStdout offered
         if length old /= length knownLines
           then Left "This host matches a hashed, shared or annotated SSH entry. Review that entry in the service account's known_hosts file."
           else if changed && null old
             then Left "OpenSSH reports a changed host key outside the service account’s managed entries. Verify the replacement and update the existing SSH entry."
           else if null offered || any (`elem` old) offered
             then Left "SSH could not verify this connection. Check the service account's SSH settings and any system-wide host keys."
-            else Right (address, old, offered)
+            else case NE.nonEmpty preferred of
+              Nothing -> Left "None of the scanned host keys match the deployment connection’s HostKeyAlgorithms. Compare the node’s host keys with the service account’s SSH settings before retrying."
+              Just keys -> Right (address, old, keys)
     Right _ -> pure (Left "This SSH connection uses a proxy, a custom host-key file or an unsupported address. Configure its host key for the service account.")
     Left err -> pure (Left (commandErrorText err))
 
@@ -188,6 +193,20 @@ directConnection path settings = do
 sshSettings :: Text -> [(Text, Text)]
 sshSettings output =
   [(name, T.strip rest) | line <- T.lines output, let (name, rest) = T.breakOn " " line]
+
+orderHostKeys :: Text -> [HostKey] -> [HostKey]
+orderHostKeys settings offered = nub
+  [ key
+  | signature <- T.splitOn "," algorithms
+  , key <- offered
+  , key.algorithm == keyType signature
+  ]
+  where
+    algorithms = fromMaybe "" (lookup "hostkeyalgorithms" (sshSettings settings))
+    -- RSA keys are stored as ssh-rsa even when SSH uses an RSA SHA-2 signature.
+    keyType signature
+      | signature `elem` ["rsa-sha2-512", "rsa-sha2-256"] = "ssh-rsa"
+      | otherwise = signature
 
 data DeploymentIdentity
   = GenerateIdentity
@@ -324,7 +343,7 @@ trustHostKey cfg name reviewedAddress previous fingerprint = do
         case status of
           ReviewKey _ address old offered
             | address == reviewedAddress, previous == keyFingerprints old
-            , [key] <- filter ((== fingerprint) . (.fingerprint)) offered -> do
+            , [key] <- NE.filter ((== fingerprint) . (.fingerprint)) offered -> do
                 path <- knownHostsPath
                 linesBefore <- T.lines <$> readKnownHosts path
                 let oldEntry line = case T.words line of

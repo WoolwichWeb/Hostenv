@@ -481,12 +481,15 @@ rm "$scratch/missing-input"
 ssh-keygen -q -t ed25519 -N "" -f "$scratch/first-key"
 ssh-keygen -q -t ed25519 -N "" -f "$scratch/rotated-key"
 ssh-keygen -q -t ed25519 -N "" -f "$scratch/later-key"
+ssh-keygen -q -t rsa -b 2048 -N "" -f "$scratch/rsa-key"
 cp "$scratch/first-key.pub" "$scratch/offered-key.pub"
+printf 'ssh-ed25519,rsa-sha2-512,rsa-sha2-256\n' > "$scratch/host-key-algorithms"
 printf '#!%s\n' "$BASH" > "$scratch/bin/ssh"
 cat >> "$scratch/bin/ssh" <<'MOCK'
 if [[ $1 == -G ]]; then
   printf 'hostname backend.test\nport 2222\nuserknownhostsfile %s/.ssh/known_hosts\n' "$HOME"
   printf 'identityfile ~/.ssh/id_rsa\nidentityfile ~/.ssh/id_ed25519\n'
+  printf 'hostkeyalgorithms %s\n' "$(cat "$WEBHOOK_TEST_DIR/host-key-algorithms")"
 elif ! grep -Fq "$(cut -d' ' -f2 < "$WEBHOOK_TEST_DIR/offered-key.pub")" "$HOME/.ssh/known_hosts" 2>/dev/null; then
   if [[ -e "$HOME/.ssh/known_hosts" ]]; then printf "REMOTE HOST IDENTIFICATION HAS CHANGED\n" >&2; fi
   printf 'Host key verification failed.\n' >&2
@@ -499,8 +502,9 @@ MOCK
 printf '#!%s\n' "$BASH" > "$scratch/bin/ssh-keyscan"
 cat >> "$scratch/bin/ssh-keyscan" <<'MOCK'
 test "$*" = '-T 4 -p 2222 backend.test' || exit 1
-read -r kind raw comment < "$WEBHOOK_TEST_DIR/offered-key.pub"
-printf '[backend.test]:2222 %s %s\n' "$kind" "$raw"
+while read -r kind raw comment; do
+  printf '[backend.test]:2222 %s %s\n' "$kind" "$raw"
+done < <(cat "$WEBHOOK_TEST_DIR/rsa-key.pub" "$WEBHOOK_TEST_DIR/offered-key.pub")
 MOCK
 chmod +x "$scratch/bin/ssh" "$scratch/bin/ssh-keyscan"
 jq '. + {hostenvHostname:"hosting.test", nodes:{node1:{}}, nodeConnections:{node1:{hostname:"backend.test",sshOpts:["-p","2222"]}}}
@@ -515,6 +519,7 @@ wait_for waiting_for_key
   fail "The admin dashboard did not show that deployments were waiting for SSH access."
 keys_url=http://localhost/ui/host-keys
 first=$(ssh-keygen -lf "$scratch/first-key.pub" | cut -d' ' -f2)
+rsa=$(ssh-keygen -lf "$scratch/rsa-key.pub" | cut -d' ' -f2)
 rotated=$(ssh-keygen -lf "$scratch/rotated-key.pub" | cut -d' ' -f2)
 later=$(ssh-keygen -lf "$scratch/later-key.pub" | cut -d' ' -f2)
 approve() {
@@ -524,12 +529,18 @@ approve() {
     --data-urlencode "previous=$old" --data-urlencode "fingerprint=$proposed" "$keys_url"
 }
 [[ $(http --cookie hostenv_session=admin "$keys_url") == 200 ]] &&
-  grep -Fq "$first" "$scratch/response" &&
+  grep -Fq "<strong>Recommended</strong><code>ssh-ed25519 $first</code>" "$scratch/response" &&
+  grep -Fq "<summary>Other host keys</summary>" "$scratch/response" &&
   grep -Fq 'Trust this key and retry' "$scratch/response" ||
-  fail "The admin could not review the exact offered key."
+  fail "The page did not recommend the offered Ed25519 key ahead of the RSA key."
+printf 'rsa-sha2-512,rsa-sha2-256,ssh-ed25519\n' > "$scratch/host-key-algorithms"
+[[ $(http --cookie hostenv_session=admin "$keys_url") == 200 ]] &&
+  grep -Fq "<strong>Recommended</strong><code>ssh-rsa $rsa</code>" "$scratch/response" ||
+  fail "The page did not follow the configured RSA SHA-2 preference."
 [[ $(approve user csrf "" "$first") == 403 && $(approve admin wrong "" "$first") == 403 ]] &&
   [[ ! -e "$HOME/.ssh/known_hosts" ]] ||
   fail "Approval accepted a regular user or a mismatched CSRF token."
+printf 'ssh-ed25519,rsa-sha2-512,rsa-sha2-256\n' > "$scratch/host-key-algorithms"
 touch "$scratch/ssh-auth-fails"
 [[ $(approve admin csrf "" "$first") == 200 ]] &&
   waiting_for_key &&

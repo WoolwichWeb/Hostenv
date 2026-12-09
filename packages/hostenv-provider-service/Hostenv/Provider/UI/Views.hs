@@ -14,7 +14,9 @@ module Hostenv.Provider.UI.Views
   , errorPage
   ) where
 
+import Control.Monad (unless, when)
 import Data.List (sortOn)
+import Data.List.NonEmpty (NonEmpty(..))
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -160,7 +162,7 @@ hostKeysPage cfg sess message results identity =
       ConnectionProblem node reason -> section_ $ do
         h2_ (toHtml node)
         pre_ (toHtml reason)
-      ReviewKey node address old offered -> section_ $ do
+      ReviewKey node address old (preferred :| others) -> section_ $ do
         h2_ (toHtml node)
         p_ $ code_ (toHtml address)
         if null old
@@ -169,9 +171,13 @@ hostKeysPage cfg sess message results identity =
             p_ "The server is presenting a different key. Verify that the key was rotated before replacing the trusted key."
             ul_ $ mapM_ (\key -> li_ (code_ (toHtml key.fingerprint))) old
         p_ "Compare the fingerprint with the one shown on the node’s console before approving it."
-        mapM_ (approve node address old) offered
-    approve :: Text -> Text -> [HostKey] -> HostKey -> Html ()
-    approve node address old key = form_ [method_ "post", action_ path, class_ "card"] $ do
+        approve node address old True preferred
+        unless (null others) $ details_ $ do
+          summary_ "Other host keys"
+          mapM_ (approve node address old False) others
+    approve :: Text -> Text -> [HostKey] -> Bool -> HostKey -> Html ()
+    approve node address old recommended key = form_ [method_ "post", action_ path, class_ "card"] $ do
+      when recommended $ strong_ "Recommended"
       code_ (toHtml (key.algorithm <> " " <> key.fingerprint))
       hidden "csrf" sess.sessionCsrf
       hidden "action" "approve"
