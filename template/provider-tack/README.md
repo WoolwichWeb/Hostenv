@@ -43,6 +43,8 @@ git add flake.nix nodes/ .tack/ .sops.yaml secrets/secrets.yaml
 nix run .#hostenv-provider -- plan
 ```
 
+Install direnv, then run `direnv allow` from the provider directory.
+
 Review `generated/plan.json` and the deployment revisions in
 `.tack/pins.lock.json`. Commit the provider configuration, Tack files and
 `generated/` together so the plan, revisions and account reservations
