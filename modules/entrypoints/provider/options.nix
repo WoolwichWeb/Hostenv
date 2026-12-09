@@ -248,7 +248,7 @@ let
     , nodeAutoRollback ? { }
     }:
     let
-      forEachSystem = nixpkgs.lib.genAttrs (import systems);
+      forEachSystem = nixpkgs.lib.genAttrs (if builtins.isList systems then systems else import systems);
       pkgs = forEachSystem (system: import nixpkgs { inherit system; });
 
       nixosSystem = node: providerNixosSystem {
@@ -378,6 +378,29 @@ in
   # and the generated/ flake.
   # @todo: find a clean way to obviate this code duplication.
   options.provider = {
+    pinSource = mkOption {
+      internal = true;
+      type = types.submodule {
+        options = {
+          backend = mkOption { type = types.enum [ "native" "tack" ]; };
+          projectSource = mkOption { type = types.functionTo types.attrs; };
+          lockedEnvironmentInputs = mkOption {
+            type = types.attrsOf types.attrs;
+            default = { };
+          };
+        };
+      };
+      default = import ./_flake-lock.nix {
+        inherit lib;
+        lockPath = inputs.self + /flake.lock;
+      };
+      description = ''
+        Tells Hostenv whether the provider uses Nix flake inputs or Tack.
+        The planner uses this option to look up project repositories and reuse
+        any already locked environment inputs.
+      '';
+    };
+
     enable = mkOption {
       type = types.bool;
       default = false;

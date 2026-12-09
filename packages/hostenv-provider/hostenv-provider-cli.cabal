@@ -1,7 +1,7 @@
 cabal-version: 2.4
 name: hostenv-provider-cli
 version: 0.1.0.0
-synopsis: Hostenv provider CLI (plan, deploy)
+synopsis: Hostenv provider CLI
 license: LicenseRef-OtherLicense
 build-type: Simple
 
@@ -18,6 +18,8 @@ executable hostenv-provider
     Hostenv.Provider.DeployVerification
     Hostenv.Provider.DeployPreflight
     Hostenv.Provider.EnvironmentState
+    Hostenv.Provider.Migration.Flake
+    Hostenv.Provider.Migration.Import
     Hostenv.Provider.MigrationHandoff
     Hostenv.Provider.PlanTransition
     Hostenv.Provider.ProjectUpdates
@@ -33,11 +35,14 @@ executable hostenv-provider
     bytestring,
     directory,
     filepath,
+    hnix,
+    http-types,
     optparse-applicative,
     process,
     regex-tdfa >= 1.3.2,
     text,
     text-conversions,
+    toml-parser,
     turtle,
     scientific,
     temporary,

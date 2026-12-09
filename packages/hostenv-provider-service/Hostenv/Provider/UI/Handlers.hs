@@ -5,6 +5,7 @@
 module Hostenv.Provider.UI.Handlers
   ( handleLogin
   , handleLogout
+  , handleMigration
   , handleIndex
   , handleAddProjectGet
   , handleAddProjectPost
@@ -17,7 +18,7 @@ import qualified Data.ByteString.Lazy as BL
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
-import Network.HTTP.Types (hLocation, methodGet, methodPost, status200, status302, status400, status403, status500)
+import Network.HTTP.Types (hLocation, methodGet, methodPost, status200, status302, status400, status403, status404, status409, status500)
 import Network.HTTP.Types.URI (renderSimpleQuery)
 import qualified Network.Wai as Wai
 import Network.Wai (strictRequestBody)
@@ -26,9 +27,10 @@ import Hostenv.Provider.Config (AppConfig(..), uiPath)
 import Hostenv.Provider.DB (SessionInfo(..), User(..), getSessionInfo, loadProjects, logoutCookie, renderSessionCookie, withDb)
 import Hostenv.Provider.Gitlab (GitlabTokenResponse(..), consumeOauthState, createOauthState, exchangeOAuthCode, fetchGitlabUser, loadUserProjects, oauthRedirectUri, requireSecrets, selectGitlabHost, upsertUserSession)
 import Hostenv.Provider.Project (addProjectFlow)
+import Hostenv.Provider.Migration (Migration, migrationState, prepareMigration, publishMigration)
 import Hostenv.Provider.Service (GitlabSecrets(..))
 import Hostenv.Provider.UI.Helpers (respondHtml, respondHtmlWithHeaders, respondRedirect)
-import Hostenv.Provider.UI.Views (accessDeniedPage, addProjectPage, errorPage, indexPage, loginPage, successPage)
+import Hostenv.Provider.UI.Views (accessDeniedPage, addProjectPage, errorPage, indexPage, loginPage, migrationPage, successPage)
 import Hostenv.Provider.Util (lookupParam, parseForm, readInt64)
 
 
@@ -42,6 +44,28 @@ handleLogin cfg _ respond =
 handleLogout :: AppConfig -> (Wai.Response -> IO a) -> IO a
 handleLogout cfg respond =
   respondHtmlWithHeaders respond status302 [(hLocation, TE.encodeUtf8 (uiPath cfg "/login")), ("Set-Cookie", logoutCookie)] mempty
+
+handleMigration :: AppConfig -> Migration -> IO () -> Wai.Request -> (Wai.Response -> IO a) -> IO a
+handleMigration cfg job activate req respond = do
+  session <- getSessionInfo cfg req
+  case session of
+    Nothing -> respondRedirect respond cfg "/login"
+    Just SessionInfo { sessionUser = User { userRole = role }, sessionCsrf = csrf }
+      | role /= "admin" -> respondHtml respond status403 (accessDeniedPage cfg)
+      | Wai.requestMethod req == methodGet ->
+          migrationState job >>= respondHtml respond status200 . migrationPage cfg csrf
+      | Wai.requestMethod req == methodPost -> do
+          params <- parseForm <$> strictRequestBody req
+          if lookupParam csrfFieldName params /= Just csrf then
+            respondHtml respond status403 (errorPage cfg "This form is no longer valid. Open the migration page and try again.")
+          else do
+            started <- case lookupParam "tree" params of
+              Nothing -> prepareMigration cfg job
+              Just tree -> publishMigration cfg job activate tree
+            if started
+              then respondRedirect respond cfg "/migration"
+              else migrationState job >>= respondHtml respond status409 . migrationPage cfg csrf
+      | otherwise -> respond (Wai.responseLBS status404 [] BL.empty)
 
 handleIndex :: AppConfig -> Wai.Request -> (Wai.Response -> IO a) -> IO a
 handleIndex cfg req respond = do

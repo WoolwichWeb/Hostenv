@@ -79,6 +79,10 @@ let
   mkPlan = overrides: inputs.self.lib.provider.plan ({
     inputs = planInputs;
     inherit pkgs lib system;
+    pinSource = import ../../modules/entrypoints/provider/_flake-lock.nix {
+      inherit lib;
+      lockPath = providerRoot + /flake.lock;
+    };
     hostenvHostname = "hosting.test";
     letsEncrypt = { adminEmail = "ops@example.test"; acceptTerms = true; };
     nodeFor.default = "node-a";
@@ -277,9 +281,13 @@ let
     secretsFile = "secrets/quoted\"-\${literal}.yaml";
     nodeModules = [ "nodes/quoted\"-\${literal}.nix" ];
   };
-  parsedFlake = import quotedPaths.flake;
-  # Execute just the generated outputs function with a capture callback. This
-  # checks emitted string values as well as syntax without fetching any repos.
+  quotedDeployment = pkgs.runCommand "provider-quoted-deployment" { } ''
+    mkdir "$out"
+    cp ${quotedPaths.flake} "$out/flake.nix"
+    cp ${quotedPaths.plan} "$out/plan.json"
+  '';
+  parsedFlake = import (quotedDeployment + "/flake.nix");
+  # Capture the deployment settings read by the flake without fetching its inputs.
   generatedArgs = parsedFlake.outputs {
     self = { };
     nixpkgs = { };
@@ -340,7 +348,7 @@ in
     plan.environments.${mainUser}.uid == 2501
     && plan.environments.${mainUser}.repo.url == "https://example.invalid/org/fixture.git"
     && lib.all (result: result.success) (builtins.attrValues (outputResults baseline))
-  ) "default paths should read the provider's state and lock, never its existing plan.json";
+  ) "planning should read existing state and the supplied lock source without reading plan.json";
 
   provider-plan-state-retention = asserts.assertTrue "provider-plan-state-retention" (
     state.retired == removeAttrs persistedState.retired [ "node" ]
@@ -444,7 +452,7 @@ in
     generatedArgs.secretsFile == "secrets/quoted\"-\${literal}.yaml"
     && generatedArgs.secretsPath == "/provider/secrets/quoted\"-\${literal}.yaml"
     && generatedArgs.nodeModules == [ "/provider/nodes/quoted\"-\${literal}.nix" ]
-  ) "generated Nix must quote configurable paths and preserve their literal values";
+  ) "the deployment flake must preserve literal paths from the plan";
 
   provider-plan-option-defaults = asserts.assertTrue "provider-plan-option-defaults" (
     (builtins.tryEval (evaluateOptions { })).success
@@ -455,5 +463,6 @@ in
     && lib.all (settings: !(builtins.tryEval (evaluateOptions settings)).success) removedSettings
     && !(planArguments ? planSource)
     && !(planArguments ? planPath)
+    && !(planArguments ? lockPath)
   ) "removed options must fail evaluation rather than survive as ignored compatibility settings";
 }

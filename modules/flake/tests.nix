@@ -224,6 +224,13 @@ in
                 inherit pkgs;
               };
 
+            provider-tack-migration-vm-test = import ../../tests/integration/provider-tack-migration-vm.nix {
+              inherit pkgs inputs;
+              provider = (cfgTop.flake.lib.hostenv.packagesFor pkgs).hostenv-provider;
+              service = (cfgTop.flake.lib.hostenv.packagesFor pkgs).hostenv-provider-service;
+              tack = cfgTop.flake.lib.hostenv.tackPackage system;
+            };
+
             provider-independent-deploy-vm-test =
               import ../../tests/integration/provider-independent-deploy-vm.nix {
                 inherit pkgs;

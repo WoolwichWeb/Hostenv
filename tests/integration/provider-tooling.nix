@@ -6,9 +6,27 @@ let
   expectedPlan = pkgs.writeText "provider-tooling-plan.json" "{}";
   expectedState = pkgs.writeText "provider-tooling-state.json" "{}";
   expectedFlake = pkgs.writeText "provider-tooling-flake.nix" "{}";
+  projectRepo = {
+    type = "git";
+    url = "https://example.invalid/org/project.git";
+  };
+  providerCheckout = pkgs.linkFarm "provider-tooling-checkout" {
+    "secrets/secrets.yaml" = pkgs.writeText "secrets.yaml" ''
+      provider-test:
+        backups_secret: fixture
+    '';
+    "flake.lock" = pkgs.writers.writeJSON "flake.lock" {
+      root = "root";
+      nodes.root.inputs.org__project = "project";
+      nodes.project.original = projectRepo;
+    };
+  };
 
   evaluation = inputs.flake-parts.lib.evalFlakeModule {
-    inputs = inputs // { hostenv = inputs.self; };
+    inputs = inputs // {
+      self = inputs.self // { outPath = providerCheckout.outPath; };
+      hostenv = inputs.self;
+    };
   } {
     imports = [ inputs.self.flakeModules.provider ];
     systems = [ system ];
@@ -20,16 +38,13 @@ let
     flake.lib.provider = lib.mkForce (inputs.self.lib.provider // {
       plan = args:
         assert args.sopsSecretKeys == { "provider-test" = [ "backups_secret" ]; };
+        assert args.pinSource.backend == "native";
+        assert args.pinSource.projectSource "org__project" == projectRepo;
         {
           plan = expectedPlan;
           state = expectedState;
           flake = expectedFlake;
         };
-    });
-    flake.lib.hostenv = lib.mkForce (inputs.self.lib.hostenv // {
-      readYaml = _pkgs: _path: {
-        "provider-test" = { backups_secret = ""; };
-      };
     });
     perSystem = {
       provider.haskellDevPackages = lib.mkForce [ ];
@@ -41,6 +56,7 @@ let
   };
   perSystem = evaluation.config.allSystems.${system};
   providerPackage = perSystem.packages.hostenv-provider;
+  tack = perSystem.packages.hostenv-provider-tack;
   defaultPackage = perSystem.packages.default;
   providerApp = perSystem.apps.hostenv-provider;
   defaultApp = perSystem.apps.default;
@@ -57,5 +73,7 @@ asserts.assertTrue "provider-tooling-plan-paths-eval" (
   perSystem.provider.planPaths.plan == expectedPlan
   && defaultPackage.outPath == providerPackage.outPath
   && defaultApp.program == providerApp.program
+  && builtins.elem tack providerPackage.runtimeInputs
+  && builtins.elem tack perSystem.devshells.default.devshell.packages
   && toolingDerivationsEvaluate
-) "provider tooling should fully evaluate its packages, dev-shell dependencies, plan paths, and default CLI"
+) "provider tooling should evaluate its plan paths and include Tack in the CLI and development shell"

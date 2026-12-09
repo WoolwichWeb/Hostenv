@@ -25,13 +25,18 @@ let
   fallbackServerName = builtins.tryEval env.config.services.nginx.virtualHosts."example.test".serverName;
   nginxPreStart = builtins.tryEval env.config.systemd.services.nginx.preStart;
   expectedHost = env.config.hostenv.hostname;
+  servicePath = env.config.systemd.services.hostenv-provider.path;
+  tackOnPath = lib.any (pkg: (pkg.pname or "") == "tack") servicePath;
+  providerOnPath = lib.any (pkg: lib.getName pkg == "hostenv-provider") servicePath;
   ok =
     vhostNames.success
     && builtins.elem expectedHost vhostNames.value
     && fallbackServerName.success
     && fallbackServerName.value == "example.test"
-    && nginxPreStart.success;
+    && nginxPreStart.success
+    && tackOnPath
+    && providerOnPath;
 in
 asserts.assertTrue "provider-service-module-eval"
   ok
-  "services.hostenv-provider should evaluate nginx virtualHosts and default serverName from the attr name"
+  "Provider-service should use the nginx vhost defaults and include Tack and the provider CLI in the service path."

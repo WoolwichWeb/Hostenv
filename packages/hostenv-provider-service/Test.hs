@@ -118,17 +118,18 @@ recordRunner ref planResult spec = do
 
 testTemplateRender :: IO ()
 testTemplateRender = do
-  let template = "inputs = {\\n{{HOSTENV_PROJECT_INPUTS}}\\n};"
-  let inputs = renderProjectInputs [("acme__site", "gitlab:acme/site?dir=.hostenv")]
-  case renderFlakeTemplate template inputs of
-    Left err -> assert False ("renderFlakeTemplate failed: " <> show err)
-    Right out -> assert (T.isInfixOf "acme__site.url" out) "template should include rendered inputs"
+  let output = renderProjectPin "acme__site" "git+https://gitlab.com/acme/site.git"
+  assert (T.isInfixOf "[inputs.\"acme__site\"]\ngroup = \"projects\"" output) "Tack should register the pin in the project group"
+  assert (T.isInfixOf "dir = \".hostenv\"" output) "Tack should fetch the project's .hostenv flake"
 
 
 testGitCredentials :: IO ()
 testGitCredentials = do
   let rendered = renderGitCredentials [("https://gitlab.com/acme/site.git", "token123")]
   assert (T.isInfixOf "oauth2:token123@gitlab.com" rendered) "credentials should inject token"
+  let config = renderGitAuthConfig [("https://gitlab.com/acme/site.git", "token123")]
+  assert (T.isInfixOf "[http \"https://gitlab.com/acme/site.git\"]" config) "the Git header should be limited to the project's URL"
+  assert (T.isInfixOf "extraHeader = Authorization: Basic b2F1dGgyOnRva2VuMTIz" config) "the Git header should use OAuth credentials"
 
 
 testReadGitlabSecrets :: IO ()

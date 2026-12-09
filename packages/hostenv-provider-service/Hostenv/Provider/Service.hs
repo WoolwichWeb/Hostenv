@@ -6,9 +6,9 @@ module Hostenv.Provider.Service
   ( verifyGitHubSignature
   , verifyGitLabToken
   , projectEnvironmentPlacements
-  , renderProjectInputs
-  , renderFlakeTemplate
+  , renderProjectPin
   , renderGitCredentials
+  , renderGitAuthConfig
   , GitlabSecrets(..)
   , readGitlabSecrets
   , WebhookConfig(..)
@@ -107,26 +107,32 @@ decodeEnvironmentsFromRoot root =
     Nothing -> Left "generated/plan.json is missing the environments object."
     Just envs -> Right envs
 
-renderProjectInputs :: [(Text, Text)] -> Text
-renderProjectInputs inputs =
-  if null inputs
-    then "    # (no client projects)"
-    else T.intercalate "\n" (map renderInput inputs)
-  where
-    renderInput (name, url) =
-      T.concat ["    ", name, ".url = \"", url, "\";"]
-
-renderFlakeTemplate :: Text -> Text -> Either Text Text
-renderFlakeTemplate template inputBlock =
-  let marker = "{{HOSTENV_PROJECT_INPUTS}}"
-   in if T.isInfixOf marker template
-        then Right (T.replace marker inputBlock template)
-        else Left "Flake template is missing the {{HOSTENV_PROJECT_INPUTS}} marker."
+renderProjectPin :: Text -> Text -> Text
+renderProjectPin name url = T.unlines
+  [ ""
+  , "[inputs." <> quote name <> "]"
+  , "group = \"projects\""
+  , "url = " <> quote url
+  , "dir = \".hostenv\""
+  , "follows = { hostenv = \"hostenv\", nixpkgs = \"nixpkgs\", flake-parts = \"flake-parts\", phps = \"phps\" }"
+  ]
+  where quote = TE.decodeUtf8 . BL.toStrict . A.encode
 
 renderGitCredentials :: [(Text, Text)] -> Text
 renderGitCredentials entries =
   let lines' = map (uncurry injectToken) entries
    in T.intercalate "\n" lines' <> "\n"
+
+renderGitAuthConfig :: [(Text, Text)] -> Text
+renderGitAuthConfig entries = T.unlines
+  [ "[http \"" <> escape url <> "\"]\n\textraHeader = Authorization: Basic "
+      <> TE.decodeUtf8 (BAE.convertToBase BAE.Base64 (TE.encodeUtf8 ("oauth2:" <> token)))
+  | (url, token) <- entries
+  , "https://" `T.isPrefixOf` url
+  , not (T.any (\c -> c == '\n' || c == '\r') url)
+  ]
+  where
+    escape = T.replace "\"" "\\\"" . T.replace "\\" "\\\\"
 
 injectToken :: Text -> Text -> Text
 injectToken url token =

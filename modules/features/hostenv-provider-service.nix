@@ -1,6 +1,7 @@
 { config, ... }:
 let
   packagesFor = config.flake.lib.hostenv.packagesFor;
+  tackPackage = config.flake.lib.hostenv.tackPackage;
 in
 {
   flake.modules.hostenv.hostenv-provider-service =
@@ -26,7 +27,6 @@ in
         gitlabHosts = cfg.gitlabHosts;
         gitCredentialsFile = cfg.gitCredentialsFile;
         gitConfigFile = cfg.gitConfigFile;
-        flakeTemplate = cfg.flakeTemplate;
       });
 
     in
@@ -126,12 +126,6 @@ in
           description = "Path to the Git configuration file used by the provider service.";
         };
 
-        flakeTemplate = lib.mkOption {
-          type = lib.types.str;
-          default = "flake.template.nix";
-          description = "Path to the flake template (relative to flakeRoot if not absolute).";
-        };
-
         flakeRoot = lib.mkOption {
           type = lib.types.str;
           default = ".";
@@ -173,6 +167,8 @@ in
             pkgs.bind
             pkgs.nix
             pkgs.openssh
+            (packagesFor pkgs).hostenv-provider
+            (tackPackage pkgs.stdenv.hostPlatform.system)
             ghc
           ];
           serviceConfig = {

@@ -7,7 +7,6 @@ module Hostenv.Provider.Config
   ( AppConfig(..)
   , loadConfig
   , appWorkDir
-  , resolvePath
   , uiPath
   , normalizeBasePath
   ) where
@@ -24,7 +23,7 @@ import Network.HTTP.Client.TLS (tlsManagerSettings)
 import System.Directory (doesFileExist, makeAbsolute)
 import System.Exit (exitFailure)
 import System.IO (hPutStrLn, stderr)
-import System.FilePath ((</>), isAbsolute)
+import System.FilePath ((</>))
 
 import Hostenv.Provider.Service (GitlabSecrets, WebhookConfig(..), readGitlabSecrets)
 
@@ -43,7 +42,6 @@ data AppConfig = AppConfig
   , appGitlabHosts :: [Text]
   , appGitConfigPath :: FilePath
   , appGitCredentialsPath :: FilePath
-  , appFlakeTemplate :: FilePath
   , appHttpManager :: Maybe Manager
   }
 
@@ -59,17 +57,12 @@ data ProviderConfigFile = ProviderConfigFile
   , gitlabHosts :: [Text]
   , gitConfigFile :: FilePath
   , gitCredentialsFile :: FilePath
-  , flakeTemplate :: FilePath
   } deriving (Eq, Show, Generic)
 
 instance A.FromJSON ProviderConfigFile
 
 appWorkDir :: AppConfig -> FilePath
 appWorkDir cfg = cfg.appDataDir </> cfg.appFlakeRoot
-
-resolvePath :: AppConfig -> FilePath -> FilePath
-resolvePath cfg path =
-  if isAbsolute path then path else appWorkDir cfg </> path
 
 uiPath :: AppConfig -> Text -> Text
 uiPath cfg path =
@@ -115,7 +108,6 @@ loadConfig configPath = do
       , appGitlabHosts = if null providerCfg.gitlabHosts then ["gitlab.com"] else providerCfg.gitlabHosts
       , appGitConfigPath = gitConfigPath
       , appGitCredentialsPath = gitCredentialsPath
-      , appFlakeTemplate = providerCfg.flakeTemplate
       , appHttpManager = manager
       }
 

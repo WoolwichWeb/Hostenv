@@ -26,11 +26,15 @@
         welcomeText = ''
           ## Hostenv provider flake
 
-          - Set `provider.*` options in flake.nix (hostname, deploy key, nodes).
-          - Add node configs under nodes/<name>/configuration.nix.
-          - Generate plan/state: nix run .#hostenv-provider -- plan
-          - Deploy using generated/flake.nix (e.g. via deploy-rs).
+          Follow the provider quickstart to configure your servers and deploy your first project.
+
+          https://gitlab.com/woolwichweb/hostenv/-/blob/main/docs/provider-quickstart.md
         '';
+      };
+      provider-tack = {
+        path = ../../template/provider-tack;
+        description = "Hostenv provider template with Tack";
+        welcomeText = "See README.md to initialise Tack, lock the provider's inputs and generate a deployment plan.";
       };
     };
   };
