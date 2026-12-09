@@ -58,7 +58,7 @@ case " $* " in
     cp "$d/candidate-plan.json" generated/plan.json
     cp "$d/lock-content" .tack/pins.lock.json
     jq -c --arg org "$org" '[.environments[] | select(.hostenv.organisation == $org) | .node] | unique' generated/plan.json ;;
-  *' -- deploy --node node1 ')
+  *' -- deploy --node node1 '|*' -- deploy-profile --node node1 --environment main ')
     printf '%s\n' 'attempt' >> "$d/deployments"
     if [[ -e "$d/offered-key.pub" ]] && ! grep -Fq "$(cut -d' ' -f2 < "$d/offered-key.pub")" "$HOME/.ssh/known_hosts" 2>/dev/null; then
       printf 'Host key verification failed.\n' >&2
@@ -103,6 +103,7 @@ touch "$scratch/deployments" "$scratch/nix.log" "$scratch/service.log"
 initdb -D "$scratch/db" --no-locale -A trust > "$scratch/init.log"
 pg_ctl -D "$scratch/db" -o "-h '' -k $scratch -c dynamic_shared_memory_type=mmap" -l "$scratch/postgres.log" -w start
 service_pid=
+worker_pid=
 peer_pid=
 gitlab_pid=
 stop_service() {
@@ -119,7 +120,7 @@ stop_peer() {
     peer_pid=
   fi
 }
-trap 'rm -f "$scratch/hold"; stop_peer; stop_service; if [[ -n $gitlab_pid ]]; then kill "$gitlab_pid" 2>/dev/null || true; fi; pg_ctl -D "$scratch/db" -m fast stop >/dev/null' EXIT
+trap 'rm -f "$scratch/hold"; stop_peer; stop_service; if [[ -n $worker_pid ]]; then kill "$worker_pid" 2>/dev/null || true; wait "$worker_pid" 2>/dev/null || true; fi; if [[ -n $gitlab_pid ]]; then kill "$gitlab_pid" 2>/dev/null || true; fi; pg_ctl -D "$scratch/db" -m fast stop >/dev/null' EXIT
 
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \
   -addext subjectAltName=DNS:localhost -keyout "$scratch/gitlab.key" -out "$scratch/gitlab.crt" >/dev/null 2>&1
@@ -558,5 +559,37 @@ wait_for queue_empty
   ssh-keygen -lf - | cut -d' ' -f2) == "$later" ]] &&
   grep -Fq "other.test $(cut -d' ' -f1,2 < "$scratch/first-key.pub")" "$HOME/.ssh/known_hosts" ||
   fail "Rotation did not replace the previous trusted key."
+
+# The module runs the queue out of process so its own deploy can restart HTTP.
+stop_service
+jq --arg generation "$scratch/worker-generation" '. + {workerGenerationFile:$generation, serviceProfile:"main"}' \
+  "$scratch/config.json" > "$scratch/external-worker.json"
+mv "$scratch/external-worker.json" "$scratch/config.json"
+printf 'old\n' > "$scratch/worker-generation"
+jq '.environments.main.providerInput = "acme__site"' \
+  "$scratch/candidate-plan.json" > "$scratch/self-plan.json"
+cp "$scratch/self-plan.json" "$scratch/candidate-plan.json"
+cp "$scratch/self-plan.json" "$checkout/generated/plan.json"
+"$service" --worker --config "$scratch/config.json" >> "$scratch/service.log" 2>&1 &
+worker_pid=$!
+start_service
+: > "$scratch/nix.log"
+touch "$scratch/hold"
+token_delivery 202 "$address" db-token
+wait_for grep -Fxq 'run .#hostenv-provider -- deploy-profile --node node1 --environment main' "$scratch/nix.log"
+stop_service
+printf 'new\n' > "$scratch/worker-generation.next"
+mv "$scratch/worker-generation.next" "$scratch/worker-generation"
+start_service
+kill -0 "$worker_pid" || fail "The worker exited before the active deployment confirmed."
+[[ $(http http://localhost/ui/login) == 200 ]] ||
+  fail "The HTTP service could not start while the worker held the checkout lock."
+rm "$scratch/hold"
+wait_for queue_empty
+wait "$worker_pid" || fail "The worker could not finish the delivery before picking up its new generation."
+worker_pid=
+[[ $(grep -c -- '-- deploy-profile --node node1 --environment main' "$scratch/nix.log") == 1 ]] &&
+  ! grep -Fq -- '-- deploy --node' "$scratch/nix.log" ||
+  fail "The service update deployed unrelated profiles or ran twice."
 
 echo "Provider webhook queue tests passed."

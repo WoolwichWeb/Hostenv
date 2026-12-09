@@ -15,6 +15,19 @@ in
       };
       ghc = serviceBin.ghc;
       proxySocket = "http://unix:${cfg.listenSocket}:";
+      workerGenerationFile = "${config.hostenv.stateDir}/hostenv-provider/worker-generation";
+      command = "${cfg.package}/bin/hostenv-provider-service";
+      servicePath = [
+        pkgs.coreutils
+        pkgs.curl
+        pkgs.git
+        pkgs.bind
+        pkgs.nix
+        pkgs.openssh
+        (packagesFor pkgs).hostenv-provider
+        (tackPackage pkgs.stdenv.hostPlatform.system)
+        ghc
+      ];
       configFile = pkgs.writeText "hostenv-provider-config.json" (builtins.toJSON {
         dataDir = cfg.dataDir;
         flakeRoot = cfg.flakeRoot;
@@ -27,6 +40,8 @@ in
         gitlabHosts = cfg.gitlabHosts;
         gitCredentialsFile = cfg.gitCredentialsFile;
         gitConfigFile = cfg.gitConfigFile;
+        inherit workerGenerationFile;
+        serviceProfile = config.hostenv.userName;
       });
 
     in
@@ -160,24 +175,79 @@ in
           wantedBy = [ "default.target" ];
           after = [ "network.target" ];
           restartIfChanged = false;
-          path = [
-            pkgs.coreutils
-            pkgs.curl
-            pkgs.git
-            pkgs.bind
-            pkgs.nix
-            pkgs.openssh
-            (packagesFor pkgs).hostenv-provider
-            (tackPackage pkgs.stdenv.hostPlatform.system)
-            ghc
-          ];
+          unitConfig."X-SwitchMethod" = "keep-old";
+          path = servicePath;
           serviceConfig = {
-            ExecStart = "${cfg.package}/bin/hostenv-provider-service --config ${configFile}";
+            ExecStart = "${command} --config ${configFile}";
             WorkingDirectory = cfg.dataDir;
             Restart = "on-failure";
             RestartSec = "5s";
           };
         };
+
+        systemd.services.hostenv-provider-worker = {
+          description = "Hostenv deployment queue";
+          wantedBy = [ "default.target" ];
+          # Activation can reload both units while this process awaits
+          # deploy-rs confirmation and records the delivery outcome.
+          restartIfChanged = false;
+          stopIfChanged = false;
+          unitConfig."X-SwitchMethod" = "keep-old";
+          environment = config.systemd.services.hostenv-provider.environment;
+          path = servicePath;
+          serviceConfig = {
+            ExecStart = "${command} --worker --config ${configFile}";
+            WorkingDirectory = cfg.dataDir;
+            Restart = "always";
+            RestartSec = "5s";
+          };
+        };
+
+        activate = lib.mkAfter (
+          let
+            systemctl = "${config.systemd.package}/bin/systemctl";
+            curl = "${lib.getExe pkgs.curl}";
+            generation = builtins.hashString "sha256" (
+              config.systemd.units."hostenv-provider.service".text
+              + config.systemd.units."hostenv-provider-worker.service".text
+            );
+            loginPath = if cfg.uiBasePath == "/" then "/login" else "${lib.removeSuffix "/" cfg.uiBasePath}/login";
+          in
+          ''
+            # sd-switch has installed the new units. The worker will pick up
+            # this generation after completing its current delivery.
+            providerGenerationFile=${lib.escapeShellArg workerGenerationFile}
+            providerGeneration=${lib.escapeShellArg generation}
+            providerPrevious=$(cat "$providerGenerationFile" 2>/dev/null || true)
+            if [ -n "$providerPrevious" ] && [ "$providerPrevious" != "$providerGeneration" ]; then
+              ${systemctl} --user try-restart hostenv-provider.service || exit 1
+            fi
+
+            # An existing deployment should have its HTTP endpoint back before
+            # deploy-rs confirms activation. The first activation can precede
+            # provisioning of the checkout and database.
+            if [ -n "$providerPrevious" ]; then
+              providerReady=
+              for providerAttempt in $(seq 1 45); do
+                if ${curl} --noproxy '*' --fail --silent --max-time 2 \
+                    --unix-socket ${lib.escapeShellArg cfg.listenSocket} \
+                    ${lib.escapeShellArg "http://localhost${loginPath}"} >/dev/null; then
+                  providerReady=1
+                  break
+                fi
+                sleep 1
+              done
+              if [ -z "$providerReady" ]; then
+                echo 'Provider-service did not become ready. Check the user journal for hostenv-provider.service before retrying.' >&2
+                exit 1
+              fi
+            fi
+            mkdir -p "$(dirname "$providerGenerationFile")" || exit 1
+            providerMarker=$(mktemp "$providerGenerationFile.XXXXXX") || exit 1
+            printf '%s\n' "$providerGeneration" > "$providerMarker" &&
+              mv -f "$providerMarker" "$providerGenerationFile" || exit 1
+          ''
+        );
         profile = [ cfg.package ];
       };
     }

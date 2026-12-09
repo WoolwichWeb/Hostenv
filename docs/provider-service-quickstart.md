@@ -160,7 +160,7 @@ client_secret=YOUR_APPLICATION_SECRET
 Start the service.
 
 ```sh
-systemctl --user restart hostenv-provider.service
+systemctl --user restart hostenv-provider.service hostenv-provider-worker.service
 ```
 
 Open `https://provider.example.com/ui/login` with your hostname and sign

@@ -1,3 +1,4 @@
+{-# LANGUAGE OverloadedRecordDot #-}
 {-# LANGUAGE DataKinds #-}
 {-# LANGUAGE MultiParamTypeClasses #-}
 {-# LANGUAGE OverloadedStrings #-}
@@ -53,12 +54,15 @@ runServer cfg migration = do
     Nothing -> putMVar ready ()
     Just _ -> pure ()
   let activate = fmap (\(job, initialise) -> (job, initialise >> putMVar ready ())) migration
-  bracket (openUnixSocket listenSocket) Socket.close $ \sock ->
-    withAsync (readMVar ready >> runWebhookWorker cfg) $ \worker -> do
+  let serveSocket = bracket (openUnixSocket listenSocket) Socket.close $ \sock ->
+        runSettingsSocket settings sock $ \request respond -> do
+          active <- isJust <$> tryReadMVar ready
+          app cfg active activate request respond
+  case cfg.appWorkerGenerationFile of
+    Just _ -> serveSocket
+    Nothing -> withAsync (readMVar ready >> runWebhookWorker cfg) $ \worker -> do
       link worker
-      runSettingsSocket settings sock $ \request respond -> do
-        active <- isJust <$> tryReadMVar ready
-        app cfg active activate request respond
+      serveSocket
   where
     AppConfig { appListenSocket = listenSocket } = cfg
     settings = setBeforeMainLoop (putStrLn ("hostenv-provider-service: listening on " <> listenSocket)) defaultSettings
