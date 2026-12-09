@@ -16,6 +16,10 @@ in
       ghc = serviceBin.ghc;
       proxySocket = "http://unix:${cfg.listenSocket}:";
       workerGenerationFile = "${config.hostenv.stateDir}/hostenv-provider/worker-generation";
+      databaseName = "hostenv-provider";
+      defaultDbUri = "host=${config.hostenv.runtimeDir} dbname=${databaseName} user=${config.hostenv.userName}";
+      usesLocalPostgresql = cfg.dbUri == defaultDbUri;
+      databaseUnits = lib.optional (usesLocalPostgresql && config.services.postgresql.enable) "postgresql.service";
       command = "${cfg.package}/bin/hostenv-provider-service";
       servicePath = [
         pkgs.coreutils
@@ -113,7 +117,7 @@ in
 
         dbUri = lib.mkOption {
           type = lib.types.str;
-          default = "host=${config.hostenv.runtimeDir} dbname=hostenv-provider user=${config.hostenv.userName}";
+          default = defaultDbUri;
           description = "PostgreSQL connection string used by the provider service.";
         };
 
@@ -149,6 +153,12 @@ in
       };
 
       config = lib.mkIf cfg.enable {
+        services.postgresql = lib.mkIf usesLocalPostgresql {
+          enable = lib.mkDefault true;
+          user = lib.mkDefault config.hostenv.userName;
+          ensureDatabases = [ databaseName ];
+        };
+
         services.nginx.enable = lib.mkDefault true;
         services.nginx.virtualHosts = {
           "${cfg.webhookHost}" = {
@@ -173,7 +183,8 @@ in
         systemd.services.hostenv-provider = {
           description = "Hostenv provider service";
           wantedBy = [ "default.target" ];
-          after = [ "network.target" ];
+          after = [ "network.target" ] ++ databaseUnits;
+          requires = databaseUnits;
           restartIfChanged = false;
           unitConfig."X-SwitchMethod" = "keep-old";
           path = servicePath;
@@ -188,6 +199,8 @@ in
         systemd.services.hostenv-provider-worker = {
           description = "Hostenv deployment queue";
           wantedBy = [ "default.target" ];
+          after = databaseUnits;
+          requires = databaseUnits;
           # Activation can reload both units while this process awaits
           # deploy-rs confirmation and records the delivery outcome.
           restartIfChanged = false;

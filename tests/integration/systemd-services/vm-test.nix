@@ -20,6 +20,8 @@ let
           ${toString (builtins.stringLength version)} ${version}
       '';
       service = pkgs.writeShellScriptBin "hostenv-provider-service" ''
+        ${cfg.services.postgresql.package}/bin/psql -X -v ON_ERROR_STOP=1 \
+          -h ${cfg.services.postgresql.runtimeDir} -d hostenv-provider -c 'SELECT 1' >/dev/null || exit 1
         if [ "$1" = --worker ]; then
           exec ${pkgs.coreutils}/bin/sleep infinity
         fi

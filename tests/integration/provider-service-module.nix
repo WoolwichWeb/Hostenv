@@ -34,12 +34,32 @@ let
       services.hostenv-provider.gitlabOAuthSecretsFile = null;
     } ];
   };
+  externalDbEnv = env.extendModules {
+    modules = [ { services.hostenv-provider.dbUri = "host=/run/shared-postgresql dbname=provider"; } ];
+  };
+  disabledDbEnv = env.extendModules {
+    modules = [ { services.postgresql.enable = false; } ];
+  };
   locations = env.config.services.nginx.virtualHosts.${expectedHost}.locations;
   proxySocket = "http://unix:${env.config.services.hostenv-provider.listenSocket}:";
-  servicePath = env.config.systemd.services.hostenv-provider.path;
+  service = env.config.systemd.services.hostenv-provider;
+  servicePath = service.path;
   tackOnPath = lib.any (pkg: (pkg.pname or "") == "tack") servicePath;
   providerOnPath = lib.any (pkg: lib.getName pkg == "hostenv-provider") servicePath;
   worker = env.config.systemd.services.hostenv-provider-worker;
+  db = env.config.services.postgresql;
+  hasDatabaseDependency = unit:
+    builtins.elem "postgresql.service" unit.after
+    && builtins.elem "postgresql.service" unit.requires;
+  independentOfDatabaseUnit = evaluatedEnv:
+    let
+      cfg = evaluatedEnv.config;
+    in
+    !cfg.services.postgresql.enable
+    && lib.all (unit:
+      !builtins.elem "postgresql.service" unit.after
+      && !builtins.elem "postgresql.service" unit.requires
+    ) [ cfg.systemd.services.hostenv-provider cfg.systemd.services.hostenv-provider-worker ];
   ok =
     vhostNames.success
     && builtins.elem expectedHost vhostNames.value
@@ -54,6 +74,16 @@ let
     && explicitHostEnv.config.services.hostenv-provider.uiHost == "hooks.example.test"
     && env.config.services.hostenv-provider.gitlabOAuthSecretsFile == "${env.config.hostenv.stateDir}/hostenv-provider/gitlab-oauth"
     && explicitHostEnv.config.services.hostenv-provider.gitlabOAuthSecretsFile == null
+    && db.enable
+    && db.user == env.config.hostenv.userName
+    && db.runtimeDir == env.config.hostenv.runtimeDir
+    && db.ensureDatabases == [ "hostenv-provider" ]
+    && env.config.services.hostenv-provider.dbUri == "host=${db.runtimeDir} dbname=hostenv-provider user=${db.user}"
+    && hasDatabaseDependency service
+    && hasDatabaseDependency worker
+    && independentOfDatabaseUnit externalDbEnv
+    && externalDbEnv.config.services.postgresql.ensureDatabases == [ ]
+    && independentOfDatabaseUnit disabledDbEnv
     && tackOnPath
     && providerOnPath
     && !worker.restartIfChanged
@@ -64,4 +94,4 @@ let
 in
 asserts.assertTrue "provider-service-module-eval"
   ok
-  "Provider-service should preserve request paths, use the nginx vhost defaults, include Tack and the provider CLI, and keep an in-flight worker running through activation."
+  "Check the provider service's nginx routes, OAuth file, PostgreSQL defaults and systemd units."

@@ -41,6 +41,11 @@ again and restart `hostenv-provider.service` as the service account.
 | `gitlabOAuthSecretsFile` | The path to the private file with the GitLab application's ID and secret. The default is `$HOME/.local/state/hostenv-provider/gitlab-oauth` for the service account. Set a different path if you provision the file elsewhere, or set `null` to run without GitLab sign-in. |
 | `dbUri` | The PostgreSQL connection string. By default it uses the local socket, the `hostenv-provider` database and the service's Linux account. Keep passwords out of this option because Nix writes it to the store. |
 
+With the default connection string, Hostenv enables PostgreSQL for the
+service account, creates the database and starts PostgreSQL before either
+provider service unit. If you supply a different connection string,
+arrange for that PostgreSQL instance and database to be available yourself.
+
 If you change the web address, update the redirect URI in the GitLab OAuth
 application. The service appends `/oauth/gitlab/callback` to the web
 interface path. If the webhook hostname changes, add each registered
@@ -184,8 +189,9 @@ Use the error in the log to decide what to check next.
 - **Database connection failed.** With the quickstart configuration, check
   `systemctl --user status postgresql.service`. If PostgreSQL is running,
   check that the `hostenv-provider` database was created and that the
-  service account can connect to it.
-  [Prepare the repository and database](provider-service-quickstart.md#3-prepare-the-repository-and-database-on-the-server)
+  service account can connect to it. After fixing PostgreSQL, start both
+  `hostenv-provider.service` and `hostenv-provider-worker.service`.
+  [Connect to the database as the service account](provider-service-quickstart.md#5-give-your-account-administrator-access)
 - **Missing or unreadable GitLab credentials file.** Check
   `$HOME/.local/state/hostenv-provider/gitlab-oauth`, or the path set in
   `services.hostenv-provider.gitlabOAuthSecretsFile`. Make sure the

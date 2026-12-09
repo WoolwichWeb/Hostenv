@@ -49,7 +49,7 @@ If you use Hostenv's Let's Encrypt setup, Hostenv uses this hostname to
 request the HTTPS certificate.
 
 ```nix
-{ config, ... }:
+{ ... }:
 {
   environments.main = {
     enable = true;
@@ -57,12 +57,6 @@ request the HTTPS certificate.
   };
 
   services.hostenv-provider.enable = true;
-
-  services.postgresql = {
-    enable = true;
-    user = config.hostenv.userName;
-    runtimeDir = config.hostenv.runtimeDir;
-  };
 }
 ```
 
@@ -94,7 +88,7 @@ Commit and push the provider configuration, dependency locks and
 note the corresponding `userName`. This is the Linux account Hostenv
 created to run the service.
 
-## 3. Prepare the repository and database on the server
+## 3. Clone the provider repository on the server
 
 On the server that runs the service, open a shell as the account from
 step 2. If you are already signed in as an administrator with `sudo`, run
@@ -110,13 +104,10 @@ export XDG_RUNTIME_DIR="/run/user/$(id -u)"
 mkdir -p "$HOME/.local/share"
 git clone --branch 'PROVIDER_BRANCH' 'PROVIDER_REPO_URL' \
   "$HOME/.local/share/hostenv-provider"
-systemctl --user start postgresql.service
-nix shell nixpkgs#postgresql -c \
-  createdb -h "/run/hostenv/user/$(id -un)" hostenv-provider
 ```
 
-If you changed `hostenv.runtimeRoot`, use that path in place of
-`/run/hostenv` in both PostgreSQL commands in this guide.
+Hostenv starts PostgreSQL for the service account and creates the
+`hostenv-provider` database before starting the service and its worker.
 
 If your provider uses Tack, check that the clone contains
 `generated/state.json` and `generated/plan.json`. If the state file is
@@ -178,6 +169,9 @@ In the service account's shell, open the database.
 nix shell nixpkgs#postgresql -c \
   psql -h "/run/hostenv/user/$(id -un)" -d hostenv-provider
 ```
+
+If you changed `hostenv.runtimeRoot`, use that path in place of
+`/run/hostenv`.
 
 At the `psql` prompt, paste the following statement with your GitLab user ID
 in place of `12345`.
