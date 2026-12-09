@@ -330,7 +330,13 @@ fingerprints and select **Replace trusted key and retry**.
 The service stores approved keys in its Unix account’s `~/.ssh/known_hosts`.
 It checks SSH access using the deployment user and connections in the saved
 plan before resuming queued deliveries. If authentication fails, set up the
-service account’s deployment credential and select **Check access and retry**.
+service account’s deployment credential. Select **Generate deployment key**
+if the service account has no SSH identity. Copy the public key shown into
+`provider.deployPublicKeys`, regenerate the plan and apply the node
+configurations with your existing deployment access. The private key is
+stored alongside the service’s Git configuration in the `deployment-ssh`
+directory and linked to the service account’s default OpenSSH Ed25519
+identity path. Select **Check access and retry** after authorising the key.
 Configure keys manually for connections through an SSH proxy or for entries
 managed outside the account’s default host-key file, then use the same check
 to resume the queue.
@@ -341,7 +347,7 @@ After the manual work is complete, start each service instance again
 as its service account.
 
 ```sh
-systemctl --user start hostenv-provider.service
+systemctl --user start hostenv-provider.service hostenv-provider-worker.service
 ```
 
 ## Migrate a provider to Tack

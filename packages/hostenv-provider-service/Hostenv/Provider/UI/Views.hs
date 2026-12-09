@@ -24,7 +24,7 @@ import Lucid
 import Hostenv.Provider.Config (AppConfig(..), uiPath)
 import Hostenv.Provider.DB (ProjectRow(..), SessionInfo(..), User(..))
 import Hostenv.Provider.Gitlab (GitlabProject(..))
-import Hostenv.Provider.HostKeys (HostKey(..), NodeTrust(..), keyFingerprints)
+import Hostenv.Provider.HostKeys (DeploymentIdentity(..), HostKey(..), NodeTrust(..), keyFingerprints)
 import Hostenv.Provider.Migration (MigrationState(..), Preview(..))
 import Hostenv.Provider.Project (PinnedProject(..))
 
@@ -119,13 +119,30 @@ indexPage cfg sess projects pins waiting =
   where
     SessionInfo { sessionUser = User { userUsername = username } } = sess
 
-hostKeysPage :: AppConfig -> SessionInfo -> Maybe Text -> Either Text [NodeTrust] -> Html ()
-hostKeysPage cfg sess message results =
+hostKeysPage :: AppConfig -> SessionInfo -> Maybe Text -> Either Text [NodeTrust] -> Either Text DeploymentIdentity -> Html ()
+hostKeysPage cfg sess message results identity =
   page cfg "SSH host keys" $ do
     div_ [class_ "header"] $ do
       h1_ "SSH host keys"
       a_ [class_ "btn subtle", href_ (uiPath cfg "/")] "Back to projects"
     maybe mempty alertBox message
+    section_ $ do
+      h2_ "Deployment SSH key"
+      case identity of
+        Left reason -> alertBox reason
+        Right ExistingIdentity ->
+          p_ "The service account has an SSH identity. Authorise its public key on the deployment nodes if SSH login fails."
+        Right GenerateIdentity -> form_ [method_ "post", action_ path] $ do
+          p_ "Generate a key for the service to sign in to the deployment nodes."
+          hidden "csrf" sess.sessionCsrf
+          hidden "action" "generate-identity"
+          button_ [class_ "btn", type_ "submit"] "Generate deployment key"
+        Right (ManagedIdentity publicKey) -> do
+          pre_ (toHtml publicKey)
+          p_ $ do
+            "Add this public key to "
+            code_ "provider.deployPublicKeys"
+            " in the provider configuration. Apply the node configurations with your existing deployment access, then select Check access and retry."
     case results of
       Left reason -> alertBox reason
       Right nodes -> mapM_ renderNode nodes

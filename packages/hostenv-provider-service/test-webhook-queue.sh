@@ -486,6 +486,7 @@ printf '#!%s\n' "$BASH" > "$scratch/bin/ssh"
 cat >> "$scratch/bin/ssh" <<'MOCK'
 if [[ $1 == -G ]]; then
   printf 'hostname backend.test\nport 2222\nuserknownhostsfile %s/.ssh/known_hosts\n' "$HOME"
+  printf 'identityfile ~/.ssh/id_rsa\nidentityfile ~/.ssh/id_ed25519\n'
 elif ! grep -Fq "$(cut -d' ' -f2 < "$WEBHOOK_TEST_DIR/offered-key.pub")" "$HOME/.ssh/known_hosts" 2>/dev/null; then
   if [[ -e "$HOME/.ssh/known_hosts" ]]; then printf "REMOTE HOST IDENTIFICATION HAS CHANGED\n" >&2; fi
   printf 'Host key verification failed.\n' >&2
@@ -535,6 +536,33 @@ touch "$scratch/ssh-auth-fails"
   grep -Fq 'Permission denied (publickey)' "$scratch/response" &&
   [[ $(stat -c %a "$HOME/.ssh/known_hosts") == 600 ]] ||
   fail "Approval failed to save a private key entry or resumed before SSH authentication worked."
+deployment_key="$scratch/private files/deployment-ssh/id_ed25519"
+generate_identity() {
+  http --cookie "hostenv_session=$1" --data "csrf=$2&action=generate-identity" "$keys_url"
+}
+grep -Fq 'Generate deployment key' "$scratch/response" &&
+  [[ $(generate_identity user csrf) == 403 && $(generate_identity admin wrong) == 403 ]] &&
+  [[ ! -e "$deployment_key" ]] ||
+  fail "The identity setup was missing or allowed an unauthorised request."
+printf 'existing fixture identity\n' > "$HOME/.ssh/id_rsa"
+[[ $(generate_identity admin csrf) == 200 ]] &&
+  grep -Fq 'already has an SSH identity' "$scratch/response" &&
+  [[ ! -e "$deployment_key" && ! -e "$HOME/.ssh/id_ed25519" ]] ||
+  fail "Key setup ignored an existing configured deployment identity."
+rm "$HOME/.ssh/id_rsa"
+[[ $(generate_identity admin csrf) == 200 ]] &&
+  [[ $(stat -c %a "$deployment_key") == 600 && $(stat -c %a "$(dirname "$deployment_key")") == 700 ]] &&
+  [[ $(readlink "$HOME/.ssh/id_ed25519") == "$deployment_key" ]] &&
+  [[ $(ssh-keygen -y -f "$HOME/.ssh/id_ed25519" | cut -d' ' -f1,2) == "$(cut -d' ' -f1,2 < "$deployment_key.pub")" ]] &&
+  grep -Fq "$(cat "$deployment_key.pub")" "$scratch/response" &&
+  grep -Fq 'provider.deployPublicKeys' "$scratch/response" &&
+  ! grep -Fq 'PRIVATE KEY' "$scratch/response" &&
+  waiting_for_key ||
+  fail "The provider did not create and display a private-state deployment identity while preserving the queue."
+identity_before=$(cksum < "$deployment_key")
+[[ $(generate_identity admin csrf) == 200 ]] &&
+  [[ $(cksum < "$deployment_key") == "$identity_before" ]] ||
+  fail "Repeated requests replaced the deployment key."
 rm "$scratch/ssh-auth-fails"
 printf 'other.test %s\n' "$(cut -d' ' -f1,2 < "$scratch/first-key.pub")" >> "$HOME/.ssh/known_hosts"
 [[ $(http --cookie hostenv_session=admin --data 'csrf=csrf&action=retry' "$keys_url") == 200 ]] ||

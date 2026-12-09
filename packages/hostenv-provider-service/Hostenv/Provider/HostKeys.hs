@@ -6,6 +6,9 @@
 module Hostenv.Provider.HostKeys
   ( HostKey(..)
   , NodeTrust(..)
+  , DeploymentIdentity(..)
+  , deploymentIdentity
+  , generateDeploymentIdentity
   , keyFingerprints
   , checkHostKeys
   , trustHostKey
@@ -15,7 +18,9 @@ module Hostenv.Provider.HostKeys
   ) where
 
 import Control.Concurrent.Async (mapConcurrently)
-import Control.Monad (forM)
+import Control.Monad (forM, unless, when)
+import Control.Monad.Trans.Except (ExceptT(..), runExceptT, throwE)
+import Control.Monad.Trans.Class (lift)
 import "cryptonite" Crypto.Hash (Digest, SHA256, hash)
 import qualified Data.Aeson as A
 import qualified Data.Aeson.Key as K
@@ -31,10 +36,14 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.Text.IO as TIO
 import Database.PostgreSQL.Simple (Only(..), execute_, query_)
-import System.Directory (doesFileExist, getHomeDirectory)
+import System.Directory (createDirectoryIfMissing, createFileLink, doesFileExist, getHomeDirectory, getSymbolicLinkTarget, pathIsSymbolicLink, renameDirectory)
+import System.Environment (lookupEnv)
 import System.Exit (ExitCode(..))
-import System.FilePath ((</>))
+import System.FilePath ((</>), isAbsolute, takeDirectory)
 import System.IO (stderr)
+import System.IO.Error (catchIOError, isDoesNotExistError, tryIOError)
+import System.IO.Temp (withTempDirectory)
+import System.Posix.Files (getSymbolicLinkStatus, setFileMode)
 import System.Timeout (timeout)
 import Text.Read (readMaybe)
 
@@ -170,11 +179,130 @@ directConnection path settings = do
      && all (\key -> maybe True (== "none") (setting key)) ["proxycommand", "proxyjump"]
     then Just (host, port, address) else Nothing
   where
-    setting key = lookup key [(name, T.strip rest) | line <- T.lines settings, let (name, rest) = T.breakOn " " line]
+    setting key = lookup key (sshSettings settings)
     firstWord value = case T.words value of
       first:_ -> Just first
       [] -> Nothing
     addressChar c = isAsciiLower c || isAsciiUpper c || isDigit c || c `elem` (".-_:%" :: String)
+
+sshSettings :: Text -> [(Text, Text)]
+sshSettings output =
+  [(name, T.strip rest) | line <- T.lines output, let (name, rest) = T.breakOn " " line]
+
+data DeploymentIdentity
+  = GenerateIdentity
+  | ExistingIdentity
+  | ManagedIdentity Text
+  deriving (Eq)
+
+deploymentIdentity :: AppConfig -> IO (Either Text DeploymentIdentity)
+deploymentIdentity cfg = identityIO $ runExceptT $ do
+  home <- lift getHomeDirectory
+  let entry = defaultIdentityPath home
+      key = managedIdentityDir cfg </> "id_ed25519"
+  linked <- lift $ do
+    exists <- entryExists entry
+    symbolic <- if exists then pathIsSymbolicLink entry else pure False
+    if symbolic then (== key) <$> getSymbolicLinkTarget entry else pure False
+  if linked
+    then ManagedIdentity <$> ExceptT (readPublicIdentity key)
+    else do
+      nodes <- ExceptT (readConnections cfg)
+      when (null nodes) $
+        throwE "Generate the provider plan with at least one deployment node before setting up a deployment key."
+      settings <- ExceptT $
+        traverse parseSettings <$> mapConcurrently (\node -> ssh cfg node ["-G"]) nodes
+      existing <- lift (hasDeploymentIdentity cfg home entry settings)
+      if existing
+        then pure ExistingIdentity
+        else if all (elem entry . identityFiles cfg home) settings
+          then pure GenerateIdentity
+          else throwE "The deployment nodes use custom SSH identity settings. Configure a deployment identity in the service account’s SSH configuration."
+  where
+    parseSettings = either (Left . commandErrorText) (Right . sshSettings . (.outStdout))
+
+defaultIdentityPath :: FilePath -> FilePath
+defaultIdentityPath home = home </> ".ssh/id_ed25519"
+
+managedIdentityDir :: AppConfig -> FilePath
+managedIdentityDir cfg = takeDirectory cfg.appGitConfigPath </> "deployment-ssh"
+
+entryExists :: FilePath -> IO Bool
+entryExists path = (True <$ getSymbolicLinkStatus path) `catchIOError` \err ->
+  if isDoesNotExistError err then pure False else ioError err
+
+identityFiles :: AppConfig -> FilePath -> [(Text, Text)] -> [FilePath]
+identityFiles cfg home settings =
+  [ expand path | ("identityfile", path) <- settings, path /= "none" ]
+  where
+    expand path = case T.stripPrefix "~/" path of
+      Just relative -> home </> T.unpack relative
+      Nothing | isAbsolute (T.unpack path) -> T.unpack path
+              | otherwise -> appWorkDir cfg </> T.unpack path
+
+hasDeploymentIdentity :: AppConfig -> FilePath -> FilePath -> [[(Text, Text)]] -> IO Bool
+hasDeploymentIdentity cfg home entry settings = do
+  agent <- lookupEnv "SSH_AUTH_SOCK"
+  let hasAgent node = case lookup "identityagent" node of
+        Just "none" -> False
+        Nothing -> maybe False (not . null) agent
+        Just _ -> True
+      files = nub (entry : (entry <> ".pub") : concatMap (identityFiles cfg home) settings)
+  if any hasAgent settings || any (elem '%') files
+    then pure True
+    else or <$> traverse entryExists files
+
+readPublicIdentity :: FilePath -> IO (Either Text Text)
+readPublicIdentity key = do
+  exists <- doesFileExist key
+  publicExists <- doesFileExist (key <> ".pub")
+  if exists && publicExists then do
+    raw <- TIO.readFile (key <> ".pub")
+    pure $ case T.words raw of
+      kind : encoded : _
+        | kind == "ssh-ed25519", Just _ <- parseKey kind encoded ->
+          Right (T.unwords [kind, encoded, "hostenv-provider"])
+      _ -> damaged
+  else pure damaged
+  where
+    damaged = Left "The service’s deployment key is incomplete. Restore the private key and its public key in the service state directory."
+
+generateDeploymentIdentity :: AppConfig -> IO (Either Text ())
+generateDeploymentIdentity cfg = identityIO $ runExceptT $ do
+  status <- ExceptT (deploymentIdentity cfg)
+  case status of
+    ExistingIdentity -> throwE "The service account already has an SSH identity. Configure its public key on the deployment nodes."
+    ManagedIdentity _ -> pure ()
+    GenerateIdentity -> do
+      home <- lift getHomeDirectory
+      let entry = defaultIdentityPath home
+          directory = managedIdentityDir cfg
+          key = directory </> "id_ed25519"
+      lift (createDirectoryIfMissing True (takeDirectory directory))
+      stored <- lift (entryExists directory)
+      unless stored $ ExceptT $
+        withTempDirectory (takeDirectory directory) ".deployment-ssh-" $ \staging -> runExceptT $ do
+          let stagedKey = staging </> "id_ed25519"
+          _ <- ExceptT $ fmap (either (Left . commandErrorText) Right) $
+            runCommand cfg (CommandSpec "ssh-keygen" ["-q", "-t", "ed25519", "-N", "", "-C", "hostenv-provider", "-f", T.pack stagedKey] (appWorkDir cfg))
+          lift $ do
+            setFileMode staging 0o700
+            setFileMode stagedKey 0o600
+            renameDirectory staging directory
+      _ <- ExceptT (readPublicIdentity key)
+      lift $ do
+        let sshDirectory = takeDirectory entry
+        present <- entryExists sshDirectory
+        unless present $ do
+          createDirectoryIfMissing True sshDirectory
+          setFileMode sshDirectory 0o700
+        -- OpenSSH and deploy-rs share the service account's default identity.
+        -- Creation is exclusive, even if an administrator added a key meanwhile.
+        createFileLink key entry
+
+identityIO :: IO (Either Text a) -> IO (Either Text a)
+identityIO action =
+  either (Left . ("Could not set up the deployment SSH identity. " <>) . T.pack . show) id <$> tryIOError action
 
 parseKey :: Text -> Text -> Maybe HostKey
 parseKey kind raw = do

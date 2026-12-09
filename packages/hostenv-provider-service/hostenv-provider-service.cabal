@@ -50,6 +50,7 @@ executable hostenv-provider-service
     process,
     servant,
     servant-server,
+    temporary,
     text,
     time,
     transformers,
