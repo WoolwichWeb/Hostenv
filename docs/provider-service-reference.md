@@ -316,8 +316,10 @@ deploy across all servers.
 
 If SSH cannot verify a deployment node’s host key, provider-service keeps
 the delivery in its queue. Sign in as an administrator and open **SSH host
-keys**. Compare the fingerprint shown for the node with a trusted copy. For
-example, on the node’s console, run the following for its Ed25519 host key.
+keys**. The page recommends the offered key that comes first in the deployment
+connection’s SSH preferences. Expand **Other host keys** to see any other
+compatible keys. Compare the fingerprint for the key you want to approve
+with a trusted copy. For an Ed25519 key, run this on the node’s console.
 
 ```sh
 sudo ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
