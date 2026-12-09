@@ -15,6 +15,7 @@ executable hostenv-provider-service
     Hostenv.Provider.DB
     Hostenv.Provider.Gitlab
     Hostenv.Provider.Http
+    Hostenv.Provider.HostKeys
     Hostenv.Provider.Migration
     Hostenv.Provider.Migration.Checkout
     Hostenv.Provider.Project

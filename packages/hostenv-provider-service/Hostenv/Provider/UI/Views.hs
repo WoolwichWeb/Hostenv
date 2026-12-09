@@ -7,6 +7,7 @@ module Hostenv.Provider.UI.Views
   , migrationPage
   , accessDeniedPage
   , indexPage
+  , hostKeysPage
   , registerProjectPage
   , addProjectPage
   , successPage
@@ -23,6 +24,7 @@ import Lucid
 import Hostenv.Provider.Config (AppConfig(..), uiPath)
 import Hostenv.Provider.DB (ProjectRow(..), SessionInfo(..), User(..))
 import Hostenv.Provider.Gitlab (GitlabProject(..))
+import Hostenv.Provider.HostKeys (HostKey(..), NodeTrust(..), keyFingerprints)
 import Hostenv.Provider.Migration (MigrationState(..), Preview(..))
 import Hostenv.Provider.Project (PinnedProject(..))
 
@@ -94,23 +96,73 @@ migrationPage cfg csrf migration =
       maybe mempty (\tree -> input_ [type_ "hidden", name_ "tree", value_ tree]) reviewed
       button_ [class_ "btn", type_ "submit"] (toHtml label)
 
-indexPage :: AppConfig -> SessionInfo -> [(ProjectRow, Bool)] -> Either Text [PinnedProject] -> Html ()
-indexPage cfg sess projects pins =
+indexPage :: AppConfig -> SessionInfo -> [(ProjectRow, Bool)] -> Either Text [PinnedProject] -> Bool -> Html ()
+indexPage cfg sess projects pins waiting =
   page cfg "Projects" $ do
     div_ [class_ "header"] $ do
       h1_ "Projects"
       div_ [class_ "actions"] $ do
         span_ [class_ "user"] (toHtml username)
         a_ [class_ "btn subtle", href_ (uiPath cfg "/logout")] "Sign out"
+    if waiting then div_ [class_ "alert"] $ do
+      "Deployments are waiting for SSH access. "
+      a_ [href_ (uiPath cfg "/host-keys")] "Review SSH host keys"
+    else mempty
     case pins of
       Left reason -> do
         alertBox ("Could not list the Tack project pins. " <> reason)
         projectListHtml cfg projects []
       Right pinned -> projectListHtml cfg projects pinned
-    div_ [class_ "footer"] $
+    div_ [class_ "footer"] $ do
       a_ [class_ "btn", href_ (uiPath cfg "/add-project")] "Add project from GitLab"
+      a_ [class_ "btn subtle", href_ (uiPath cfg "/host-keys")] "SSH host keys"
   where
     SessionInfo { sessionUser = User { userUsername = username } } = sess
+
+hostKeysPage :: AppConfig -> SessionInfo -> Maybe Text -> Either Text [NodeTrust] -> Html ()
+hostKeysPage cfg sess message results =
+  page cfg "SSH host keys" $ do
+    div_ [class_ "header"] $ do
+      h1_ "SSH host keys"
+      a_ [class_ "btn subtle", href_ (uiPath cfg "/")] "Back to projects"
+    maybe mempty alertBox message
+    case results of
+      Left reason -> alertBox reason
+      Right nodes -> mapM_ renderNode nodes
+    form_ [method_ "post", action_ path] $ do
+      hidden "csrf" sess.sessionCsrf
+      hidden "action" "retry"
+      button_ [class_ "btn", type_ "submit"] "Check access and retry"
+  where
+    path = uiPath cfg "/host-keys"
+    hidden :: Text -> Text -> Html ()
+    hidden name value = input_ [type_ "hidden", name_ name, value_ value]
+    renderNode :: NodeTrust -> Html ()
+    renderNode trust = case trust of
+      Connected node -> p_ (toHtml (node <> " · SSH access verified"))
+      ConnectionProblem node reason -> section_ $ do
+        h2_ (toHtml node)
+        pre_ (toHtml reason)
+      ReviewKey node address old offered -> section_ $ do
+        h2_ (toHtml node)
+        p_ $ code_ (toHtml address)
+        if null old
+          then p_ "This host key is unknown."
+          else do
+            p_ "The server is presenting a different key. Verify that the key was rotated before replacing the trusted key."
+            ul_ $ mapM_ (\key -> li_ (code_ (toHtml key.fingerprint))) old
+        p_ "Compare the fingerprint with the one shown on the node’s console before approving it."
+        mapM_ (approve node address old) offered
+    approve :: Text -> Text -> [HostKey] -> HostKey -> Html ()
+    approve node address old key = form_ [method_ "post", action_ path, class_ "card"] $ do
+      code_ (toHtml (key.algorithm <> " " <> key.fingerprint))
+      hidden "csrf" sess.sessionCsrf
+      hidden "action" "approve"
+      hidden "node" node
+      hidden "address" address
+      hidden "previous" (keyFingerprints old)
+      hidden "fingerprint" key.fingerprint
+      button_ [class_ "btn", type_ "submit"] (if null old then "Trust this key and retry" else "Replace trusted key and retry")
 
 projectListHtml :: AppConfig -> [(ProjectRow, Bool)] -> [PinnedProject] -> Html ()
 projectListHtml cfg projects pins =

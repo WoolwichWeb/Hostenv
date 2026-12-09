@@ -292,6 +292,29 @@ Once planning succeeds and the saved plan contains the intended changes,
 run `nix run .#hostenv-provider -- deploy` from the same directory to
 deploy across all servers.
 
+#### Approve a deployment node’s SSH host key
+
+If SSH cannot verify a deployment node’s host key, provider-service keeps
+the delivery in its queue. Sign in as an administrator and open **SSH host
+keys**. Compare the fingerprint shown for the node with a trusted copy. For
+example, on the node’s console, run the following for its Ed25519 host key.
+
+```sh
+sudo ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
+```
+
+Select **Trust this key and retry** if the fingerprints match. When a node
+rotates a key previously approved in the UI, review the old and new
+fingerprints and select **Replace trusted key and retry**.
+
+The service stores approved keys in its Unix account’s `~/.ssh/known_hosts`.
+It checks SSH access using the deployment user and connections in the saved
+plan before resuming queued deliveries. If authentication fails, set up the
+service account’s deployment credential and select **Check access and retry**.
+Configure keys manually for connections through an SSH proxy or for entries
+managed outside the account’s default host-key file, then use the same check
+to resume the queue.
+
 #### Resume webhook processing
 
 After the manual work is complete, start each service instance again

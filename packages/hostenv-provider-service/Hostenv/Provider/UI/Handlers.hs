@@ -7,6 +7,7 @@ module Hostenv.Provider.UI.Handlers
   , handleLogout
   , handleMigration
   , handleIndex
+  , handleHostKeys
   , handleRegisterProject
   , handleAddProjectGet
   , handleAddProjectPost
@@ -27,11 +28,13 @@ import Network.Wai (strictRequestBody)
 import Hostenv.Provider.Config (AppConfig(..), uiPath)
 import Hostenv.Provider.DB (SessionInfo(..), User(..), getSessionInfo, loadProjects, logoutCookie, renderSessionCookie, withDb)
 import Hostenv.Provider.Gitlab (GitlabTokenResponse(..), consumeOauthState, createOauthState, exchangeOAuthCode, fetchGitlabUser, loadUserProjects, oauthRedirectUri, requireSecrets, selectGitlabHost, upsertUserSession)
+import Hostenv.Provider.HostKeys (checkHostKeys, resumeSshDeployments, sshDeploymentsWaiting, trustHostKey)
+import Hostenv.Provider.Repo (withCheckoutLock)
 import Hostenv.Provider.Project (PinnedProject(..), addProjectFlow, loadPinnedProjects, registerPinnedProject)
 import Hostenv.Provider.Migration (Migration, migrationState, prepareMigration, publishMigration)
 import Hostenv.Provider.Service (GitlabSecrets(..))
 import Hostenv.Provider.UI.Helpers (respondHtml, respondHtmlWithHeaders, respondRedirect)
-import Hostenv.Provider.UI.Views (accessDeniedPage, addProjectPage, errorPage, indexPage, loginPage, migrationPage, registerProjectPage, successPage)
+import Hostenv.Provider.UI.Views (accessDeniedPage, addProjectPage, errorPage, hostKeysPage, indexPage, loginPage, migrationPage, registerProjectPage, successPage)
 import Hostenv.Provider.Util (lookupParam, parseForm, readInt64)
 
 
@@ -80,7 +83,38 @@ handleIndex cfg req respond = do
         else do
           projects <- withDb cfg (\conn -> loadProjects conn)
           pins <- loadPinnedProjects cfg
-          respondHtml respond status200 (indexPage cfg sess projects pins)
+          waiting <- sshDeploymentsWaiting cfg
+          respondHtml respond status200 (indexPage cfg sess projects pins waiting)
+
+handleHostKeys :: AppConfig -> Wai.Request -> (Wai.Response -> IO a) -> IO a
+handleHostKeys cfg req respond = do
+  session <- getSessionInfo cfg req
+  case session of
+    Nothing -> respondRedirect respond cfg "/login"
+    Just sess
+      | sess.sessionUser.userRole /= "admin" -> respondHtml respond status403 (accessDeniedPage cfg)
+      | Wai.requestMethod req == methodGet -> showKeys sess Nothing
+      | otherwise -> do
+          params <- parseForm <$> strictRequestBody req
+          if lookupParam csrfFieldName params /= Just sess.sessionCsrf
+            then respondHtml respond status403 (errorPage cfg "This form is no longer valid. Open SSH host keys and try again.")
+            else do
+              result <- withCheckoutLock cfg $ case lookupParam "action" params of
+                Just "retry" -> resumeSshDeployments cfg
+                Just "approve" -> case (lookupParam "node" params, lookupParam "address" params, lookupParam "previous" params, lookupParam "fingerprint" params) of
+                  (Just node, Just address, Just previous, Just fingerprint) -> do
+                    approved <- trustHostKey cfg node address previous fingerprint
+                    either (pure . Left) (const (resumeSshDeployments cfg)) approved
+                  _ -> pure (Left "Open SSH host keys and review the key before approving it.")
+                _ -> pure (Left "Choose a key to approve or check SSH access again.")
+              showKeys sess (Just (either id resumed result))
+  where
+    showKeys sess message = do
+      keys <- checkHostKeys cfg
+      respondHtml respond status200 (hostKeysPage cfg sess message keys)
+    resumed count
+      | count == 0 = "SSH access verified. No deliveries are waiting for host keys."
+      | otherwise = "SSH access verified. Queued deployments can now retry."
 
 handleRegisterProject :: AppConfig -> Wai.Request -> (Wai.Response -> IO a) -> IO a
 handleRegisterProject cfg req respond = do
