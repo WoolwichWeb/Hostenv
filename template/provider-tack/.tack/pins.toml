@@ -1,0 +1,25 @@
+[inputs.infrastructure.nixpkgs]
+url = "github:nixos/nixpkgs/nixos-unstable"
+
+[inputs.infrastructure.flake-parts]
+url = "github:hercules-ci/flake-parts"
+
+[inputs.infrastructure.hostenv]
+url = "gitlab:woolwichweb/hostenv"
+follows = { nixpkgs = "nixpkgs", flake-parts = "flake-parts", phps = "phps" }
+
+[inputs.infrastructure.deploy-rs]
+url = "github:serokell/deploy-rs"
+follows.nixpkgs = "nixpkgs"
+
+[inputs.infrastructure.sops-nix]
+url = "github:Mic92/sops-nix"
+follows.nixpkgs = "nixpkgs"
+
+[inputs.infrastructure.phps]
+url = "gitlab:woolwichweb/nix-phps-lts"
+
+# [inputs.projects.organisation__project]
+# url = "gitlab:organisation/project?ref=main"
+# dir = ".hostenv"
+# follows = { hostenv = "hostenv", nixpkgs = "nixpkgs", flake-parts = "flake-parts", phps = "phps" }

@@ -145,7 +145,7 @@ pkgs.testers.runNixOSTest {
     with subtest("activation fails when the user systemd manager is unreachable"):
         status, output = machine.execute(as_user(
             "env XDG_RUNTIME_DIR=/run/hostenv-no-user-manager "
-            "${profile}/bin/activate"
+            "${profile}/bin/activate 2>&1"
         ))
         assert status != 0, "activation reported success without a user manager"
         assert "user systemd service manager is not running" in output, output

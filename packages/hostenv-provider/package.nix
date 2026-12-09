@@ -1,5 +1,10 @@
 # `src` would be filled from pkgs.src by callPackage, instead of using ./.
-{ pkgs, sourceRoot ? ./., documentationEnabled ? false }:
+{
+  pkgs,
+  sourceRoot ? ./.,
+  documentationEnabled ? false,
+  providerTack ? null,
+}:
 let
   raw = pkgs.haskellPackages.callCabal2nix "hostenv-provider-cli" sourceRoot { };
   unwrapped =
@@ -11,13 +16,15 @@ let
     pkgs.jq
     pkgs.bind.dnsutils
     pkgs.curl
-  ];
+  ] ++ pkgs.lib.optional (providerTack != null) providerTack;
+  fallbackTools = [ pkgs.git ] ++ pkgs.lib.optional (providerTack != null) pkgs.nix;
 in
 pkgs.writeShellApplication {
   name = "hostenv-provider";
   inherit runtimeInputs;
   text = ''
     set -euo pipefail
+    export PATH="$PATH:${pkgs.lib.makeBinPath fallbackTools}"
     exec ${unwrapped}/bin/hostenv-provider "$@"
   '';
   derivationArgs.passthru = {

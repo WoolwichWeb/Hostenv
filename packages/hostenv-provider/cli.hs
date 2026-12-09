@@ -24,12 +24,14 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Conversions (convertText)
 import Data.Text.Encoding qualified as TE
+import Data.Text.IO qualified as TIO
 import Distribution.Compat.Prelude qualified as Sh
 import Hostenv.Provider.DeployGuidance (FlakeKeyStatus (..), localTrustSetupLines, remoteNodeTrustLines)
 import Hostenv.Provider.DeployPreflight qualified as Preflight
 import Hostenv.Provider.DeployVerification (NodeConnection (..), nodeConnectionFor)
 import Hostenv.Provider.DeployVerification qualified as Verify
 import Hostenv.Provider.EnvironmentState qualified as EnvironmentState
+import Hostenv.Provider.Migration.Import qualified as TackMigration
 import Hostenv.Provider.MigrationHandoff qualified as MigrationHandoff
 import Hostenv.Provider.PlanTransition qualified as PlanTransition
 import Hostenv.Provider.ProjectUpdates qualified as ProjectUpdates
@@ -46,8 +48,9 @@ import Hostenv.Provider.UserLifecycle qualified as UserLifecycle
 import Options.Applicative qualified as OA
 import System.Directory qualified as Dir
 import System.Environment qualified as Env
-import System.Exit (ExitCode (..))
+import System.Exit (ExitCode (..), exitFailure)
 import System.FilePath qualified as FP
+import System.IO.Error (tryIOError)
 import System.IO (hClose, hFlush, openBinaryTempFile, openTempFile, stderr, stdout)
 import System.Process (readProcessWithExitCode)
 import Turtle (FilePath, (<|>))
@@ -57,6 +60,7 @@ import Prelude hiding (FilePath)
 -- -------- CLI --------
 data Command
     = CmdPlan {dryRun :: Bool, projectUpdates :: Maybe [Text], webhookProject :: Maybe Text}
+    | CmdMigrateTack Bool TackMigrationMode
     | CmdDeploy
         { node :: Maybe Text
         , token :: Maybe Text
@@ -69,6 +73,9 @@ data Command
         , ignoreMigrationErrors :: Bool
         , dryRun :: Bool
         }
+
+data TackMigrationMode = PreviewTack | ApplyTack | ApplyTackJson
+    deriving (Eq)
 
 data CLI = CLI {cliCmd :: Command}
 
@@ -148,7 +155,17 @@ cliParser =
     CLI
         <$> OA.hsubparser
             ( OA.command "plan" (OA.info (CmdPlan <$> dryRunOpt <*> updateProjectsOpt <*> webhookProjectOpt) (OA.progDesc "Generate the provider plan, state, and deployment flake"))
+                <> OA.command "migrate-tack" (OA.info migrateTackParser (OA.progDesc "Convert this provider checkout to Tack"))
                 <> OA.command "deploy" (OA.info (CmdDeploy <$> nodeOpt <*> tokenOpt <*> zoneOpt <*> signingKeyFileOpt <*> remoteBuildOpt <*> skipVerificationOpt <*> skipMigrationsOpt <*> migrationSourceOpt <*> ignoreMigrationErrorsOpt <*> dryRunOpt) (OA.progDesc "Deploy provider nodes and environments"))
+            )
+
+migrateTackParser :: OA.Parser Command
+migrateTackParser =
+    CmdMigrateTack
+        <$> OA.switch (OA.long "import-only" <> OA.help "Import the pins so you can convert a custom flake.nix yourself")
+        <*> ( OA.flag' PreviewTack (OA.long "dry-run" <> OA.help "Show a diff without changing this checkout")
+                <|> OA.flag' ApplyTackJson (OA.long "json" <> OA.internal)
+                <|> pure ApplyTack
             )
 
 updateProjectsOpt :: OA.Parser (Maybe [Text])
@@ -1551,6 +1568,12 @@ runDeploy mNode mCfTokenOverride mCfZoneOverride mSigningKeyPath forceRemoteBuil
     case A.eitherDecode' raw of
         Left err -> error err
         Right (plan :: KM.KeyMap A.Value) -> do
+            -- Check the accepted Tack pins before starting migration or DNS work.
+            when (KM.member "_tackLock" plan) $
+                Sh.procs "nix"
+                    [ "eval", "--no-update-lock-file", "--no-write-lock-file", "--raw"
+                    , "generated/.#deploy.nodes", "--apply", "nodes: builtins.seq nodes \"\""
+                    ] Sh.empty
             let hostenvHostname = case lookupText (K.fromString "hostenvHostname") plan of
                     Nothing -> error "generated/plan.json is missing hostenvHostname"
                     Just hostname -> hostname
@@ -2895,6 +2918,31 @@ quoteDeployTarget deployTarget =
     quoteDeployToken token =
         "\"" <> T.replace "\"" "\\\"" token <> "\""
 
+runTackMigration :: Bool -> TackMigrationMode -> IO ()
+runTackMigration importOnly mode = do
+    outcome <- tryIOError $ Dir.getCurrentDirectory >>= TackMigration.migrate importOnly (mode == PreviewTack)
+    case outcome of
+        Left err -> failed (T.pack (show err))
+        Right (result, messages) -> do
+            mapM_ (TIO.hPutStrLn stderr) messages
+            case result of
+                Left reason -> failed reason
+                Right migration
+                    | mode == ApplyTackJson -> BLC.putStrLn (A.encode migration.migrationWarnings)
+                    | otherwise -> do
+                        forM_ migration.migrationWarnings (TIO.hPutStrLn stderr . ("Warning. " <>))
+                        case migration.migrationDiff of
+                            Just patch -> TIO.putStr patch
+                            Nothing -> do
+                                putStrLn $
+                                    if importOnly then "Imported dependency declarations into .tack/pins.toml."
+                                    else "Imported the dependency declarations and updated flake.nix to use Tack."
+                                putStrLn "Review the changes and run tack update. See docs/provider-service-reference.md#migrate-manually."
+  where
+    failed reason = do
+        TIO.hPutStrLn stderr ("Could not migrate the provider to Tack. " <> reason)
+        exitFailure
+
 -- -------- Main --------
 main :: IO ()
 main = do
@@ -2907,16 +2955,20 @@ main = do
                 (_, Just _) -> planFailure 1 "Use --webhook-project with a single matching --update-projects input and without --dry-run."
                 (Just requested, Nothing) -> pure (Just (ProjectUpdates.ManualUpdate dryRun requested))
                 (Nothing, Nothing) -> pure Nothing
-            result <- ProjectUpdates.withPlanLock $
-                case update of
-                    Nothing -> runPlan dryRun >> pure (Right [])
-                    Just request -> ProjectUpdates.updateProjects projectUpdateOps request
+            result <- ProjectUpdates.withPlanLock $ do
+                configured <- ProjectUpdates.readPinBackend
+                case (configured, update) of
+                    (Left reason, _) -> pure (Left reason)
+                    (Right backend, Just request) -> ProjectUpdates.updateProjects backend projectUpdateOps request
+                    (Right ProjectUpdates.TackPins, Nothing) -> ProjectUpdates.planTack dryRun projectUpdateOps
+                    (Right ProjectUpdates.NativePins, Nothing) -> runPlan dryRun >> pure (Right [])
             case result of
                 Left reason -> planFailure 1 reason
                 Right (Left (ProjectUpdates.UpdateFailed reason)) -> planFailure 1 reason
                 Right (Left (ProjectUpdates.WebhookProjectUnavailable reason)) -> planFailure 2 reason
                 Right (Left (ProjectUpdates.WebhookFleetDeployRequired reason)) -> planFailure 3 reason
                 Right (Right targets) -> forM_ webhookProject $ \_ -> BLC.putStrLn (A.encode targets)
+        CmdMigrateTack importOnly mode -> runTackMigration importOnly mode
         CmdDeploy mNode mTok mZone mSigningKeyPath forceRemoteBuild skipVerification skipMigrations migrationSources ignoreMigrationErrors dryRun ->
             runDeploy mNode mTok mZone mSigningKeyPath forceRemoteBuild skipVerification skipMigrations migrationSources ignoreMigrationErrors dryRun
   where

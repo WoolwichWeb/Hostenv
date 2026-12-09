@@ -8,6 +8,7 @@ let
   support = import ../support { inherit pkgs lib; };
   asserts = support.asserts;
   providerView = support.providerView;
+  flakeLockSource = import ../../modules/entrypoints/provider/_flake-lock.nix;
   defaultDeploy = {
     enable = false;
     providerApiBaseUrl = null;
@@ -186,8 +187,11 @@ let
     let
       # Build a synthetic flake inputs set: hostenv modules + one project with lib.hostenv output.
       lockData = {
+        root = "root";
         nodes = {
-          ${projectInputName} = {
+          root.inputs.${projectInputName} = [ "project" ];
+          root.inputs.project = "project_2";
+          project_2 = {
             original = projectRepo;
             locked = {
               ref = "main";
@@ -233,7 +237,7 @@ let
         development = "node1";
       };
       statePath = statePathEffective;
-      lockPath = lockPath;
+      pinSource = flakeLockSource { inherit lib lockPath; };
       nodeSystems = { node1 = "x86_64-linux"; };
       cloudflare = {
         enable = false;
@@ -469,7 +473,7 @@ let
       development = "node1";
     };
     statePath = dummyStatePath;
-    lockPath = backupsMixedLockPath;
+    pinSource = flakeLockSource { inherit lib; lockPath = backupsMixedLockPath; };
     nodeSystems = { node1 = "x86_64-linux"; };
     cloudflare = {
       enable = false;
@@ -535,7 +539,7 @@ let
       development = "node1";
     };
     statePath = dummyStatePath;
-    lockPath = quotedLockPath;
+    pinSource = flakeLockSource { inherit lib; lockPath = quotedLockPath; };
     nodeSystems = { node1 = "x86_64-linux"; };
     cloudflare = {
       enable = false;
@@ -569,7 +573,7 @@ let
           development = "node1";
         };
         statePath = dummyStatePath;
-        lockPath = lockPath;
+        pinSource = flakeLockSource { inherit lib lockPath; };
         nodeSystems = { node1 = "x86_64-linux"; };
         cloudflare = {
           enable = false;
@@ -632,7 +636,7 @@ let
           development = "node1";
         };
         statePath = dummyStatePath;
-        lockPath = lockPath;
+        pinSource = flakeLockSource { inherit lib lockPath; };
         nodeSystems = { node1 = "x86_64-linux"; };
         cloudflare = {
           enable = false;
@@ -643,65 +647,6 @@ let
     in
     result;
 
-  lockDataSelf = {
-    nodes = {
-      "org__proj" = {
-        original = {
-          type = "git";
-          url = "https://example.invalid/org/proj.git";
-          ref = "main";
-        };
-        locked = {
-          ref = "main";
-          rev = "0000000000000000000000000000000000000000";
-          narHash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
-        };
-      };
-    };
-  };
-
-  selfLockFile = pkgs.writers.writeJSON "flake.lock" lockDataSelf;
-  selfLockDir = pkgs.runCommand "provider-self-lock" { } ''
-    mkdir -p $out
-    cp ${selfLockFile} $out/flake.lock
-  '';
-
-  planDefaultLock = builtins.tryEval (providerPlan {
-    inputs = {
-      self = selfLockDir;
-      hostenv = mkHostenvStub "x86_64-linux";
-      org__proj = {
-        outPath = projectDir;
-        __toString = self: toString projectDir;
-        lib = {
-          hostenv = hostenvOutput // {
-            makeHostenv.x86_64-linux = makeHostenv;
-          };
-        };
-      };
-    };
-    system = "x86_64-linux";
-    inherit lib pkgs;
-    letsEncrypt = {
-      adminEmail = "ops@example.test";
-      acceptTerms = true;
-    };
-    deployPublicKeys = [ "ssh-ed25519 test" ];
-    hostenvHostname = "custom.host";
-    nodeFor = {
-      default = "node1";
-      production = "node1";
-      testing = "node1";
-      development = "node1";
-    };
-    statePath = dummyStatePath;
-    nodeSystems = { node1 = "x86_64-linux"; };
-    cloudflare = {
-      enable = false;
-      zoneId = null;
-      apiTokenFile = null;
-    };
-  });
   tryPlan =
     args:
     let
@@ -850,7 +795,7 @@ let
             development = "node1";
           };
           statePath = dummyStatePath;
-          lockPath = lockPath;
+          pinSource = flakeLockSource { inherit lib lockPath; };
           nodeSystems = { node1 = "x86_64-linux"; };
           cloudflare = {
             enable = false;
@@ -974,14 +919,14 @@ in
   provider-plan-flake-inputs =
     let
       flakeText = builtins.readFile flakeNoState;
+      plan = lib.importJSON planNoState;
       ok =
         lib.strings.hasInfix "parent = {" flakeText
         && lib.strings.hasInfix "url = \"path:..\"" flakeText
         && lib.strings.hasInfix "hostenv = {" flakeText
         && lib.strings.hasInfix "follows = \"parent/hostenv\"" flakeText
         && lib.strings.hasInfix "inputs.parent.lib.provider.deployOutputs" flakeText
-        && lib.strings.hasInfix "secretsFile = \"secrets/secrets.yaml\"" flakeText
-        && lib.strings.hasInfix "inputs.parent + \"/secrets/secrets.yaml\"" flakeText
+        && plan.deploymentSettings.secretsFile == "secrets/secrets.yaml"
         && (lib.strings.hasInfix "${user1} =" flakeText || lib.strings.hasInfix "\"${user1}\" =" flakeText)
         && (lib.strings.hasInfix "${user2} =" flakeText || lib.strings.hasInfix "\"${user2}\" =" flakeText);
     in
@@ -990,15 +935,16 @@ in
 
   provider-plan-flake-customization =
     let
+      plan = lib.importJSON planCustom.plan;
       ok =
         lib.strings.hasInfix "extraInput = {" customFlakeText
         && lib.strings.hasInfix "custom-nixpkgs" customFlakeText
         && lib.strings.hasInfix "custom-sops-nix" customFlakeText
-        && lib.strings.hasInfix "(inputs.parent + \"/nodes/common.nix\")" customFlakeText
+        && plan.deploymentSettings.nodeModules == [ "nodes/common.nix" ]
         && !(lib.strings.hasInfix "follows = \"hostenv\"" customFlakeText);
     in
     asserts.assertTrue "provider-plan-flake-customization" ok
-      "generated flake should apply extra inputs, env input overrides, and nodeModules";
+      "planning should apply flake input overrides and record nodeModules";
 
   provider-plan-flake-input-pin =
     let
@@ -1120,10 +1066,6 @@ in
     asserts.assertTrue "provider-plan-backups-repo-host-per-env" (
       mainBackups == "s3:https://backups-main.invalid" && testBackups == null
     ) "plan should preserve per-environment backupsRepoHost values from project outputs";
-
-  provider-plan-default-lock =
-    asserts.assertTrue "provider-plan-default-lock" planDefaultLock.success
-      "plan generation should use inputs.self/flake.lock when lockPath is omitted";
 
   provider-plan-deploy-enabled-reserved =
     # Temporary: plan generation should fail only until provider.deploy is

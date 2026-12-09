@@ -55,7 +55,7 @@ in
   provider-cli-tls-readiness = providerCliTlsReadiness;
   provider-cli-dry-run-help = pkgs.runCommand "provider-cli-dry-run-help" { nativeBuildInputs = providerCliPackage.runtimeInputs; } ''
     set -euo pipefail
-    for subcmd in plan deploy; do
+    for subcmd in plan deploy migrate-tack; do
       help_output="$(${cliPkg}/bin/hostenv-provider "$subcmd" --help)"
       ${pkgs.gnugrep}/bin/grep -q -- "--dry-run" <<<"$help_output"
     done
@@ -2106,6 +2106,9 @@ in
     set -euo pipefail
     args=" $* "
     case "$args" in
+      *" eval "*" .#lib.provider.pinBackend "*)
+        printf 'native\n'
+        ;;
       *" eval "*)
         printf 'x86_64-linux\n'
         ;;

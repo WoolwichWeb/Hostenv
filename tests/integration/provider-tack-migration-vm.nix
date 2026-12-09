@@ -1,0 +1,506 @@
+{
+  pkgs,
+  inputs,
+  provider,
+  service,
+  tack,
+}:
+let
+  inherit (pkgs) lib;
+  inherit (pkgs.stdenv.hostPlatform) system;
+  infrastructure = {
+    hostenv = inputs.self;
+    inherit (inputs)
+      nixpkgs
+      flake-parts
+      phps
+      deploy-rs
+      sops-nix
+      ;
+  };
+  sourceRoots = builtins.genericClosure {
+    startSet = lib.mapAttrsToList (_: input: {
+      key = input.outPath;
+      inherit input;
+    }) infrastructure;
+    operator =
+      { input, ... }:
+      lib.mapAttrsToList (_: child: {
+        key = child.outPath;
+        input = child;
+      }) (input.inputs or { });
+  };
+  lockedPaths = builtins.listToAttrs (
+    map ({ input, ... }: lib.nameValuePair input.narHash (toString input.outPath)) (
+      builtins.filter ({ input, ... }: input ? narHash) sourceRoots
+    )
+  );
+  fixtureInputs =
+    names:
+    lib.concatMapStringsSep "\n" (
+      name: ''${name}.url = "git+file:///root/infrastructure/${name}?ref=main";''
+    ) names;
+  fixtureFiles = pkgs.linkFarm "provider-tack-migration-fixture" (
+    {
+      "locked-paths.json" = pkgs.writeText "tack-fixture-locked-paths.json" (builtins.toJSON lockedPaths);
+      "native-flake.nix" = pkgs.writeText "native-provider-flake.nix" ''
+        {
+          inputs = {
+        ${fixtureInputs (builtins.attrNames infrastructure)}
+            hostenv.inputs.nixpkgs.url = "git+file:///root/infrastructure/nixpkgs?ref=main";
+            ${lib.concatMapStringsSep "\n"
+              (
+                name:
+                ''
+                  fixture__${name}.url = "git+file:///root/projects/${name}?ref=main&dir=.hostenv";
+                ''
+                + lib.optionalString (name == "site") ''
+                  fixture__${name}.inputs = {
+                    hostenv.follows = "hostenv";
+                    nixpkgs.follows = "nixpkgs";
+                    flake-parts.follows = "flake-parts";
+                    phps.follows = "phps";
+                  };
+                ''
+              )
+              [
+                "site"
+                "other"
+              ]
+            }
+          };
+          outputs = inputs@{ flake-parts, hostenv, ... }:
+            flake-parts.lib.mkFlake { inherit inputs; } {
+              imports = [ hostenv.flakeModules.provider ./provider.nix ];
+            };
+        }
+      '';
+      "provider.nix" = pkgs.writeText "provider.nix" ''
+        { inputs, lib, ... }:
+        {
+          systems = [ "${system}" ];
+          flake.trialNodeModule = { networking.hostName = "node-a"; };
+          provider = {
+            hostenvHostname = "hosting.test";
+            nodeSystems.node-a = "${system}";
+            nodeFor.default = "node-a";
+          };
+          # Run the CLI already in the guest store when the service invokes
+          # nix run. The fixture's wrappers change the build inputs.
+          flake.apps = lib.mkForce {
+            "${system}".hostenv-provider = {
+              type = "app";
+              program = "${provider}/bin/hostenv-provider";
+            };
+          };
+          # Evaluate the real planner in the offline guest. Writing its three
+          # outputs directly avoids building the guest's nixpkgs bootstrap.
+          perSystem = { system, ... }:
+            let pkgs = inputs.nixpkgs.legacyPackages.${system};
+            in {
+              _module.args.pkgs = lib.mkForce (pkgs // {
+                writeText = name: text: builtins.toFile name (builtins.unsafeDiscardStringContext text);
+                writers = pkgs.writers // {
+                  writeJSON = name: value: builtins.toFile name (builtins.unsafeDiscardStringContext (builtins.toJSON value));
+                };
+              });
+            };
+        }
+      '';
+      "node.nix" = pkgs.writeText "tack-provider-node.nix" ''
+        { inputs, ... }:
+        {
+          imports = [ inputs.parent.trialNodeModule ];
+          boot.isContainer = true;
+          system.stateVersion = "25.11";
+        }
+      '';
+      "project-flake.nix" = pkgs.writeText "tack-project-flake.nix" ''
+        {
+        inputs = { ${
+          fixtureInputs [
+            "hostenv"
+            "nixpkgs"
+            "flake-parts"
+            "phps"
+          ]
+        } };
+          outputs = inputs:
+            inputs.flake-parts.lib.mkFlake { inherit inputs; } {
+              systems = [ "${system}" ];
+              imports = [ inputs.hostenv.flakeModules.project ];
+              perSystem.hostenvProject = {
+                modules = [
+                  ./hostenv.nix
+                  {
+                    hostenv = {
+                      organisation = "fixture";
+                      project = "site";
+                      hostenvHostname = "hosting.test";
+                      root = ../.;
+                    };
+                  }
+                ];
+                environmentName = null;
+              };
+            };
+        }
+      '';
+      "nixpkgs-default.nix" = pkgs.writeText "fixture-nixpkgs-default.nix" ''
+        import ((builtins.fetchTree {
+          type = "path";
+          path = "${inputs.nixpkgs.outPath}";
+          narHash = "${inputs.nixpkgs.narHash}";
+        }).outPath + "/default.nix")
+      '';
+    }
+    // lib.mapAttrs' (
+      name: input:
+      lib.nameValuePair "${name}-source.nix" (
+        pkgs.writeText "${name}-fixture-flake.nix" ''
+          {
+            inputs.upstream.url = "path:${input.outPath}";
+            ${lib.optionalString (name == "deploy-rs") ''inputs.utils.follows = "upstream/utils";''}
+            ${lib.optionalString
+              (builtins.elem name [
+                "deploy-rs"
+                "sops-nix"
+              ])
+              ''
+                inputs.nixpkgs.url = "path:${inputs.nixpkgs.outPath}";
+                inputs.upstream.inputs.nixpkgs.follows = "nixpkgs";
+              ''
+            }
+            ${lib.optionalString (name == "hostenv") ''
+              inputs.pog.follows = "upstream/pog";
+              inputs.tack.follows = "upstream/tack";
+            ''}
+            outputs = { upstream, ... }: upstream.outputs;
+          }
+        ''
+      )
+    ) infrastructure
+  );
+  configFile = pkgs.writeText "provider-service.json" (
+    builtins.toJSON {
+      dataDir = "/root/provider";
+      flakeRoot = ".";
+      listenSocket = "/run/hostenv-provider.sock";
+      webhookHost = "hosting.test";
+      uiBasePath = "/ui";
+      uiBaseUrl = "https://hosting.test";
+      dbUri = "host=/run/postgresql dbname=hostenv_provider user=root";
+      gitlabOAuthSecretsFile = null;
+      gitlabHosts = [ "gitlab.test" ];
+      gitConfigFile = "/root/provider-state/gitconfig";
+      gitCredentialsFile = "/root/provider-state/git-credentials";
+    }
+  );
+in
+pkgs.testers.runNixOSTest {
+  name = "provider-tack-migration";
+  requiredFeatures.kvm = false;
+  nodes.controller = {
+    nix.settings = {
+      experimental-features = [
+        "nix-command"
+        "flakes"
+        "fetch-tree"
+      ];
+      substituters = lib.mkForce [ ];
+    };
+    environment.systemPackages = [
+      provider
+      service
+      tack
+      pkgs.git
+      pkgs.jq
+      pkgs.curl
+      pkgs.postgresql
+    ];
+    networking.nameservers = [ "127.0.0.1" ];
+    services.dnsmasq = {
+      enable = true;
+      settings = {
+        no-resolv = true;
+        local = [ "/hosting.test/" ];
+        listen-address = [ "127.0.0.1" ];
+      };
+    };
+    virtualisation = {
+      cores = 2;
+      memorySize = 3072;
+      additionalPaths = [
+        fixtureFiles
+        pkgs.jq
+        pkgs.bash
+      ]
+      ++ map (n: n.input.outPath) sourceRoots;
+    };
+    services.postgresql = {
+      enable = true;
+      ensureDatabases = [ "hostenv_provider" ];
+      ensureUsers = [ { name = "root"; } ];
+    };
+    systemd.services.provider-fixture = {
+      after = [ "postgresql.service" ];
+      path = [
+        provider
+        pkgs.git
+        pkgs.nix
+        tack
+      ];
+      serviceConfig.ExecStart = "${service}/bin/hostenv-provider-service --config ${configFile}";
+    };
+  };
+  testScript = ''
+    from datetime import timedelta
+
+    start_all()
+    controller.wait_for_unit("postgresql-setup.service")
+    controller.wait_for_unit("dnsmasq.service")
+    controller.succeed("runuser -u postgres -- psql -c 'ALTER DATABASE hostenv_provider OWNER TO root'")
+    controller.succeed("""
+      set -eu
+      git config --global user.email test@example.test
+      git config --global user.name Hostenv
+      mkdir /root/gitlab-provider
+      cd /root/gitlab-provider
+      printf '%s\n' '{ inputs = import ./inputs.nix; }' > flake.nix
+      printf '%s\n' '{' \
+        'fixture__site.url = "gitlab:fixture%2Fgroup/site?ref=feature%2Ftest&%64ir=.hostenv+local&host=gitlab.test";' \
+        'fixture__site.inputs.nixpkgs.url = "github:NixOS/nixpkgs";' \
+        'fixture__git.url = "git+file:///root/projects/site?ref=main&submodules=1";' \
+        'fixture__git.inputs.nixpkgs.follows = "alternate";' \
+        'alternate.url = "github:NixOS/nixpkgs";' \
+        '}' > inputs.nix
+      for mode in --dry-run --json; do
+        case "$mode" in
+          --dry-run) other_mode=--json ;;
+          --json) other_mode=--dry-run ;;
+        esac
+        if hostenv-provider migrate-tack --import-only "$mode" "$other_mode" >/root/mixed-modes.out 2>/root/mixed-modes.log; then
+          echo "Migration accepted both $mode and $other_mode." >&2
+          exit 1
+        fi
+        test ! -s /root/mixed-modes.out
+        test ! -e .tack
+      done
+      hostenv-provider migrate-tack --import-only --dry-run >/root/import.diff 2>/root/import-preview.log
+      grep -F 'diff --git a/.tack/pins.toml b/.tack/pins.toml' /root/import.diff
+      grep -F 'fixture__site.inputs.nixpkgs.url' /root/import-preview.log
+      test ! -e .tack
+      if hostenv-provider migrate-tack >/root/custom-import.log 2>&1; then
+        echo 'Migration accepted a custom flake without --import-only.' >&2
+        exit 1
+      fi
+      grep -F -- '--import-only' /root/custom-import.log
+      test ! -e .tack
+      hostenv-provider migrate-tack --import-only 2>/root/import.log
+      grep -F 'fixture__site.inputs.nixpkgs.url' /root/import.log
+      nix eval --impure --json --expr '(builtins.fromTOML (builtins.readFile /root/gitlab-provider/.tack/pins.toml)).inputs' |
+        jq -e '
+          (.fixture__site | .group == "projects" and .dir == ".hostenv+local" and .url == "gitlab:fixture%2Fgroup/site?ref=feature%2Ftest&host=gitlab.test") and
+          (.fixture__git | .url == "git+file:///root/projects/site?ref=main" and .submodules == true and
+            .follows == {hostenv: "hostenv", nixpkgs: "alternate", "flake-parts": "flake-parts", phps: "phps"})
+        '
+      mkdir /root/linked-provider
+      cd /root/linked-provider
+      touch actual.nix
+      ln -s actual.nix flake.nix
+      if hostenv-provider migrate-tack >/root/linked-import.log 2>&1; then
+        echo 'Migration rewrote a symlinked flake.nix.' >&2
+        exit 1
+      fi
+      grep -F 'flake.nix is a symbolic link' /root/linked-import.log
+      mkdir -p /root/provider/nodes/node-a /root/provider-state
+      for name in ${lib.concatStringsSep " " (builtins.attrNames infrastructure)}; do
+        repo=/root/infrastructure/$name
+        mkdir -p "$repo"
+        cd "$repo"
+        cp ${fixtureFiles}/"$name-source.nix" flake.nix
+        git init -qb main
+        git add flake.nix
+        if test "$name" = nixpkgs; then
+          cp ${fixtureFiles}/nixpkgs-default.nix default.nix
+          git add default.nix
+        fi
+        nix flake lock
+        # Point transitive fixture locks at the store copies already in the
+        # guest. Tack's resolver can then evaluate them with a cold cache.
+        jq --slurpfile paths ${fixtureFiles}/locked-paths.json '
+          .nodes |= map_values(
+            .locked as $locked
+            | if (($locked.type // "") | IN("github", "gitlab", "git", "tarball"))
+                and $paths[0][$locked.narHash] != null
+              then .locked = (
+                {type: "path", path: $paths[0][$locked.narHash], narHash: $locked.narHash}
+                + ($locked | with_entries(select(.key == "dir" or .key == "lastModified")))
+              )
+              else .
+              end
+          )
+        ' flake.lock > offline-lock
+        mv offline-lock flake.lock
+        git add flake.lock
+        git commit -qm 'Pin the fixture infrastructure source.'
+      done
+      for name in site other; do
+        repo=/root/projects/$name
+        mkdir -p "$repo/.hostenv"
+        cp ${fixtureFiles}/project-flake.nix "$repo/.hostenv/flake.nix"
+        printf '{ environments.main.enable = true; }\n' > "$repo/.hostenv/hostenv.nix"
+        git -C "$repo" init -qb main
+        git -C "$repo" add .hostenv
+        git -C "$repo" commit -qm 'Create project fixture.'
+      done
+      cd /root/provider
+      cp ${fixtureFiles}/native-flake.nix flake.nix
+      cp ${fixtureFiles}/provider.nix provider.nix
+      cp ${fixtureFiles}/node.nix nodes/node-a/configuration.nix
+      git init -qb main
+      git commit --allow-empty -qm 'Create the provider repository.'
+      git add .
+      nix flake lock
+      git add flake.lock
+      git status --porcelain >/root/before-preview.status
+      hostenv-provider migrate-tack --dry-run >/root/provider.diff
+      git status --porcelain >/root/after-preview.status
+      cmp /root/before-preview.status /root/after-preview.status
+      cmp flake.nix ${fixtureFiles}/native-flake.nix
+      test ! -e .tack
+      grep -F 'diff --git a/flake.nix b/flake.nix' /root/provider.diff
+      grep -F 'diff --git a/.tack/pins.toml b/.tack/pins.toml' /root/provider.diff
+      git apply --check /root/provider.diff
+      hostenv-provider plan
+      jq -e '.projectInputs == ["fixture__other", "fixture__site"]' generated/plan.json
+      cp generated/plan.json /root/native-plan.json
+      git add .
+      git commit -qm 'Prepare the native provider.'
+      git init --bare -qb main /root/provider-origin
+      git init --bare -qb main /root/provider-push
+      git remote add origin /root/provider-origin
+      git push -u origin main
+      git push /root/provider-push main
+      git remote set-url --push origin /root/provider-push
+      git rev-parse HEAD > /root/native-revision
+    """)
+    controller.succeed("systemctl start provider-fixture.service")
+    controller.wait_until_succeeds("curl --fail --silent --unix-socket /run/hostenv-provider.sock http://localhost/ui/login")
+    controller.succeed("""
+      set -eu
+      psql hostenv_provider -v ON_ERROR_STOP=1 \
+        -c "INSERT INTO users (gitlab_user_id, username, name, role) VALUES (1, 'admin', 'Admin', 'admin'), (2, 'viewer', 'Viewer', 'user')" \
+        -c "INSERT INTO sessions (id, user_id, csrf_token, expires_at) SELECT username, id, 'fixture-csrf', now() + interval '1 day' FROM users"
+      url=http://localhost/ui/migration
+      socket=/run/hostenv-provider.sock
+      test "$(curl -s -o /dev/null -w '%{http_code}' --unix-socket "$socket" "$url")" = 302
+      test "$(curl -s -o /dev/null -w '%{http_code}' --unix-socket "$socket" -b hostenv_session=viewer "$url")" = 403
+      test "$(curl -s -o /dev/null -w '%{http_code}' --unix-socket "$socket" -b hostenv_session=admin -d csrf=wrong "$url")" = 403
+      test "$(curl -s -o /dev/null -w '%{http_code}' --unix-socket "$socket" -X POST http://localhost/webhook/fixture)" = 503
+      curl --fail --silent --unix-socket "$socket" -b hostenv_session=admin -d csrf=fixture-csrf "$url"
+    """)
+    migration_page = "curl --fail --silent --unix-socket /run/hostenv-provider.sock -b hostenv_session=admin http://localhost/ui/migration"
+    try:
+      preview = controller.wait_until_succeeds(
+        migration_page + " | grep -E 'Commit and push|Could not complete the Tack migration'",
+        timeout=timedelta(seconds=210),
+      )
+      if "Commit and push" not in preview:
+        raise Exception("The service could not prepare the migration.")
+    except Exception:
+      print(controller.succeed(migration_page))
+      raise
+    controller.succeed("""
+      set -eu
+      cd /root/provider
+      test "$(git rev-parse HEAD)" = "$(cat /root/native-revision)"
+      test ! -e .tack
+      url=http://localhost/ui/migration
+      socket=/run/hostenv-provider.sock
+      html=$(curl --fail --silent --unix-socket "$socket" -b hostenv_session=admin "$url")
+      grep -Fq 'hostenv.inputs.nixpkgs.url' <<< "$html"
+      tree=$(printf '%s' "$html" | grep -o 'name="tree" value="[0-9a-f]*"' | cut -d'"' -f4)
+      test -n "$tree"
+      test "$(curl -s -o /dev/null -w '%{http_code}' --unix-socket "$socket" -b hostenv_session=admin -d csrf=fixture-csrf -d tree=wrong "$url")" = 409
+      printf '%s' "$tree" > /root/reviewed-tree
+      git -C /root/provider-push update-ref refs/heads/main HEAD^
+      curl --fail --silent --unix-socket "$socket" -b hostenv_session=admin -d csrf=fixture-csrf -d "tree=$tree" "$url"
+    """)
+    controller.wait_until_succeeds(migration_page + " | grep -F 'The upstream branch has moved'")
+    controller.succeed("""
+      set -eu
+      cd /root/provider
+      test "$(git rev-parse HEAD)" = "$(cat /root/native-revision)"
+      test "$(git -C /root/provider-origin rev-parse main)" = "$(cat /root/native-revision)"
+      test "$(git -C /root/provider-push rev-parse main)" = "$(git rev-parse HEAD^)"
+      git -C /root/provider-push update-ref refs/heads/main "$(cat /root/native-revision)"
+      url=http://localhost/ui/migration
+      socket=/run/hostenv-provider.sock
+      tree=$(cat /root/reviewed-tree)
+      curl --fail --silent --unix-socket "$socket" -b hostenv_session=admin -d csrf=fixture-csrf -d "tree=$tree" "$url"
+    """)
+    controller.wait_until_succeeds("curl --fail --silent --unix-socket /run/hostenv-provider.sock -b hostenv_session=admin http://localhost/ui | grep -F 'Add project from GitLab'")
+    controller.wait_until_succeeds(migration_page + " | grep -F 'Open projects'")
+    controller.succeed(migration_page + " | grep -F 'hostenv.inputs.nixpkgs.url'")
+    controller.succeed("""
+      set -eu
+      cd /root/provider
+      test "$(git rev-parse HEAD)" = "$(git -C /root/provider-push rev-parse main)"
+      test "$(git -C /root/provider-origin rev-parse main)" = "$(cat /root/native-revision)"
+      test "$(git rev-parse HEAD^)" = "$(cat /root/native-revision)"
+      jq -e '.fixture__site.rev and .fixture__other.rev' .tack/pins.lock.json
+      nix eval --impure --json --expr '(builtins.fromTOML (builtins.readFile /root/provider/.tack/pins.toml)).inputs.fixture__other.follows' |
+        jq -e '. == {hostenv: "hostenv", nixpkgs: "nixpkgs", "flake-parts": "flake-parts", phps: "phps"}'
+      jq -S 'del(._tackLock, ._tackManifest)' generated/plan.json > /root/tack-plan.json
+      jq -S . /root/native-plan.json > /root/native-plan-sorted.json
+      cmp /root/tack-plan.json /root/native-plan-sorted.json
+      test ! -e flake.lock
+      test "$(nix eval --no-update-lock-file --raw .#lib.provider.pinBackend)" = tack
+      test ! -e generated/flake.lock
+      nix eval --no-update-lock-file --json generated/.#deploy.nodes --apply builtins.attrNames | jq -e '. == ["node-a"]'
+      cp flake.nix /root/migrated-flake.nix
+      cp generated/flake.nix /root/deployment-flake.nix
+      sha256sum flake.nix .tack/pins.toml .tack/pins.lock.json > /root/provider.sha256
+    """)
+    controller.wait_until_succeeds("curl --fail --silent --unix-socket /run/hostenv-provider.sock http://localhost/ui/login")
+    controller.succeed("cd /root/provider && sha256sum --check /root/provider.sha256")
+    controller.succeed("""
+      set -eu
+      cd /root/provider
+      cp .tack/pins.lock.json /root/initial-pins.json
+      sha256sum flake.nix .tack/pins.toml .tack/pins.lock.json generated/* > /root/accepted.sha256
+      printf 'throw "Broken Tack project fixture."\n' > /root/projects/other/.hostenv/hostenv.nix
+      git -C /root/projects/other commit -qam 'Create a broken project revision.'
+      if hostenv-provider plan --update-projects fixture__other --webhook-project fixture__other >/root/rejected.log 2>&1; then
+        echo 'The provider accepted the broken project revision' >&2
+        exit 1
+      fi
+      grep -F 'Broken Tack project fixture.' /root/rejected.log
+      sha256sum -c /root/accepted.sha256
+      git -C /root/projects/site commit --allow-empty -qm 'Advance the site project.'
+      printf '\n# Unstaged provider edit.\n' >> .tack/pins.toml
+      if nix eval --no-update-lock-file --json generated/.#deploy.nodes --apply builtins.attrNames >/root/stale.log 2>&1; then
+        echo 'Deployment accepted edited pins without a new plan.' >&2
+        exit 1
+      fi
+      grep -F 'differ from the accepted deployment plan' /root/stale.log
+      export TACK_DIR=/root/unrelated-tack
+      hostenv-provider plan --update-projects fixture__site --webhook-project fixture__site
+      git diff --cached --exit-code -- .tack/pins.toml
+      grep -Fq '# Unstaged provider edit.' .tack/pins.toml
+      test ! -e "$TACK_DIR"
+      app=$(jq -r '.environments | to_entries[] | select(.value.providerInput == "fixture__site") | "env-" + .key' generated/plan.json)
+      jq -e --arg app "$app" --slurpfile before /root/initial-pins.json '
+        .fixture__site.rev != $before[0].fixture__site.rev
+        and .[$app].rev == .fixture__site.rev
+        and .[$app].rev != $before[0][$app].rev
+        and (del(.fixture__site, .[$app]) == ($before[0] | del(.fixture__site, .[$app])))
+      ' .tack/pins.lock.json
+      test ! -e flake.lock
+      test ! -e generated/flake.lock
+      cmp flake.nix /root/migrated-flake.nix
+      cmp generated/flake.nix /root/deployment-flake.nix
+    """)
+  '';
+}

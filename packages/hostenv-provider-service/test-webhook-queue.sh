@@ -10,7 +10,7 @@ export XDG_STATE_HOME="$scratch/local-state"
 
 fail() {
   printf '%s\n' "$*" >&2
-  cat "$scratch/service.log" "$scratch/nix.log" "$scratch/postgres.log" >&2
+  cat "$scratch/service.log" "$scratch/nix.log" "$scratch/postgres.log" "$scratch/gitlab.log" >&2
   exit 1
 }
 
@@ -27,11 +27,20 @@ cat >> "$scratch/bin/nix" <<'MOCK'
 set -euo pipefail
 d=$WEBHOOK_TEST_DIR
 printf '%s\n' "$*" >> "$d/nix.log"
+if [[ $* == 'eval --json --no-update-lock-file .#lib.provider.tackProjects' ]]; then
+  if [[ -e "$d/tack-evaluation-failed" ]]; then
+    printf 'Fixture Tack evaluation failed.\n' >&2
+    exit 2
+  fi
+  printf '%s\n' '{"fixture__original":{"url":"git+https://gitlab.test/unrelated/project.git"}}'
+  exit
+fi
 test "$PWD" = "$d/checkout"
 case " $* " in
   ' run .#hostenv-provider -- plan --update-projects '*)
     test "$7" = --webhook-project
     test "$6" = "$8"
+    test "$#" = 8
     case "$6" in
       acme__site) org=acme ;;
       manual__site) org=manual ;;
@@ -46,7 +55,7 @@ case " $* " in
       exit 3
     fi
     cp "$d/candidate-plan.json" generated/plan.json
-    cp "$d/lock-content" flake.lock
+    cp "$d/lock-content" .tack/pins.lock.json
     jq -c --arg org "$org" '[.environments[] | select(.hostenv.organisation == $org) | .node] | unique' generated/plan.json ;;
   *' -- deploy --node node1 ')
     printf '%s\n' 'attempt' >> "$d/deployments"
@@ -70,10 +79,15 @@ chmod +x "$scratch/bin/nix"
 export PATH="$scratch/bin:$PATH"
 
 printf '{}\n' > "$scratch/repository/flake.nix"
-printf 'original\n' > "$scratch/repository/flake.lock"
+mkdir "$scratch/repository/.tack"
+printf '{}\n' > "$scratch/repository/.tack/default.nix"
+printf '[inputs]\n' > "$scratch/repository/.tack/pins.toml"
+printf '{}\n' > "$scratch/repository/.tack/pins.lock.json"
+printf '#!%s\nprintf "tack 2.0.0\\n"\n' "$BASH" > "$scratch/bin/tack"
+chmod +x "$scratch/bin/tack"
 printf '%s\n' '{"root":"root","nodes":{"root":{"inputs":{"acme__site":"acme","manual__site":"manual"}}}}' > "$scratch/lock-content"
 git -C "$scratch/repository" init -q
-git -C "$scratch/repository" add -- flake.nix flake.lock
+git -C "$scratch/repository" add -- flake.nix .tack
 git -C "$scratch/repository" -c user.name='Test' -c user.email='test@example.test' commit -qm 'Create provider fixture.'
 git clone --quiet "$scratch/repository" "$checkout"
 mkdir "$checkout/generated"
@@ -84,6 +98,7 @@ initdb -D "$scratch/db" --no-locale -A trust > "$scratch/init.log"
 pg_ctl -D "$scratch/db" -o "-h '' -k $scratch -c dynamic_shared_memory_type=mmap" -l "$scratch/postgres.log" -w start
 service_pid=
 peer_pid=
+gitlab_pid=
 stop_service() {
   if [[ -n $service_pid ]]; then
     kill "$service_pid" 2>/dev/null || true
@@ -98,7 +113,26 @@ stop_peer() {
     peer_pid=
   fi
 }
-trap 'rm -f "$scratch/hold"; stop_peer; stop_service; pg_ctl -D "$scratch/db" -m fast stop >/dev/null' EXIT
+trap 'rm -f "$scratch/hold"; stop_peer; stop_service; if [[ -n $gitlab_pid ]]; then kill "$gitlab_pid" 2>/dev/null || true; fi; pg_ctl -D "$scratch/db" -m fast stop >/dev/null' EXIT
+
+mkdir -p "$scratch/gitlab/api/v4/projects"
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \
+  -addext subjectAltName=DNS:localhost -keyout "$scratch/gitlab.key" -out "$scratch/gitlab.crt" >/dev/null 2>&1
+export SSL_CERT_FILE="$scratch/gitlab.crt"
+(
+  cd "$scratch/gitlab"
+  exec openssl s_server -accept 127.0.0.1:0 -cert "$scratch/gitlab.crt" -key "$scratch/gitlab.key" -HTTP
+) </dev/null >"$scratch/gitlab.log" 2>&1 &
+gitlab_pid=$!
+gitlab_listening() {
+  gitlab_port=$(sed -n 's/^ACCEPT 127\.0\.0\.1://p' "$scratch/gitlab.log")
+  [[ -n $gitlab_port ]]
+}
+wait_for gitlab_listening
+gitlab_host="localhost:$gitlab_port"
+printf 'HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n' > "$scratch/gitlab/api/v4/projects/700"
+jq -nc --arg url "https://$gitlab_host/fixture/original.git" \
+  '{id:700,path_with_namespace:"fixture/original",http_url_to_repo:$url,name:"Original"}' >> "$scratch/gitlab/api/v4/projects/700"
 createdb -h "$scratch" hostenv_provider
 db() { psql -X -qAt -h "$scratch" -d hostenv_provider -v ON_ERROR_STOP=1 "$@"; }
 db -c "ALTER DATABASE hostenv_provider SET idle_in_transaction_session_timeout = '500ms'"
@@ -130,8 +164,7 @@ jq -n --arg dir "$scratch" '{
   listenSocket: ($dir + "/service.sock"),
   webhookHost: "hosting.test", uiBasePath: "/ui", uiBaseUrl: "https://hosting.test",
   dbUri: ("host=" + $dir + " dbname=hostenv_provider"), gitlabOAuthSecretsFile: null, gitlabHosts: [],
-  gitConfigFile: ($dir + "/private files/gitconfig"), gitCredentialsFile: ($dir + "/private files/git-credentials"),
-  flakeTemplate: "flake.template.nix"
+  gitConfigFile: ($dir + "/private files/gitconfig"), gitCredentialsFile: ($dir + "/private files/git-credentials")
 }' > "$scratch/config.json"
 http() { curl --silent --max-time 3 --unix-socket "$scratch/service.sock" --output "$scratch/response" --write-out '%{http_code}' "$@"; }
 start_service() {
@@ -186,11 +219,23 @@ cp "$scratch/candidate-plan.json" "$checkout/generated/plan.json"
 expect_startup_error "$scratch/config.json" 'The provider state is missing' "$scratch/missing-state.log"
 printf '{}\n' > "$checkout/generated/state.json"
 
+touch "$scratch/tack-evaluation-failed"
+expect_startup_error "$scratch/config.json" 'Fixture Tack evaluation failed.' "$scratch/tack-evaluation.log"
+[[ ! -e "$scratch/service.sock" ]] || fail "A failed Tack evaluation opened the migration UI."
+rm "$scratch/tack-evaluation-failed"
+
 ln -s "$checkout" "$scratch/unsafe-credentials"
 jq --arg dir "$scratch" '.gitCredentialsFile = ($dir + "/unsafe-credentials/git-credentials")' \
   "$scratch/config.json" > "$scratch/unsafe.json"
-expect_startup_error "$scratch/unsafe.json" 'Git credential store is inside the provider checkout' "$scratch/unsafe.log"
+expect_startup_error "$scratch/unsafe.json" 'The Git credentials and Git configuration must be outside the provider checkout' "$scratch/unsafe.log"
 [[ ! -e "$checkout/git-credentials" ]] || fail "Startup wrote credentials inside the checkout."
+
+touch "$scratch/external-credentials"
+ln -s "$scratch/external-credentials" "$checkout/credential-link"
+jq --arg path "$checkout/credential-link" '.gitCredentialsFile = $path' \
+  "$scratch/config.json" > "$scratch/linked-credentials.json"
+expect_startup_error "$scratch/linked-credentials.json" 'The Git credentials and Git configuration must be outside the provider checkout' "$scratch/linked-credentials.log"
+[[ -L "$checkout/credential-link" ]] || fail "Startup replaced the credential symlink inside the checkout."
 
 start_service
 
@@ -210,6 +255,10 @@ cp -R "$checkout/generated" "$scratch/different-checkout/generated"
 expect_checkout_rejection "$scratch/different.json" "$XDG_STATE_HOME" "$scratch/different.log"
 [[ ! -e "$scratch/different.sock" && ! -e "$scratch/different-checkout/gitconfig" ]] ||
   fail "The rejected service opened its socket or prepared its checkout."
+
+git -C "$scratch/different-checkout" rm -qr .tack
+expect_checkout_rejection "$scratch/different.json" "$XDG_STATE_HOME" "$scratch/different-native.log"
+[[ ! -e "$scratch/different.sock" ]] || fail "The rejected native checkout opened the migration UI."
 
 jq --arg dir "$scratch" '.listenSocket = ($dir + "/other-installation.sock")' \
   "$scratch/config.json" > "$scratch/other-installation.json"
@@ -242,6 +291,28 @@ SQL
 
 [[ $(http --cookie hostenv_session=admin http://localhost/ui) == 200 ]] || fail "An admin could not restore their session."
 [[ $(http --cookie hostenv_session=user http://localhost/ui) == 403 ]] || fail "A regular user could open the admin page."
+
+db -v fixture_host="$gitlab_host" <<'SQL'
+INSERT INTO projects (org, project, git_host, repo_id, repo_url, repo_path, flake_input, webhook_address)
+VALUES ('fixture', 'original', :'fixture_host', 700, 'https://' || :'fixture_host' || '/fixture/original.git',
+        'fixture/original', 'fixture__original', 'project-' || lpad('7',48,'0'));
+INSERT INTO webhooks (project_id, secret) SELECT id, 'original-secret' FROM projects WHERE repo_id = 700;
+INSERT INTO gitlab_tokens (user_id, git_host, token, scopes)
+SELECT id, :'fixture_host', 'fixture-token', 'api read_repository' FROM users WHERE username = 'admin';
+SQL
+route_query="SELECT flake_input, webhook_address, secret FROM projects JOIN webhooks ON project_id = projects.id WHERE repo_id = 700"
+original_route=$(db -c "$route_query")
+[[ $(http --cookie hostenv_session=admin --data 'csrf=csrf&repo_id=700&org=fixture&project=reserved' http://localhost/ui/add-project) == 500 ]] &&
+  grep -Fq 'already registered as fixture__original' "$scratch/response" ||
+  fail "The registration allowed a second name for the same GitLab repository."
+[[ $(db -c "$route_query") == "$original_route" ]] ||
+  fail "Rejecting a second name changed the existing webhook route."
+[[ $(http --cookie hostenv_session=admin --data 'csrf=csrf&repo_id=700&org=fixture&project=original' http://localhost/ui/add-project) == 500 ]] &&
+  grep -Fq 'Tack already uses fixture__original for another repository' "$scratch/response" ||
+  fail "The registration did not reject the unrelated Tack pin."
+[[ $(db -c "$route_query") == "$original_route" ]] ||
+  fail "Rejecting a registration changed the existing webhook route."
+db -c 'DELETE FROM projects WHERE repo_id = 700'
 
 token_delivery 401 "$address" wrong-token
 token_delivery 404 current-env db-token
@@ -287,9 +358,9 @@ start_service
 wait_for queue_empty
 deployments 5 || fail "The worker did not retry the saved delivery after restart."
 credential_file="$scratch/private files/git-credentials"
-[[ $(stat -c %a "$credential_file") == 600 && ! -e "$checkout/git-credentials" ]] ||
+[[ $(stat -c %a "$credential_file") == 600 && $(stat -c %a "$credential_file.config") == 600 && ! -e "$checkout/git-credentials" ]] ||
   fail "The generated Git credentials were missing, exposed or inside the checkout."
-if ! printf 'protocol=https\nhost=gitlab.test\n\n' |
+if ! printf 'protocol=https\nhost=gitlab.test\npath=acme/site\n\n' |
   GIT_CONFIG_GLOBAL="$scratch/private files/gitconfig" GIT_TERMINAL_PROMPT=0 git credential fill |
   grep -Fxq 'password=fixture-oauth-token'; then
   fail "Git could not read the generated OAuth credential outside the checkout."
@@ -316,13 +387,13 @@ awk '
   fail "The worker did not log earlier node results and the CLI instructions in deployment order."
 deployments 6 || fail "The worker continued to the next node after the fleet deployment refusal."
 
-cp "$checkout/flake.lock" "$scratch/accepted.lock"
+cp "$checkout/.tack/pins.lock.json" "$scratch/accepted.lock"
 jq '.fixture = "removal candidate"' "$scratch/accepted.lock" > "$scratch/lock-content"
 touch "$scratch/removal"
 token_delivery 202 "$address" db-token
 wait_for queue_empty
 deployments 6 || fail "Environment removal reached deployment."
-cmp "$scratch/accepted.lock" "$checkout/flake.lock" || fail "The worker published a lock that removes an environment."
+cmp "$scratch/accepted.lock" "$checkout/.tack/pins.lock.json" || fail "The worker published a lock that removes an environment."
 jq -e '.environments.main' "$checkout/generated/plan.json" >/dev/null
 
 rm "$scratch/removal"
@@ -334,5 +405,5 @@ grep -Fq 'Provider input acme__site is missing from flake.nix' "$scratch/service
   fail "The worker did not report the missing project input."
 [[ $(wc -l < "$scratch/nix.log") == 1 ]] ||
   fail "The worker continued planning or deploying after finding that the project input was missing."
-cmp "$scratch/accepted.lock" "$checkout/flake.lock" || fail "The worker published a lock for a missing project input."
+cmp "$scratch/accepted.lock" "$checkout/.tack/pins.lock.json" || fail "The worker published a lock for a missing project input."
 echo "Provider webhook queue tests passed."

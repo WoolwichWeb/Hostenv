@@ -1,14 +1,18 @@
-# Provider Quickstart
+# Hostenv provider quickstart
 
-This guide takes a new Hostenv provider from an empty repository to its first deployment.
+Use this guide to set up a Hostenv provider and deploy your first project
+to a NixOS server. Run the commands from the directory where you keep the
+provider configuration.
 
-## 1. Initialize the provider
+## 1. Initialise the provider
 
-Start with the provider template:
+Create the provider configuration from the template.
 
 ```bash
 nix flake init -t gitlab:woolwichweb/hostenv#provider
 ```
+
+### Set the provider hostname and server
 
 Open `flake.nix` and edit the `provider` block near the bottom:
 
@@ -69,7 +73,12 @@ using SOPS and age on NixOS or Ubuntu with Nix installed.
 
 ## 5. Generate the plan
 
+If you have yet to initialise the provider repository, run `git init`.
+Stage the configuration and encrypted secrets before running the plan so
+Nix can read them from the Git checkout.
+
 ```bash
+git add flake.nix nodes/ .sops.yaml secrets/secrets.yaml
 nix run .#hostenv-provider -- plan
 ```
 
@@ -87,9 +96,15 @@ as opposed to `flake.nix` with one input per-project.
 
 ## 6. Deploy
 
+Review `generated/plan.json` to check that your project will go to the
+server you chose. Then run the deployment.
+
 ```bash
 nix run .#hostenv-provider -- deploy
 ```
+
+If you have yet to set up a Nix signing key, add `--remote-build` to build
+on the server for this deployment.
 
 ## 7. Deleting a server / Migrating environments to a new server
 
@@ -106,8 +121,9 @@ with the same role.
 
 ## Next steps
 
+- [Set up the provider service for automatic GitLab deployments](provider-service-quickstart.md).
 - [Manage provider secrets](provider-secrets.md).
-- [Use multiple nodes](provider-reference.md#multiple-nodes).
+- [Use multiple nodes](provider-reference.md#nodes-and-environment-placement).
 - [Add more client projects](provider-reference.md#client-projects).
-- [Configure runtime secret scopes](provider-reference.md#runtime-secrets).
-- [Share NixOS configuration between nodes](provider-reference.md#shared-node-configuration).
+- [Configure runtime secret scopes](provider-reference.md#provider-managed-application-secrets).
+- [Share NixOS configuration between nodes](provider-reference.md#shared-nixos-configuration).

@@ -42,6 +42,18 @@
         "type": "github"
       }
     },
+    "empty": {
+      "flake": false,
+      "locked": {
+        "narHash": "sha256-d6xi4mKdjkX2JFicDIv5niSzpyI0m/Hnm8GGAIU04kY=",
+        "type": "file",
+        "url": "file:///dev/null"
+      },
+      "original": {
+        "type": "file",
+        "url": "file:///dev/null"
+      }
+    },
     "flake-compat": {
       "flake": false,
       "locked": {
@@ -304,7 +316,8 @@
         "phps": "phps",
         "pog": "pog",
         "search": "search",
-        "sops-nix": "sops-nix"
+        "sops-nix": "sops-nix",
+        "tack": "tack"
       }
     },
     "search": {
@@ -392,6 +405,33 @@
       "original": {
         "owner": "nix-systems",
         "repo": "default",
+        "type": "github"
+      }
+    },
+    "tack": {
+      "inputs": {
+        "empty": "empty",
+        "fenix": [
+          "tack",
+          "empty"
+        ],
+        "nixpkgs": [
+          "tack",
+          "empty"
+        ]
+      },
+      "locked": {
+        "lastModified": 1796677856,
+        "narHash": "sha256-SPS/RdtY+7N1+vQ5CxN0OypdSR2kgLACaOS/3FKYdRE=",
+        "owner": "liammcdermott",
+        "repo": "tack",
+        "rev": "5d744ba29233a1f04a3dafb41c18641de8787061",
+        "type": "github"
+      },
+      "original": {
+        "owner": "liammcdermott",
+        "ref": "main",
+        "repo": "tack",
         "type": "github"
       }
     },

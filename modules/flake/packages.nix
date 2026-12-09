@@ -1,24 +1,43 @@
-{ inputs, lib, ... }:
+{ inputs, lib, config, ... }:
 let
   packagesFor = pkgs:
     pkgs.lib.filesystem.packagesFromDirectoryRecursive {
       inherit (pkgs) callPackage;
       directory = ../../packages;
     };
+  tackPackage =
+    system:
+    let
+      tack = inputs.hostenv.inputs.tack or inputs.tack;
+    in
+    tack.packages.${system}.default;
+  providerEnabled = config.provider.enable;
 in
 {
-  flake.lib.hostenv.packagesFor = packagesFor;
+  flake.lib.hostenv = { inherit packagesFor tackPackage; };
 
-  perSystem = { pkgs, config, ... }:
-    lib.mkIf (!(inputs ? hostenv) && pkgs.stdenv.hostPlatform.isLinux) {
-      packages = {
-        inherit (packagesFor pkgs) hostenv-runtime;
-        hostenv-provider = (packagesFor pkgs).hostenv-provider.override {
-          documentationEnabled = config.documentation.haskell.haddock.enable;
-        };
-        hostenv-provider-service = (packagesFor pkgs).hostenv-provider-service.override {
-          dependencyDocumentationEnabled = config.documentation.haskell.dependencies.enable;
-        };
+  perSystem = { pkgs, config, system, ... }:
+    let
+      tack = tackPackage system;
+      service = (packagesFor pkgs).hostenv-provider-service.override {
+        dependencyDocumentationEnabled = config.documentation.haskell.dependencies.enable;
       };
-    };
+    in
+    lib.mkMerge [
+      {
+        packages.hostenv-provider-tack = tack;
+      }
+      (lib.mkIf (providerEnabled || (!(inputs ? hostenv) && pkgs.stdenv.hostPlatform.isLinux)) {
+        packages.hostenv-provider-service = service;
+      })
+      (lib.mkIf (!(inputs ? hostenv)) {
+        packages.hostenv-provider = (packagesFor pkgs).hostenv-provider.override {
+          documentationEnabled = config.documentation.haskell.haddock.enable;
+          providerTack = tack;
+        };
+      })
+      (lib.mkIf (!(inputs ? hostenv) && pkgs.stdenv.hostPlatform.isLinux) {
+        packages.hostenv-runtime = (packagesFor pkgs).hostenv-runtime;
+      })
+    ];
 }

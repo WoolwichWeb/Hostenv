@@ -36,7 +36,7 @@ let
       generatedFlake ? { },
       secretsFile,
       sopsSecretKeys ? { },
-      lockPath ? (if inputs ? self then inputs.self + /flake.lock else ../../../flake.lock),
+      pinSource,
       # Reserved provider-service configuration. These are accepted only so
       # provider entrypoint callers can fail fast instead of silently dropping
       # settings before provider-service node wiring lands.
@@ -59,7 +59,7 @@ let
             lib.hostenv.makeHostenv.${system}.
 
             Update its .hostenv/flake.nix to use a current Hostenv project
-            entrypoint, and update the provider's flake.lock.
+            entrypoint, then update its pin in the provider checkout.
           '';
 
       defaultEnvInputFollows = {
@@ -72,7 +72,8 @@ let
       generatedFlakeInputs = generatedFlake.inputs or { };
       envInputsCfg = generatedFlake.envInputs or { };
       envInputFollows =
-        if (envInputsCfg.follows or null) != null then envInputsCfg.follows else defaultEnvInputFollows;
+        if (envInputsCfg.follows or null) != null then envInputsCfg.follows
+        else defaultEnvInputFollows;
       envInputExtra = envInputsCfg.extra or (_: { });
 
       nodeModulesRel =
@@ -97,6 +98,21 @@ let
               throw "provider.nodeModules entries must be strings or paths.";
         in
         map normalize nodeModules;
+
+      deploymentSettings = {
+        inherit
+          secretsFile
+          sopsSecretKeys
+          nodeSystems
+          nodeAddresses
+          nodeSshPorts
+          nodeSshOpts
+          nodeRemoteBuild
+          nodeMagicRollback
+          nodeAutoRollback
+          ;
+        nodeModules = nodeModulesRel;
+      };
 
       # Detect project inputs once. The environment output is safe to access
       # directly after this filter; unrelated flake inputs are ignored.
@@ -133,16 +149,6 @@ let
           _: entry:
           if builtins.isAttrs entry then removeAttrs entry [ "node" ] else entry
         ) (removeAttrs rawState [ "_description" ]);
-
-      lockData =
-        if builtins.pathExists lockPath then
-          lib.importJSON lockPath
-        else
-          throw ''
-            The file flake.lock is missing at ${toString lockPath}.
-
-            Run 'nix flake lock' (or 'nix flake update') from the provider repository root.
-          '';
 
       deployHasSettings =
         (deploy.enable or false)
@@ -206,12 +212,7 @@ let
       evaluatedEnvironments = builtins.concatMap (
         name:
         let
-          repo =
-            lockData.nodes.${name}.original or (throw ''
-              '${name}' is missing from flake.lock.
-
-              Run 'nix flake update ${name}' from the provider repository root.
-            '');
+          repo = pinSource.projectSource name;
           orgAndProject = inputNameToProject name;
           enabledProjectEnvironments = lib.filterAttrs (
             _: env: env.enable
@@ -435,16 +436,16 @@ let
             val:
             let
               extra = envInputExtra val;
-              lockNode = lockData.nodes.${val.hostenv.userName} or null;
-              lockedRev = if lockNode != null && lockNode ? locked then lockNode.locked.rev else null;
-              lockedNarHash = if lockNode != null && lockNode ? locked then lockNode.locked.narHash else null;
-              lockedRef =
-                if lockNode != null && lockNode ? locked then lockNode.locked.ref or val.repo.ref else val.repo.ref;
+              locked = pinSource.lockedEnvironmentInputs.${val.hostenv.userName} or { };
+              lockedRev = locked.rev or null;
+              lockedNarHash = locked.narHash or null;
+              lockedRef = locked.ref or val.repo.ref;
               repoAttrs = {
                 type = val.repo.type;
                 dir = val.repo.dir or ".";
                 ref = lockedRef;
               }
+              // lib.optionalAttrs (val.repo.type == "git" && (val.repo.submodules or false)) { submodules = true; }
               // (lib.optionalAttrs (lockedRev != null) { rev = lockedRev; })
               // (lib.optionalAttrs (lockedNarHash != null && !(extra ? rev)) { narHash = lockedNarHash; })
               // (
@@ -454,7 +455,7 @@ let
                   {
                     owner = val.repo.owner;
                     repo = val.repo.repo;
-                  }
+                  } // lib.optionalAttrs (val.repo ? host) { inherit (val.repo) host; }
               );
               followsAttrs = lib.mapAttrs (_: v: { follows = v; }) envInputFollows;
               base = repoAttrs // {
@@ -499,9 +500,6 @@ let
             phps.follows = "parent/phps";
           };
           inputsText = toNix (baseInputs // generatedFlakeInputs // envInputs);
-          nodeModulesText = lib.concatMapStringsSep "\n" (
-            rel: "              (inputs.parent + ${toNix ("/" + rel)})"
-          ) nodeModulesRel;
         in
         pkgs.writeText "flake.nix" ''
           {
@@ -509,28 +507,17 @@ let
 
             outputs = { self, nixpkgs, deploy-rs, systems, ... } @ inputs:
               let
-                config = builtins.removeAttrs
-                  (builtins.fromJSON (builtins.readFile ./plan.json))
-                  [ "_description" ];
+                plan = builtins.fromJSON (builtins.readFile ./plan.json);
+                config = builtins.removeAttrs plan [ "_description" "deploymentSettings" ];
+                deployment = plan.deploymentSettings;
                 localSystem = "x86_64-linux";
               in
-              inputs.parent.lib.provider.deployOutputs {
+              inputs.parent.lib.provider.deployOutputs (deployment // {
                 inherit config nixpkgs deploy-rs systems inputs localSystem;
                 nodesPath = ../nodes;
-                secretsFile = ${toNix secretsFile};
-                secretsPath = inputs.parent + ${toNix ("/" + secretsFile)};
-                sopsSecretKeys = ${toNix sopsSecretKeys};
-                nodeSystems = ${toNix nodeSystems};
-                nodeAddresses = ${toNix nodeAddresses};
-                nodeSshPorts = ${toNix nodeSshPorts};
-                nodeSshOpts = ${toNix nodeSshOpts};
-                nodeRemoteBuild = ${toNix nodeRemoteBuild};
-                nodeMagicRollback = ${toNix nodeMagicRollback};
-                nodeAutoRollback = ${toNix nodeAutoRollback};
-                nodeModules = [
-          ${nodeModulesText}
-                ];
-              };
+                secretsPath = inputs.parent + ("/" + deployment.secretsFile);
+                nodeModules = map (path: inputs.parent + ("/" + path)) deployment.nodeModules;
+              });
           }
         '';
 
@@ -540,14 +527,16 @@ let
           base = {
             _description = ''
               Contains a build and deployment plan for hostenv servers on NixOS.
-              There are three data substructures:
+              The main sections are:
 
               1. Under **environments** is a JSON representation of hostenv's own modules config, retaining the original structure of that representation.
               2. Each element under **nodes** is NixOS server configuration, and will be merged into the configuration of that server during build.
               3. Under **nodeConnections** is node routing metadata used by provider tooling (SSH hostname/options).
+              4. Under **deploymentSettings** are the settings used to assemble deployment profiles.
 
               Note: all manual changes to this file will be discarded.
             '';
+            inherit deploymentSettings;
             inherit
               hostenvHostname
               cloudflare
@@ -704,5 +693,8 @@ let
     };
 in
 {
-  config.flake.lib.provider.plan = providerPlan;
+  config.flake.lib.provider = {
+    pinBackend = config.provider.pinSource.backend;
+    plan = providerPlan;
+  };
 }

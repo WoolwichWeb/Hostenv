@@ -13,23 +13,26 @@ import qualified Network.Wai as Wai
 import Network.Wai (Application, responseLBS)
 
 import Hostenv.Provider.Config (AppConfig(..), normalizeBasePath)
+import Hostenv.Provider.Migration (Migration)
+import Hostenv.Provider.UI.Helpers (respondRedirect)
 import Hostenv.Provider.UI.Handlers
   ( handleAddProjectGet
   , handleAddProjectPost
   , handleIndex
   , handleLogin
   , handleLogout
+  , handleMigration
   , handleOauthCallback
   , handleOauthStart
   )
 
 
-uiApp :: AppConfig -> Application
-uiApp cfg req respond = do
+uiApp :: AppConfig -> Bool -> Maybe (Migration, IO ()) -> Application
+uiApp cfg active migration req respond = do
   let AppConfig { appUiBasePath = basePath } = cfg
   case stripBasePath basePath (Wai.pathInfo req) of
     Nothing -> respond (responseLBS status404 [] "")
-    Just rest -> routeUi cfg rest req respond
+    Just rest -> routeUi cfg active migration rest req respond
 
 stripBasePath :: Text -> [Text] -> Maybe [Text]
 stripBasePath base segments =
@@ -40,12 +43,13 @@ stripBasePath base segments =
           (prefix, remainder) | prefix == baseSegs -> Just remainder
           _ -> Nothing
 
-routeUi :: AppConfig -> [Text] -> Application
-routeUi cfg segments req respond =
+routeUi :: AppConfig -> Bool -> Maybe (Migration, IO ()) -> [Text] -> Application
+routeUi cfg active migration segments req respond =
   case segments of
     [] ->
       case Wai.requestMethod req of
-        m | m == methodGet -> handleIndex cfg req respond
+        m | m == methodGet ->
+          if active then handleIndex cfg req respond else respondRedirect respond cfg "/migration"
         _ -> respond (responseLBS status404 [] "")
     ["login"] ->
       case Wai.requestMethod req of
@@ -63,7 +67,9 @@ routeUi cfg segments req respond =
       case Wai.requestMethod req of
         m | m == methodGet -> handleOauthCallback cfg req respond
         _ -> respond (responseLBS status404 [] "")
-    ["add-project"] ->
+    ["migration"] | Just (job, activate) <- migration ->
+      handleMigration cfg job activate req respond
+    ["add-project"] | active ->
       case Wai.requestMethod req of
         m | m == methodPost -> handleAddProjectPost cfg req respond
         m | m == methodGet -> handleAddProjectGet cfg req respond

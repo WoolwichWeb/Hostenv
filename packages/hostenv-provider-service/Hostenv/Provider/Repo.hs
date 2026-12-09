@@ -5,6 +5,8 @@
 module Hostenv.Provider.Repo
   ( checkProviderCheckout
   , checkProviderPlan
+  , checkTackCheckout
+  , hasTackCheckout
   , checkGitCredentialsPath
   , ensureGitConfig
   , writePrivateFile
@@ -16,9 +18,10 @@ module Hostenv.Provider.Repo
 
 import Control.Exception (bracketOnError, finally)
 import Control.Monad (unless, void)
+import Control.Monad.Trans.Except (ExceptT(..), runExceptT)
 import qualified Data.Text as T
 import qualified Data.Text.IO as TIO
-import System.Directory (XdgDirectory (XdgState), canonicalizePath, createDirectoryIfMissing, doesFileExist, getXdgDirectory, removeFile, renameFile)
+import System.Directory (XdgDirectory (XdgState), canonicalizePath, createDirectoryIfMissing, doesFileExist, doesPathExist, getXdgDirectory, removeFile, renameFile)
 import System.Environment (setEnv)
 import System.Exit (exitFailure)
 import System.FileLock (SharedExclusive (Exclusive), withFileLock, withTryFileLock)
@@ -102,12 +105,35 @@ checkProviderPlan cfg = do
     startError ("The provider state is missing at " <> T.pack statePath
       <> ". Restore the state that belongs to the saved plan before starting the service.")
 
+hasTackCheckout :: AppConfig -> IO Bool
+hasTackCheckout cfg = do
+  let directory = appWorkDir cfg
+  present <- doesPathExist (directory </> ".tack")
+  if present then pure True else do
+    result <- runCommand cfg (CommandSpec "git" ["ls-files", "--", ".tack"] directory)
+    either (startError . commandErrorText) (pure . not . T.null . outStdout) result
+
+checkTackCheckout :: AppConfig -> IO (Either T.Text ())
+checkTackCheckout cfg = runExceptT $ do
+  let dir = appWorkDir cfg
+  let check tool args = ExceptT $
+        fmap (either (Left . commandErrorText) (const (Right ()))) $
+          runCommand cfg (CommandSpec tool args dir)
+  check "tack" ["--version"]
+  check "git" ["ls-files", "--error-unmatch", "--", ".tack/default.nix", ".tack/pins.toml", ".tack/pins.lock.json"]
+  check "nix" ["eval", "--json", "--no-update-lock-file", ".#lib.provider.tackProjects"]
+
 checkGitCredentialsPath :: AppConfig -> IO ()
 checkGitCredentialsPath cfg = do
   checkout <- canonicalizePath cfg.appDataDir
-  destination <- canonicalizePath (takeDirectory cfg.appGitCredentialsPath)
-  unless (isAbsolute (makeRelative checkout destination)) $
-    startError "The Git credential store is inside the provider checkout. Set gitCredentialsFile to a path outside the checkout before starting the service."
+  let check file = do
+        destination <- canonicalizePath file
+        parent <- canonicalizePath (takeDirectory file)
+        unless (all (isAbsolute . makeRelative checkout) [destination, parent]) $
+          startError "The Git credentials and Git configuration must be outside the provider checkout. Check gitCredentialsFile and gitConfigFile before starting the service."
+  check cfg.appGitCredentialsPath
+  check cfg.appGitConfigPath
+  check (cfg.appGitCredentialsPath <> ".config")
 
 writePrivateFile :: FilePath -> T.Text -> IO ()
 writePrivateFile destination contents = do
@@ -131,10 +157,17 @@ ensureGitConfig cfg = do
   let AppConfig { appGitConfigPath = gitConfigPath, appGitCredentialsPath = credsPath } = cfg
   createDirectoryIfMissing True (takeDirectory gitConfigPath)
   let helper = "store --file '" <> T.replace "'" "'\"'\"'" (T.pack credsPath) <> "'"
-  result <- runCommand cfg (CommandSpec "git" ["config", "--file", T.pack gitConfigPath, "--replace-all", "credential.helper", helper] (appWorkDir cfg))
-  case result of
-    Left err -> startError (commandErrorText err)
-    Right _ -> pure ()
+  let configure args = do
+        result <- runCommand cfg (CommandSpec "git" (["config", "--file", T.pack gitConfigPath] <> args) (appWorkDir cfg))
+        case result of
+          Left err -> startError (commandErrorText err)
+          Right _ -> pure ()
+  configure ["--replace-all", "credential.helper", helper]
+  configure ["--replace-all", "credential.useHttpPath", "true"]
+  -- Keep scoped authentication in an owner-only file instead of passing
+  -- credentials in Git arguments or embedding them in the pin URLs.
+  let includePath = T.pack (credsPath <> ".config")
+  configure ["--fixed-value", "--replace-all", "include.path", includePath, includePath]
   setEnv "GIT_CONFIG_GLOBAL" gitConfigPath
   setEnv "GIT_TERMINAL_PROMPT" "0"
 

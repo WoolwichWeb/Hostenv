@@ -123,13 +123,17 @@ cat >> flake.nix <<'EOF'
         state = builtins.toFile "state.json" "{}";
       };
     in {
+      lib.provider.pinBackend = "native";
       lib.provider.planPaths = builtins.listToAttrs (map (name: { inherit name; value = path; })
         [ "aarch64-darwin" "aarch64-linux" "x86_64-darwin" "x86_64-linux" ]);
     };
 }
 EOF
 
-git add flake.nix repos.nix deploy-outputs.nix
+# A native provider can use Tack for other dependencies.
+mkdir .tack
+printf '[inputs]\n' > .tack/pins.toml
+git add flake.nix repos.nix deploy-outputs.nix .tack/pins.toml
 nix flake lock
 git add flake.lock
 system="$(nix eval --impure --raw --expr builtins.currentSystem)"

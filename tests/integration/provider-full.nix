@@ -86,7 +86,7 @@ let
     hostenvHostname = "hosting.test";
     nodeFor = { default = "node-a"; production = "node-a"; testing = "node-a"; development = "node-a"; };
     statePath = stateStub;
-    lockPath = lockPath;
+    pinSource = import ../../modules/entrypoints/provider/_flake-lock.nix { inherit lib lockPath; };
     nodeSystems = { node-a = localSystem; };
     cloudflare = { enable = false; zoneId = null; apiTokenFile = null; };
     secretsFile = "secrets/secrets.yaml";

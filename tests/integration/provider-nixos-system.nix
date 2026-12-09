@@ -233,7 +233,7 @@ let
           production = nodeName;
         };
         statePath = statePath;
-        lockPath = lockPath;
+        pinSource = import ../../modules/entrypoints/provider/_flake-lock.nix { inherit lib lockPath; };
         nodeSystems = nodeSystems;
         secretsFile = "secrets/secrets.yaml";
       }).plan;

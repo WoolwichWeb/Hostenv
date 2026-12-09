@@ -52,6 +52,11 @@ fails belong in the [provider CLI tests](../packages/hostenv-provider/tests.nix)
 
 ## VM tests
 
+Run `nix build --no-link -L .#provider-tack-migration-vm-test` to exercise
+preparation, review and publication through provider-service for a provider
+with existing project inputs. The test uses local repositories and a
+PostgreSQL service in the VM.
+
 Heavier tests run in a VM (or VMs) and allow end-to-end testing of Hostenv
 builds and deployments.
 

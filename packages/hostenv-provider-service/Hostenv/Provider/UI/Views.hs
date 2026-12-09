@@ -4,6 +4,7 @@
 
 module Hostenv.Provider.UI.Views
   ( loginPage
+  , migrationPage
   , accessDeniedPage
   , indexPage
   , addProjectPage
@@ -19,6 +20,7 @@ import Lucid
 import Hostenv.Provider.Config (AppConfig(..), uiPath)
 import Hostenv.Provider.DB (ProjectRow(..), SessionInfo(..), User(..))
 import Hostenv.Provider.Gitlab (GitlabProject(..))
+import Hostenv.Provider.Migration (MigrationState(..), Preview(..))
 
 
 loginPage :: AppConfig -> Maybe Text -> Html ()
@@ -50,6 +52,43 @@ accessDeniedPage cfg =
     h1_ "Access denied"
     p_ "Your account does not have administrator access to this provider."
     a_ [class_ "btn subtle", href_ (uiPath cfg "/logout")] "Sign out"
+
+migrationPage :: AppConfig -> Text -> MigrationState -> Html ()
+migrationPage cfg csrf migration =
+  page cfg "Migrate to Tack" $ do
+    h1_ "Migrate to Tack"
+    case migration of
+      AwaitingMigration details -> do
+        p_ "Prepare the provider in a separate checkout. Hostenv cannot migrate exact dependency versions from flake.lock. Review the new pins and deployment plan before publishing."
+        showLog details
+        form Nothing "Prepare migration"
+      Preparing -> p_ "Preparing the migration and checking the deployment plan."
+      ReadyToPublish preview details -> do
+        p_ $ do
+          "Review the changes before committing and pushing to "
+          code_ (toHtml preview.target)
+          "."
+        mapM_ alertBox preview.warnings
+        showLog details
+        pre_ (toHtml preview.diff)
+        form (Just preview.tree) "Commit and push"
+        form Nothing "Prepare again"
+      Publishing -> p_ "Publishing the reviewed migration."
+      Published warnings details -> do
+        mapM_ alertBox warnings
+        pre_ (toHtml details)
+        a_ [class_ "btn", href_ (uiPath cfg "/")] "Open projects"
+    a_ [class_ "btn subtle", href_ (uiPath cfg "/migration")] "Refresh status"
+  where
+    showLog :: Text -> Html ()
+    showLog details = details_ $ do
+      summary_ "Migration log"
+      pre_ (toHtml details)
+    form :: Maybe Text -> Text -> Html ()
+    form reviewed label = form_ [method_ "post", class_ "card"] $ do
+      input_ [type_ "hidden", name_ "csrf", value_ csrf]
+      maybe mempty (\tree -> input_ [type_ "hidden", name_ "tree", value_ tree]) reviewed
+      button_ [class_ "btn", type_ "submit"] (toHtml label)
 
 indexPage :: AppConfig -> SessionInfo -> [ProjectRow] -> Html ()
 indexPage cfg sess projects =

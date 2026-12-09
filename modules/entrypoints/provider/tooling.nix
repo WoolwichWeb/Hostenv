@@ -30,17 +30,26 @@ in
           "text"
           "text-conversions"
           "bytestring"
+          "hnix"
+          "http-types"
           "optparse-applicative"
           "regex-tdfa"
+          "temporary"
+          "toml-parser"
           "turtle"
         ];
         description = "Haskell package names to include in the dev shell for provider tooling.";
       };
 
+      options.provider.plannedEnvironments = lib.mkOption {
+        type = lib.types.listOf lib.types.unspecified;
+        internal = true;
+      };
+
       options.provider.planPaths = lib.mkOption {
         type = lib.types.attrsOf lib.types.path;
         default = { };
-        description = "Generated plan/state/flake store paths for provider tooling.";
+        description = "Store paths for the outputs of provider planning.";
       };
     }
   );
@@ -62,19 +71,21 @@ in
             providerHsDeps;
         hostenvProviderCLI = (packagesFor pkgs).hostenv-provider.override {
           documentationEnabled = config.documentation.haskell.haddock.enable;
+          providerTack = config.packages.hostenv-provider-tack;
         };
         hostenvProviderApp = {
           type = "app";
           program = "${hostenvProviderCLI}/bin/hostenv-provider";
           meta.description = "Hostenv provider CLI";
         };
+        providerService = config.packages.hostenv-provider-service;
 
         # Extract secret names while generating the plan so node configuration
         # can resolve per-secret scope fallbacks without parsing YAML itself.
         sopsSecretKeys =
           let
             secretsPath = inputs.self + "/${cfg.secretsFile}";
-            sopsKeys = readYaml pkgs secretsPath;
+            sopsKeys = if builtins.pathExists secretsPath then readYaml pkgs secretsPath else { };
           in
           pkgs.lib.mapAttrs (
             _: secrets: if builtins.isAttrs secrets then builtins.attrNames secrets else [ ]
@@ -88,7 +99,8 @@ in
             letsEncrypt deployPublicKeys deployUser nixSigning hostenvHostname
             nodeFor nodeSystems nodeStatus nodeAddresses nodeSshPorts nodeSshOpts
             nodeRemoteBuild nodeMagicRollback nodeAutoRollback nodeModules
-            secretsFile cloudflare generatedFlake deploy serviceResolution cache;
+            secretsFile cloudflare generatedFlake deploy serviceResolution cache
+            pinSource;
         };
       in
       {
@@ -96,20 +108,30 @@ in
         packages.default = lib.mkDefault hostenvProviderCLI;
         apps.hostenv-provider = hostenvProviderApp;
         apps.default = lib.mkDefault hostenvProviderApp;
+        apps.hostenv-provider-service = {
+          type = "app";
+          program = "${providerService}/bin/hostenv-provider-service";
+          meta.description = "Hostenv provider service development app";
+        };
 
+        provider.plannedEnvironments = providerGenerator.environments;
         provider.planPaths = {
           inherit (providerGenerator) plan state flake;
         };
 
         # Add to dev packages for hostenv developers.
-        hostenv.haskell.devPackages = lib.mkDefault (
-          [ "haskell-language-server" ] ++ config.provider.haskellDevPackages
-        );
+        hostenv.haskell.devPackages = lib.mkMerge [
+          providerService.haskellDeps
+          (lib.mkDefault ([ "haskell-language-server" ] ++ config.provider.haskellDevPackages))
+        ];
 
         devshells.default = {
           devshell.packages = [
             hostenvProviderCLI
+            config.packages.hostenv-provider-tack
             providerGhc
+            providerService
+            providerService.dev
             pkgs.sops
             pkgs.age
             pkgs.jq

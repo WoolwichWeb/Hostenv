@@ -155,9 +155,8 @@ in
 }
 ```
 
-On Linux, the library flake also provides
-`packages.<system>.hostenv-provider`,
-`packages.<system>.hostenv-provider-service`, and
+The library flake provides `packages.<system>.hostenv-provider`. On Linux
+it also provides `packages.<system>.hostenv-provider-service` and
 `packages.<system>.hostenv-runtime`. See
 [the packages README](../packages/README.md) for their purposes.
 
