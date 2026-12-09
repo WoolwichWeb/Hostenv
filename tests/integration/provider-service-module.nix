@@ -29,7 +29,10 @@ let
     modules = [ { environments.main.virtualHosts."console.example.test".canonical = true; } ];
   };
   explicitHostEnv = canonicalEnv.extendModules {
-    modules = [ { services.hostenv-provider.webhookHost = "hooks.example.test"; } ];
+    modules = [ {
+      services.hostenv-provider.webhookHost = "hooks.example.test";
+      services.hostenv-provider.gitlabOAuthSecretsFile = null;
+    } ];
   };
   locations = env.config.services.nginx.virtualHosts.${expectedHost}.locations;
   proxySocket = "http://unix:${env.config.services.hostenv-provider.listenSocket}:";
@@ -49,6 +52,8 @@ let
     && canonicalEnv.config.services.hostenv-provider.uiHost == "console.example.test"
     && canonicalEnv.config.services.nginx.virtualHosts."console.example.test".locations."~ ^/webhook/".proxyPass == proxySocket
     && explicitHostEnv.config.services.hostenv-provider.uiHost == "hooks.example.test"
+    && env.config.services.hostenv-provider.gitlabOAuthSecretsFile == "${env.config.hostenv.stateDir}/hostenv-provider/gitlab-oauth"
+    && explicitHostEnv.config.services.hostenv-provider.gitlabOAuthSecretsFile == null
     && tackOnPath
     && providerOnPath
     && !worker.restartIfChanged

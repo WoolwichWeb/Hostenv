@@ -38,7 +38,7 @@ again and restart `hostenv-provider.service` as the service account.
 | `uiBasePath` | The web interface path. It defaults to `/ui`. |
 | `uiHost` and `uiScheme` | The hostname and scheme used for the GitLab sign-in redirect. They default to `webhookHost` and `https`. |
 | `gitlabHosts` | The GitLab hosts allowed for sign-in. The default is `[ "gitlab.com" ]`. |
-| `gitlabOAuthSecretsFile` | The path to the private file with the GitLab application's ID and secret. |
+| `gitlabOAuthSecretsFile` | The path to the private file with the GitLab application's ID and secret. The default is `$HOME/.local/state/hostenv-provider/gitlab-oauth` for the service account. Set a different path if you provision the file elsewhere, or set `null` to run without GitLab sign-in. |
 | `dbUri` | The PostgreSQL connection string. By default it uses the local socket, the `hostenv-provider` database and the service's Linux account. Keep passwords out of this option because Nix writes it to the store. |
 
 If you change the web address, update the redirect URI in the GitLab OAuth
@@ -186,8 +186,9 @@ Use the error in the log to decide what to check next.
   check that the `hostenv-provider` database was created and that the
   service account can connect to it.
   [Prepare the repository and database](provider-service-quickstart.md#3-prepare-the-repository-and-database-on-the-server)
-- **Missing or unreadable GitLab credentials file.** Check the path set
-  in `services.hostenv-provider.gitlabOAuthSecretsFile`. Make sure the
+- **Missing or unreadable GitLab credentials file.** Check
+  `$HOME/.local/state/hostenv-provider/gitlab-oauth`, or the path set in
+  `services.hostenv-provider.gitlabOAuthSecretsFile`. Make sure the
   service account can read the file and that it contains both
   `client_id` and `client_secret`.
   [Set up GitLab sign-in](provider-service-quickstart.md#4-set-up-gitlab-sign-in)

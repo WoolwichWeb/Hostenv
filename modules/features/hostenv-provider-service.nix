@@ -119,8 +119,8 @@ in
 
         gitlabOAuthSecretsFile = lib.mkOption {
           type = lib.types.nullOr lib.types.str;
-          default = null;
-          description = "Path to a secrets file containing the GitLab client_id and client_secret.";
+          default = "${config.hostenv.stateDir}/hostenv-provider/gitlab-oauth";
+          description = "Path to a private file containing the GitLab client_id and client_secret. Set to null to disable GitLab sign-in.";
         };
 
         gitlabHosts = lib.mkOption {

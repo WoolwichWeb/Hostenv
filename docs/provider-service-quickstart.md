@@ -56,11 +56,7 @@ request the HTTPS certificate.
     virtualHosts."provider.example.com".canonical = true;
   };
 
-  services.hostenv-provider = {
-    enable = true;
-    gitlabOAuthSecretsFile =
-      "${config.hostenv.stateDir}/hostenv-provider/gitlab-oauth";
-  };
+  services.hostenv-provider.enable = true;
 
   services.postgresql = {
     enable = true;
@@ -136,8 +132,10 @@ service hostname, and select the `api` and `read_repository` scopes. When
 you save the application, GitLab gives you an application ID and secret.
 [GitLab OAuth application instructions](https://docs.gitlab.com/integration/oauth_provider/#create-a-user-owned-application)
 
-In the service account's shell, prepare a file that only this account can
-read and write.
+The service reads the OAuth credentials from
+`$HOME/.local/state/hostenv-provider/gitlab-oauth` by default. In the
+service account's shell, create that file so only this account can read
+and write it. The service needs the file before it can start.
 
 ```sh
 (
