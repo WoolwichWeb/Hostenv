@@ -26,6 +26,7 @@ import Servant
 import Hostenv.Provider.Command (commandErrorText, runCommand)
 import Hostenv.Provider.Config (AppConfig(..))
 import Hostenv.Provider.DB (withDb)
+import Hostenv.Provider.HostKeys (isHostKeyFailure)
 import Hostenv.Provider.Repo (tryWithCheckoutLock)
 import Hostenv.Provider.Http (ErrorResponse(..), errorWithBody)
 import Hostenv.Provider.Service
@@ -79,7 +80,7 @@ runWebhookWorker :: AppConfig -> IO ()
 runWebhookWorker cfg = forever $ do
   result <- trySynchronous $ tryWithCheckoutLock cfg $ do
     rows <- withDb cfg $ \conn -> query_ conn
-      "SELECT event.id, event.generation, project.org, project.project, project.flake_input FROM webhook_events AS event JOIN projects AS project ON project.id = event.project_id WHERE event.available_at <= now() ORDER BY event.available_at, event.id LIMIT 1"
+      "SELECT event.id, event.generation, project.org, project.project, project.flake_input FROM webhook_events AS event JOIN projects AS project ON project.id = event.project_id WHERE NOT event.waiting_for_host_key AND event.available_at <= now() ORDER BY event.available_at, event.id LIMIT 1"
     case rows of
       [(eventId, generation, org, project, input)] -> do
         let finish = withDb cfg $ \conn -> withTransaction conn $ do
@@ -104,6 +105,12 @@ runWebhookWorker cfg = forever $ do
           Right (Left (WebhookProjectUnavailable msg)) -> do
             logOperator (projectName <> ". " <> msg)
             finish
+          Right (Right failed)
+            | any (\deploy -> isHostKeyFailure (deploy.deployStdout <> deploy.deployStderr)) failed.webhookDeploys -> do
+                withDb cfg $ \conn -> do
+                  _ <- execute conn "UPDATE webhook_events SET waiting_for_host_key = true WHERE id = ?" (Only eventId)
+                  pure ()
+                logOperator (projectName <> " is waiting for SSH host key approval. Open SSH host keys in the provider-service administration page.")
           _ -> do
             logOperator (projectName <> " will be retried. " <> failureDetails outcome)
             retry

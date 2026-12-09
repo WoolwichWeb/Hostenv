@@ -4,7 +4,8 @@ set -euo pipefail
 service=$1
 scratch=$(mktemp -d /tmp/hostenv-webhook.XXXXXX)
 checkout=$scratch/checkout
-mkdir -p "$scratch/bin" "$scratch/repository"
+mkdir -p "$scratch/bin" "$scratch/repository" "$scratch/home"
+export HOME="$scratch/home"
 export WEBHOOK_TEST_DIR="$scratch"
 export XDG_STATE_HOME="$scratch/local-state"
 
@@ -59,6 +60,10 @@ case " $* " in
     jq -c --arg org "$org" '[.environments[] | select(.hostenv.organisation == $org) | .node] | unique' generated/plan.json ;;
   *' -- deploy --node node1 ')
     printf '%s\n' 'attempt' >> "$d/deployments"
+    if [[ -e "$d/offered-key.pub" ]] && ! grep -Fq "$(cut -d' ' -f2 < "$d/offered-key.pub")" "$HOME/.ssh/known_hosts" 2>/dev/null; then
+      printf 'Host key verification failed.\n' >&2
+      exit 1
+    fi
     if [[ -e "$d/fail" ]]; then
       printf '%s\n' 'Deployment failed in the fixture.' >&2
       exit 1
@@ -470,4 +475,88 @@ grep -Fq 'Provider input acme__site is missing from flake.nix' "$scratch/service
 [[ $(wc -l < "$scratch/nix.log") == 1 ]] ||
   fail "The worker continued planning or deploying after finding that the project input was missing."
 cmp "$scratch/accepted.lock" "$checkout/.tack/pins.lock.json" || fail "The worker published a lock for a missing project input."
+# Exercise the approval flow against a local SSH fixture and the real queue.
+rm "$scratch/missing-input"
+ssh-keygen -q -t ed25519 -N "" -f "$scratch/first-key"
+ssh-keygen -q -t ed25519 -N "" -f "$scratch/rotated-key"
+ssh-keygen -q -t ed25519 -N "" -f "$scratch/later-key"
+cp "$scratch/first-key.pub" "$scratch/offered-key.pub"
+printf '#!%s\n' "$BASH" > "$scratch/bin/ssh"
+cat >> "$scratch/bin/ssh" <<'MOCK'
+if [[ $1 == -G ]]; then
+  printf 'hostname backend.test\nport 2222\nuserknownhostsfile %s/.ssh/known_hosts\n' "$HOME"
+elif ! grep -Fq "$(cut -d' ' -f2 < "$WEBHOOK_TEST_DIR/offered-key.pub")" "$HOME/.ssh/known_hosts" 2>/dev/null; then
+  if [[ -e "$HOME/.ssh/known_hosts" ]]; then printf "REMOTE HOST IDENTIFICATION HAS CHANGED\n" >&2; fi
+  printf 'Host key verification failed.\n' >&2
+  exit 255
+elif [[ -e "$WEBHOOK_TEST_DIR/ssh-auth-fails" ]]; then
+  printf 'Permission denied (publickey).\n' >&2
+  exit 255
+fi
+MOCK
+printf '#!%s\n' "$BASH" > "$scratch/bin/ssh-keyscan"
+cat >> "$scratch/bin/ssh-keyscan" <<'MOCK'
+test "$*" = '-T 4 -p 2222 backend.test' || exit 1
+read -r kind raw comment < "$WEBHOOK_TEST_DIR/offered-key.pub"
+printf '[backend.test]:2222 %s %s\n' "$kind" "$raw"
+MOCK
+chmod +x "$scratch/bin/ssh" "$scratch/bin/ssh-keyscan"
+jq '. + {hostenvHostname:"hosting.test", nodes:{node1:{}}, nodeConnections:{node1:{hostname:"backend.test",sshOpts:["-p","2222"]}}}
+  | .environments |= with_entries(select(.value.node == "node1"))' \
+  "$scratch/candidate-plan.json" > "$scratch/ssh-plan"
+cp "$scratch/ssh-plan" "$scratch/candidate-plan.json"
+token_delivery 202 "$address" db-token
+waiting_for_key() { [[ $(db -c 'SELECT waiting_for_host_key FROM webhook_events') == t ]]; }
+wait_for waiting_for_key
+[[ $(http --cookie hostenv_session=admin http://localhost/ui) == 200 ]] &&
+  grep -Fq 'Review SSH host keys' "$scratch/response" ||
+  fail "The admin dashboard did not show that deployments were waiting for SSH access."
+keys_url=http://localhost/ui/host-keys
+first=$(ssh-keygen -lf "$scratch/first-key.pub" | cut -d' ' -f2)
+rotated=$(ssh-keygen -lf "$scratch/rotated-key.pub" | cut -d' ' -f2)
+later=$(ssh-keygen -lf "$scratch/later-key.pub" | cut -d' ' -f2)
+approve() {
+  local session=$1 csrf=$2 old=$3 proposed=$4
+  http --cookie "hostenv_session=$session" --data-urlencode "csrf=$csrf" \
+    --data 'action=approve&node=node1' --data-urlencode 'address=[backend.test]:2222' \
+    --data-urlencode "previous=$old" --data-urlencode "fingerprint=$proposed" "$keys_url"
+}
+[[ $(http --cookie hostenv_session=admin "$keys_url") == 200 ]] &&
+  grep -Fq "$first" "$scratch/response" &&
+  grep -Fq 'Trust this key and retry' "$scratch/response" ||
+  fail "The admin could not review the exact offered key."
+[[ $(approve user csrf "" "$first") == 403 && $(approve admin wrong "" "$first") == 403 ]] &&
+  [[ ! -e "$HOME/.ssh/known_hosts" ]] ||
+  fail "Approval accepted a regular user or a mismatched CSRF token."
+touch "$scratch/ssh-auth-fails"
+[[ $(approve admin csrf "" "$first") == 200 ]] &&
+  waiting_for_key &&
+  grep -Fq 'Permission denied (publickey)' "$scratch/response" &&
+  [[ $(stat -c %a "$HOME/.ssh/known_hosts") == 600 ]] ||
+  fail "Approval failed to save a private key entry or resumed before SSH authentication worked."
+rm "$scratch/ssh-auth-fails"
+printf 'other.test %s\n' "$(cut -d' ' -f1,2 < "$scratch/first-key.pub")" >> "$HOME/.ssh/known_hosts"
+[[ $(http --cookie hostenv_session=admin --data 'csrf=csrf&action=retry' "$keys_url") == 200 ]] ||
+  fail "The admin could not resume the verified deployment."
+wait_for queue_empty
+cp "$scratch/rotated-key.pub" "$scratch/offered-key.pub"
+token_delivery 202 "$address" db-token
+wait_for waiting_for_key
+[[ $(http --cookie hostenv_session=admin "$keys_url") == 200 ]] &&
+  grep -Fq "$first" "$scratch/response" && grep -Fq "$rotated" "$scratch/response" &&
+  grep -Fq 'Replace trusted key and retry' "$scratch/response" ||
+  fail "The admin could not compare the existing key with the rotated key."
+cp "$scratch/later-key.pub" "$scratch/offered-key.pub"
+[[ $(approve admin csrf "$first" "$rotated") == 200 ]] &&
+  grep -Fq 'keys changed since you opened this page' "$scratch/response" &&
+  waiting_for_key ||
+  fail "An approval for a stale fingerprint resumed deployment."
+[[ $(approve admin csrf "$first" "$later") == 200 ]] ||
+  fail "The admin could not approve the current replacement key."
+wait_for queue_empty
+[[ $(ssh-keygen -F '[backend.test]:2222' -f "$HOME/.ssh/known_hosts" |
+  ssh-keygen -lf - | cut -d' ' -f2) == "$later" ]] &&
+  grep -Fq "other.test $(cut -d' ' -f1,2 < "$scratch/first-key.pub")" "$HOME/.ssh/known_hosts" ||
+  fail "Rotation did not replace the previous trusted key."
+
 echo "Provider webhook queue tests passed."
