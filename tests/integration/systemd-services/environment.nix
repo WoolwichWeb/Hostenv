@@ -24,6 +24,7 @@ makeHostenv [
     services.postgresql = {
       enable = true;
       user = config.hostenv.userName;
+      ensureDatabases = [ "hostenv-lifecycle" ];
     };
 
     services.phpfpm.pools.smoke.settings = {

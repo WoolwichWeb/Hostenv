@@ -14,7 +14,7 @@ in
         haskellDeps = cfg.haskellDeps;
       };
       ghc = serviceBin.ghc;
-      proxySocket = "http://unix:${cfg.listenSocket}:/";
+      proxySocket = "http://unix:${cfg.listenSocket}:";
       configFile = pkgs.writeText "hostenv-provider-config.json" (builtins.toJSON {
         dataDir = cfg.dataDir;
         flakeRoot = cfg.flakeRoot;

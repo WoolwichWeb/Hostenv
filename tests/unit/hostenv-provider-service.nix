@@ -16,6 +16,8 @@ let
         p.bytestring
         p.cryptonite
         p.memory
+        # Newer package sets can expose both ByteArray implementations.
+        p.ram
         p.text
         p.transformers
       ]);

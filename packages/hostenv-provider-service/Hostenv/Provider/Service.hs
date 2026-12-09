@@ -28,8 +28,8 @@ import Data.Aeson (Value (..))
 import qualified Data.Aeson as A
 import qualified Data.Aeson.Key as K
 import qualified Data.Aeson.KeyMap as KM
-import qualified Data.ByteArray as BA
-import qualified Data.ByteArray.Encoding as BAE
+import qualified "memory" Data.ByteArray as BA
+import qualified "memory" Data.ByteArray.Encoding as BAE
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BSC
 import qualified Data.ByteString.Lazy as BL

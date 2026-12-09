@@ -5,8 +5,8 @@
 import Control.Monad (unless)
 import "cryptonite" Crypto.Hash (SHA256)
 import "cryptonite" Crypto.MAC.HMAC (HMAC (..), hmac)
-import qualified Data.ByteArray as BA
-import qualified Data.ByteArray.Encoding as BAE
+import qualified "memory" Data.ByteArray as BA
+import qualified "memory" Data.ByteArray.Encoding as BAE
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef)

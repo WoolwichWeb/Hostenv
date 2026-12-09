@@ -24,14 +24,17 @@
     
       hbaFile = pkgs.writeText "pg_hba.conf" cfg.authentication;
     
-      ensureDbSql = lib.concatMapStrings (db: ''
-        DO $$
-        BEGIN
-          IF NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = '${db}') THEN
-            CREATE DATABASE "${db}";
-          END IF;
-        END $$;
-      '') cfg.ensureDatabases;
+      # psql executes the generated CREATE DATABASE as a separate statement.
+      ensureDbSql = lib.concatMapStrings (db:
+        let
+          name = lib.replaceStrings [ "\\" "'" ] [ "\\\\" "''" ] db;
+        in ''
+          SELECT format('CREATE DATABASE %I', name)
+          FROM (VALUES (E'${name}')) AS wanted(name)
+          WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = wanted.name)
+          \gexec
+        ''
+      ) cfg.ensureDatabases;
     
       ensureUserSql = lib.concatMapStrings (u: let
         userName = u.name;

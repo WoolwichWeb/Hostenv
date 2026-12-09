@@ -69,7 +69,7 @@ pkgs.testers.runNixOSTest {
         return as_user(
             "${cfg.services.postgresql.package}/bin/psql "
             "-X -A -t -v ON_ERROR_STOP=1 -h ${cfg.services.postgresql.runtimeDir} "
-            "-d postgres -c " + quote(sql)
+            "-d hostenv-lifecycle -c " + quote(sql)
         )
 
     mysql_probe = (
