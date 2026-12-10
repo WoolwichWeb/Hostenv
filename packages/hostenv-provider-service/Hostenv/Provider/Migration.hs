@@ -19,7 +19,7 @@ import Control.Monad (void)
 import Data.Text (Text)
 import qualified Data.Text as T
 
-import Hostenv.Provider.Config (AppConfig, appWorkDir)
+import Hostenv.Provider.Config (AppConfig)
 import Hostenv.Provider.Migration.Checkout (Preview(..), prepareCheckout, publishCheckout)
 import Hostenv.Provider.Repo (withCheckoutLock)
 
@@ -41,7 +41,7 @@ migrationState (Migration state) = readMVar state
 prepareMigration :: AppConfig -> Migration -> IO Bool
 prepareMigration cfg migration =
   launch migration start $ \_ -> do
-    (result, logOutput) <- withCheckoutLock cfg (prepareCheckout (appWorkDir cfg))
+    (result, logOutput) <- withCheckoutLock cfg (prepareCheckout cfg)
     pure $ case result of
       Left reason -> AwaitingMigration (logOutput <> "\nCould not complete the Tack migration. " <> reason)
       Right preview -> ReadyToPublish preview logOutput
@@ -55,7 +55,7 @@ publishMigration cfg migration activate reviewedTree =
   launch migration start $ \current ->
     case current of
       ReadyToPublish preview _ -> do
-        (result, logOutput) <- withCheckoutLock cfg (publishCheckout (appWorkDir cfg) reviewedTree)
+        (result, logOutput) <- withCheckoutLock cfg (publishCheckout cfg reviewedTree)
         case result of
           Left reason -> pure (ReadyToPublish preview (logOutput <> "\nCould not complete the Tack migration. " <> reason))
           Right () -> do

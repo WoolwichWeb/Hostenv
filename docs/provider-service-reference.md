@@ -12,6 +12,7 @@ projects it deploys and diagnose problems. For a first installation, see the
   - [Add a project](#add-a-project)
   - [Stop the service for manual work](#stop-the-service-for-manual-work)
   - [Review changes and update the provider checkout](#review-changes-and-update-the-provider-checkout)
+  - [Publish changes to the provider repository](#publish-changes-to-the-provider-repository)
   - [Renew GitLab credentials](#renew-gitlab-credentials)
 - [Troubleshoot the service](#troubleshoot-the-service)
   - [The sign-in page does not load](#the-sign-in-page-does-not-load)
@@ -33,6 +34,8 @@ again and restart `hostenv-provider.service` as the service account.
 | Setting | What it controls |
 | --- | --- |
 | `dataDir` | The path to the provider repository clone. It defaults to `$HOME/.local/share/hostenv-provider` for the service account. |
+| `repository` | The Git URL and branch Hostenv uses for its checkout and publishes to, and the host-assigned repository identity. Leave it unset to use a manually managed checkout. |
+| `initialAdmin` | The GitLab HTTPS origin and username authorised to become the first administrator. |
 | `flakeRoot` | The directory within that clone containing the provider's `flake.nix`. It defaults to `.`. |
 | `webhookHost` | The hostname for GitLab webhooks and the web interface. It defaults to the environment's canonical public hostname, which falls back to the generated Hostenv hostname. Set this explicitly to serve the provider on a different virtual host or keep an existing webhook address when the environment's canonical hostname changes. |
 | `uiBasePath` | The web interface path. It defaults to `/ui`. |
@@ -50,9 +53,15 @@ If you change the web address, update the redirect URI in the GitLab OAuth
 application. The service appends `/oauth/gitlab/callback` to the web
 interface path. If the webhook hostname changes, add each registered
 project again under its existing name so the service updates its webhook.
-[GitLab sign-in settings](provider-service-quickstart.md#4-set-up-gitlab-sign-in)
+[GitLab sign-in settings](provider-service-quickstart.md#3-set-up-gitlab-sign-in)
 
 ### Private GitLab repositories
+
+For a private HTTPS provider repository, configure a Git credential helper
+for the repository URL in the service account's Git configuration. The
+credential needs read and write access to the configured provider branch.
+Hostenv uses the helper when connecting the checkout and when fetching or
+publishing updates. Keep the credential itself outside the repository.
 
 For private repositories listed with a `gitlab:` URL, use a version of Nix
 that supports those URLs. Set `access-tokens` in the Nix configuration
@@ -93,10 +102,55 @@ to use the repository path, or enter the existing Hostenv names if the
 project is already in the provider configuration.
 
 When you select **Add project**, the service records the project in the
-provider checkout, generates a deployment plan and sets up the GitLab
-webhook. A push then triggers deployment. Use the service log to check
-the result.
+provider plan and sets up the GitLab webhook. With a configured
+`repository`, the service publishes the plan and pin together. Once the
+registration is on the provider branch, a push to the project's branch
+triggers deployment. Use the service log to check the result.
 [Check a webhook deployment](#check-a-webhook-deployment)
+
+### Publish changes to the provider repository
+
+With `services.hostenv-provider.repository` configured, project
+registrations and webhook updates push changes to the pins and plan
+directly to the configured branch. Give the service account's repository
+credential permission to push to that branch.
+
+```nix
+services.hostenv-provider.repository = {
+  url = "ssh://git@gitlab.com/example/hosting.git";
+  branch = "main";
+  identity = {
+    host = "gitlab.com";
+    id = "123456";
+  };
+};
+```
+
+Set `identity.host` to the Git service hostname and port shown on the
+project's web page. For GitLab, copy the **project ID** from the project's
+**Actions** menu and put it in `identity.id` as a string. This lets Hostenv
+recognise its own pushes when it also watches the provider repository as a
+project. If you clone through an SSH alias, keep the web hostname in
+`identity.host`.
+
+The worker records the published revision before deploying and retries
+that revision if deployment fails. Check
+`journalctl --user -u hostenv-provider-worker.service` for the revision
+and deployment result. If Git rejects a push, check the error in the
+journal and make sure the service account's repository credential can
+push to the configured branch. The worker retries publication before
+deploying.
+
+If the Git service rejects the contents of an unpublished project update,
+correct the project and push again so it sends a new webhook. On the next
+attempt, the worker checks the provider branch for the original proposal.
+If it is still unpublished, the worker prepares a fresh plan from the
+newer delivery. If the original push reached the branch, the worker
+deploys that revision first and then processes the newer delivery.
+
+If the branch advances before the push, the worker plans a webhook update
+again from the new revision. For a new registration, add the same project
+again to prepare the registration against the new revision.
 
 ### Stop the service for manual work
 
@@ -111,9 +165,11 @@ systemctl --user stop hostenv-provider.service hostenv-provider-worker.service
 
 ### Review changes and update the provider checkout
 
-The service keeps its own Git clone of the provider repository. Project
-registration and automatic deployments can leave changes in that clone
-for you to review and commit. Stop the service before changing the clone.
+The service keeps one Git clone of the provider repository. Set
+`services.hostenv-provider.repository` to let it publish updates
+automatically. With a manually managed clone, project registration and
+automatic deployments can leave changes for you to review and commit.
+Stop the service before changing the clone.
 [Stop the service for manual work](#stop-the-service-for-manual-work)
 
 On the server, open a shell as the service account. From the directory
@@ -164,7 +220,7 @@ before registering the service’s own project.
 If you replace the GitLab application's secret, update the private file
 named by `gitlabOAuthSecretsFile`, restart the service and sign in again to
 check the new secret.
-[GitLab sign-in settings](provider-service-quickstart.md#4-set-up-gitlab-sign-in)
+[GitLab sign-in settings](provider-service-quickstart.md#3-set-up-gitlab-sign-in)
 
 To renew the credential the service uses for an individual repository,
 sign in with a GitLab account that can read the repository and manage its
@@ -192,6 +248,8 @@ Use the error in the log to decide what to check next.
   `services.hostenv-provider.dataDir`, check that directory instead. If
   `flake.nix` is in a subdirectory, set
   `services.hostenv-provider.flakeRoot` to its path within the clone.
+  With a configured repository, sign in as an administrator and use
+  **Connect provider repository** to retry a failed connection.
 - **Missing plan or state.** Look for `generated/plan.json` and
   `generated/state.json` beside the provider's `flake.nix`. Restore
   missing state from the last deployment to keep the existing environment
@@ -203,13 +261,13 @@ Use the error in the log to decide what to check next.
   check that the `hostenv-provider` database was created and that the
   service account can connect to it. After fixing PostgreSQL, start both
   `hostenv-provider.service` and `hostenv-provider-worker.service`.
-  [Connect to the database as the service account](provider-service-quickstart.md#5-give-your-account-administrator-access)
+  In the service account's shell, run `nix shell nixpkgs#postgresql -c psql -h "/run/hostenv/user/$(id -un)" -d hostenv-provider` using your configured runtime root in place of `/run/hostenv` if it differs.
 - **Missing or unreadable GitLab credentials file.** Check
   `$HOME/.local/state/hostenv-provider/gitlab-oauth`, or the path set in
   `services.hostenv-provider.gitlabOAuthSecretsFile`. Make sure the
   service account can read the file and that it contains both
   `client_id` and `client_secret`.
-  [Set up GitLab sign-in](provider-service-quickstart.md#4-set-up-gitlab-sign-in)
+  [Set up GitLab sign-in](provider-service-quickstart.md#3-set-up-gitlab-sign-in)
 
 After correcting the problem, run
 `systemctl --user restart hostenv-provider.service` and check the log
@@ -225,11 +283,12 @@ application ID, secret and scopes against the service configuration. The
 quickstart uses `https://provider.example.com/ui/oauth/gitlab/callback`
 with your service hostname. If you changed the web address, use the actual
 address and path in the redirect URI.
-[Set up GitLab sign-in](provider-service-quickstart.md#4-set-up-gitlab-sign-in)
+[Set up GitLab sign-in](provider-service-quickstart.md#3-set-up-gitlab-sign-in)
 
-If you sign in and then see an access denied page, check that your GitLab
-user ID has the `admin` role in the service database.
-[Give your account administrator access](provider-service-quickstart.md#5-give-your-account-administrator-access)
+If you see an access denied page during setup, check that `initialAdmin`
+names the GitLab origin and username you used to sign in. If an
+administrator already exists, use that account to finish setup.
+[Connect the provider repository](provider-service-quickstart.md#4-connect-the-provider-repository)
 
 ### A project cannot be added or updated
 
@@ -243,17 +302,22 @@ Tack records the selected revisions in `.tack/pins.lock.json`.
   [Private GitLab repositories](#private-gitlab-repositories)
 - **A repository added through the web page fails to fetch.** For a
   `git+https:` URL, check that it matches the project's HTTPS clone URL
-  in GitLab, with the `git+` prefix. To refresh the credential, sign in
-  with a GitLab account that can read the repository and manage its
-  webhooks, then add the repository again using the same Hostenv project
-  name.
+  in GitLab, with the `git+` prefix. Sign in again with the GitLab account
+  that supplied the project's credential. The worker uses the renewed
+  credential on its next attempt. To switch accounts, sign in as an
+  administrator with access to the repository and add it using the same
+  Hostenv project name. If a provider update or deployment is pending,
+  the service can renew the credential for an existing project while
+  keeping the saved plan and revision.
 - **Hostenv could not plan the project.** Check the reported planning error
   and make sure the project defines at least one enabled environment. An
   entry in `.tack/pins.toml` can already exist even if no webhook was
   created. Compare that file, `.tack/pins.lock.json` and the files under
   `generated/` before retrying with the same name.
-- **GitLab could not create or update the webhook.** Check that the
-  GitLab account used to add the project can manage its webhooks. Check
+- **GitLab could not create or update the webhook.** The service saves
+  the registration first. With a configured provider repository, it
+  queues the provider update only after webhook setup succeeds. Make sure
+  the GitLab account used to add the project can manage webhooks. Open
   **Settings → Webhooks** in the GitLab project to see whether a webhook
   already exists, then retry with the same Hostenv project name.
 

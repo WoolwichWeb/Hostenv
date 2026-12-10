@@ -27,8 +27,9 @@ import System.FilePath ((</>), makeRelative, normalise)
 import System.IO.Error (isDoesNotExistError, tryIOError)
 import System.Posix.Files (setFileMode)
 
-import Hostenv.Provider.Command (commandErrorText, runCommandSpec)
-import Hostenv.Provider.Service (CommandOutput(..), CommandSpec(..))
+import Hostenv.Provider.Command (commandErrorText, runCommandSpec, runProviderGit)
+import Hostenv.Provider.Config (AppConfig(..), appWorkDir)
+import Hostenv.Provider.Service (CommandError, CommandOutput(..), CommandSpec(..))
 
 data Preview = Preview
   { tree :: Text
@@ -72,8 +73,11 @@ io :: IO a -> Work a
 io action = ExceptT $ lift $ either (Left . T.pack . show) Right <$> tryIOError action
 
 command :: FilePath -> Text -> [Text] -> Work Text
-command directory tool args = do
-  result <- io (runCommandSpec (CommandSpec tool args directory))
+command directory tool args = commandOutput (runCommandSpec (CommandSpec tool args directory))
+
+commandOutput :: IO (Either CommandError CommandOutput) -> Work Text
+commandOutput action = do
+  result <- io action
   case result of
     Left err -> throwE (commandErrorText err)
     Right output -> do
@@ -97,15 +101,20 @@ revision directory ref = T.strip <$> git directory ["rev-parse", ref]
 decodeJson :: A.FromJSON a => Text -> BL.ByteString -> Work a
 decodeJson description = either (throwE . (("Could not read " <> description <> ". ") <>) . T.pack) pure . A.eitherDecode
 
-readUpstream :: FilePath -> Work (Upstream, Text)
-readUpstream root = do
+remoteGit :: AppConfig -> FilePath -> [Text] -> Work Text
+remoteGit cfg directory args = case cfg.appRepository of
+  Just _ -> commandOutput (runProviderGit cfg directory args)
+  Nothing -> git directory args
+
+readUpstream :: AppConfig -> FilePath -> Work (Upstream, Text)
+readUpstream cfg root = do
   branch <- currentBranch root
   target <- git root ["for-each-ref", "--format=%(upstream:remotename)%00%(upstream:remoteref)", "refs/heads/" <> branch]
   let (remote, separatorAndRef) = T.breakOn "\0" target
       ref = T.strip (T.drop 1 separatorAndRef)
   unless (not (T.null remote) && remote /= "." && "refs/heads/" `T.isPrefixOf` ref) $
     throwE "Set an upstream remote branch on the provider checkout before migrating."
-  destinations <- T.lines <$> git root ["remote", "get-url", "--push", "--all", "--", remote]
+  destinations <- T.lines <$> remoteGit cfg root ["remote", "get-url", "--push", "--all", "--", remote]
   case destinations of
     [destination] -> do
       let digest = T.pack (show (hash (TE.encodeUtf8 destination) :: Digest SHA256))
@@ -134,15 +143,15 @@ ignoreMissing action = do
   result <- tryIOError action
   either (\err -> unless (isDoesNotExistError err) (ioError err)) pure result
 
-prepareCheckout :: FilePath -> IO (Either Text Preview, Text)
-prepareCheckout checkout = runWork $ do
-  directory <- io (canonicalizePath checkout)
+prepareCheckout :: AppConfig -> IO (Either Text Preview, Text)
+prepareCheckout cfg = runWork $ do
+  directory <- io (canonicalizePath (appWorkDir cfg))
   (root, state, relative) <- migrationPaths directory
   let worktree = state </> "checkout"
       candidate = normalise (worktree </> relative)
       snapshotPath = state </> "preview.json"
   requireClean root relative
-  (upstream, _) <- readUpstream root
+  (upstream, _) <- readUpstream cfg root
   base <- revision root "HEAD"
   io (createDirectoryIfMissing True state >> setFileMode state 0o700)
   io (ignoreMissing (removeFile snapshotPath))
@@ -165,15 +174,15 @@ prepareCheckout checkout = runWork $ do
   io (BL.writeFile snapshotPath (A.encode (Snapshot base upstream tree)))
   pure (Preview tree diff (upstream.remote <> " " <> upstream.ref) warnings)
 
-publishCheckout :: FilePath -> Text -> IO (Either Text (), Text)
-publishCheckout checkout reviewedTree = runWork $ do
-  directory <- io (canonicalizePath checkout)
+publishCheckout :: AppConfig -> Text -> IO (Either Text (), Text)
+publishCheckout cfg reviewedTree = runWork $ do
+  directory <- io (canonicalizePath (appWorkDir cfg))
   (root, state, relative) <- migrationPaths directory
   let worktree = state </> "checkout"
       candidate = normalise (worktree </> relative)
       snapshotPath = state </> "preview.json"
   snapshot <- io (BL.readFile snapshotPath) >>= decodeJson @Snapshot "the saved migration preview"
-  (upstream, pushDestination) <- readUpstream root
+  (upstream, pushDestination) <- readUpstream cfg root
   base <- revision root "HEAD"
   unless (reviewedTree == snapshot.reviewedTree && upstream == snapshot.upstream && base == snapshot.base) $
     throwE "The provider branch, upstream or reviewed migration has changed. Prepare a new migration."
@@ -190,7 +199,7 @@ publishCheckout checkout reviewedTree = runWork $ do
   committedTree <- revision candidate "HEAD^{tree}"
   unless (parent == base && committedTree == reviewedTree) $
     throwE "The migration commit differs from the reviewed changes. Prepare a new migration."
-  let atPushDestination args = git root args `catchE` (throwE . T.replace pushDestination upstream.remote)
+  let atPushDestination args = remoteGit cfg root args `catchE` (throwE . T.replace pushDestination upstream.remote)
   lookupDestination <- atPushDestination ["ls-remote", "--get-url", "--", pushDestination]
   unless (T.strip lookupDestination == pushDestination) $
     throwE "Git rewrites the push destination when reading it. Review the remote URL configuration before migrating."
@@ -199,12 +208,13 @@ publishCheckout checkout reviewedTree = runWork $ do
     [commit, ref] | ref == upstream.ref && (commit == base || commit == headCommit) -> pure commit
     [] -> throwE "The branch is missing from the push destination. Restore or configure the upstream branch before publishing."
     _ -> throwE "The upstream branch has moved. Review it and update the checkout before preparing a new migration."
-  (currentUpstream, _) <- readUpstream root
+  (currentUpstream, _) <- readUpstream cfg root
   unless (currentUpstream == upstream) $
     throwE "The provider's push destination changed. Prepare a new migration."
   logStep "Pushing the migration commit to the configured upstream."
-  gitLogged root ["push", "--no-follow-tags", "--force-with-lease=" <> upstream.ref <> ":" <> verifiedTip,
-                  "--", upstream.remote, headCommit <> ":" <> upstream.ref]
+  pushed <- remoteGit cfg root ["push", "--no-follow-tags", "--force-with-lease=" <> upstream.ref <> ":" <> verifiedTip,
+                                "--", upstream.remote, headCommit <> ":" <> upstream.ref]
+  unless (T.null pushed) (logStep pushed)
   logStep "Updating the service checkout to the published commit."
   branch <- currentBranch root
   headBeforeMerge <- revision root "HEAD"

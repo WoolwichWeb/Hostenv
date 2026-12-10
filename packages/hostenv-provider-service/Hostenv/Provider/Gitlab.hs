@@ -25,19 +25,21 @@ module Hostenv.Provider.Gitlab
 import Data.Aeson (FromJSON (..), (.:))
 import qualified Data.Aeson as A
 import qualified Data.ByteString.Lazy as BL
+import Data.Char (isAsciiUpper, toLower)
 import Data.Int (Int64)
 import Data.Maybe (listToMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Time (addUTCTime, getCurrentTime)
-import Database.PostgreSQL.Simple (Only (..), execute, query)
+import Control.Monad (when)
+import Database.PostgreSQL.Simple (Only (..), execute, query, withTransaction)
 import Network.HTTP.Client (Manager, Request (..), RequestBody (..), httpLbs, parseRequest, responseBody, responseStatus)
 import Network.HTTP.Types (Status, methodPost, statusCode)
 import Network.HTTP.Types.URI (renderSimpleQuery, urlEncode)
 import qualified Network.Wai as Wai
 
-import Hostenv.Provider.Config (AppConfig(..), uiPath)
+import Hostenv.Provider.Config (AppConfig(..), InitialAdmin(..), uiPath)
 import Hostenv.Provider.DB (SessionInfo(..), User(..), createSession, withDb)
 import Hostenv.Provider.Service (GitlabSecrets(..))
 import Hostenv.Provider.Util (randomToken)
@@ -79,18 +81,10 @@ createOauthState cfg host = do
 
 consumeOauthState :: AppConfig -> Text -> IO (Maybe Text)
 consumeOauthState cfg state = withDb cfg $ \conn -> do
-  now <- getCurrentTime
-  rows <- query conn "SELECT git_host, expires_at FROM oauth_states WHERE state = ?" (Only state)
+  rows <- query conn "DELETE FROM oauth_states WHERE state = ? RETURNING git_host, expires_at > now()" (Only state)
   case rows of
-    [] -> pure Nothing
-    ((host, expiresAt):_) ->
-      if expiresAt <= now
-        then do
-          _ <- execute conn "DELETE FROM oauth_states WHERE state = ?" (Only state)
-          pure Nothing
-        else do
-          _ <- execute conn "DELETE FROM oauth_states WHERE state = ?" (Only state)
-          pure (Just host)
+    [(host, True)] -> pure (Just host)
+    _ -> pure Nothing
 
 oauthRedirectUri :: AppConfig -> Text
 oauthRedirectUri cfg =
@@ -282,17 +276,23 @@ instance FromJSON GitlabHook where
 
 
 upsertUserSession :: AppConfig -> Text -> GitlabUser -> GitlabTokenResponse -> IO SessionInfo
-upsertUserSession cfg host glUser token = withDb cfg $ \conn -> do
-  rows <- query conn "SELECT id FROM users WHERE gitlab_user_id = ?" (Only glUser.glUserId)
-  userIdVal <- case rows of
-    (Only uid:_) -> do
-      _ <- execute conn "UPDATE users SET username = ?, name = ?, updated_at = now() WHERE id = ?" (glUser.glUserUsername, glUser.glUserName, uid)
-      pure uid
-    [] -> do
-      [Only uid] <- query conn "INSERT INTO users (gitlab_user_id, username, name) VALUES (?, ?, ?) RETURNING id" (glUser.glUserId, glUser.glUserUsername, glUser.glUserName)
-      pure uid
+upsertUserSession cfg host glUser token = withDb cfg $ \conn -> withTransaction conn $ do
+  [Only userIdVal] <- query conn
+    "INSERT INTO users (gitlab_host, gitlab_user_id, username, name) VALUES (?, ?, ?, ?) ON CONFLICT (gitlab_host, gitlab_user_id) DO UPDATE SET username = EXCLUDED.username, name = EXCLUDED.name, updated_at = now() RETURNING id"
+    (host, glUser.glUserId, glUser.glUserUsername, glUser.glUserName)
+  case cfg.appInitialAdmin of
+    Just (InitialAdmin issuer username)
+      | issuer == "https://" <> host
+      , foldUsername username == foldUsername glUser.glUserUsername -> do
+          claimed <- execute conn "INSERT INTO initial_admin_claim (singleton) SELECT TRUE WHERE NOT EXISTS (SELECT FROM users WHERE role = 'admin') ON CONFLICT DO NOTHING" ()
+          when (claimed == 1) $ do
+            _ <- execute conn "UPDATE users SET role = 'admin' WHERE id = ?" (Only userIdVal)
+            pure ()
+    _ -> pure ()
   _ <- execute conn "INSERT INTO gitlab_tokens (user_id, project_id, git_host, token, scopes) VALUES (?, NULL, ?, ?, ?)" (userIdVal, host, token.tokenAccessToken, token.tokenScope)
   createSession conn userIdVal
+  where
+    foldUsername = T.map (\c -> if isAsciiUpper c then toLower c else c)
 
 
 isSuccessStatus :: Status -> Bool

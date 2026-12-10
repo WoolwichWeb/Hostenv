@@ -16,7 +16,7 @@ module Hostenv.Provider.DB
   ) where
 
 import Control.Exception (bracket)
-import Control.Monad (forM_)
+import Control.Monad (forM_, when)
 import qualified Data.ByteString as BS
 import Data.ByteString.Builder (toLazyByteString)
 import qualified Data.ByteString.Lazy as BL
@@ -98,8 +98,25 @@ ensureSchema cfg = withDb cfg $ \conn -> withTransaction conn $ do
         , "ALTER TABLE webhook_events ADD COLUMN IF NOT EXISTS waiting_for_host_key BOOLEAN NOT NULL DEFAULT false;"
         , "CREATE INDEX IF NOT EXISTS webhook_events_available ON webhook_events (available_at, id);"
         , "CREATE TABLE IF NOT EXISTS webhook_queue_checkout (singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton), installation_id TEXT NOT NULL, checkout_path TEXT NOT NULL);"
+        , "CREATE TABLE IF NOT EXISTS webhook_event_push (event_id BIGINT NOT NULL REFERENCES webhook_events(id) ON DELETE CASCADE, ref TEXT NOT NULL, before_commit TEXT NOT NULL, after_commit TEXT NOT NULL, generation BIGINT NOT NULL, PRIMARY KEY (event_id, ref, before_commit, after_commit));"
+        , "CREATE TABLE IF NOT EXISTS provider_publication (singleton BOOLEAN PRIMARY KEY CHECK (singleton), event_id BIGINT NOT NULL UNIQUE REFERENCES webhook_events(id) ON DELETE CASCADE, generation BIGINT NOT NULL, provider_url TEXT NOT NULL, provider_branch TEXT NOT NULL, base_commit TEXT NOT NULL, proposed_commit TEXT NOT NULL, deploy_commit TEXT, targets JSONB NOT NULL);"
+        , "CREATE TABLE IF NOT EXISTS provider_published_push (repository_host TEXT NOT NULL, repository_id TEXT NOT NULL, ref TEXT NOT NULL, before_commit TEXT NOT NULL, after_commit TEXT NOT NULL, PRIMARY KEY (repository_host, repository_id, ref, before_commit, after_commit));"
         ]
   forM_ migrations (execute_ conn)
+  missingIssuer <- query_ conn "SELECT NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid = 'users'::regclass AND attname = 'gitlab_host' AND NOT attisdropped)"
+  when (missingIssuer == [Only True]) $ do
+    _ <- execute_ conn "ALTER TABLE users ADD COLUMN gitlab_host TEXT, DROP CONSTRAINT users_gitlab_user_id_key, ADD UNIQUE (gitlab_host, gitlab_user_id)"
+    _ <- execute_ conn "UPDATE users SET gitlab_host = known.host FROM (SELECT user_id, min(git_host) AS host FROM gitlab_tokens WHERE project_id IS NULL GROUP BY user_id HAVING count(DISTINCT git_host) = 1) AS known WHERE users.id = known.user_id"
+    case cfg.appGitlabHosts of
+      [host] -> do
+        _ <- execute conn "UPDATE users SET gitlab_host = ? WHERE gitlab_host IS NULL AND NOT EXISTS (SELECT FROM gitlab_tokens WHERE user_id = users.id AND project_id IS NULL)" (Only host)
+        pure ()
+      _ -> pure ()
+    _ <- execute_ conn "DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE gitlab_host IS NULL)"
+    pure ()
+  _ <- execute_ conn "CREATE TABLE IF NOT EXISTS initial_admin_claim (singleton BOOLEAN PRIMARY KEY CHECK (singleton), claimed_at TIMESTAMPTZ NOT NULL DEFAULT now())"
+  _ <- execute_ conn "INSERT INTO initial_admin_claim (singleton) SELECT TRUE WHERE EXISTS (SELECT FROM users WHERE role = 'admin') ON CONFLICT DO NOTHING"
+  pure ()
 
 -- A database has one webhook queue. Only instances that use the same
 -- checkout can rely on its filesystem lock to serialise deployments.

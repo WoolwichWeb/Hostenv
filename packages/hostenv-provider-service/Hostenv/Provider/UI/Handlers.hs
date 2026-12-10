@@ -4,6 +4,7 @@
 
 module Hostenv.Provider.UI.Handlers
   ( handleLogin
+  , handleRepositorySetup
   , handleLogout
   , handleMigration
   , handleIndex
@@ -20,21 +21,22 @@ import qualified Data.ByteString.Lazy as BL
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
-import Network.HTTP.Types (hLocation, methodGet, methodPost, status200, status302, status400, status403, status404, status409, status500)
+import Network.HTTP.Types (Status, hLocation, methodGet, methodPost, status200, status302, status400, status403, status404, status409, status500)
 import Network.HTTP.Types.URI (renderSimpleQuery)
 import qualified Network.Wai as Wai
 import Network.Wai (strictRequestBody)
 
-import Hostenv.Provider.Config (AppConfig(..), uiPath)
+import Hostenv.Provider.Config (AppConfig(..), ProviderRepository, uiPath)
 import Hostenv.Provider.DB (SessionInfo(..), User(..), getSessionInfo, loadProjects, logoutCookie, renderSessionCookie, withDb)
 import Hostenv.Provider.Gitlab (GitlabTokenResponse(..), consumeOauthState, createOauthState, exchangeOAuthCode, fetchGitlabUser, loadUserProjects, oauthRedirectUri, requireSecrets, selectGitlabHost, upsertUserSession)
 import Hostenv.Provider.HostKeys (checkHostKeys, deploymentIdentity, generateDeploymentIdentity, resumeSshDeployments, sshDeploymentsWaiting, trustHostKey)
-import Hostenv.Provider.Repo (withCheckoutLock)
+import Hostenv.Provider.Repo (generateRepositoryKey, repositoryPublicKey, withCheckoutLock)
 import Hostenv.Provider.Project (PinnedProject(..), addProjectFlow, loadPinnedProjects, registerPinnedProject)
+import Hostenv.Provider.Publication (publicationStatus, repositoryStatus)
 import Hostenv.Provider.Migration (Migration, migrationState, prepareMigration, publishMigration)
 import Hostenv.Provider.Service (GitlabSecrets(..))
 import Hostenv.Provider.UI.Helpers (respondHtml, respondHtmlWithHeaders, respondRedirect)
-import Hostenv.Provider.UI.Views (accessDeniedPage, addProjectPage, errorPage, hostKeysPage, indexPage, loginPage, migrationPage, registerProjectPage, successPage)
+import Hostenv.Provider.UI.Views (accessDeniedPage, addProjectPage, errorPage, hostKeysPage, indexPage, loginPage, migrationPage, registerProjectPage, repositorySetupPage, successPage)
 import Hostenv.Provider.Util (lookupParam, parseForm, readInt64)
 
 
@@ -48,6 +50,30 @@ handleLogin cfg _ respond =
 handleLogout :: AppConfig -> (Wai.Response -> IO a) -> IO a
 handleLogout cfg respond =
   respondHtmlWithHeaders respond status302 [(hLocation, TE.encodeUtf8 (uiPath cfg "/login")), ("Set-Cookie", logoutCookie)] mempty
+
+handleRepositorySetup :: AppConfig -> ProviderRepository -> IO (Either Text ()) -> Wai.Application
+handleRepositorySetup cfg repository connect req respond = do
+  session <- getSessionInfo cfg req
+  case session of
+    Nothing -> respondRedirect respond cfg "/login"
+    Just sess
+      | sess.sessionUser.userRole /= "admin" -> respondHtml respond status403 (accessDeniedPage cfg)
+      | Wai.requestMethod req == methodGet -> render sess status200 Nothing
+      | Wai.requestMethod req == methodPost -> do
+          params <- parseForm <$> strictRequestBody req
+          if lookupParam csrfFieldName params /= Just sess.sessionCsrf then
+            respondHtml respond status403 (errorPage cfg "This form is no longer valid. Open repository setup and try again.")
+          else case lookupParam "action" params of
+            Just "generate-key" -> generateRepositoryKey cfg >>= finish sess "/setup"
+            Just "connect" -> connect >>= finish sess "/"
+            _ -> respond (Wai.responseLBS status400 [] BL.empty)
+      | otherwise -> respond (Wai.responseLBS status404 [] BL.empty)
+  where
+    render :: SessionInfo -> Status -> Maybe Text -> IO Wai.ResponseReceived
+    render sess status problem = do
+      key <- repositoryPublicKey cfg
+      respondHtml respond status (repositorySetupPage cfg repository sess.sessionCsrf key problem)
+    finish sess path = either (render sess status409 . Just) (const (respondRedirect respond cfg path))
 
 handleMigration :: AppConfig -> Migration -> IO () -> Wai.Request -> (Wai.Response -> IO a) -> IO a
 handleMigration cfg job activate req respond = do
@@ -84,7 +110,9 @@ handleIndex cfg req respond = do
           projects <- withDb cfg (\conn -> loadProjects conn)
           pins <- loadPinnedProjects cfg
           waiting <- sshDeploymentsWaiting cfg
-          respondHtml respond status200 (indexPage cfg sess projects pins waiting)
+          publication <- publicationStatus cfg
+          repository <- repositoryStatus cfg
+          respondHtml respond status200 (indexPage cfg sess projects pins waiting publication repository)
 
 handleHostKeys :: AppConfig -> Wai.Request -> (Wai.Response -> IO a) -> IO a
 handleHostKeys cfg req respond = do

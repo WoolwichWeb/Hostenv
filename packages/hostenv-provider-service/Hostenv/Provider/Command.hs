@@ -4,6 +4,7 @@
 
 module Hostenv.Provider.Command
   ( runCommand
+  , runProviderGit
   , runCommandSpec
   , renderCommand
   , commandErrorText
@@ -20,7 +21,7 @@ import System.FilePath ((</>))
 import System.IO.Error (tryIOError)
 import qualified System.Process.Typed as Proc
 
-import Hostenv.Provider.Config (AppConfig)
+import Hostenv.Provider.Config (AppConfig(..))
 import Hostenv.Provider.Service (CommandError, CommandOutput(..), CommandRunner, CommandSpec(..))
 import qualified Hostenv.Provider.Service as Service
 
@@ -28,7 +29,22 @@ runCommand :: AppConfig -> CommandRunner
 runCommand _ = runCommandSpec
 
 runCommandSpec :: CommandRunner
-runCommandSpec spec = do
+runCommandSpec = runWithEnvironment Nothing
+
+-- Use the account's Git configuration for provider remotes. The worker
+-- uses a separate generated configuration for client project commands.
+runProviderGit :: AppConfig -> FilePath -> [T.Text] -> IO (Either CommandError CommandOutput)
+runProviderGit cfg directory args =
+  runWithEnvironment (Just providerEnvironment) $
+    CommandSpec "git" (["-c", "http.followRedirects=false"] <> args) directory
+  where
+    providerEnvironment env =
+      [("GIT_TERMINAL_PROMPT", "0")]
+      <> [("GIT_CONFIG_GLOBAL", path) | Just path <- [cfg.appProviderGitConfig]]
+      <> filter (\(key, _) -> key /= "GIT_CONFIG_GLOBAL" && key /= "GIT_TERMINAL_PROMPT") env
+
+runWithEnvironment :: Maybe ([(String, String)] -> [(String, String)]) -> CommandRunner
+runWithEnvironment overrideEnvironment spec = do
   let command = Proc.setWorkingDir spec.cmdCwd $
         Proc.setStdin Proc.nullStream $
           Proc.proc (T.unpack spec.cmdName) (map T.unpack spec.cmdArgs)
@@ -37,7 +53,11 @@ runCommandSpec spec = do
         pins <- makeAbsolute (spec.cmdCwd </> ".tack")
         environment <- getEnvironment
         pure (Proc.setEnv (("TACK_DIR", pins) : filter ((/= "TACK_DIR") . fst) environment) command)
-      else pure command
+      else case overrideEnvironment of
+        Just override -> do
+          environment <- getEnvironment
+          pure (Proc.setEnv (override environment) command)
+        Nothing -> pure command
     Proc.readProcess process
   pure $ case result of
     Left err -> Left (Service.CommandError spec (ExitFailure 1) "" (T.pack (show err)))

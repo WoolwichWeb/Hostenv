@@ -20,6 +20,7 @@
     "lucid"
     "memory"
     "network"
+    "network-uri"
     "postgresql-simple"
     "process"
     "servant"

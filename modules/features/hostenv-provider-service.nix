@@ -41,6 +41,8 @@ in
         uiBaseUrl = "${cfg.uiScheme}://${cfg.uiHost}";
         dbUri = cfg.dbUri;
         gitlabOAuthSecretsFile = cfg.gitlabOAuthSecretsFile;
+        repository = cfg.repository;
+        initialAdmin = cfg.initialAdmin;
         gitlabHosts = cfg.gitlabHosts;
         gitCredentialsFile = cfg.gitCredentialsFile;
         gitConfigFile = cfg.gitConfigFile;
@@ -52,6 +54,58 @@ in
     {
       options.services.hostenv-provider = {
         enable = lib.mkEnableOption "Hostenv provider service";
+
+        repository = lib.mkOption {
+          type = lib.types.nullOr (lib.types.submodule {
+            options = {
+              url = lib.mkOption {
+                type = lib.types.strMatching "(https://|ssh://(git@)?)[^/@?#[:space:]]+/[^?#[:space:]]+";
+                description = "Git remote URL for the provider repository, without credentials.";
+              };
+              branch = lib.mkOption {
+                type = lib.types.str;
+                description = "Branch that holds the provider configuration and saved deployment plan.";
+              };
+              identity = lib.mkOption {
+                type = lib.types.submodule {
+                  options = {
+                    host = lib.mkOption {
+                      type = lib.types.strMatching "[^/@?#[:space:]]+";
+                      example = "gitlab.com";
+                      description = "Canonical Git service hostname and optional port for the repository identity.";
+                    };
+                    id = lib.mkOption {
+                      type = lib.types.strMatching "[^[:space:][:cntrl:]]+";
+                      example = "123456";
+                      description = "Repository ID assigned by the Git service, as a string.";
+                    };
+                  };
+                };
+                description = "Repository identity used to recognise the provider's own pushes.";
+              };
+            };
+          });
+          default = null;
+          description = "Provider repository to connect during setup. Existing installations can keep using their manually configured checkout.";
+        };
+
+        initialAdmin = lib.mkOption {
+          type = lib.types.nullOr (lib.types.submodule {
+            options = {
+              issuer = lib.mkOption {
+                type = lib.types.str;
+                example = "https://gitlab.com";
+                description = "HTTPS origin of the GitLab instance that issues the administrator's identity.";
+              };
+              username = lib.mkOption {
+                type = lib.types.strMatching "[a-zA-Z0-9][a-zA-Z0-9_.-]*";
+                description = "GitLab username of the initial administrator. Enter the username without the @ prefix.";
+              };
+            };
+          });
+          default = null;
+          description = "Account authorised to claim the initial administrator role.";
+        };
 
         source = lib.mkOption {
           type = lib.types.path;
@@ -153,6 +207,13 @@ in
       };
 
       config = lib.mkIf cfg.enable {
+        assertions = lib.optional (cfg.repository != null) {
+          assertion = cfg.initialAdmin != null
+            && cfg.gitlabOAuthSecretsFile != null
+            && builtins.elem cfg.initialAdmin.issuer (map (host: "https://${host}") cfg.gitlabHosts);
+          message = "To connect services.hostenv-provider.repository, configure GitLab sign-in and set initialAdmin to a user on one of services.hostenv-provider.gitlabHosts.";
+        };
+
         services.postgresql = lib.mkIf usesLocalPostgresql {
           enable = lib.mkDefault true;
           user = lib.mkDefault config.hostenv.userName;
@@ -190,7 +251,7 @@ in
           path = servicePath;
           serviceConfig = {
             ExecStart = "${command} --config ${configFile}";
-            WorkingDirectory = cfg.dataDir;
+            WorkingDirectory = if cfg.repository == null then cfg.dataDir else "/";
             Restart = "on-failure";
             RestartSec = "5s";
           };
@@ -210,7 +271,7 @@ in
           path = servicePath;
           serviceConfig = {
             ExecStart = "${command} --worker --config ${configFile}";
-            WorkingDirectory = cfg.dataDir;
+            WorkingDirectory = if cfg.repository == null then cfg.dataDir else "/";
             Restart = "always";
             RestartSec = "5s";
           };

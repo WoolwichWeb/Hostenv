@@ -40,6 +40,22 @@ let
   disabledDbEnv = env.extendModules {
     modules = [ { services.postgresql.enable = false; } ];
   };
+  managed = (env.extendModules {
+    modules = [ {
+      services.hostenv-provider.repository = {
+        url = "ssh://git@gitlab.com/example/provider.git";
+        branch = "main";
+        identity = {
+          host = "gitlab.com";
+          id = "123456";
+        };
+      };
+      services.hostenv-provider.initialAdmin = {
+        issuer = "https://gitlab.com";
+        username = "hosting-admin";
+      };
+    } ];
+  }).config;
   locations = env.config.services.nginx.virtualHosts.${expectedHost}.locations;
   proxySocket = "http://unix:${env.config.services.hostenv-provider.listenSocket}:";
   service = env.config.systemd.services.hostenv-provider;
@@ -84,6 +100,10 @@ let
     && independentOfDatabaseUnit externalDbEnv
     && externalDbEnv.config.services.postgresql.ensureDatabases == [ ]
     && independentOfDatabaseUnit disabledDbEnv
+    && managed.services.hostenv-provider.initialAdmin.username == "hosting-admin"
+    && managed.services.hostenv-provider.repository.identity.id == "123456"
+    && managed.systemd.services.hostenv-provider.serviceConfig.WorkingDirectory == "/"
+    && managed.systemd.services.hostenv-provider-worker.serviceConfig.WorkingDirectory == "/"
     && tackOnPath
     && providerOnPath
     && !worker.restartIfChanged

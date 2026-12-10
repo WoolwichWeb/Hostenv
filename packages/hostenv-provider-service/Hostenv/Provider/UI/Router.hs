@@ -29,11 +29,13 @@ import Hostenv.Provider.UI.Handlers
   )
 
 
-uiApp :: AppConfig -> Bool -> Maybe (Migration, IO ()) -> Application
-uiApp cfg active migration req respond = do
+uiApp :: AppConfig -> Bool -> Maybe (Migration, IO ()) -> Maybe Application -> Application
+uiApp cfg active migration setup req respond = do
   let AppConfig { appUiBasePath = basePath } = cfg
   case stripBasePath basePath (Wai.pathInfo req) of
     Nothing -> respond (responseLBS status404 [] "")
+    Just ["setup"] | Just form <- setup -> form req respond
+    Just [] | Just _ <- setup -> respondRedirect respond cfg "/setup"
     Just rest -> routeUi cfg active migration rest req respond
 
 stripBasePath :: Text -> [Text] -> Maybe [Text]

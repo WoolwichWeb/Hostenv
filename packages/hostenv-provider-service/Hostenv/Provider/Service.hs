@@ -22,6 +22,8 @@ module Hostenv.Provider.Service
   , CommandRunner
   , runWebhookWith
   , runWebhookWithProfile
+  , planWebhook
+  , deployWebhook
   ) where
 
 import Control.Monad.Trans.Class (lift)
@@ -175,8 +177,8 @@ readGitlabSecrets path = do
   let kvs = catMaybes pairs
   let lookupKey keys = listToMaybe [ v | (k, v) <- kvs, k `elem` keys ]
   case (lookupKey ["client_id", "GITLAB_CLIENT_ID"], lookupKey ["client_secret", "GITLAB_CLIENT_SECRET"]) of
-    (Just cid, Just secret) -> pure (GitlabSecrets cid secret)
-    _ -> die "GitLab sign-in secrets file must contain client_id and client_secret."
+    (Just cid, Just secret) | not (T.null cid || T.null secret) -> pure (GitlabSecrets cid secret)
+    _ -> die ("Set client_id and client_secret in the GitLab sign-in secrets file " <> path <> ".")
   where
     parseLine line =
       let trimmed = T.strip line
@@ -260,6 +262,11 @@ runWebhookWith runner reportDeploy cfg = runWebhookWithProfile runner reportDepl
 
 runWebhookWithProfile :: CommandRunner -> (DeployResult -> IO ()) -> WebhookConfig -> Maybe Text -> Text -> IO (Either WebhookError WebhookResult)
 runWebhookWithProfile runner reportDeploy cfg profile inputName = runExceptT $ do
+  targets <- ExceptT (planWebhook runner cfg profile inputName)
+  ExceptT (deployWebhook runner reportDeploy cfg targets)
+
+planWebhook :: CommandRunner -> WebhookConfig -> Maybe Text -> Text -> IO (Either WebhookError [(Text, Maybe Text)])
+planWebhook runner cfg profile inputName = runExceptT $ do
   selfTarget <- case profile of
     Nothing -> pure Nothing
     Just name -> do
@@ -269,37 +276,37 @@ runWebhookWithProfile runner reportDeploy cfg profile inputName = runExceptT $ d
           node <- maybe (throwE (WebhookPlanError "The provider-service profile has no node in the saved plan.")) pure (lookupText "node" env)
           pure (Just (node, name))
         _ -> pure Nothing
-  planned <- lift (runner (spec ["run", ".#hostenv-provider", "--", "plan", "--update-projects", inputName, "--webhook-project", inputName]))
+  planned <- lift (runner (CommandSpec "nix" ["run", ".#hostenv-provider", "--", "plan", "--update-projects", inputName, "--webhook-project", inputName] cfg.whWorkDir))
   nodes <- case planned of
     Left err | err.errExit == ExitFailure 2 -> throwE (WebhookProjectUnavailable (commandDetails err))
     Left err | err.errExit == ExitFailure 3 -> throwE (WebhookFleetDeployRequired (commandDetails err))
     Left err -> throwE (WebhookCommandError err)
     Right out -> either (throwE . WebhookPlanError) pure (planTargets out.outStdout)
-  deploys <- case selfTarget of
-    Nothing -> traverse (deployNode Nothing) nodes
+  case selfTarget of
+    Nothing -> pure [(node, Nothing) | node <- nodes]
     Just (node, name)
       | nodes == [node] -> do
           envs <- environments
           let profiles = [key | (key, Object env) <- KM.toList envs, lookupText "providerInput" env == Just inputName]
           if profiles == [K.fromText name]
-            then (:[]) <$> deployNode (Just name) node
+            then pure [(node, Just name)]
             else throwE (WebhookFleetDeployRequired "The provider-service project defines another profile. Review the saved plan and deploy it manually.")
       | otherwise -> throwE (WebhookFleetDeployRequired "The provider-service project changed deployment nodes. Review the saved plan and deploy it manually.")
-  pure (WebhookResult nodes deploys (all (\result -> result.deploySuccess) deploys))
   where
     environments = do
       raw <- lift (BL.readFile cfg.whPlanPath)
       either (throwE . WebhookPlanError) pure (decodeEnvironments raw)
-    spec args = CommandSpec "nix" args cfg.whWorkDir
 
-    commandDetails :: CommandError -> Text
-    commandDetails err = T.strip (err.errStderr <> "\n" <> err.errStdout)
-
-    deployNode requestedProfile node = do
+deployWebhook :: CommandRunner -> (DeployResult -> IO ()) -> WebhookConfig -> [(Text, Maybe Text)] -> IO (Either WebhookError WebhookResult)
+deployWebhook runner reportDeploy cfg targets = runExceptT $ do
+  deployments <- traverse deployNode targets
+  pure (WebhookResult (map fst targets) deployments (all (.deploySuccess) deployments))
+  where
+    deployNode (node, requestedProfile) = do
       let args = case requestedProfile of
             Nothing -> ["deploy", "--node", node]
             Just name -> ["deploy-profile", "--node", node, "--environment", name]
-      outcome <- lift (runner (spec (["run", ".#hostenv-provider", "--"] <> args)))
+      outcome <- lift (runner (CommandSpec "nix" (["run", ".#hostenv-provider", "--"] <> args) cfg.whWorkDir))
       result <- case outcome of
         Right out -> pure (DeployResult node True out.outStdout out.outStderr)
         Left err | err.errExit == ExitFailure 3 ->
@@ -308,6 +315,9 @@ runWebhookWithProfile runner reportDeploy cfg profile inputName = runExceptT $ d
         Left err -> pure (DeployResult node False err.errStdout err.errStderr)
       lift (reportDeploy result)
       pure result
+
+commandDetails :: CommandError -> Text
+commandDetails err = T.strip (err.errStderr <> "\n" <> err.errStdout)
 
 -- The CLI writes its node list as the last line after a successful webhook plan.
 planTargets :: Text -> Either Text [Text]

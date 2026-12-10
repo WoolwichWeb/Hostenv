@@ -8,7 +8,6 @@ module Hostenv.Provider.Project
   , loadPinnedProjects
   , registerPinnedProject
   , ensureWebhook
-  , writeGitCredentials
   ) where
 
 import Control.Exception (finally, onException)
@@ -25,7 +24,7 @@ import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
-import Database.PostgreSQL.Simple (Connection, Only (..), (:.) (..), execute, query, query_, withTransaction)
+import Database.PostgreSQL.Simple (Connection, Only (..), (:.) (..), execute, query, withTransaction)
 import System.FilePath ((</>))
 import System.IO.Error (tryIOError)
 
@@ -33,8 +32,9 @@ import Hostenv.Provider.Command (commandErrorText, runCommand)
 import Hostenv.Provider.Config (AppConfig(..), appWorkDir)
 import Hostenv.Provider.DB (ProjectRow(..), SessionInfo(..), User(..), withDb)
 import Hostenv.Provider.Gitlab (GitlabHook(..), GitlabProject(..), createGitlabWebhook, fetchGitlabProject, fetchGitlabProjectByPath, updateGitlabWebhook)
-import Hostenv.Provider.Repo (checkGitCredentialsPath, withCheckoutLock, writePrivateFile)
-import Hostenv.Provider.Service (CommandOutput(..), CommandSpec(..), projectEnvironmentPlacements, projectIdentityForPin, renderGitAuthConfig, renderGitCredentials, renderProjectPin)
+import Hostenv.Provider.Publication (prepareRegistration, queueRegistration, releaseProposal)
+import Hostenv.Provider.Repo (projectGitCredentials, withCheckoutLock, writeCredentials, writeGitCredentials)
+import Hostenv.Provider.Service (CommandOutput(..), CommandSpec(..), projectEnvironmentPlacements, projectIdentityForPin, renderProjectPin)
 import Hostenv.Provider.Util (randomToken, sanitizeName, splitNamespace)
 import Hostenv.Provider.Webhook (loadPlan)
 
@@ -59,16 +59,19 @@ addProjectFlow cfg sess repoId orgInput projectInput = withCheckoutLock cfg $ wi
             then pure (Left "Hostenv could not determine a valid organisation and project name. Enter both values and try again.")
             else if not (("https://" <> host <> "/") `T.isPrefixOf` repo.glProjectHttpUrl)
               then pure (Left "GitLab returned a clone URL outside the sign-in host. Check the GitLab host and try registering the project again.")
-              else registerProject cfg conn userIdVal host token repo org proj (org <> "__" <> proj) $ do
-                ExceptT (ensureProjectPin cfg (org <> "__" <> proj) host repo)
-                planResult <- lift (runCommand cfg (CommandSpec "nix" ["run", ".#hostenv-provider", "--", "plan"] (appWorkDir cfg)))
-                case planResult of
-                  Left err -> throwE ("The project pin is available. Check the generated plan and lock before retrying registration.\n" <> commandErrorText err)
-                  Right _ -> pure ()
-                planRaw <- lift (loadPlan cfg)
-                placements <- either throwE pure (projectEnvironmentPlacements org proj planRaw)
-                when (null placements) $
-                  throwE "The project is missing from generated/plan.json. Check that it defines at least one enabled environment."
+              else do
+                let input = org <> "__" <> proj
+                    planRegistration candidate = do
+                      ExceptT (ensureProjectPin candidate input host repo)
+                      planResult <- lift (runCommand candidate (CommandSpec "nix" ["run", ".#hostenv-provider", "--", "plan"] (appWorkDir candidate)))
+                      case planResult of
+                        Left err -> throwE ("Could not plan the project registration. Check the project flake and dependency access before retrying.\n" <> commandErrorText err)
+                        Right _ -> pure ()
+                      planRaw <- lift (loadPlan candidate)
+                      placements <- either throwE pure (projectEnvironmentPlacements org proj planRaw)
+                      when (null placements) $
+                        throwE "The project is missing from generated/plan.json. Check that it defines at least one enabled environment."
+                registerProject cfg conn userIdVal host token repo org proj input (Just planRegistration)
 
 -- A pin can be listed even when its source cannot receive a GitLab webhook.
 data PinnedProject = PinnedProject
@@ -126,15 +129,14 @@ registerPinnedProject cfg sess name (host, path) = withCheckoutLock cfg $ runExc
     repo <- ExceptT (fetchGitlabProjectByPath cfg host token path)
     unless (repo.glProjectPath == path && ("https://" <> host <> "/") `T.isPrefixOf` repo.glProjectHttpUrl) $
       throwE "GitLab returned a different repository. Check the Tack pin and try again."
-    ExceptT (registerProject cfg conn user host token repo org project name (pure ()))
+    ExceptT (registerProject cfg conn user host token repo org project name Nothing)
 
-registerProject :: AppConfig -> Connection -> Int -> Text -> Text -> GitlabProject -> Text -> Text -> Text -> ExceptT Text IO () -> IO (Either Text Text)
-registerProject cfg conn userIdVal host token repo org proj flakeInput prepare = flip finally (writeGitCredentials cfg) $ runExceptT $ do
-  let url = repo.glProjectHttpUrl
+registerProject :: AppConfig -> Connection -> Int -> Text -> Text -> GitlabProject -> Text -> Text -> Text -> Maybe (AppConfig -> ExceptT Text IO ()) -> IO (Either Text Text)
+registerProject cfg conn userIdVal host token repo org proj flakeInput plan = flip finally (writeGitCredentials cfg) $ runExceptT $ do
   existing <- lift (query conn
-    "SELECT flake_input FROM projects WHERE git_host = ? AND repo_id = ?"
+    "SELECT id, flake_input FROM projects WHERE git_host = ? AND repo_id = ?"
     (host, repo.glProjectId))
-  forM_ existing $ \(Only oldInput) ->
+  forM_ existing $ \(_, oldInput) ->
     unless (oldInput == flakeInput) $
       throwE ("This repository is already registered as " <> oldInput <> ". Use that name to update its registration.")
   collisions <- lift (query conn
@@ -142,9 +144,37 @@ registerProject cfg conn userIdVal host token repo org proj flakeInput prepare =
     (org, proj, flakeInput, host, repo.glProjectId))
   unless (collisions == [Only False]) $
     throwE "This project name is already registered to another repository. Choose another name."
+  blocked <- case (cfg.appRepository, plan) of
+    (Just _, Just _) -> lift $ do
+      conflicts <- query conn "SELECT EXISTS (SELECT FROM provider_publication AS p JOIN webhook_events AS e ON p.event_id = e.id JOIN projects AS r ON e.project_id = r.id WHERE r.flake_input <> ? OR p.targets <> '[]'::jsonb OR p.deploy_commit IS NOT NULL)" (Only flakeInput)
+      pure (conflicts == [Only True])
+    _ -> pure False
+  case (blocked, existing) of
+    (True, [(projectIdVal, _)]) -> do
+      lift (withTransaction conn (saveProjectToken conn userIdVal projectIdVal host token))
+      pure "The GitLab credential was renewed. The pending provider update or deployment can continue."
+    (True, _) ->
+      throwE "Another provider update is awaiting publication or deployment. Finish it before adding this project."
+    (False, _) ->
+      completeRegistration cfg conn userIdVal host token repo org proj flakeInput plan
+
+saveProjectToken :: Connection -> Int -> Int -> Text -> Text -> IO ()
+saveProjectToken conn userIdVal projectIdVal host token = do
+  _ <- execute conn "DELETE FROM gitlab_tokens WHERE project_id = ?" (Only projectIdVal)
+  _ <- execute conn "INSERT INTO gitlab_tokens (user_id, project_id, git_host, token, scopes) VALUES (?, ?, ?, ?, ?)" (userIdVal, projectIdVal, host, token, ("api read_repository" :: Text))
+  pure ()
+
+completeRegistration :: AppConfig -> Connection -> Int -> Text -> Text -> GitlabProject -> Text -> Text -> Text -> Maybe (AppConfig -> ExceptT Text IO ()) -> ExceptT Text IO Text
+completeRegistration cfg conn userIdVal host token repo org proj flakeInput plan = do
+  let url = repo.glProjectHttpUrl
   entries <- lift (projectGitCredentials conn)
   lift (writeCredentials cfg ((url, token) : filter ((/= url) . fst) entries))
-  prepare
+  publication <- case (cfg.appRepository, plan) of
+    (_, Nothing) -> pure Nothing
+    (Nothing, Just prepare) -> prepare cfg >> pure Nothing
+    (Just repository, Just prepare) -> do
+      (base, proposal) <- prepareRegistration cfg repository flakeInput prepare
+      pure (Just (repository, base, proposal))
   candidate <- lift (("project-" <>) <$> randomToken 24)
   (projectRow, address) <- ExceptT $ withTransaction conn $ do
     rows <- query conn
@@ -153,13 +183,23 @@ registerProject cfg conn userIdVal host token repo org proj flakeInput prepare =
     case rows of
       [projectRow :. Only address] -> do
         let ProjectRow { projectId = projectIdVal } = projectRow
-        _ <- execute conn "DELETE FROM gitlab_tokens WHERE project_id = ?" (Only projectIdVal)
-        _ <- execute conn "INSERT INTO gitlab_tokens (user_id, project_id, git_host, token, scopes) VALUES (?, ?, ?, ?, ?)" (userIdVal, projectIdVal, host, token, ("api read_repository" :: Text))
+        saveProjectToken conn userIdVal projectIdVal host token
         pure (Right (projectRow, address))
       _ -> pure (Left "Could not save the project registration. Check the service log and retry.")
-  ExceptT (ensureWebhook cfg conn host token repo.glProjectId projectRow address)
+  webhook <- lift (ensureWebhook cfg conn host token repo.glProjectId projectRow address)
+  case webhook of
+    Left reason -> do
+      forM_ publication $ \(_, _, proposal) -> lift $ do
+        pending <- query conn "SELECT EXISTS (SELECT FROM provider_publication WHERE proposed_commit = ?)" (Only proposal)
+        when (pending == [Only False]) (releaseProposal cfg proposal)
+      let deferred = maybe "" (const " This attempt did not queue a provider update.") publication
+      throwE ("The project registration was saved, but GitLab webhook setup failed." <> deferred
+        <> " Check Settings → Webhooks in the GitLab project and retry with the same Hostenv project name.\n" <> reason)
+    Right () -> lift $ forM_ publication $ \(repository, base, proposal) ->
+      withTransaction conn (queueRegistration conn repository projectRow.projectId base proposal)
   let AppConfig { appWebhookHost = webhookHost } = cfg
-  pure ("GitLab webhook configured at https://" <> webhookHost <> "/webhook/" <> address)
+  let queued = maybe "" (const " The provider update is queued for publication.") publication
+  pure ("GitLab webhook configured at https://" <> webhookHost <> "/webhook/" <> address <> "." <> queued)
 
 ensureWebhook :: AppConfig -> Connection -> Text -> Text -> Int64 -> ProjectRow -> Text -> IO (Either Text ())
 ensureWebhook cfg conn host token repoId projectRow address = do
@@ -248,19 +288,3 @@ ensureProjectPin cfg name host repo = do
       in maybe other (\declared -> KM.insert "$declared" (omitDeclared declared) other) (KM.lookup "$declared" other)
     omitDeclared (A.Object pins) = A.Object (KM.delete key pins)
     omitDeclared value = value
-
-projectGitCredentials :: Connection -> IO [(Text, Text)]
-projectGitCredentials conn =
-  query_ conn "SELECT projects.repo_url, gitlab_tokens.token FROM gitlab_tokens JOIN projects ON gitlab_tokens.project_id = projects.id WHERE gitlab_tokens.project_id IS NOT NULL ORDER BY projects.repo_url"
-
-writeGitCredentials :: AppConfig -> IO ()
-writeGitCredentials cfg =
-  case cfg.appDbConnString of
-    Nothing -> pure ()
-    Just _ -> withDb cfg projectGitCredentials >>= writeCredentials cfg
-
-writeCredentials :: AppConfig -> [(Text, Text)] -> IO ()
-writeCredentials cfg entries = do
-  checkGitCredentialsPath cfg
-  writePrivateFile cfg.appGitCredentialsPath (renderGitCredentials entries)
-  writePrivateFile (cfg.appGitCredentialsPath <> ".config") (renderGitAuthConfig entries)
