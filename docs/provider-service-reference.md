@@ -415,13 +415,12 @@ fingerprints and select **Replace trusted key and retry**.
 The service stores approved keys in its Unix account’s `~/.ssh/known_hosts`.
 It checks SSH access using the deployment user and connections in the saved
 plan before resuming queued deliveries. If authentication fails, set up the
-service account’s deployment credential. Select **Generate deployment key**
-if the service account has no SSH identity. Copy the public key shown into
-`provider.deployPublicKeys`, regenerate the plan and apply the node
-configurations with your existing deployment access. The private key is
-stored alongside the service’s Git configuration in the `deployment-ssh`
-directory and linked to the service account’s default OpenSSH Ed25519
-identity path. Select **Check access and retry** after authorising the key.
+service account’s deployment credential. Hostenv generates a deployment
+key during setup if it needs one. On an existing installation without a
+key, select **Generate deployment key**. The private key is stored alongside
+the service’s Git configuration in the `deployment-ssh` directory and linked
+to the service account’s default OpenSSH Ed25519 identity path.
+[Authorise the key and verify deployment access](provider-service-quickstart.md#5-set-up-deployment-ssh)
 Configure keys manually for connections through an SSH proxy or for entries
 managed outside the account’s default host-key file, then use the same check
 to resume the queue.
@@ -467,9 +466,9 @@ remote must have one push destination. If a private dependency uses a
    settings you still need into Tack.
 3. Select **Commit and push** to publish the reviewed changes to the
    branch shown on the page. Once the service has updated its clone,
-   select **Open projects**. To apply the reviewed plan, deploy it from
-   the provider checkout.
-   [Deploy to your server](provider-quickstart.md#6-deploy)
+   select **Set up deployment SSH**. Apply the reviewed plan from the
+   provider checkout using your existing deployment access.
+   [Verify deployment access](provider-service-quickstart.md#5-set-up-deployment-ssh)
 
 On the **Projects** page, migrated GitLab projects start as **Not registered**.
 Select **Set up automatic updates**, review the repository and confirm to

@@ -30,8 +30,8 @@ import System.IO (stderr)
 import System.IO.Temp (withSystemTempDirectory)
 
 import Hostenv.Provider.Command (commandErrorText, runCommand, runProviderGit)
-import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..), RepositoryIdentity(..), appWorkDir)
-import Hostenv.Provider.DB (withDb)
+import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..), appWorkDir)
+import Hostenv.Provider.DB (recordProviderPush, withDb)
 import Hostenv.Provider.Service
   ( CommandError(..), CommandOutput(..), DeployResult
   , WebhookConfig(..), WebhookError(..), WebhookResult
@@ -228,9 +228,7 @@ runPublication cfg repo eventId generation input report = runExceptT $ do
       lift $ withDb cfg $ \conn -> withTransaction conn $ do
         -- A webhook that arrives during the push is queued. The worker
         -- can recognise it once the confirmed transition is recorded.
-        when (base /= commit) $
-          void (execute conn "INSERT INTO provider_published_push (repository_host, repository_id, ref, before_commit, after_commit) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING"
-            (repo.identity.identityHost, repo.identity.identityId, target, base, commit))
+        recordProviderPush conn repo.identity target base commit
         void (execute conn "UPDATE provider_publication SET deploy_commit = ? WHERE event_id = ?" (commit, eventId))
       deploy commit targets
 

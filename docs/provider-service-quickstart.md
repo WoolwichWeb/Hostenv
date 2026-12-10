@@ -178,22 +178,43 @@ Select **Connect repository**. Hostenv clones the configured branch to
 existing fleet, restore the last deployed state if the files are missing.
 Hostenv uses it to keep the existing environment accounts.
 
-When the checkout is ready, you will see **Projects**, or the migration
-page if your provider uses ordinary Nix flake inputs.
-[Publish changes to the provider repository](provider-service-reference.md#publish-changes-to-the-provider-repository)
+When the checkout is ready, Hostenv opens **SSH host keys**. If your
+provider uses ordinary Nix flake inputs, complete the Tack migration first
+and select **Set up deployment SSH**.
 
-## 5. Check your first automatic deployment
+## 5. Set up deployment SSH
 
-Before adding a GitLab project, give the service account SSH access to your
-provider's deployment account on each server it will deploy to. Add the
-service account's SSH public key to `provider.deployPublicKeys`. To let
-the service deploy without a Nix signing key, set
-`provider.nodeRemoteBuild.SERVER_NAME = true;`, using the server name from
-`provider.nodeSystems`. Plan, deploy and push these changes from your
-provider checkout. In the service account's shell, check that SSH can
-connect to the deployment account without prompting. The service fetches
-the latest provider branch before preparing its next update.
+On **SSH host keys**, compare any fingerprints shown with a trusted copy
+from each deployment node before approving them. Hostenv generates a
+deployment key if the service account needs one. An existing SSH identity
+can be used if it is authorised on the nodes.
+[Verify a deployment node's fingerprint](provider-service-reference.md#approve-a-deployment-nodes-ssh-host-key)
+
+If Hostenv generated a key, select **Preview provider configuration change**,
+review the diff and select **Commit and push deployment key**. If the
+provider branch moves during review, select **Prepare again** to refresh
+the checkout and review the new diff.
+
+If the preview reports that a node's plan is missing the key, check whether
+another provider module overrides `provider.deployPublicKeys`. Update the
+list that supplies the node's deployment keys, regenerate the plan and push
+the changes. If the keys are defined outside the template's list, add the
+displayed key to the appropriate list manually. If the deployment key
+already has an entry with OpenSSH options,
+keep that entry and check that its options allow the service to sign in.
+
+To let the service deploy without a Nix signing key, set
+`provider.nodeRemoteBuild.SERVER_NAME = true;` for each server that needs
+to build remotely. Use the names in `provider.nodeSystems`. Regenerate the
+plan and push any changes to the provider branch.
 [Provider server and SSH settings](provider-reference.md#nodes-and-environment-placement)
+
+Pull the updated provider branch in your operator checkout and apply the
+node configurations with your existing deployment access. Back on **SSH host
+keys**, select **Check access and retry**, then open **Projects**.
+[Deploy to your server](provider-quickstart.md#6-deploy)
+
+## 6. Check your first automatic deployment
 
 On the **Projects** page, select **Add project from GitLab**. Choose a
 repository with a Hostenv project in `.hostenv/`. You need permission to

@@ -6,30 +6,57 @@
 {-# LANGUAGE TypeApplications #-}
 
 module Hostenv.Provider.Migration.Checkout
-  ( Preview(..)
+  ( Change(..)
+  , changeDescription
+  , Preview(..)
   , prepareCheckout
   , publishCheckout
   ) where
 
-import Control.Monad (unless, when)
+import Control.Exception (displayException, try)
+import Control.Monad (forM_, unless, when)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Except (ExceptT(..), catchE, runExceptT, throwE)
 import Control.Monad.Trans.Writer.Strict (WriterT(..), tell)
 import "cryptonite" Crypto.Hash (Digest, SHA256, hash)
 import qualified Data.Aeson as A
+import qualified Data.Map.Strict as Map
 import qualified Data.ByteString.Lazy as BL
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
+import qualified Data.Text.IO as TIO
+import Database.PostgreSQL.Simple (SqlError)
 import GHC.Generics (Generic)
-import System.Directory (XdgDirectory(XdgState), canonicalizePath, createDirectoryIfMissing, doesDirectoryExist, doesPathExist, getXdgDirectory, removeFile)
-import System.FilePath ((</>), makeRelative, normalise)
+import System.Directory (XdgDirectory(XdgState), canonicalizePath, createDirectoryIfMissing, doesDirectoryExist, doesPathExist, getXdgDirectory, pathIsSymbolicLink, removeFile)
+import System.FilePath ((</>), isAbsolute, makeRelative, normalise)
 import System.IO.Error (isDoesNotExistError, tryIOError)
 import System.Posix.Files (setFileMode)
 
 import Hostenv.Provider.Command (commandErrorText, runCommandSpec, runProviderGit)
-import Hostenv.Provider.Config (AppConfig(..), appWorkDir)
+import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..), appWorkDir)
+import Hostenv.Provider.DB (recordProviderPush, withDb)
+import Hostenv.Provider.Migration.DeploymentKey (addDeploymentKey, hasDeploymentKey, isDeploymentKey)
 import Hostenv.Provider.Service (CommandError, CommandOutput(..), CommandSpec(..))
+
+data Change = TackMigration | DeploymentKey Text
+
+changeDescription :: Change -> Text
+changeDescription TackMigration = "the Tack migration"
+changeDescription (DeploymentKey _) = "the deployment key change"
+
+changeDirectory :: Change -> FilePath
+changeDirectory TackMigration = "checkout"
+changeDirectory (DeploymentKey key) =
+  "deployment-key-" <> show (hash (TE.encodeUtf8 key) :: Digest SHA256)
+
+deploymentKey :: Change -> Maybe Text
+deploymentKey TackMigration = Nothing
+deploymentKey (DeploymentKey key) = Just key
+
+commitMessage :: Change -> Text
+commitMessage TackMigration = "Migrate the Hostenv provider to Tack."
+commitMessage (DeploymentKey _) = "Authorise the Hostenv provider service deployment key."
 
 data Preview = Preview
   { tree :: Text
@@ -106,20 +133,27 @@ remoteGit cfg directory args = case cfg.appRepository of
   Just _ -> commandOutput (runProviderGit cfg directory args)
   Nothing -> git directory args
 
-readUpstream :: AppConfig -> FilePath -> Work (Upstream, Text)
-readUpstream cfg root = do
+readUpstream :: AppConfig -> Change -> FilePath -> Work (Upstream, Text)
+readUpstream cfg change root = do
   branch <- currentBranch root
   target <- git root ["for-each-ref", "--format=%(upstream:remotename)%00%(upstream:remoteref)", "refs/heads/" <> branch]
   let (remote, separatorAndRef) = T.breakOn "\0" target
       ref = T.strip (T.drop 1 separatorAndRef)
   unless (not (T.null remote) && remote /= "." && "refs/heads/" `T.isPrefixOf` ref) $
-    throwE "Set an upstream remote branch on the provider checkout before migrating."
+    throwE "Set an upstream remote branch on the provider checkout before preparing the change."
   destinations <- T.lines <$> remoteGit cfg root ["remote", "get-url", "--push", "--all", "--", remote]
   case destinations of
     [destination] -> do
+      case (change, cfg.appRepository) of
+        (DeploymentKey _, Just repository) -> do
+          fetchUrls <- T.lines <$> remoteGit cfg root ["remote", "get-url", "--all", "--", remote]
+          unless (branch == repository.branch && ref == "refs/heads/" <> repository.branch
+                  && remote == "origin" && fetchUrls == [repository.url] && destination == repository.url) $
+            throwE "The checkout's upstream differs from the configured provider repository or branch. Restore the configured origin and branch before preparing or publishing the deployment key change."
+        _ -> pure ()
       let digest = T.pack (show (hash (TE.encodeUtf8 destination) :: Digest SHA256))
       pure (Upstream branch remote ref digest, destination)
-    _ -> throwE "Configure a single push destination for the provider's upstream remote before migrating."
+    _ -> throwE "Configure a single push destination for the provider's upstream remote before preparing the change."
 
 currentBranch :: FilePath -> Work Text
 currentBranch root = T.strip <$> git root ["symbolic-ref", "--short", "HEAD"]
@@ -129,29 +163,66 @@ migrationPaths directory = do
   root <- T.unpack . T.strip <$> git directory ["rev-parse", "--show-toplevel"]
   stateHome <- io (getXdgDirectory XdgState "hostenv-provider-service")
   let checkoutHash = show (hash (TE.encodeUtf8 (T.pack root)) :: Digest SHA256)
-  pure (root, stateHome </> checkoutHash, makeRelative root directory)
+  let relative = makeRelative root directory
+  when (isAbsolute relative) $
+    throwE "flakeRoot points outside the provider checkout. Check the service configuration before preparing a change."
+  pure (root, stateHome </> checkoutHash, relative)
 
 requireClean :: FilePath -> FilePath -> Work ()
 requireClean root relative = do
   status <- git root ["status", "--porcelain", "-z", "--untracked-files=all"]
   let lock = "?? " <> T.pack (normalise (relative </> ".hostenv-provider-service.lock"))
   unless (all (\entry -> T.null entry || entry == lock) (T.splitOn "\0" status)) $
-    throwE "The provider checkout has local changes. Commit or set them aside before migrating."
+    throwE "The provider checkout has local changes. Commit or set them aside before preparing the change."
 
 ignoreMissing :: IO () -> IO ()
 ignoreMissing action = do
   result <- tryIOError action
   either (\err -> unless (isDoesNotExistError err) (ioError err)) pure result
 
-prepareCheckout :: AppConfig -> IO (Either Text Preview, Text)
-prepareCheckout cfg = runWork $ do
+newtype NodeDeploymentKeys = NodeDeploymentKeys (Map.Map Text [Text])
+
+instance A.FromJSON NodeDeploymentKeys where
+  parseJSON = A.withObject "deployment plan" $ \plan -> do
+    nodes <- plan A..: "nodes"
+    NodeDeploymentKeys <$> traverse (A.withObject "node" $ \node -> do
+      provider <- node A..: "provider"
+      provider A..:? "deployPublicKeys" A..!= []) nodes
+
+checkPlannedKey :: FilePath -> Text -> Bool -> Work ()
+checkPlannedKey directory key edited = do
+  let path = "generated/plan.json"
+  NodeDeploymentKeys nodes <- io (BL.readFile (directory </> path)) >>= decodeJson (T.pack path)
+  let names predicate = T.intercalate ", " (Map.keys (Map.filter predicate nodes))
+      restricted = names (any (\entry -> isDeploymentKey key entry && not (hasDeploymentKey key entry)))
+      missing = names (not . any (hasDeploymentKey key))
+  unless (T.null restricted) $
+    throwE ("The deployment key already has an entry with SSH options in " <> T.pack path <> " for " <> restricted
+      <> ". Keep that entry and its options. Check SSH access or review the existing restrictions in the provider configuration.")
+  when edited $ do
+    when (Map.null nodes) $
+      throwE ("No deployment nodes are listed in " <> T.pack path <> ". Configure a deployment node and prepare the change again.")
+    unless (T.null missing) $
+      throwE ("The deployment key is missing from " <> T.pack path <> " for " <> missing
+        <> ". Check for a provider module overriding provider.deployPublicKeys. Add the key to the effective list, then regenerate the plan and check SSH access after applying the node configurations.")
+
+prepareCheckout :: AppConfig -> Change -> IO (Either Text Preview, Text)
+prepareCheckout cfg change = runWork $ do
   directory <- io (canonicalizePath (appWorkDir cfg))
   (root, state, relative) <- migrationPaths directory
-  let worktree = state </> "checkout"
+  let worktree = state </> changeDirectory change
       candidate = normalise (worktree </> relative)
-      snapshotPath = state </> "preview.json"
+      snapshotPath = worktree <> ".json"
   requireClean root relative
-  (upstream, _) <- readUpstream cfg root
+  (upstream, _) <- readUpstream cfg change root
+  forM_ (deploymentKey change) $ \_ -> do
+    logStep "Refreshing the service checkout from the provider branch."
+    _ <- remoteGit cfg root ["fetch", "--no-tags", "--", upstream.remote, upstream.ref]
+    remoteTip <- revision root "FETCH_HEAD"
+    gitLogged root ["merge", "--ff-only", remoteTip]
+    current <- revision root "HEAD"
+    unless (current == remoteTip) $
+      throwE "The service checkout is ahead of the configured provider branch. Review its local commits before preparing a deployment key change."
   base <- revision root "HEAD"
   io (createDirectoryIfMissing True state >> setFileMode state 0o700)
   io (ignoreMissing (removeFile snapshotPath))
@@ -159,6 +230,34 @@ prepareCheckout cfg = runWork $ do
   when exists (gitLogged root ["worktree", "remove", "--force", T.pack worktree])
   logStep "Preparing a separate checkout of the provider."
   gitLogged root ["worktree", "add", "--detach", T.pack worktree, base]
+  warnings <- case change of
+    TackMigration -> migrateToTack candidate
+    DeploymentKey key -> do
+      worktreeRoot <- io (canonicalizePath worktree)
+      directoryInWorktree <- io (canonicalizePath candidate)
+      when (isAbsolute (makeRelative worktreeRoot directoryInWorktree)) $
+        throwE "flakeRoot points outside the preview checkout after refreshing the provider branch. Check the service configuration and prepare the change again."
+      checkPlannedKey candidate key False
+      let flake = candidate </> "flake.nix"
+      symbolic <- io (pathIsSymbolicLink flake)
+      when symbolic $
+        throwE "flake.nix is a symbolic link. Add the displayed key to provider.deployPublicKeys in the provider configuration and regenerate the plan."
+      source <- io (TIO.readFile flake)
+      updated <- either throwE pure (addDeploymentKey key source)
+      io (TIO.writeFile flake updated)
+      gitLogged candidate ["add", "--", "flake.nix"]
+      pure []
+  logStep "Generating the deployment plan."
+  logged candidate "nix" ["run", ".#hostenv-provider", "--", "plan"]
+  forM_ (deploymentKey change) $ \key -> checkPlannedKey candidate key True
+  gitLogged candidate ["add", "-A", "--", "generated"]
+  tree <- T.strip <$> git candidate ["write-tree"]
+  diff <- git candidate ["diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color"]
+  io (BL.writeFile snapshotPath (A.encode (Snapshot base upstream tree)))
+  pure (Preview tree diff (upstream.remote <> " " <> upstream.ref) warnings)
+
+migrateToTack :: FilePath -> Work [Text]
+migrateToTack candidate = do
   imported <- command candidate "hostenv-provider" ["migrate-tack", "--json"]
   warnings <- decodeJson @[Text] "the Tack migration warnings" (BL.fromStrict (TE.encodeUtf8 imported))
   mapM_ (logStep . ("Warning. " <>)) warnings
@@ -166,62 +265,71 @@ prepareCheckout cfg = runWork $ do
   logged candidate "tack" ["update"]
   gitLogged candidate ["rm", "--ignore-unmatch", "--", "flake.lock"]
   gitLogged candidate ["add", "-A", "--", "flake.nix", ".tack"]
-  logStep "Generating the deployment plan from Tack."
-  logged candidate "nix" ["run", ".#hostenv-provider", "--", "plan"]
-  gitLogged candidate ["add", "-A", "--", "generated"]
-  tree <- T.strip <$> git candidate ["write-tree"]
-  diff <- git candidate ["diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color"]
-  io (BL.writeFile snapshotPath (A.encode (Snapshot base upstream tree)))
-  pure (Preview tree diff (upstream.remote <> " " <> upstream.ref) warnings)
+  pure warnings
 
-publishCheckout :: AppConfig -> Text -> IO (Either Text (), Text)
-publishCheckout cfg reviewedTree = runWork $ do
+publishCheckout :: AppConfig -> Change -> Text -> IO (Either Text (), Text)
+publishCheckout cfg change reviewedTree = runWork $ do
   directory <- io (canonicalizePath (appWorkDir cfg))
   (root, state, relative) <- migrationPaths directory
-  let worktree = state </> "checkout"
+  let worktree = state </> changeDirectory change
       candidate = normalise (worktree </> relative)
-      snapshotPath = state </> "preview.json"
-  snapshot <- io (BL.readFile snapshotPath) >>= decodeJson @Snapshot "the saved migration preview"
-  (upstream, pushDestination) <- readUpstream cfg root
+      snapshotPath = worktree <> ".json"
+  snapshot <- io (BL.readFile snapshotPath) >>= decodeJson @Snapshot "the saved preview"
+  (upstream, pushDestination) <- readUpstream cfg change root
   base <- revision root "HEAD"
   unless (reviewedTree == snapshot.reviewedTree && upstream == snapshot.upstream && base == snapshot.base) $
-    throwE "The provider branch, upstream or reviewed migration has changed. Prepare a new migration."
+    throwE "The provider branch, upstream or reviewed change has changed. Prepare a new preview."
   requireClean root relative
   preparedTree <- T.strip <$> git candidate ["write-tree"]
   unless (preparedTree == reviewedTree) $
-    throwE "The prepared migration has changed. Prepare a new migration."
+    throwE "The prepared change has changed. Prepare a new preview."
   previous <- revision candidate "HEAD"
   when (previous == base) $ do
     logStep "Committing the reviewed changes."
-    gitLogged candidate ["-c", "user.name=Hostenv", "-c", "user.email=hostenv@localhost", "commit", "-m", "Migrate the Hostenv provider to Tack."]
+    gitLogged candidate ["-c", "user.name=Hostenv", "-c", "user.email=hostenv@localhost", "commit", "-m", commitMessage change]
   headCommit <- revision candidate "HEAD"
   parent <- revision candidate "HEAD^"
   committedTree <- revision candidate "HEAD^{tree}"
   unless (parent == base && committedTree == reviewedTree) $
-    throwE "The migration commit differs from the reviewed changes. Prepare a new migration."
+    throwE "The commit differs from the reviewed changes. Prepare a new preview."
   let atPushDestination args = remoteGit cfg root args `catchE` (throwE . T.replace pushDestination upstream.remote)
   lookupDestination <- atPushDestination ["ls-remote", "--get-url", "--", pushDestination]
   unless (T.strip lookupDestination == pushDestination) $
-    throwE "Git rewrites the push destination when reading it. Review the remote URL configuration before migrating."
+    throwE "Git rewrites the push destination when reading it. Review the remote URL configuration before preparing the change."
   remoteHead <- atPushDestination ["ls-remote", "--refs", "--", pushDestination, upstream.ref]
   verifiedTip <- case T.words remoteHead of
     [commit, ref] | ref == upstream.ref && (commit == base || commit == headCommit) -> pure commit
     [] -> throwE "The branch is missing from the push destination. Restore or configure the upstream branch before publishing."
-    _ -> throwE "The upstream branch has moved. Review it and update the checkout before preparing a new migration."
-  (currentUpstream, _) <- readUpstream cfg root
+    _ -> throwE $ case change of
+      TackMigration -> "The upstream branch has moved. Review it and update the checkout before preparing a new preview."
+      DeploymentKey _ -> "The upstream branch has moved. Select Prepare again to refresh the checkout and review a new preview."
+  (currentUpstream, _) <- readUpstream cfg change root
   unless (currentUpstream == upstream) $
-    throwE "The provider's push destination changed. Prepare a new migration."
-  logStep "Pushing the migration commit to the configured upstream."
-  pushed <- remoteGit cfg root ["push", "--no-follow-tags", "--force-with-lease=" <> upstream.ref <> ":" <> verifiedTip,
-                                "--", upstream.remote, headCommit <> ":" <> upstream.ref]
-  unless (T.null pushed) (logStep pushed)
+    throwE "The provider's push destination changed. Prepare a new preview."
+  logStep "Pushing the commit to the configured upstream."
+  when (verifiedTip /= headCommit) $ do
+    pushed <- remoteGit cfg root ["push", "--no-follow-tags", "--force-with-lease=" <> upstream.ref <> ":" <> verifiedTip,
+                                  "--", upstream.remote, headCommit <> ":" <> upstream.ref]
+      `catchE` \err -> do
+        logStep err
+        throwE ("Git did not confirm the push of " <> headCommit <> " to " <> upstream.ref
+          <> ". Check the branch and publication log before retrying. The service checkout has not been updated.")
+    unless (T.null pushed) (logStep pushed)
+  forM_ (deploymentKey change) $ \_ ->
+    forM_ cfg.appRepository $ \repo -> do
+      saved <- io $ try @SqlError $ withDb cfg $ \conn ->
+        recordProviderPush conn repo.identity upstream.ref base headCommit
+      case saved of
+        Left err -> throwE ("The change was pushed, but its webhook suppression record could not be saved. Retry publishing the same preview to record "
+          <> headCommit <> ". " <> T.pack (displayException err))
+        Right () -> pure ()
   logStep "Updating the service checkout to the published commit."
   branch <- currentBranch root
   headBeforeMerge <- revision root "HEAD"
   unless (branch == upstream.branch && headBeforeMerge == base) $
-    throwE "The migration was pushed but the service checkout changed. Review its branch and fast-forward it to the published commit."
-  requireClean root relative
-  gitLogged root ["merge", "--ff-only", headCommit]
+    throwE "The change was pushed but the service checkout changed. Review its branch and fast-forward it to the published commit."
+  (requireClean root relative >> gitLogged root ["merge", "--ff-only", headCommit])
+    `catchE` \err -> throwE ("The change was pushed but the service checkout could not be updated. Review it and fast-forward it to " <> headCommit <> ". " <> err)
   logStep ("Published " <> headCommit <> ".")
   (gitLogged root ["worktree", "remove", T.pack worktree] >> io (removeFile snapshotPath))
-    `catchE` \err -> logStep ("Could not remove the migration worktree. The provider checkout is already updated. " <> err)
+    `catchE` \err -> logStep ("Could not remove the preview worktree. The provider checkout is already updated. " <> err)

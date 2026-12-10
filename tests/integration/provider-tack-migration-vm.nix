@@ -248,6 +248,7 @@ pkgs.testers.runNixOSTest {
         provider
         pkgs.git
         pkgs.nix
+        pkgs.openssh
         tack
       ];
       serviceConfig.ExecStart = "${service}/bin/hostenv-provider-service --config ${configFile}";
@@ -441,7 +442,15 @@ pkgs.testers.runNixOSTest {
       curl --fail --silent --unix-socket "$socket" -b hostenv_session=admin -d csrf=fixture-csrf -d "tree=$tree" "$url"
     """)
     controller.wait_until_succeeds("curl --fail --silent --unix-socket /run/hostenv-provider.sock -b hostenv_session=admin http://localhost/ui | grep -F 'Add project from GitLab'")
-    controller.wait_until_succeeds(migration_page + " | grep -F 'Open projects'")
+    controller.wait_until_succeeds(migration_page + " | grep -F 'Set up deployment SSH'")
+    controller.succeed("""
+      set -eu
+      key=/root/provider-state/deployment-ssh/id_ed25519
+      test "$(readlink /root/.ssh/id_ed25519)" = "$key"
+      test "$(stat -c %a "$key")" = 600
+      curl --fail --silent --unix-socket /run/hostenv-provider.sock -b hostenv_session=admin http://localhost/ui/host-keys > /root/host-keys.html
+      grep -Fq "$(cut -d' ' -f1,2 "$key.pub")" /root/host-keys.html
+    """)
     controller.succeed("""
       curl --fail --silent --unix-socket /run/hostenv-provider.sock -b hostenv_session=admin http://localhost/ui > /root/projects.html
       grep -Fq fixture__site /root/projects.html

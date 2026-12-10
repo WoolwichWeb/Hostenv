@@ -8,6 +8,7 @@ module Hostenv.Provider.HostKeys
   , NodeTrust(..)
   , DeploymentIdentity(..)
   , deploymentIdentity
+  , ensureDeploymentIdentity
   , generateDeploymentIdentity
   , keyFingerprints
   , checkHostKeys
@@ -285,6 +286,11 @@ readPublicIdentity key = do
   else pure damaged
   where
     damaged = Left "The service’s deployment key is incomplete. Restore the private key and its public key in the service state directory."
+
+ensureDeploymentIdentity :: AppConfig -> IO (Either Text ())
+ensureDeploymentIdentity cfg = runExceptT $ do
+  status <- ExceptT (deploymentIdentity cfg)
+  when (status == GenerateIdentity) (ExceptT (generateDeploymentIdentity cfg))
 
 generateDeploymentIdentity :: AppConfig -> IO (Either Text ())
 generateDeploymentIdentity cfg = identityIO $ runExceptT $ do

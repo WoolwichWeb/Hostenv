@@ -13,7 +13,7 @@ import qualified Network.Wai as Wai
 import Network.Wai (Application, responseLBS)
 
 import Hostenv.Provider.Config (AppConfig(..), normalizeBasePath)
-import Hostenv.Provider.Migration (Migration)
+import Hostenv.Provider.Migration (ReviewedChange)
 import Hostenv.Provider.UI.Helpers (respondRedirect)
 import Hostenv.Provider.UI.Handlers
   ( handleAddProjectGet
@@ -29,14 +29,14 @@ import Hostenv.Provider.UI.Handlers
   )
 
 
-uiApp :: AppConfig -> Bool -> Maybe (Migration, IO ()) -> Maybe Application -> Application
-uiApp cfg active migration setup req respond = do
+uiApp :: AppConfig -> Bool -> Maybe (ReviewedChange, IO ()) -> Maybe ReviewedChange -> Maybe Application -> Application
+uiApp cfg active migration deploymentKey setup req respond = do
   let AppConfig { appUiBasePath = basePath } = cfg
   case stripBasePath basePath (Wai.pathInfo req) of
     Nothing -> respond (responseLBS status404 [] "")
     Just ["setup"] | Just form <- setup -> form req respond
     Just [] | Just _ <- setup -> respondRedirect respond cfg "/setup"
-    Just rest -> routeUi cfg active migration rest req respond
+    Just rest -> routeUi cfg active migration deploymentKey rest req respond
 
 stripBasePath :: Text -> [Text] -> Maybe [Text]
 stripBasePath base segments =
@@ -47,8 +47,8 @@ stripBasePath base segments =
           (prefix, remainder) | prefix == baseSegs -> Just remainder
           _ -> Nothing
 
-routeUi :: AppConfig -> Bool -> Maybe (Migration, IO ()) -> [Text] -> Application
-routeUi cfg active migration segments req respond =
+routeUi :: AppConfig -> Bool -> Maybe (ReviewedChange, IO ()) -> Maybe ReviewedChange -> [Text] -> Application
+routeUi cfg active migration deploymentKey segments req respond =
   case segments of
     [] ->
       case Wai.requestMethod req of
@@ -74,7 +74,7 @@ routeUi cfg active migration segments req respond =
     ["migration"] | Just (job, activate) <- migration ->
       handleMigration cfg job activate req respond
     ["host-keys"] | active, Wai.requestMethod req `elem` [methodGet, methodPost] ->
-      handleHostKeys cfg req respond
+      handleHostKeys cfg deploymentKey req respond
     ["register-project"] | active, Wai.requestMethod req `elem` [methodGet, methodPost] ->
       handleRegisterProject cfg req respond
     ["add-project"] | active ->
