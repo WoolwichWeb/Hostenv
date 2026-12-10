@@ -65,15 +65,15 @@ data Command
         { node :: Maybe Text
         , token :: Maybe Text
         , zone :: Maybe Text
-        , signingKeyFile :: Maybe Text
         , remoteBuild :: Bool
         , skipVerification :: Bool
         , skipMigrations :: [Text]
         , migrationSources :: [Text]
         , ignoreMigrationErrors :: Bool
+        , signingKeyFile :: Maybe Text
         , dryRun :: Bool
         }
-    | CmdDeployProfile Text Text (Maybe Text)
+    | CmdDeployProfile Text (Maybe Text) (Maybe Text) Bool
 
 data TackMigrationMode = PreviewTack | ApplyTack | ApplyTackJson
     deriving (Eq)
@@ -157,8 +157,7 @@ cliParser =
         <$> OA.hsubparser
             ( OA.command "plan" (OA.info (CmdPlan <$> dryRunOpt <*> updateProjectsOpt <*> webhookProjectOpt) (OA.progDesc "Generate the provider plan, state, and deployment flake"))
                 <> OA.command "migrate-tack" (OA.info migrateTackParser (OA.progDesc "Convert this provider checkout to Tack"))
-                <> OA.command "deploy" (OA.info (CmdDeploy <$> nodeOpt <*> tokenOpt <*> zoneOpt <*> signingKeyFileOpt <*> remoteBuildOpt <*> skipVerificationOpt <*> skipMigrationsOpt <*> migrationSourceOpt <*> ignoreMigrationErrorsOpt <*> dryRunOpt) (OA.progDesc "Deploy provider nodes and environments"))
-                <> OA.command "deploy-profile" (OA.info profileParser (OA.progDesc "Deploy one existing environment profile"))
+                <> OA.command "deploy" (OA.info deployParser (OA.progDesc "Deploy the fleet, one node or one existing environment"))
             )
 
 migrateTackParser :: OA.Parser Command
@@ -170,12 +169,22 @@ migrateTackParser =
                 <|> pure ApplyTack
             )
 
-profileParser :: OA.Parser Command
-profileParser =
-    CmdDeployProfile
-        <$> (T.pack <$> OA.strOption (OA.long "node" <> OA.metavar "NODE"))
-        <*> (T.pack <$> OA.strOption (OA.long "environment" <> OA.metavar "ENVIRONMENT"))
+deployParser :: OA.Parser Command
+deployParser =
+    ( (CmdDeployProfile <$> environmentOpt <*> OA.optional expectedNodeOpt)
+        <|> (CmdDeploy <$> nodeOpt <*> tokenOpt <*> zoneOpt <*> remoteBuildOpt <*> skipVerificationOpt <*> skipMigrationsOpt <*> migrationSourceOpt <*> ignoreMigrationErrorsOpt)
+    )
         <*> signingKeyFileOpt
+        <*> dryRunOpt
+  where
+    expectedNodeOpt =
+        T.pack <$> OA.strOption
+            (OA.long "expected-node" <> OA.metavar "NODE" <> OA.help "With --environment, require the profile to be assigned to this node")
+
+environmentOpt :: OA.Parser Text
+environmentOpt =
+    T.pack <$> OA.strOption
+        (OA.long "environment" <> OA.metavar "PROFILE" <> OA.help "Deploy this existing environment profile on its assigned node")
 
 updateProjectsOpt :: OA.Parser (Maybe [Text])
 updateProjectsOpt =
@@ -2917,20 +2926,39 @@ runDeploy mNode mCfTokenOverride mCfZoneOverride mSigningKeyPath forceRemoteBuil
 
 -- Profile-only deployments are for existing accounts. The full deploy
 -- command handles placement, system profiles and environment migrations.
-runDeployProfile :: Text -> Text -> Maybe Text -> IO ()
-runDeployProfile nodeName profile mSigningKeyPath = do
-    unless (validName nodeName && validName profile && profile /= "system") $
-        failed 1 "Specify a deployment node and an environment profile name."
-    raw <- BL.readFile "generated/plan.json"
-    plan <- either (failed 1 . ("Could not read generated/plan.json. " <>) . T.pack) pure (A.eitherDecode' raw)
+runDeployProfile :: Text -> Maybe Text -> Maybe Text -> Bool -> IO ()
+runDeployProfile profile expectedNode mSigningKeyPath dryRun = do
+    unless (validName profile && profile /= "system") $
+        profileDeployFailure 1 "Specify an environment profile from generated/plan.json with --environment."
+    unless (all validName expectedNode) $
+        profileDeployFailure 1 "Specify a node name from generated/plan.json with --expected-node."
+    readPlan <- tryIOError (BL.readFile "generated/plan.json")
+    raw <- either (profileDeployFailure 1 . ("Could not read generated/plan.json. Review or regenerate the provider plan. " <>) . T.pack . show) pure readPlan
+    plan <- either (profileDeployFailure 1 . ("Could not read generated/plan.json. " <>) . T.pack) pure (A.eitherDecode' raw)
     let env = lookupObj "environments" plan >>= KM.lookup (K.fromText profile)
     environment <- case env of
         Just value -> case A.fromJSON value :: A.Result EnvInfo of
-            A.Success info | info.node == nodeName && info.userName == profile -> pure info
-            _ -> failed 3 "The environment is missing from this node in generated/plan.json. Review the plan and run a full deployment."
-        Nothing -> failed 3 "The environment is missing from generated/plan.json. Review the plan and run a full deployment."
-    host <- maybe (failed 1 "generated/plan.json is missing hostenvHostname. Regenerate the plan.") pure (lookupText "hostenvHostname" plan)
-    let flakeRef = "generated/."
+            A.Success info | validName info.node && info.userName == profile -> pure info
+            _ -> profileDeployFailure 3 ("The plan entry for " <> profile <> " needs a valid node and matching account. Review generated/plan.json and regenerate the plan.")
+        Nothing -> profileDeployFailure 3 ("Environment profile " <> profile <> " is missing from generated/plan.json. Review the plan and use an existing profile name.")
+    let nodeName = environment.node
+    forM_ expectedNode $ \expected ->
+        unless (nodeName == expected) $
+            profileDeployFailure 3 ("Environment profile " <> profile <> " is assigned to " <> nodeName <> " in generated/plan.json. Expected " <> expected <> ". Review the plan before deploying.")
+    if dryRun
+        then printProviderLine ("Would deploy environment profile " <> profile <> " on " <> nodeName <> ".")
+        else do
+            printProviderLine ("Deploying environment profile " <> profile <> " on " <> nodeName <> ".")
+            deployExistingProfile plan environment mSigningKeyPath
+  where
+    validName name = not (T.null name) && T.all (\c -> isAlphaNum c || c == '-' || c == '_') name
+
+deployExistingProfile :: KM.KeyMap A.Value -> EnvInfo -> Maybe Text -> IO ()
+deployExistingProfile plan environment mSigningKeyPath = do
+    host <- maybe (profileDeployFailure 1 "generated/plan.json is missing hostenvHostname. Regenerate the plan.") pure (lookupText "hostenvHostname" plan)
+    let nodeName = environment.node
+        profile = environment.userName
+        flakeRef = "generated/."
         target = nodeName <> "." <> profile
         path = deployProfilePathInstallableAt flakeRef nodeName profile
         resolveNode = nodeConnectionFor plan host
@@ -2941,14 +2969,14 @@ runDeployProfile nodeName profile mSigningKeyPath = do
 
     (code, out, err) <- runRemoteOutput (mkSshTarget user (resolveNode nodeName)) ["id", "-u", "--", profile]
     unless (code == ExitSuccess) $
-        failed 1 ("Could not check the account for " <> profile <> " on " <> nodeName <> ". Check SSH access and whether the account exists. " <> T.strip err)
+        profileDeployFailure 1 ("Could not check the account for " <> profile <> " on " <> nodeName <> ". Check SSH access and whether the account exists. " <> T.strip err)
     unless (T.strip out == T.pack (show environment.uid)) $
-        failed 3 "The existing account UID differs from generated/plan.json. Review the placement and run a full deployment."
+        profileDeployFailure 3 "The existing account UID differs from generated/plan.json. Review the placement and run a full deployment."
 
     key <- if useRemote then pure Nothing else Just <$> ensureSigningKeyInfo host mSigningKeyPath
     forM_ key $ \signingKey ->
         unless (signingKey.publicKey `elem` planTrustedPublicKeys plan) $
-            failed 1 "The local signing key is absent from provider.nixSigning.trustedPublicKeys. Configure a trusted key before deploying."
+            profileDeployFailure 1 "The local signing key is absent from provider.nixSigning.trustedPublicKeys. Configure a trusted key before deploying."
     preflight <- runNodeDeployPreflight resolveNode user nodeName (not useRemote) ((.publicKey) <$> key)
     forM_ preflight $ \failure -> do
         printProviderErrLine ("Preflight check failed on " <> failure.failureNode <> ". " <> failure.failureReason)
@@ -2958,9 +2986,9 @@ runDeployProfile nodeName profile mSigningKeyPath = do
         result <- signInstallable signingKey path target
         unless (result == ExitSuccess) (Sh.exitWith result)
     Sh.procs "nix" ["run", flakeRef <> "#deploy-rs", "--", "--checksigs", flakeRef <> "#" <> quoteDeployTarget target] Sh.empty
-  where
-    validName name = not (T.null name) && T.all (\c -> isAlphaNum c || c == '-' || c == '_') name
-    failed status reason = printProviderErrLine reason >> Sh.exitWith (ExitFailure status)
+
+profileDeployFailure :: Int -> Text -> IO a
+profileDeployFailure status reason = printProviderErrLine reason >> Sh.exitWith (ExitFailure status)
 
 quoteDeployTarget :: Text -> Text
 quoteDeployTarget deployTarget =
@@ -3025,8 +3053,8 @@ main = do
                 Right (Left (ProjectUpdates.WebhookFleetDeployRequired reason)) -> planFailure 3 reason
                 Right (Right targets) -> forM_ webhookProject $ \_ -> BLC.putStrLn (A.encode targets)
         CmdMigrateTack importOnly mode -> runTackMigration importOnly mode
-        CmdDeployProfile nodeName profile mSigningKeyPath -> runDeployProfile nodeName profile mSigningKeyPath
-        CmdDeploy mNode mTok mZone mSigningKeyPath forceRemoteBuild skipVerification skipMigrations migrationSources ignoreMigrationErrors dryRun ->
+        CmdDeployProfile profile expectedNode mSigningKeyPath dryRun -> runDeployProfile profile expectedNode mSigningKeyPath dryRun
+        CmdDeploy mNode mTok mZone forceRemoteBuild skipVerification skipMigrations migrationSources ignoreMigrationErrors mSigningKeyPath dryRun ->
             runDeploy mNode mTok mZone mSigningKeyPath forceRemoteBuild skipVerification skipMigrations migrationSources ignoreMigrationErrors dryRun
   where
     planFailure status reason = printProviderErrLine reason >> Sh.exitWith (ExitFailure status)

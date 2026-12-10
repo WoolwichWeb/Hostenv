@@ -62,6 +62,77 @@ in
     echo ok > "$out"
   '';
 
+  provider-cli-environment-deploy = pkgs.runCommand "provider-cli-environment-deploy" { } ''
+    set -euo pipefail
+    cli=${cliPkg}/bin/hostenv-provider
+    mkdir generated fake-bin
+    cat > generated/plan.json <<'EOF'
+    {
+      "hostenvHostname": "hosting.test",
+      "nodeRemoteBuild": { "backend-b": true },
+      "environments": {
+        "acme-test": {
+          "hostenv": {
+            "userName": "acme-test",
+            "runtimeDir": "/run/hostenv/user/acme-test",
+            "hostname": "acme-test.hosting.test"
+          },
+          "uid": 2000,
+          "node": "backend-b"
+        }
+      }
+    }
+    EOF
+    cat > fake-bin/nix <<'EOF'
+    #!${pkgs.runtimeShell}
+    printf 'nix %s\n' "$*" >> calls
+    EOF
+    cat > fake-bin/ssh <<'EOF'
+    #!${pkgs.runtimeShell}
+    script="$(cat)"
+    printf 'ssh %s\n%s\n' "$*" "$script" >> calls
+    case "$* $script" in
+      *backend-b.hosting.test*"'id' '-u' '--' 'acme-test'"*) printf '2000\n' ;;
+      *backend-b.hosting.test*/etc/os-release*) printf 'ID=nixos\n' ;;
+      *) echo "Unexpected SSH call in environment deployment: $* $script" >&2; exit 1 ;;
+    esac
+    EOF
+    chmod +x fake-bin/*
+    export PATH="$PWD/fake-bin:$PATH"
+
+    preview="$("$cli" deploy --dry-run --environment acme-test)"
+    [[ "$preview" == *acme-test*backend-b* ]]
+    "$cli" deploy --expected-node backend-b --environment acme-test --dry-run
+
+    expect_failure() {
+      local expected="$1" status=0
+      shift
+      "$cli" "$@" > result 2>&1 || status=$?
+      if [[ "$status" != "$expected" || -e calls ]]; then
+        echo "Expected '$*' to exit $expected without invoking Nix or SSH. Got $status." >&2
+        cat result >&2
+        if [[ -e calls ]]; then cat calls >&2; fi
+        exit 1
+      fi
+    }
+    expect_failure 1 deploy --node backend-b --environment acme-test
+    expect_failure 1 deploy --environment acme-test --node backend-b
+    expect_failure 1 deploy --expected-node backend-b
+    expect_failure 3 deploy --environment acme-test --expected-node backend-a
+    grep -F backend-a result
+    grep -F backend-b result
+    expect_failure 3 deploy --environment missing
+
+    "$cli" deploy --environment acme-test
+    grep '^nix run ' calls > deploy-calls
+    if [[ "$(cat deploy-calls)" != 'nix run generated/.#deploy-rs -- --checksigs generated/.#"backend-b"."acme-test"' ]]; then
+      echo 'Expected deploy-rs to activate only acme-test on backend-b.' >&2
+      cat calls >&2
+      exit 1
+    fi
+    echo ok > "$out"
+  '';
+
   provider-cli-cleanup-only-system-targets = pkgs.runCommand "provider-cli-cleanup-only-system-targets" { nativeBuildInputs = providerCliPackage.runtimeInputs; } ''
     set -euo pipefail
 

@@ -212,7 +212,8 @@ new generation. Use the worker’s journal for deployment outcomes.
 The project can update its own Hostenv configuration. If its `hostenv`
 input follows the provider’s infrastructure pin, update that pin to upgrade
 the provider-service code. Install the separate worker and update the
-planning checkout to a Hostenv revision that provides `deploy-profile`
+planning checkout to a Hostenv revision that provides
+`deploy --environment PROFILE --expected-node NODE`
 before registering the service’s own project.
 
 ### Renew GitLab credentials

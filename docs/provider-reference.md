@@ -16,6 +16,7 @@ them to. For a first deployment, see the
   - [Deployment health checks](#deployment-health-checks)
 - [Run and maintain the provider](#run-and-maintain-the-provider)
   - [Planning and deployment](#planning-and-deployment)
+    - [Deploy one existing environment](#deploy-one-existing-environment)
   - [Update project revisions](#update-project-revisions)
   - [Moving an environment to another node](#moving-an-environment-to-another-node)
   - [Retiring or removing a node](#retiring-or-removing-a-node)
@@ -268,6 +269,25 @@ A deployment can also change DNS, verify applications, move environments
 and remove accounts for environments you have retired. If the command
 reports a failure, check which stages completed before retrying.
 [Troubleshoot a failed deployment](#a-plan-or-deployment-failed)
+
+#### Deploy one existing environment
+
+From the provider checkout, find the environment's profile name in the
+`environments` keys of `generated/plan.json`. Use that name in place of
+`PROFILE`. Preview the target, then deploy the profile to its assigned node.
+
+```sh
+nix run .#hostenv-provider -- deploy --environment PROFILE --dry-run
+nix run .#hostenv-provider -- deploy --environment PROFILE
+```
+
+Add `--expected-node NODE` if the profile must be on a particular node. Use
+the node name from the plan. If the names differ, deployment stops before
+contacting the node. Use either `--environment` for a single profile or
+`--node` to apply the provider plan to a whole node.
+
+The environment account must already exist on its assigned node. Use the
+full provider deployment for new accounts, system changes or moves.
 
 ### Update project revisions
 
