@@ -36,8 +36,17 @@ if [[ $* == 'eval --json --no-update-lock-file .#lib.provider.tackProjects' ]]; 
   cat "$d/tack-projects.json"
   exit
 fi
-test "$PWD" = "$d/checkout"
+case "$PWD" in
+  "$d/checkout"|"$d/managed-checkout"|*/hostenv-provider-publication-*/checkout) ;;
+  *) exit 9 ;;
+esac
 case " $* " in
+  ' run .#hostenv-provider -- plan ')
+    test "$PWD" != "$d/checkout"
+    jq '.environments.registration = {providerInput:"fixture__new", node:"node1", hostenv:{organisation:"fixture", project:"new"}}' \
+      generated/plan.json > generated/next.json
+    mv generated/next.json generated/plan.json
+    git add -- generated/plan.json ;;
   ' run .#hostenv-provider -- plan --update-projects '*)
     test "$7" = --webhook-project
     test "$6" = "$8"
@@ -57,9 +66,15 @@ case " $* " in
     fi
     cp "$d/candidate-plan.json" generated/plan.json
     cp "$d/lock-content" .tack/pins.lock.json
+    if [[ "$PWD" == */hostenv-provider-publication-*/checkout ]]; then
+      git add -- generated/plan.json .tack/pins.lock.json
+    fi
     jq -c --arg org "$org" '[.environments[] | select(.hostenv.organisation == $org) | .node] | unique' generated/plan.json ;;
   *' -- deploy --node node1 '|*' -- deploy-profile --node node1 --environment main ')
     printf '%s\n' 'attempt' >> "$d/deployments"
+    if [[ "$PWD" == "$d/managed-checkout" || "$PWD" == */hostenv-provider-publication-*/checkout ]]; then
+      git rev-parse HEAD >> "$d/deployment-commits"
+    fi
     if [[ -e "$d/offered-key.pub" ]] && ! grep -Fq "$(cut -d' ' -f2 < "$d/offered-key.pub")" "$HOME/.ssh/known_hosts" 2>/dev/null; then
       printf 'Host key verification failed.\n' >&2
       exit 1
@@ -89,7 +104,16 @@ mkdir "$scratch/repository/.tack"
 printf '{}\n' > "$scratch/repository/.tack/default.nix"
 printf '[inputs]\n' > "$scratch/repository/.tack/pins.toml"
 printf '{}\n' > "$scratch/repository/.tack/pins.lock.json"
-printf '#!%s\nprintf "tack 2.0.0\\n"\n' "$BASH" > "$scratch/bin/tack"
+printf '#!%s\n' "$BASH" > "$scratch/bin/tack"
+cat >> "$scratch/bin/tack" <<'MOCK'
+set -euo pipefail
+if [[ "$*" == 'update -- fixture__new' ]]; then
+  jq '.fixture__new = {rev:"abc"}' .tack/pins.lock.json > .tack/update.json
+  mv .tack/update.json .tack/pins.lock.json
+else
+  printf 'tack 2.0.0\n'
+fi
+MOCK
 chmod +x "$scratch/bin/tack"
 printf '%s\n' '{"root":"root","nodes":{"root":{"inputs":{"acme__site":"acme","manual__site":"manual"}}}}' > "$scratch/lock-content"
 git -C "$scratch/repository" init -q
@@ -123,11 +147,12 @@ stop_peer() {
 trap 'rm -f "$scratch/hold"; stop_peer; stop_service; if [[ -n $worker_pid ]]; then kill "$worker_pid" 2>/dev/null || true; wait "$worker_pid" 2>/dev/null || true; fi; if [[ -n $gitlab_pid ]]; then kill "$gitlab_pid" 2>/dev/null || true; fi; pg_ctl -D "$scratch/db" -m fast stop >/dev/null' EXIT
 
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \
-  -addext subjectAltName=DNS:localhost -keyout "$scratch/gitlab.key" -out "$scratch/gitlab.crt" >/dev/null 2>&1
+  -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1' -keyout "$scratch/gitlab.key" -out "$scratch/gitlab.crt" >/dev/null 2>&1
 export SSL_CERT_FILE="$scratch/gitlab.crt"
 node - "$scratch" >"$scratch/gitlab.log" 2>&1 <<'JS' &
 const fs = require('node:fs');
 const https = require('node:https');
+const { spawn } = require('node:child_process');
 const dir = process.argv[2];
 const server = https.createServer({
   key: fs.readFileSync(dir + '/gitlab.key'),
@@ -136,15 +161,74 @@ const server = https.createServer({
   const imported = { id: 701, path_with_namespace: 'fixture/subgroup/imported', name: 'Imported' };
   const original = { id: 700, path_with_namespace: 'fixture/original', name: 'Original' };
   const results = {
+    'GET /api/v4/projects/1': { id: 1, path_with_namespace: 'acme/site', name: 'Site' },
     'GET /api/v4/projects/700': original,
     'GET /api/v4/projects/fixture%2Fsubgroup%2Fimported': imported,
     'POST /api/v4/projects/701/hooks': { id: 801, url: 'https://hosting.test/webhook/fixture' },
+    'GET /api/v4/projects/702': { id: 702, path_with_namespace: 'fixture/new', name: 'New' },
+    'POST /api/v4/projects/702/hooks': { id: 802, url: 'https://hosting.test/webhook/new' },
   };
   const request = req.method + ' ' + req.url;
   const result = results[request];
   console.log(request);
-  if (req.headers.authorization !== 'Bearer fixture-token') {
+  const url = new URL(req.url, 'https://localhost');
+  if (url.pathname.startsWith('/provider-origin/')) {
+    if (req.headers.authorization !== 'Basic ' + Buffer.from('publisher:fixture-password').toString('base64')) {
+      res.writeHead(401, { 'WWW-Authenticate': 'Basic realm="provider fixture"' }).end();
+      return;
+    }
+    const git = spawn('git', ['http-backend'], { env: {
+      ...process.env,
+      GIT_PROJECT_ROOT: dir,
+      GIT_HTTP_EXPORT_ALL: '1',
+      PATH_INFO: url.pathname,
+      QUERY_STRING: url.search.slice(1),
+      REQUEST_METHOD: req.method,
+      CONTENT_TYPE: req.headers['content-type'] || '',
+      REMOTE_USER: 'publisher',
+    }, stdio: ['pipe', 'pipe', 'inherit'] });
+    req.pipe(git.stdin);
+    let headers = Buffer.alloc(0);
+    git.stdout.on('data', chunk => {
+      if (res.headersSent) return res.write(chunk);
+      headers = Buffer.concat([headers, chunk]);
+      const end = headers.indexOf('\r\n\r\n');
+      if (end === -1) return;
+      for (const header of headers.subarray(0, end).toString().split('\r\n')) {
+        const colon = header.indexOf(':');
+        const name = header.slice(0, colon);
+        const value = header.slice(colon + 1).trim();
+        if (name.toLowerCase() === 'status') res.statusCode = parseInt(value, 10);
+        else res.setHeader(name, value);
+      }
+      res.flushHeaders();
+      res.write(headers.subarray(end + 4));
+    });
+    git.stdout.on('end', () => res.end());
+  } else if (request === 'POST /oauth/token') {
+    let body = '';
+    req.on('data', chunk => { body += chunk; });
+    req.on('end', () => {
+      const code = new URLSearchParams(body).get('code');
+      if (!['admin', 'user', 'renewed', 'renamed', 'reused'].includes(code)) return res.writeHead(400).end();
+      res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({
+        access_token: 'sign-in-' + code, token_type: 'Bearer', scope: 'api read_repository',
+      }));
+    });
+  } else if (request === 'GET /api/v4/user' && /^Bearer sign-in-(admin|user|renewed|renamed|reused)$/.test(req.headers.authorization)) {
+    const signIn = req.headers.authorization.slice('Bearer sign-in-'.length);
+    const accounts = {
+      admin: { id: 42, username: 'admin', name: 'Admin' },
+      renewed: { id: 42, username: 'admin', name: 'Admin' },
+      user: { id: 43, username: 'user', name: 'Admin' },
+      renamed: { id: 42, username: 'renamed-admin', name: 'Admin' },
+      reused: { id: 44, username: 'admin', name: 'Other User' },
+    };
+    res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(accounts[signIn]));
+  } else if (!['Bearer fixture-token', 'Bearer sign-in-admin'].includes(req.headers.authorization)) {
     res.writeHead(401).end();
+  } else if (request === 'POST /api/v4/projects/702/hooks' && fs.existsSync(dir + '/reject-webhook')) {
+    res.writeHead(403).end();
   } else if (result) {
     if (result.path_with_namespace) {
       result.http_url_to_repo = 'https://localhost:' + server.address().port + '/' + result.path_with_namespace + '.git';
@@ -631,4 +715,354 @@ worker_pid=
   ! grep -Fq -- '-- deploy --node' "$scratch/nix.log" ||
   fail "The service update deployed unrelated profiles or ran twice."
 
-echo "Provider webhook queue tests passed."
+stop_service
+db -c 'CREATE DATABASE hostenv_managed'
+printf 'client_id=fixture\nclient_secret=fixture\n' > "$scratch/oauth"
+jq --arg dir "$scratch" --arg gitlab "$gitlab_host" --arg other "127.0.0.1:$gitlab_port" '
+  .dataDir = ($dir + "/managed-checkout") |
+  .dbUri = ("host=" + $dir + " dbname=hostenv_managed") |
+  .gitlabOAuthSecretsFile = ($dir + "/oauth") |
+  .gitlabHosts = [$gitlab, $other] |
+  .gitConfigFile = ($dir + "/managed-state/gitconfig") |
+  .gitCredentialsFile = ($dir + "/managed-state/git-credentials") |
+  .workerGenerationFile = null |
+  .repository = {url:"ssh://git@ssh-alias.test:443/example/provider.git", branch:"main", identity:{host:$gitlab, id:"1"}} |
+  .initialAdmin = {issuer:("https://" + $gitlab), username:"Admin"}
+' "$scratch/config.json" > "$scratch/managed.json"
+mv "$scratch/managed.json" "$scratch/config.json"
+jq 'del(.initialAdmin)' "$scratch/config.json" > "$scratch/invalid-admin.json"
+expect_startup_error "$scratch/invalid-admin.json" 'Set initialAdmin to the GitLab account' "$scratch/invalid-admin.log"
+jq '.gitlabOAuthSecretsFile = null' "$scratch/config.json" > "$scratch/invalid-admin.json"
+expect_startup_error "$scratch/invalid-admin.json" 'Set gitlabOAuthSecretsFile to the GitLab OAuth secrets file' "$scratch/invalid-admin.log"
+jq '.initialAdmin.issuer = "https://other.test"' "$scratch/config.json" > "$scratch/invalid-admin.json"
+expect_startup_error "$scratch/invalid-admin.json" 'Set initialAdmin.issuer to the HTTPS origin' "$scratch/invalid-admin.log"
+jq '.repository.identity.host = "https://gitlab.test"' "$scratch/config.json" > "$scratch/invalid-repository.json"
+expect_startup_error "$scratch/invalid-repository.json" 'Set repository.identity.host to the Git service hostname' "$scratch/invalid-repository.log"
+printf 'client_id=fixture\nclient_secret=\n' > "$scratch/empty-oauth"
+jq --arg file "$scratch/empty-oauth" '.gitlabOAuthSecretsFile = $file' "$scratch/config.json" > "$scratch/invalid-admin.json"
+expect_startup_error "$scratch/invalid-admin.json" 'Set client_id and client_secret' "$scratch/invalid-admin.log"
+for invalid_username in '' '@admin' 'https://gitlab.test/admin' 'admin name'; do
+  jq --arg username "$invalid_username" '.initialAdmin.username = $username' "$scratch/config.json" > "$scratch/invalid-admin.json"
+  expect_startup_error "$scratch/invalid-admin.json" 'Set initialAdmin.username to the GitLab username without the @ prefix.' "$scratch/invalid-admin.log"
+done
+start_service
+managed_db() { psql -h "$scratch" -d hostenv_managed -X -qAt -v ON_ERROR_STOP=1 "$@"; }
+new_oauth_state() {
+  local headers
+  local start=http://localhost/ui/oauth/gitlab/start
+  if [[ $# -eq 1 ]]; then start+="?host=$1"; fi
+  headers=$(curl --silent --max-time 3 --unix-socket "$scratch/service.sock" --dump-header - \
+    --output /dev/null "$start")
+  sed -n 's/.*[?&]state=\([A-Za-z0-9]*\).*/\1/p' <<< "$headers"
+}
+callback=http://localhost/ui/oauth/gitlab/callback
+user_state=$(new_oauth_state)
+[[ -n "$user_state" && $(http "$callback?code=user&state=$user_state") == 302 ]] ||
+  fail "The ordinary GitLab user could not sign in."
+[[ $(managed_db -c 'SELECT count(*) FROM initial_admin_claim') == 0 ]] ||
+  fail "An ordinary GitLab account with a matching display name claimed the initial administrator role."
+other_state=$(new_oauth_state "127.0.0.1:$gitlab_port")
+[[ -n "$other_state" && $(http "$callback?code=admin&state=$other_state") == 302 &&
+   $(managed_db -c 'SELECT count(*) FROM initial_admin_claim') == 0 ]] ||
+  fail "The same username at a different GitLab origin claimed administrator access."
+first_state=$(new_oauth_state)
+second_state=$(new_oauth_state)
+http "$callback?code=admin&state=$first_state" > "$scratch/first-callback" &
+first_callback=$!
+http "$callback?code=admin&state=$second_state" > "$scratch/second-callback" &
+second_callback=$!
+wait "$first_callback" "$second_callback"
+[[ $(cat "$scratch/first-callback") == 302 && $(cat "$scratch/second-callback") == 302 &&
+   $(managed_db -c "SELECT count(*) FROM users WHERE role = 'admin'") == 1 &&
+   $(managed_db -c 'SELECT count(*) FROM users WHERE gitlab_user_id = 42') == 2 &&
+   $(managed_db -c 'SELECT count(*) FROM initial_admin_claim') == 1 &&
+   $(http "$callback?code=admin&state=$first_state") == 400 ]] ||
+  fail "Concurrent sign-ins did not grant one administrator with a single claim and single-use callbacks."
+admin_session=$(managed_db -c "SELECT sessions.id FROM sessions JOIN users ON users.id=user_id WHERE role='admin' LIMIT 1")
+user_session=$(managed_db -c "SELECT sessions.id FROM sessions JOIN users ON users.id=user_id WHERE role='user' LIMIT 1")
+admin_csrf=$(managed_db -c "SELECT csrf_token FROM sessions WHERE id='$admin_session'")
+setup_url=http://localhost/ui/setup
+[[ $(http "$setup_url") == 302 && $(http --cookie "hostenv_session=$user_session" "$setup_url") == 403 ]] ||
+  fail "Repository setup was accessible without an administrator session."
+[[ $(http --cookie "hostenv_session=$admin_session" "$setup_url") == 200 ]] &&
+  grep -Fq 'Connect provider repository' "$scratch/response" &&
+  [[ ! -e "$scratch/managed-checkout" ]] ||
+  fail "The service could not open repository setup before cloning."
+[[ $(http --cookie "hostenv_session=$admin_session" --data 'csrf=wrong&action=generate-key' "$setup_url") == 403 ]] &&
+  [[ ! -e "$scratch/managed-state/repository-ssh" ]] ||
+  fail "Repository setup generated a key without a valid form token."
+repository_key="$scratch/managed-state/repository-ssh/id_ed25519"
+[[ $(http --cookie "hostenv_session=$admin_session" --data "csrf=$admin_csrf&action=generate-key" "$setup_url") == 302 ]] &&
+  [[ $(stat -c %a "$repository_key") == 600 ]] &&
+  [[ $(http --cookie "hostenv_session=$admin_session" "$setup_url") == 200 ]] &&
+  grep -Fq "$(cat "$repository_key.pub")" "$scratch/response" &&
+  ! grep -Fq 'PRIVATE KEY' "$scratch/response" ||
+  fail "Repository setup did not display the public key from its separate private directory."
+
+[[ $(http --cookie "hostenv_session=$admin_session" --data "csrf=$admin_csrf&action=connect" "$setup_url") == 409 ]] &&
+  [[ ! -e "$scratch/managed-checkout" ]] ||
+  fail "A failed repository connection left a partially installed checkout."
+
+git init -q -b main "$scratch/provider-origin"
+mkdir "$scratch/provider-origin/generated"
+cp -r "$checkout/.tack" "$checkout/flake.nix" "$scratch/provider-origin/"
+cp "$checkout/generated/"{plan,state}.json "$scratch/provider-origin/generated/"
+git -C "$scratch/provider-origin" add --force .
+git -C "$scratch/provider-origin" -c user.email=fixture@example.test -c user.name=Fixture commit -qm 'Save a provider plan.'
+git -C "$scratch/provider-origin" config receive.denyCurrentBranch updateInstead
+mv "$scratch/bin/ssh" "$scratch/bin/ssh-node"
+printf '#!%s\n' "$BASH" > "$scratch/bin/ssh"
+cat >> "$scratch/bin/ssh" <<'MOCK'
+set -euo pipefail
+if [[ ${*: -1} == "git-upload-pack '/example/provider.git'" ]]; then
+  case " $* " in
+    *" -i $WEBHOOK_TEST_DIR/managed-state/repository-ssh/id_ed25519 "*) ;;
+    *) exit 1 ;;
+  esac
+  exec git upload-pack "$WEBHOOK_TEST_DIR/provider-origin"
+fi
+if [[ ${*: -1} == "git-receive-pack '/example/provider.git'" ]]; then
+  if [[ -e "$WEBHOOK_TEST_DIR/reject-push" ]]; then exit 1; fi
+  exec git receive-pack "$WEBHOOK_TEST_DIR/provider-origin"
+fi
+exec "$WEBHOOK_TEST_DIR/bin/ssh-node" "$@"
+MOCK
+chmod +x "$scratch/bin/ssh"
+[[ $(http --cookie "hostenv_session=$admin_session" --data "csrf=$admin_csrf&action=connect" "$setup_url") == 302 ]] &&
+  [[ $(git -C "$scratch/managed-checkout" rev-parse HEAD) == "$(git -C "$scratch/provider-origin" rev-parse HEAD)" ]] &&
+  [[ $(http --cookie "hostenv_session=$admin_session" http://localhost/ui) == 200 ]] ||
+  fail "Repository setup did not clone the configured branch with its own deploy key."
+
+managed_db -v fixture_host="$gitlab_host" <<'SQL'
+INSERT INTO projects (org, project, git_host, repo_id, repo_url, repo_path, flake_input, webhook_address)
+VALUES ('acme','site',:'fixture_host',1,'https://' || :'fixture_host' || '/example/provider.git','example/provider','acme__site','project-' || lpad('1',48,'0'));
+INSERT INTO webhooks (project_id, secret) SELECT id, 'db-token' FROM projects;
+INSERT INTO gitlab_tokens (user_id, project_id, git_host, token, scopes)
+SELECT users.id, projects.id, projects.git_host, 'registration-token', 'api read_repository'
+FROM users JOIN projects ON users.gitlab_host = projects.git_host WHERE users.role = 'admin' AND projects.repo_id = 1;
+SQL
+managed_retry() { [[ $(managed_db -c 'SELECT count(*) FROM webhook_events WHERE available_at > now()') == 1 ]]; }
+managed_pending() { [[ $(managed_db -c 'SELECT count(*) FROM provider_publication WHERE deploy_commit IS NULL') == 1 ]]; }
+managed_empty() { [[ $(managed_db -c 'SELECT count(*) FROM webhook_events') == 0 ]]; }
+resume_managed() { managed_db -c 'UPDATE webhook_events SET available_at = now()'; }
+git_origin() { git -C "$scratch/provider-origin" "$@"; }
+push_delivery() {
+  local ref=$1 before=$2 after=$3
+  [[ $(http -H 'X-Gitlab-Token: db-token' -H 'Content-Type: application/json' \
+    --data "{\"ref\":\"$ref\",\"before\":\"$before\",\"after\":\"$after\"}" "http://localhost/webhook/$address") == 202 ]] ||
+    fail "The provider rejected a push notification for $ref from $before to $after."
+}
+base=$(git_origin rev-parse main)
+printf '{"update":1}\n' > "$scratch/lock-content"
+touch "$scratch/reject-push" "$scratch/fail"
+token_delivery 202 "$address" db-token
+wait_for managed_pending
+wait_for managed_retry
+proposal=$(managed_db -c 'SELECT proposed_commit FROM provider_publication')
+[[ $(git_origin rev-parse main) == "$base" && ! -s "$scratch/deployment-commits" ]] ||
+  fail "A rejected provider push changed the remote branch or reached deployment."
+resume_managed
+wait_for managed_retry
+[[ $(managed_db -c 'SELECT proposed_commit FROM provider_publication') == "$proposal" ]] ||
+  fail "The worker replaced a rejected proposal without a newer delivery."
+# Model the remote accepting the push before the worker can record success.
+# The worker must recover that publication even if another delivery arrives.
+git_origin fetch -q "$scratch/managed-checkout" "refs/hostenv/proposals/$proposal"
+git_origin merge --ff-only FETCH_HEAD
+queued_generation=$(managed_db -c 'SELECT generation FROM webhook_events')
+push_delivery refs/heads/main "$base" "$proposal"
+[[ $(managed_db -c 'SELECT generation FROM webhook_events') == "$((queued_generation + 1))" ]] ||
+  fail "The receiver suppressed a transition before the provider confirmed its push."
+rm "$scratch/reject-push"
+resume_managed
+wait_for test -s "$scratch/deployment-commits"
+wait_for managed_retry
+[[ $(git_origin rev-parse main) == "$proposal" &&
+   $(managed_db -c 'SELECT deploy_commit FROM provider_publication') == "$proposal" ]] ||
+  fail "The worker did not recover the published revision before deployment."
+
+renewal_state=$(new_oauth_state)
+[[ $(http "$callback?code=renewed&state=$renewal_state") == 302 ]] ||
+  fail "The GitLab account could not sign in to renew its deployment credential."
+resume_managed
+wait_for managed_retry
+grep -Fxq "https://oauth2:sign-in-renewed@$gitlab_host/example/provider.git" "$scratch/managed-state/git-credentials" ||
+  fail "The deployment retry did not use the credential from the project owner's latest sign-in."
+
+manual_state=$(new_oauth_state)
+[[ $(http "$callback?code=admin&state=$manual_state") == 302 ]] ||
+  fail "The administrator could not sign in before renewing the existing registration."
+publication_before=$(managed_db -c 'SELECT row_to_json(p) FROM provider_publication AS p')
+[[ $(http --cookie "hostenv_session=$admin_session" --data "csrf=$admin_csrf&repo_id=1&org=acme&project=site" http://localhost/ui/add-project) == 200 ]] &&
+  grep -Fq 'The GitLab credential was renewed' "$scratch/response" &&
+  [[ $(managed_db -c "SELECT token FROM gitlab_tokens JOIN projects ON project_id=projects.id WHERE repo_id=1") == sign-in-admin &&
+     $(managed_db -c 'SELECT row_to_json(p) FROM provider_publication AS p') == "$publication_before" ]] ||
+  fail "Adding an existing project during deployment did not renew its stored credential or changed the saved deployment."
+
+stop_service
+git_origin -c user.name=Fixture -c user.email=fixture@example.test commit --allow-empty -qm 'Record an operator change.'
+advanced=$(git_origin rev-parse main)
+git -C "$scratch/managed-checkout" fetch -q "$scratch/provider-origin" main
+git -C "$scratch/managed-checkout" merge --ff-only FETCH_HEAD
+printf '{"update":2}\n' > "$scratch/lock-content"
+rm "$scratch/fail"
+attempts_before=$(wc -l < "$scratch/deployment-commits")
+start_service
+resume_managed
+wait_for managed_empty
+[[ $(git_origin rev-parse main) == "$advanced" &&
+   $(git -C "$scratch/managed-checkout" rev-parse HEAD) == "$advanced" &&
+   $(sort -u "$scratch/deployment-commits") == "$proposal" &&
+   $(wc -l < "$scratch/deployment-commits") == "$((attempts_before + 1))" ]] ||
+  fail "The restarted worker replanned or deployed a different revision."
+attempts_before=$(wc -l < "$scratch/deployment-commits")
+push_delivery refs/heads/main "$base" "$proposal"
+managed_empty && [[ $(wc -l < "$scratch/deployment-commits") == "$attempts_before" ]] ||
+  fail "The provider redeployed its own published commit."
+
+printf '{"update":1}\n' > "$scratch/lock-content"
+for ref in refs/heads/release refs/tags/v1 refs/heads/main; do
+  # A different ref or a different previous tip makes this a separate push.
+  before=$base
+  if [[ $ref == refs/heads/main ]]; then before=$advanced; fi
+  push_delivery "$ref" "$before" "$proposal"
+  wait_for managed_empty
+  attempts_before=$((attempts_before + 1))
+  [[ $(wc -l < "$scratch/deployment-commits") == "$attempts_before" ]] ||
+    fail "The provider suppressed a genuine push to $ref from $before."
+done
+
+printf '{"update":2}\n' > "$scratch/lock-content"
+touch "$scratch/reject-push"
+token_delivery 202 "$address" db-token
+wait_for managed_retry
+stale_proposal=$(managed_db -c 'SELECT proposed_commit FROM provider_publication')
+git_origin -c user.name=Fixture -c user.email=fixture@example.test commit --allow-empty -qm 'Advance the branch during planning.'
+new_parent=$(git_origin rev-parse main)
+rm "$scratch/reject-push"
+resume_managed
+wait_for managed_retry
+[[ $(managed_db -c 'SELECT count(*) FROM provider_publication') == 0 ]] ||
+  fail "The provider kept a proposal based on the old branch tip."
+resume_managed
+wait_for managed_empty
+proposal=$(git_origin rev-parse main)
+[[ "$proposal" != "$stale_proposal" && $(git_origin rev-parse main^) == "$new_parent" ]] ||
+  fail "The worker did not regenerate the proposal from the advanced branch."
+
+printf '{"update":3}\n' > "$scratch/lock-content"
+attempts_before=$(wc -l < "$scratch/deployment-commits")
+touch "$scratch/fail"
+token_delivery 202 "$address" db-token
+wait_for managed_retry
+published=$(git_origin rev-parse main)
+[[ $(managed_db -c 'SELECT deploy_commit FROM provider_publication') == "$published" && "$published" != "$proposal" ]] ||
+  fail "The worker did not publish and save the new revision before attempting deployment."
+
+# A genuine delivery is waiting when the push notification for Hostenv's
+# own commit arrives. Finishing the saved deployment must leave it queued.
+push_delivery refs/heads/main "$advanced" "$new_parent"
+generation=$(managed_db -c 'SELECT generation FROM webhook_events')
+push_delivery refs/heads/main "$proposal" "$published"
+[[ $(managed_db -c 'SELECT generation FROM webhook_events') == "$generation" ]] ||
+  fail "A push notification for Hostenv's own commit changed the pending delivery."
+rm "$scratch/fail"
+resume_managed
+wait_for managed_empty
+[[ $(wc -l < "$scratch/deployment-commits") == "$((attempts_before + 3))" &&
+   $(tail -n 3 "$scratch/deployment-commits" | sort -u) == "$published" ]] ||
+  fail "Expected the failed deployment, its retry and one deployment for the genuine push."
+
+before_registration=$(wc -l < "$scratch/deployment-commits")
+add_managed_project() {
+  http --cookie "hostenv_session=$admin_session" --data "csrf=$admin_csrf&repo_id=702&org=fixture&project=new" http://localhost/ui/add-project
+}
+touch "$scratch/reject-webhook"
+[[ $(add_managed_project) == 500 ]] &&
+  grep -Fq 'This attempt did not queue a provider update' "$scratch/response" &&
+  grep -Fq 'GitLab could not create the project webhook' "$scratch/response" &&
+  [[ $(managed_db -c 'SELECT count(*) FROM provider_publication') == 0 &&
+     $(git_origin rev-parse main) == "$published" ]] &&
+  managed_empty ||
+  fail "A rejected GitLab webhook queued publication or failed to explain the partial registration."
+rm "$scratch/reject-webhook"
+[[ $(add_managed_project) == 200 ]] &&
+  grep -Fq 'queued for publication' "$scratch/response" ||
+  fail "Adding a project could not prepare and queue its provider update."
+wait_for managed_empty
+registered_plan=$(git_origin show main:generated/plan.json)
+[[ $(jq -r '.environments.registration.providerInput' <<< "$registered_plan") == fixture__new &&
+   $(git_origin rev-parse main^) == "$published" &&
+   $(managed_db -c "SELECT webhook_id FROM webhooks JOIN projects ON project_id=projects.id WHERE repo_id=702") == 802 ]] ||
+  fail "Project registration did not publish its pin and plan or register its webhook."
+push_delivery refs/heads/main "$published" "$(git_origin rev-parse main)"
+managed_empty && [[ $(wc -l < "$scratch/deployment-commits") == "$before_registration" ]] ||
+  fail "Publication of a project registration unexpectedly deployed it."
+
+reject_hook="$scratch/provider-origin/.git/hooks/pre-receive"
+printf '#!%s\n' "$BASH" > "$reject_hook"
+cat >> "$reject_hook" <<'HOOK'
+while read -r _ revision _; do
+  if git show "$revision:.tack/pins.lock.json" | grep -Fxq '{"rejected":true}'; then
+    printf '%s\n' 'The fixture rejects this pin update.' >&2
+    exit 1
+  fi
+done
+exit 0
+HOOK
+chmod +x "$reject_hook"
+before_rejection=$(git_origin rev-parse main)
+printf '{"rejected":true}\n' > "$scratch/lock-content"
+token_delivery 202 "$address" db-token
+wait_for managed_pending
+wait_for managed_retry
+rejected=$(managed_db -c 'SELECT proposed_commit FROM provider_publication')
+[[ $(git_origin rev-parse main) == "$before_rejection" ]] ||
+  fail "The rejected update reached the published branch."
+printf '{"corrected":true}\n' > "$scratch/lock-content"
+token_delivery 202 "$address" db-token
+resume_managed
+wait_for managed_empty
+corrected=$(git_origin rev-parse main)
+[[ $(git_origin show main:.tack/pins.lock.json) == '{"corrected":true}' &&
+   $(git_origin rev-parse main^) == "$before_rejection" &&
+   $(tail -n 1 "$scratch/deployment-commits") == "$corrected" ]] &&
+  ! git -C "$scratch/managed-checkout" show-ref --verify --quiet "refs/hostenv/proposals/$rejected" ||
+  fail "The new delivery did not replace the rejected proposal and deploy the correction."
+
+stop_service
+mv "$scratch/managed-checkout" "$scratch/ssh-checkout"
+https_repo="https://$gitlab_host/provider-origin"
+git config --global "http.$https_repo.sslCAInfo" "$scratch/gitlab.crt"
+git config --global "credential.$https_repo.helper" "store --file '$scratch/provider-credentials'"
+printf 'https://publisher:fixture-password@%s\n' "$gitlab_host" > "$scratch/provider-credentials"
+git_origin config http.receivepack true
+managed_db -v url="$https_repo" <<'SQL'
+UPDATE projects SET repo_url = :'url' WHERE repo_id = 1;
+SQL
+jq --arg remote "$https_repo" --arg generation "$scratch/worker-generation" '
+  .repository.url = $remote | .workerGenerationFile = $generation
+' "$scratch/config.json" > "$scratch/https.json"
+mv "$scratch/https.json" "$scratch/config.json"
+start_service
+[[ $(http --cookie "hostenv_session=$admin_session" --data "csrf=$admin_csrf&action=connect" "$setup_url") == 302 ]] ||
+  fail "Repository setup could not clone the private HTTPS provider with the service account's credential helper."
+"$service" --worker --config "$scratch/config.json" >> "$scratch/service.log" 2>&1 &
+worker_pid=$!
+before_https=$(git_origin rev-parse main)
+printf '{"update":4}\n' > "$scratch/lock-content"
+token_delivery 202 "$address" db-token
+wait_for managed_empty
+[[ $(git_origin rev-parse main^) == "$before_https" &&
+   $(tail -n 1 "$scratch/deployment-commits") == "$(git_origin rev-parse main)" ]] ||
+  fail "The separate worker could not fetch and push the private HTTPS provider with the service account's credential helper."
+
+renamed_state=$(new_oauth_state)
+reused_state=$(new_oauth_state)
+[[ $(http "$callback?code=renamed&state=$renamed_state") == 302 &&
+   $(http "$callback?code=reused&state=$reused_state") == 302 &&
+   $(managed_db -c "SELECT role FROM users WHERE username = 'renamed-admin' AND gitlab_user_id = 42") == admin &&
+   $(managed_db -c "SELECT role FROM users WHERE username = 'admin' AND gitlab_user_id = 44") == user ]] ||
+  fail "Reusing the initial username transferred administrator access away from the original account."
+
+echo "Provider webhook queue, repository setup and publication tests passed."

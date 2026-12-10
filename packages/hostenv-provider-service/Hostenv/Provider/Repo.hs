@@ -9,32 +9,139 @@ module Hostenv.Provider.Repo
   , hasTackCheckout
   , checkGitCredentialsPath
   , ensureGitConfig
+  , projectGitCredentials
+  , writeCredentials
+  , writeGitCredentials
   , writePrivateFile
   , openUnixSocket
   , withCheckoutLock
   , tryWithCheckoutLock
   , checkoutIdentity
+  , connectRepository
+  , repositoryPublicKey
+  , generateRepositoryKey
   ) where
 
 import Control.Exception (bracketOnError, finally)
-import Control.Monad (unless, void)
-import Control.Monad.Trans.Except (ExceptT(..), runExceptT)
+import Control.Monad (forM_, unless, void, when)
+import Control.Monad.Trans.Class (lift)
+import Control.Monad.Trans.Except (ExceptT(..), runExceptT, throwE)
 import qualified Data.Text as T
 import qualified Data.Text.IO as TIO
-import System.Directory (XdgDirectory (XdgState), canonicalizePath, createDirectoryIfMissing, doesFileExist, doesPathExist, getXdgDirectory, removeFile, renameFile)
+import Database.PostgreSQL.Simple (Connection, query_)
+import System.Directory (XdgDirectory (XdgState), canonicalizePath, createDirectoryIfMissing, doesFileExist, doesPathExist, getXdgDirectory, removeFile, renameDirectory, renameFile)
 import System.Environment (setEnv)
 import System.Exit (exitFailure)
 import System.FileLock (SharedExclusive (Exclusive), withFileLock, withTryFileLock)
 import System.FilePath ((</>), isAbsolute, makeRelative, takeDirectory)
 import System.IO (hClose, openTempFile, stderr)
 import System.IO.Error (isDoesNotExistError, tryIOError)
+import System.IO.Temp (withTempDirectory)
 import System.Posix.Files (setFileMode)
 import Network.Socket (Family (AF_UNIX), Socket, SocketType (Stream), SockAddr (SockAddrUnix), bind, defaultProtocol, listen, socket)
 
-import Hostenv.Provider.Command (commandErrorText, runCommand)
-import Hostenv.Provider.Config (AppConfig(..), appWorkDir)
-import Hostenv.Provider.Service (CommandOutput(..), CommandSpec(..))
+import Hostenv.Provider.Command (commandErrorText, runCommand, runProviderGit)
+import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..), appWorkDir)
+import Hostenv.Provider.DB (withDb)
+import Hostenv.Provider.Service (CommandOutput(..), CommandSpec(..), renderGitAuthConfig, renderGitCredentials)
 import Hostenv.Provider.Util (randomToken)
+
+projectGitCredentials :: Connection -> IO [(T.Text, T.Text)]
+projectGitCredentials conn =
+  -- Only the GitLab account already assigned to a project can renew its token.
+  query_ conn
+    "SELECT project.repo_url, COALESCE(renewal.token, assigned.token) \
+    \FROM projects AS project JOIN gitlab_tokens AS assigned ON assigned.project_id = project.id \
+    \LEFT JOIN LATERAL (SELECT personal.token FROM gitlab_tokens AS personal \
+    \WHERE personal.project_id IS NULL AND personal.user_id = assigned.user_id \
+    \AND personal.git_host = assigned.git_host AND personal.git_host = project.git_host \
+    \AND string_to_array(personal.scopes, ' ') @> ARRAY['api', 'read_repository'] \
+    \ORDER BY personal.id DESC LIMIT 1) AS renewal ON TRUE ORDER BY project.repo_url"
+
+writeGitCredentials :: AppConfig -> IO ()
+writeGitCredentials cfg =
+  case cfg.appDbConnString of
+    Nothing -> pure ()
+    Just _ -> withDb cfg projectGitCredentials >>= writeCredentials cfg
+
+writeCredentials :: AppConfig -> [(T.Text, T.Text)] -> IO ()
+writeCredentials cfg entries = do
+  checkGitCredentialsPath cfg
+  writePrivateFile cfg.appGitCredentialsPath (renderGitCredentials entries)
+  writePrivateFile (cfg.appGitCredentialsPath <> ".config") (renderGitAuthConfig entries)
+
+repositoryKeyPath :: AppConfig -> FilePath
+repositoryKeyPath cfg = takeDirectory cfg.appGitConfigPath </> "repository-ssh" </> "id_ed25519"
+
+repositoryPublicKey :: AppConfig -> IO (Maybe T.Text)
+repositoryPublicKey cfg = do
+  let publicKey = repositoryKeyPath cfg <> ".pub"
+  exists <- doesFileExist publicKey
+  if exists then Just . T.strip <$> TIO.readFile publicKey else pure Nothing
+
+withRepositorySetup :: AppConfig -> ExceptT T.Text IO a -> IO (Either T.Text a)
+withRepositorySetup cfg action = do
+  let state = takeDirectory cfg.appGitConfigPath
+  result <- tryIOError $ do
+    createDirectoryIfMissing True state
+    withFileLock (state </> "repository-setup.lock") Exclusive (const (runExceptT action))
+  pure (either (Left . T.pack . show) id result)
+
+generateRepositoryKey :: AppConfig -> IO (Either T.Text ())
+generateRepositoryKey cfg = withRepositorySetup cfg $ do
+  let identity = repositoryKeyPath cfg
+      directory = takeDirectory identity
+      parent = takeDirectory directory
+  exists <- lift (doesPathExist directory)
+  unless exists $ ExceptT $ withTempDirectory parent "repository-ssh-" $ \staging -> runExceptT $ do
+    let key = staging </> "id_ed25519"
+    _ <- ExceptT $ fmap (either (Left . commandErrorText) Right) $
+      runCommand cfg (CommandSpec "ssh-keygen" ["-q", "-t", "ed25519", "-N", "", "-f", T.pack key] staging)
+    lift $ do
+      setFileMode staging 0o700
+      renameDirectory staging directory
+
+connectRepository :: AppConfig -> ProviderRepository -> IO (Either T.Text ())
+connectRepository cfg repository = withRepositorySetup cfg $ do
+  let parent = takeDirectory cfg.appDataDir
+      ref = "refs/heads/" <> repository.branch
+      git directory args =
+        ExceptT (fmap (either (Left . commandErrorText) (Right . T.strip . (.outStdout))) $
+          runProviderGit cfg directory args)
+      check directory = do
+        root <- git directory ["rev-parse", "--show-toplevel"]
+        expectedRoot <- lift (canonicalizePath directory)
+        unless (root == T.pack expectedRoot) $
+          throwE "The checkout directory must be the root of the provider repository."
+        remote <- git directory ["remote", "get-url", "--all", "origin"]
+        pushRemote <- git directory ["remote", "get-url", "--push", "--all", "origin"]
+        current <- git directory ["symbolic-ref", "HEAD"]
+        unless (remote == repository.url && pushRemote == repository.url && current == ref) $
+          throwE "The existing checkout uses a different repository or branch. Review its origin and current branch before connecting it."
+        flakeDirectory <- lift (canonicalizePath (directory </> cfg.appFlakeRoot))
+        let relative = makeRelative expectedRoot flakeDirectory
+        when (isAbsolute relative) $
+          throwE "flakeRoot must point inside the provider checkout."
+        forM_ ["flake.nix", "generated/plan.json", "generated/state.json"] $ \path -> do
+          exists <- lift (doesFileExist (flakeDirectory </> path))
+          unless exists $
+            throwE ("The provider checkout is missing " <> T.pack path <> ". Restore the files from the last deployment before connecting it.")
+  lift (createDirectoryIfMissing True parent)
+  _ <- git parent ["check-ref-format", ref]
+  exists <- lift (doesPathExist cfg.appDataDir)
+  if exists then check cfg.appDataDir
+    else ExceptT $ withTempDirectory parent "provider-checkout-" $ \temporary -> runExceptT $ do
+      let candidate = temporary </> "repository"
+          identity = repositoryKeyPath cfg
+          quote value = "'" <> T.replace "'" "'\"'\"'" (T.pack value) <> "'"
+          ssh = "ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 -o IdentitiesOnly=yes -i " <> quote identity
+      useKey <- lift (doesFileExist identity)
+      _ <- git temporary $
+        ["clone"]
+        <> (if useKey && "ssh://" `T.isPrefixOf` repository.url then ["-c", "core.sshCommand=" <> ssh] else [])
+        <> ["--single-branch", "--branch", repository.branch, "--", repository.url, T.pack candidate]
+      check candidate
+      lift (renameDirectory candidate cfg.appDataDir)
 
 -- Keep the installation identifier outside the checkout. A copy of the
 -- repository can be at the same absolute path on a different machine.
@@ -90,19 +197,19 @@ checkProviderCheckout cfg = do
         <> ". Clone the provider repository there as the provider account before starting the service. " <> message)
       exitFailure
 
-checkProviderPlan :: AppConfig -> IO ()
-checkProviderPlan cfg = do
+checkProviderPlan :: AppConfig -> IO (Either T.Text ())
+checkProviderPlan cfg = runExceptT $ do
   let generated = appWorkDir cfg </> "generated"
-  let planPath = generated </> "plan.json"
-  let statePath = generated </> "state.json"
-  hasPlan <- doesFileExist planPath
+      planPath = generated </> "plan.json"
+      statePath = generated </> "state.json"
+  hasPlan <- lift (doesFileExist planPath)
   unless hasPlan $
-    startError ("The provider plan is missing at " <> T.pack planPath
+    throwE ("The provider plan is missing at " <> T.pack planPath
       <> ". Restore it or run `nix run .#hostenv-provider -- plan` from "
       <> T.pack (appWorkDir cfg) <> " as the provider account before starting the service.")
-  hasState <- doesFileExist statePath
+  hasState <- lift (doesFileExist statePath)
   unless hasState $
-    startError ("The provider state is missing at " <> T.pack statePath
+    throwE ("The provider state is missing at " <> T.pack statePath
       <> ". Restore the state that belongs to the saved plan before starting the service.")
 
 hasTackCheckout :: AppConfig -> IO Bool

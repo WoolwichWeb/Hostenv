@@ -27,7 +27,7 @@ If your existing provider uses ordinary Nix flake inputs, follow the
 [manual migration steps](provider-service-reference.md#migrate-manually) to switch it
 to Tack. You can also
 [review the migration in the web interface](provider-service-reference.md#migrate-in-the-provider-service)
-once you have set up administrator access in step 5.
+once you have set up repository access in step 4.
 
 ## 2. Deploy the project that runs the service
 
@@ -46,7 +46,15 @@ the example below. It deploys a single environment from the `main` branch.
 Replace `provider.example.com` with the hostname you have
 chosen. Point its DNS records to the server that will run the service.
 If you use Hostenv's Let's Encrypt setup, Hostenv uses this hostname to
-request the HTTPS certificate.
+request the HTTPS certificate. Replace the repository URL and branch with
+those of your provider repository. On the provider project's GitLab overview,
+select **Actions → Copy project ID** and replace `123456` with that ID.
+Use the hostname from the project overview for `identity.host`.
+[Find the GitLab project ID](https://docs.gitlab.com/user/project/working_with_projects/#find-the-project-id)
+
+Replace `hosting-admin` with the username
+shown on your GitLab profile, without the `@` prefix. If you rename the
+account before its first sign-in to Hostenv, update the configured username.
 
 ```nix
 { ... }:
@@ -56,7 +64,21 @@ request the HTTPS certificate.
     virtualHosts."provider.example.com".canonical = true;
   };
 
-  services.hostenv-provider.enable = true;
+  services.hostenv-provider = {
+    enable = true;
+    repository = {
+      url = "ssh://git@gitlab.com/example/hosting.git";
+      branch = "main";
+      identity = {
+        host = "gitlab.com";
+        id = "123456";
+      };
+    };
+    initialAdmin = {
+      issuer = "https://gitlab.com";
+      username = "hosting-admin";
+    };
+  };
 }
 ```
 
@@ -88,34 +110,12 @@ Commit and push the provider configuration, dependency locks and
 note the corresponding `userName`. This is the Linux account Hostenv
 created to run the service.
 
-## 3. Clone the provider repository on the server
+## 3. Set up GitLab sign-in
 
-On the server that runs the service, open a shell as the account from
-step 2. If you are already signed in as an administrator with `sudo`, run
-`sudo -iu SERVICE_USER` with the account name in place of `SERVICE_USER`.
-Run the remaining server commands in that account's shell.
-
-Replace `PROVIDER_REPO_URL` with the clone URL of your provider repository
-and `PROVIDER_BRANCH` with the branch you pushed in step 2. Give this
-account access to clone the repository and fetch any private dependencies.
-
-```sh
-export XDG_RUNTIME_DIR="/run/user/$(id -u)"
-mkdir -p "$HOME/.local/share"
-git clone --branch 'PROVIDER_BRANCH' 'PROVIDER_REPO_URL' \
-  "$HOME/.local/share/hostenv-provider"
-```
-
-Hostenv starts PostgreSQL for the service account and creates the
-`hostenv-provider` database before starting the service and its worker.
-
-If your provider uses Tack, check that the clone contains
-`generated/state.json` and `generated/plan.json`. If the state file is
-missing, restore it from the last deployment so Hostenv keeps the same
-environment accounts. If the plan is missing, run
-`nix run .#hostenv-provider -- plan` from the clone.
-
-## 4. Set up GitLab sign-in
+On the server that runs the service, open a shell as the Linux account
+from step 2. For example, if you are signed in as an administrator with
+sudo access, run `sudo -iu SERVICE_USER` with that account name. Run the
+remaining server commands in that shell.
 
 Create a confidential OAuth application on GitLab.com. Set the redirect URI
 to `https://provider.example.com/ui/oauth/gitlab/callback`, using your
@@ -148,6 +148,7 @@ client_secret=YOUR_APPLICATION_SECRET
 Start the service.
 
 ```sh
+export XDG_RUNTIME_DIR="/run/user/$(id -u)"
 systemctl --user restart hostenv-provider.service hostenv-provider-worker.service
 ```
 
@@ -156,39 +157,32 @@ in with GitLab. If the page fails to load, check the service log on the
 server with `journalctl --user -u hostenv-provider.service -n 50`.
 [Troubleshoot a service that does not load](provider-service-reference.md#the-sign-in-page-does-not-load)
 
-## 5. Give your account administrator access
+## 4. Connect the provider repository
 
-Your first sign-in creates your account in the service. If you see an
-access denied page after signing in, your account is ready to be promoted.
-In GitLab, open your profile and select **Actions → Copy user ID**.
-[Find your GitLab user ID](https://docs.gitlab.com/user/profile/#find-the-user-id)
+Sign in as the GitLab user named in `initialAdmin`. On **Connect provider
+repository**, select **Generate deploy key** or use a credential already
+provisioned for this Linux account. Add the public key to the **provider
+repository** in GitLab and grant write access to the branch it will
+publish to. The service uses OpenSSH host verification, so
+install GitLab's verified SSH host key in the service account's
+`~/.ssh/known_hosts` before connecting.
+[GitLab deploy key instructions](https://docs.gitlab.com/user/project/deploy_keys/)
 
-In the service account's shell, open the database.
+At the first matching sign-in, Hostenv grants the administrator role to
+that GitLab account. Hostenv keeps the role tied to the account's numeric
+ID on that GitLab instance even if its username changes later.
 
-```sh
-nix shell nixpkgs#postgresql -c \
-  psql -h "/run/hostenv/user/$(id -un)" -d hostenv-provider
-```
+Select **Connect repository**. Hostenv clones the configured branch to
+`$HOME/.local/share/hostenv-provider`. The branch must already contain
+`generated/state.json` and `generated/plan.json` from step 2. For an
+existing fleet, restore the last deployed state if the files are missing.
+Hostenv uses it to keep the existing environment accounts.
 
-If you changed `hostenv.runtimeRoot`, use that path in place of
-`/run/hostenv`.
+When the checkout is ready, you will see **Projects**, or the migration
+page if your provider uses ordinary Nix flake inputs.
+[Publish changes to the provider repository](provider-service-reference.md#publish-changes-to-the-provider-repository)
 
-At the `psql` prompt, paste the following statement with your GitLab user ID
-in place of `12345`.
-
-```sql
-UPDATE users SET role = 'admin'
-WHERE gitlab_user_id = 12345
-RETURNING username, role;
-```
-
-Check that the result shows your username and the `admin` role. If it shows
-no rows, check the ID and make sure you have signed in to the service.
-Type `\q` to leave `psql`, then reload the page in your browser. You
-should see **Projects**, or the migration page if your provider still uses
-ordinary Nix flake inputs.
-
-## 6. Check your first automatic deployment
+## 5. Check your first automatic deployment
 
 Before adding a GitLab project, give the service account SSH access to your
 provider's deployment account on each server it will deploy to. Add the
@@ -197,9 +191,8 @@ the service deploy without a Nix signing key, set
 `provider.nodeRemoteBuild.SERVER_NAME = true;`, using the server name from
 `provider.nodeSystems`. Plan, deploy and push these changes from your
 provider checkout. In the service account's shell, check that SSH can
-connect to the deployment account without prompting. Stop the service,
-run `git pull --ff-only` in its clone of the provider repository, then
-start the service again.
+connect to the deployment account without prompting. The service fetches
+the latest provider branch before preparing its next update.
 [Provider server and SSH settings](provider-reference.md#nodes-and-environment-placement)
 
 On the **Projects** page, select **Add project from GitLab**. Choose a

@@ -19,6 +19,7 @@ executable hostenv-provider-service
     Hostenv.Provider.Migration
     Hostenv.Provider.Migration.Checkout
     Hostenv.Provider.Project
+    Hostenv.Provider.Publication
     Hostenv.Provider.Repo
     Hostenv.Provider.Server
     Hostenv.Provider.Service
@@ -46,6 +47,7 @@ executable hostenv-provider-service
     lucid,
     memory,
     network,
+    network-uri,
     postgresql-simple,
     process,
     servant,

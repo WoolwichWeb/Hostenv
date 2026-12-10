@@ -4,6 +4,7 @@
 
 module Hostenv.Provider.UI.Views
   ( loginPage
+  , repositorySetupPage
   , migrationPage
   , accessDeniedPage
   , indexPage
@@ -23,12 +24,32 @@ import qualified Data.Text.Encoding as TE
 import Network.HTTP.Types.URI (renderSimpleQuery)
 import Lucid
 
-import Hostenv.Provider.Config (AppConfig(..), uiPath)
+import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..), uiPath)
 import Hostenv.Provider.DB (ProjectRow(..), SessionInfo(..), User(..))
 import Hostenv.Provider.Gitlab (GitlabProject(..))
 import Hostenv.Provider.HostKeys (DeploymentIdentity(..), HostKey(..), NodeTrust(..), keyFingerprints)
 import Hostenv.Provider.Migration (MigrationState(..), Preview(..))
 import Hostenv.Provider.Project (PinnedProject(..))
+
+repositorySetupPage :: AppConfig -> ProviderRepository -> Text -> Maybe Text -> Maybe Text -> Html ()
+repositorySetupPage cfg repository csrf publicKey problem =
+  page cfg "Connect provider repository" $ do
+    h1_ "Connect provider repository"
+    p_ $ do
+      code_ (toHtml repository.url)
+      " on branch "
+      code_ (toHtml repository.branch)
+    maybe mempty alertBox problem
+    case publicKey of
+      Just key -> do
+        p_ "Authorise this deploy key on the provider repository."
+        pre_ (toHtml key)
+      Nothing -> pure ()
+    form_ [method_ "post", action_ (uiPath cfg "/setup")] $ do
+      input_ [type_ "hidden", name_ "csrf", value_ csrf]
+      when (publicKey == Nothing && "ssh://" `T.isPrefixOf` repository.url) $
+        button_ [type_ "submit", name_ "action", value_ "generate-key"] "Generate deploy key"
+      button_ [type_ "submit", name_ "action", value_ "connect"] "Connect repository"
 
 
 loginPage :: AppConfig -> Maybe Text -> Html ()
@@ -98,14 +119,24 @@ migrationPage cfg csrf migration =
       maybe mempty (\tree -> input_ [type_ "hidden", name_ "tree", value_ tree]) reviewed
       button_ [class_ "btn", type_ "submit"] (toHtml label)
 
-indexPage :: AppConfig -> SessionInfo -> [(ProjectRow, Bool)] -> Either Text [PinnedProject] -> Bool -> Html ()
-indexPage cfg sess projects pins waiting =
+indexPage :: AppConfig -> SessionInfo -> [(ProjectRow, Bool)] -> Either Text [PinnedProject] -> Bool -> Maybe Text -> Maybe (FilePath, Text, Text) -> Html ()
+indexPage cfg sess projects pins waiting publication repository =
   page cfg "Projects" $ do
     div_ [class_ "header"] $ do
       h1_ "Projects"
       div_ [class_ "actions"] $ do
         span_ [class_ "user"] (toHtml username)
         a_ [class_ "btn subtle", href_ (uiPath cfg "/logout")] "Sign out"
+    maybe mempty alertBox publication
+    case repository of
+      Just (directory, branch, revision) -> p_ $ do
+        "Provider checkout "
+        code_ (toHtml directory)
+        " on "
+        code_ (toHtml branch)
+        " at "
+        code_ (toHtml revision)
+      Nothing -> pure ()
     if waiting then div_ [class_ "alert"] $ do
       "Deployments are waiting for SSH access. "
       a_ [href_ (uiPath cfg "/host-keys")] "Review SSH host keys"
