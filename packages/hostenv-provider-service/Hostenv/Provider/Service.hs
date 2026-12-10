@@ -305,7 +305,7 @@ deployWebhook runner reportDeploy cfg targets = runExceptT $ do
     deployNode (node, requestedProfile) = do
       let args = case requestedProfile of
             Nothing -> ["deploy", "--node", node]
-            Just name -> ["deploy-profile", "--node", node, "--environment", name]
+            Just name -> ["deploy", "--environment", name, "--expected-node", node]
       outcome <- lift (runner (CommandSpec "nix" (["run", ".#hostenv-provider", "--"] <> args) cfg.whWorkDir))
       result <- case outcome of
         Right out -> pure (DeployResult node True out.outStdout out.outStderr)

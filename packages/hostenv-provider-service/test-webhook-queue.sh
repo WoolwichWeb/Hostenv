@@ -79,7 +79,7 @@ case " $* " in
       git add -- generated/plan.json .tack/pins.lock.json
     fi
     jq -c --arg org "$org" '[.environments[] | select(.hostenv.organisation == $org) | .node] | unique' generated/plan.json ;;
-  *' -- deploy --node node1 '|*' -- deploy-profile --node node1 --environment main ')
+  *' -- deploy --node node1 '|*' -- deploy --environment main --expected-node node1 ')
     printf '%s\n' 'attempt' >> "$d/deployments"
     if [[ "$PWD" == "$d/managed-checkout" || "$PWD" == */hostenv-provider-publication-*/checkout ]]; then
       git rev-parse HEAD >> "$d/deployment-commits"
@@ -708,7 +708,7 @@ start_service
 : > "$scratch/nix.log"
 touch "$scratch/hold"
 token_delivery 202 "$address" db-token
-wait_for grep -Fxq 'run .#hostenv-provider -- deploy-profile --node node1 --environment main' "$scratch/nix.log"
+wait_for grep -Fxq 'run .#hostenv-provider -- deploy --environment main --expected-node node1' "$scratch/nix.log"
 stop_service
 printf 'new\n' > "$scratch/worker-generation.next"
 mv "$scratch/worker-generation.next" "$scratch/worker-generation"
@@ -720,7 +720,7 @@ rm "$scratch/hold"
 wait_for queue_empty
 wait "$worker_pid" || fail "The worker could not finish the delivery before picking up its new generation."
 worker_pid=
-[[ $(grep -c -- '-- deploy-profile --node node1 --environment main' "$scratch/nix.log") == 1 ]] &&
+[[ $(grep -c -- '-- deploy --environment main --expected-node node1' "$scratch/nix.log") == 1 ]] &&
   ! grep -Fq -- '-- deploy --node' "$scratch/nix.log" ||
   fail "The service update deployed unrelated profiles or ran twice."
 
