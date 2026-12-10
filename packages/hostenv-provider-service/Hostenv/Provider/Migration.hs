@@ -3,13 +3,14 @@
 {-# LANGUAGE OverloadedStrings #-}
 
 module Hostenv.Provider.Migration
-  ( Migration
-  , MigrationState(..)
+  ( ReviewedChange
+  , Change(..)
+  , ChangeState(..)
   , Preview(..)
-  , newMigration
-  , migrationState
-  , prepareMigration
-  , publishMigration
+  , newReviewedChange
+  , reviewedChangeState
+  , prepareChange
+  , publishChange
   ) where
 
 import Control.Concurrent (forkFinally)
@@ -20,59 +21,59 @@ import Data.Text (Text)
 import qualified Data.Text as T
 
 import Hostenv.Provider.Config (AppConfig)
-import Hostenv.Provider.Migration.Checkout (Preview(..), prepareCheckout, publishCheckout)
+import Hostenv.Provider.Migration.Checkout (Change(..), Preview(..), changeDescription, prepareCheckout, publishCheckout)
 import Hostenv.Provider.Repo (withCheckoutLock)
 
-data MigrationState
-  = AwaitingMigration Text
+data ChangeState
+  = AwaitingPreview Text
   | Preparing
-  | ReadyToPublish Preview Text
+  | ReadyToPublish Preview Text (Maybe Text)
   | Publishing
   | Published [Text] Text
 
-newtype Migration = Migration (MVar MigrationState)
+newtype ReviewedChange = ReviewedChange (MVar ChangeState)
 
-newMigration :: Text -> IO Migration
-newMigration = fmap Migration . newMVar . AwaitingMigration
+newReviewedChange :: Text -> IO ReviewedChange
+newReviewedChange = fmap ReviewedChange . newMVar . AwaitingPreview
 
-migrationState :: Migration -> IO MigrationState
-migrationState (Migration state) = readMVar state
+reviewedChangeState :: ReviewedChange -> IO ChangeState
+reviewedChangeState (ReviewedChange state) = readMVar state
 
-prepareMigration :: AppConfig -> Migration -> IO Bool
-prepareMigration cfg migration =
-  launch migration start $ \_ -> do
-    (result, logOutput) <- withCheckoutLock cfg (prepareCheckout cfg)
+prepareChange :: AppConfig -> Change -> ReviewedChange -> IO Bool
+prepareChange cfg change job =
+  launch job start $ \_ -> do
+    (result, logOutput) <- withCheckoutLock cfg (prepareCheckout cfg change)
     pure $ case result of
-      Left reason -> AwaitingMigration (logOutput <> "\nCould not complete the Tack migration. " <> reason)
-      Right preview -> ReadyToPublish preview logOutput
+      Left reason -> AwaitingPreview (logOutput <> "\nCould not complete " <> changeDescription change <> ". " <> reason)
+      Right preview -> ReadyToPublish preview logOutput Nothing
   where
-    start (AwaitingMigration _) = Just (Preparing, AwaitingMigration)
-    start (ReadyToPublish _ _) = Just (Preparing, AwaitingMigration)
+    start (AwaitingPreview _) = Just (Preparing, AwaitingPreview)
+    start (ReadyToPublish _ _ _) = Just (Preparing, AwaitingPreview)
     start _ = Nothing
 
-publishMigration :: AppConfig -> Migration -> IO () -> Text -> IO Bool
-publishMigration cfg migration activate reviewedTree =
-  launch migration start $ \current ->
+publishChange :: AppConfig -> Change -> ReviewedChange -> IO () -> Text -> IO Bool
+publishChange cfg change job activate reviewedTree =
+  launch job start $ \current ->
     case current of
-      ReadyToPublish preview _ -> do
-        (result, logOutput) <- withCheckoutLock cfg (publishCheckout cfg reviewedTree)
+      ReadyToPublish preview _ _ -> do
+        (result, logOutput) <- withCheckoutLock cfg (publishCheckout cfg change reviewedTree)
         case result of
-          Left reason -> pure (ReadyToPublish preview (logOutput <> "\nCould not complete the Tack migration. " <> reason))
+          Left reason -> pure (ReadyToPublish preview logOutput (Just reason))
           Right () -> do
             activation <- try activate
             let detail = case activation of
-                  Left err -> "\nThe migration was published. Check the provider-service journal and restart the service. " <>
+                  Left err -> "\nPublished " <> changeDescription change <> ". Check the provider-service journal and restart the service. " <>
                     T.pack (displayException (err :: SomeException))
                   Right () -> ""
             pure (Published preview.warnings (logOutput <> detail))
       _ -> pure current
   where
-    start (ReadyToPublish preview _)
-      | preview.tree == reviewedTree = Just (Publishing, ReadyToPublish preview)
+    start (ReadyToPublish preview _ _)
+      | preview.tree == reviewedTree = Just (Publishing, \reason -> ReadyToPublish preview "" (Just reason))
     start _ = Nothing
 
-launch :: Migration -> (MigrationState -> Maybe (MigrationState, Text -> MigrationState)) -> (MigrationState -> IO MigrationState) -> IO Bool
-launch (Migration state) begin action = mask_ $ do
+launch :: ReviewedChange -> (ChangeState -> Maybe (ChangeState, Text -> ChangeState)) -> (ChangeState -> IO ChangeState) -> IO Bool
+launch (ReviewedChange state) begin action = mask_ $ do
   job <- modifyMVar state $ \current -> case begin current of
     Nothing -> pure (current, Nothing)
     Just (running, failed) -> pure (running, Just (current, failed))

@@ -10,7 +10,7 @@ import Control.Monad.Trans.Except (ExceptT(..), runExceptT)
 import Data.Text (Text)
 import qualified Data.ByteString as BS
 import Data.Maybe (isJust)
-import Hostenv.Provider.Migration (Migration, newMigration)
+import Hostenv.Provider.Migration (ReviewedChange, newReviewedChange)
 import Hostenv.Provider.Config (AppConfig(..), loadConfig)
 import qualified Data.Text.IO as TIO
 import Hostenv.Provider.DB (bindWebhookQueue, ensureSchema)
@@ -56,7 +56,7 @@ serveProvider configPath = do
               liftIO (prepareGit cfg)
               ExceptT (prepareProvider cfg)
 
-prepareProvider :: AppConfig -> IO (Either Text (Maybe (Migration, IO ())))
+prepareProvider :: AppConfig -> IO (Either Text (Maybe (ReviewedChange, IO ())))
 prepareProvider cfg = do
     usesTack <- hasTackCheckout cfg
     let externalWorker = isJust cfg.appWorkerGenerationFile
@@ -73,7 +73,7 @@ prepareProvider cfg = do
       else runExceptT $ do
         ExceptT (withCheckoutLock cfg (checkQueueOwnership cfg))
         let reason = "This provider uses native flake inputs. Provider-service requires Tack. Sign in as an administrator to review the migration."
-        migration <- liftIO (newMigration reason)
+        migration <- liftIO (newReviewedChange reason)
         pure (Just (migration, activate >>= either startupError pure))
 
 serveWorker :: FilePath -> IO ()

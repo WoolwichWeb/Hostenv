@@ -7,6 +7,7 @@ module Hostenv.Provider.DB
   , ProjectRow(..)
   , withDb
   , ensureSchema
+  , recordProviderPush
   , bindWebhookQueue
   , loadProjects
   , getSessionInfo
@@ -16,7 +17,7 @@ module Hostenv.Provider.DB
   ) where
 
 import Control.Exception (bracket)
-import Control.Monad (forM_, when)
+import Control.Monad (forM_, void, when)
 import qualified Data.ByteString as BS
 import Data.ByteString.Builder (toLazyByteString)
 import qualified Data.ByteString.Lazy as BL
@@ -31,8 +32,14 @@ import Network.Wai (Request)
 import qualified Network.Wai as Wai
 import Web.Cookie (SetCookie (..), defaultSetCookie, parseCookies, renderSetCookie, sameSiteLax)
 
-import Hostenv.Provider.Config (AppConfig(..))
+import Hostenv.Provider.Config (AppConfig(..), RepositoryIdentity(..))
 import Hostenv.Provider.Util (randomToken)
+
+recordProviderPush :: Connection -> RepositoryIdentity -> Text -> Text -> Text -> IO ()
+recordProviderPush conn repository ref before after =
+  when (before /= after) $
+    void (execute conn "INSERT INTO provider_published_push (repository_host, repository_id, ref, before_commit, after_commit) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING"
+      (repository.identityHost, repository.identityId, ref, before, after))
 
 sessionCookieName :: BS.ByteString
 sessionCookieName = "hostenv_session"

@@ -14,6 +14,7 @@
     "cookie"
     "cryptonite"
     "filelock"
+    "hnix"
     "http-client"
     "http-client-tls"
     "http-types"

@@ -28,7 +28,7 @@ import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..), uiPath)
 import Hostenv.Provider.DB (ProjectRow(..), SessionInfo(..), User(..))
 import Hostenv.Provider.Gitlab (GitlabProject(..))
 import Hostenv.Provider.HostKeys (DeploymentIdentity(..), HostKey(..), NodeTrust(..), keyFingerprints)
-import Hostenv.Provider.Migration (MigrationState(..), Preview(..))
+import Hostenv.Provider.Migration (ChangeState(..), Preview(..))
 import Hostenv.Provider.Project (PinnedProject(..))
 
 repositorySetupPage :: AppConfig -> ProviderRepository -> Text -> Maybe Text -> Maybe Text -> Html ()
@@ -82,17 +82,17 @@ accessDeniedPage cfg =
     p_ "Your account does not have administrator access to this provider."
     a_ [class_ "btn subtle", href_ (uiPath cfg "/logout")] "Sign out"
 
-migrationPage :: AppConfig -> Text -> MigrationState -> Html ()
+migrationPage :: AppConfig -> Text -> ChangeState -> Html ()
 migrationPage cfg csrf migration =
   page cfg "Migrate to Tack" $ do
     h1_ "Migrate to Tack"
     case migration of
-      AwaitingMigration details -> do
+      AwaitingPreview details -> do
         p_ "Prepare the provider in a separate checkout. Hostenv cannot migrate exact dependency versions from flake.lock. Review the new pins and deployment plan before publishing."
         showLog details
         form Nothing "Prepare migration"
       Preparing -> p_ "Preparing the migration and checking the deployment plan."
-      ReadyToPublish preview details -> do
+      ReadyToPublish preview details problem -> do
         p_ $ do
           "Review the changes before committing and pushing to "
           code_ (toHtml preview.target)
@@ -100,13 +100,14 @@ migrationPage cfg csrf migration =
         mapM_ alertBox preview.warnings
         showLog details
         pre_ (toHtml preview.diff)
+        mapM_ alertBox problem
         form (Just preview.tree) "Commit and push"
         form Nothing "Prepare again"
       Publishing -> p_ "Publishing the reviewed migration."
       Published warnings details -> do
         mapM_ alertBox warnings
         pre_ (toHtml details)
-        a_ [class_ "btn", href_ (uiPath cfg "/")] "Open projects"
+        a_ [class_ "btn", href_ (uiPath cfg "/host-keys")] "Set up deployment SSH"
     a_ [class_ "btn subtle", href_ (uiPath cfg "/migration")] "Refresh status"
   where
     showLog :: Text -> Html ()
@@ -152,8 +153,8 @@ indexPage cfg sess projects pins waiting publication repository =
   where
     SessionInfo { sessionUser = User { userUsername = username } } = sess
 
-hostKeysPage :: AppConfig -> SessionInfo -> Maybe Text -> Either Text [NodeTrust] -> Either Text DeploymentIdentity -> Html ()
-hostKeysPage cfg sess message results identity =
+hostKeysPage :: AppConfig -> SessionInfo -> Maybe Text -> Either Text [NodeTrust] -> Either Text DeploymentIdentity -> Maybe ChangeState -> Html ()
+hostKeysPage cfg sess message results identity change =
   page cfg "SSH host keys" $ do
     div_ [class_ "header"] $ do
       h1_ "SSH host keys"
@@ -172,10 +173,13 @@ hostKeysPage cfg sess message results identity =
           button_ [class_ "btn", type_ "submit"] "Generate deployment key"
         Right (ManagedIdentity publicKey) -> do
           pre_ (toHtml publicKey)
-          p_ $ do
-            "Add this public key to "
-            code_ "provider.deployPublicKeys"
-            " in the provider configuration. Apply the node configurations with your existing deployment access, then select Check access and retry."
+          case change of
+            Nothing -> p_ $ do
+              "Add this public key to "
+              code_ "provider.deployPublicKeys"
+              " in the provider configuration, then regenerate the deployment plan."
+            Just state -> keyChange state
+          p_ "After adding the key, apply the node configurations with your existing deployment access, then select Check access and retry."
     case results of
       Left reason -> alertBox reason
       Right nodes -> mapM_ renderNode nodes
@@ -187,6 +191,37 @@ hostKeysPage cfg sess message results identity =
     path = uiPath cfg "/host-keys"
     hidden :: Text -> Text -> Html ()
     hidden name value = input_ [type_ "hidden", name_ name, value_ value]
+    keyChange :: ChangeState -> Html ()
+    keyChange state = case state of
+      AwaitingPreview problem -> do
+        unless (T.null problem) (pre_ (toHtml problem))
+        keyForm "prepare-deployment-key" Nothing "Preview provider configuration change"
+      Preparing -> working "Preparing the deployment key change."
+      ReadyToPublish preview output problem -> do
+        p_ $ do
+          "Review the proposed change to "
+          code_ (toHtml preview.target)
+          "."
+        unless (T.null output) $
+          details_ (summary_ (if maybe False (const True) problem then "Publication log" else "Preparation log") >> pre_ (toHtml output))
+        pre_ (toHtml preview.diff)
+        mapM_ alertBox problem
+        keyForm "publish-deployment-key" (Just preview.tree) "Commit and push deployment key"
+        keyForm "prepare-deployment-key" Nothing "Prepare again"
+      Publishing -> working "Publishing the deployment key change."
+      Published _ output -> do
+        p_ "The deployment key was published in the provider repository."
+        details_ (summary_ "Publication log" >> pre_ (toHtml output))
+    working :: Text -> Html ()
+    working message' = do
+      p_ (toHtml message')
+      a_ [href_ path] "Refresh status"
+    keyForm :: Text -> Maybe Text -> Text -> Html ()
+    keyForm action tree label = form_ [method_ "post", action_ path] $ do
+      hidden "csrf" sess.sessionCsrf
+      hidden "action" action
+      mapM_ (hidden "tree") tree
+      button_ [class_ "btn", type_ "submit"] (toHtml label)
     renderNode :: NodeTrust -> Html ()
     renderNode trust = case trust of
       Connected node -> p_ (toHtml (node <> " · SSH access verified"))

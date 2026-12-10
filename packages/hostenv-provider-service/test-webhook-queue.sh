@@ -37,11 +37,20 @@ if [[ $* == 'eval --json --no-update-lock-file .#lib.provider.tackProjects' ]]; 
   exit
 fi
 case "$PWD" in
-  "$d/checkout"|"$d/managed-checkout"|*/hostenv-provider-publication-*/checkout) ;;
+  "$d/checkout"|"$d/managed-checkout"|*/hostenv-provider-publication-*/checkout|*/deployment-key-*) ;;
   *) exit 9 ;;
 esac
 case " $* " in
   ' run .#hostenv-provider -- plan ')
+    if [[ "$PWD" == */deployment-key-* ]]; then
+      grep -Fq "\"$(cut -d' ' -f1,2 "$d/managed-state/deployment-ssh/id_ed25519.pub")\"" flake.nix
+      if [[ ! -e "$d/omit-deployment-key" ]]; then
+        jq --arg key "$(cut -d' ' -f1,2 "$d/managed-state/deployment-ssh/id_ed25519.pub")" \
+          '.nodes.node1.provider.deployPublicKeys += [$key]' generated/plan.json > generated/next.json
+        mv generated/next.json generated/plan.json
+      fi
+      exit
+    fi
     test "$PWD" != "$d/checkout"
     jq '.environments.registration = {providerInput:"fixture__new", node:"node1", hostenv:{organisation:"fixture", project:"new"}}' \
       generated/plan.json > generated/next.json
@@ -591,7 +600,7 @@ while read -r kind raw comment; do
 done < <(cat "$WEBHOOK_TEST_DIR/rsa-key.pub" "$WEBHOOK_TEST_DIR/offered-key.pub")
 MOCK
 chmod +x "$scratch/bin/ssh" "$scratch/bin/ssh-keyscan"
-jq '. + {hostenvHostname:"hosting.test", nodes:{node1:{}}, nodeConnections:{node1:{hostname:"backend.test",sshOpts:["-p","2222"]}}}
+jq '. + {hostenvHostname:"hosting.test", nodes:{node1:{provider:{deployPublicKeys:["ssh-ed25519 existing-operator"]}}}, nodeConnections:{node1:{hostname:"backend.test",sshOpts:["-p","2222"]}}}
   | .environments |= with_entries(select(.value.node == "node1"))' \
   "$scratch/candidate-plan.json" > "$scratch/ssh-plan"
 cp "$scratch/ssh-plan" "$scratch/candidate-plan.json"
@@ -805,7 +814,21 @@ repository_key="$scratch/managed-state/repository-ssh/id_ed25519"
 
 git init -q -b main "$scratch/provider-origin"
 mkdir "$scratch/provider-origin/generated"
-cp -r "$checkout/.tack" "$checkout/flake.nix" "$scratch/provider-origin/"
+cp -r "$checkout/.tack" "$scratch/provider-origin/"
+cat > "$scratch/provider-origin/flake.nix" <<'NIX'
+{
+  outputs = { self }:
+    let pins = import ./.tack; in
+    pins.hostenv.lib.provider.mkTackProvider {
+      inherit self;
+      modules = [{
+        provider.deployPublicKeys = [
+          "ssh-ed25519 existing-operator"
+        ];
+      }];
+    };
+}
+NIX
 cp "$checkout/generated/"{plan,state}.json "$scratch/provider-origin/generated/"
 git -C "$scratch/provider-origin" add --force .
 git -C "$scratch/provider-origin" -c user.email=fixture@example.test -c user.name=Fixture commit -qm 'Save a provider plan.'
@@ -828,10 +851,90 @@ fi
 exec "$WEBHOOK_TEST_DIR/bin/ssh-node" "$@"
 MOCK
 chmod +x "$scratch/bin/ssh"
-[[ $(http --cookie "hostenv_session=$admin_session" --data "csrf=$admin_csrf&action=connect" "$setup_url") == 302 ]] &&
+rm "$HOME/.ssh/id_ed25519"
+connection_redirect=$(curl --silent --max-time 10 --unix-socket "$scratch/service.sock" --output "$scratch/response" \
+  --write-out '%{redirect_url}' --cookie "hostenv_session=$admin_session" \
+  --data "csrf=$admin_csrf&action=connect" "$setup_url")
+managed_key="$scratch/managed-state/deployment-ssh/id_ed25519"
+[[ "$connection_redirect" == "$keys_url" ]] &&
   [[ $(git -C "$scratch/managed-checkout" rev-parse HEAD) == "$(git -C "$scratch/provider-origin" rev-parse HEAD)" ]] &&
-  [[ $(http --cookie "hostenv_session=$admin_session" http://localhost/ui) == 200 ]] ||
-  fail "Repository setup did not clone the configured branch with its own deploy key."
+  [[ $(readlink "$HOME/.ssh/id_ed25519") == "$managed_key" ]] &&
+  [[ $(http --cookie "hostenv_session=$admin_session" "$keys_url") == 200 ]] &&
+  grep -Fq "$(cut -d' ' -f1,2 "$managed_key.pub")" "$scratch/response" ||
+  fail "Repository setup did not clone the provider, generate a deployment key and open SSH host keys."
+
+git_origin() { git -C "$scratch/provider-origin" "$@"; }
+commit_origin() { git_origin -c user.email=fixture@example.test -c user.name=Fixture commit -qam "$1"; }
+
+key_action() {
+  http --cookie "hostenv_session=$1" --data "csrf=$2&action=$3${4:-}" "$keys_url"
+}
+key_preview() {
+  [[ $(http --cookie "hostenv_session=$admin_session" "$keys_url") == 200 ]] &&
+    grep -Fq 'Commit and push deployment key' "$scratch/response"
+}
+key_page_shows() {
+  [[ $(http --cookie "hostenv_session=$admin_session" "$keys_url") == 200 ]] &&
+    grep -Fq "$1" "$scratch/response"
+}
+prepare_key() { [[ $(key_action "$admin_session" "$admin_csrf" prepare-deployment-key) == 302 ]]; }
+preview_tree() { sed -n 's/.*name="tree" value="\([a-f0-9]*\)".*/\1/p' "$scratch/response"; }
+
+cp "$scratch/provider-origin/flake.nix" "$scratch/original-key-flake"
+sed -i '/"ssh-ed25519 existing-operator"/a\          "from=\\"restricted host\\" '"$(cut -d' ' -f1,2 "$managed_key.pub")"'"' "$scratch/provider-origin/flake.nix"
+commit_origin 'Restrict the deployment key.'
+restricted_base=$(git_origin rev-parse HEAD)
+[[ $(key_action "$user_session" "$admin_csrf" prepare-deployment-key) == 403 &&
+   $(key_action "$admin_session" wrong prepare-deployment-key) == 403 ]] &&
+  prepare_key ||
+  fail "Preparing a deployment key change did not require an authenticated administrator and form token."
+wait_for key_page_shows 'Keep its existing entry and any SSH options.'
+[[ $(git -C "$scratch/managed-checkout" rev-parse HEAD) == "$restricted_base" ]] &&
+  ! grep -Fq 'Commit and push deployment key' "$scratch/response" ||
+  fail "The preview ignored the restricted key on the latest provider branch."
+
+cp "$scratch/original-key-flake" "$scratch/provider-origin/flake.nix"
+commit_origin 'Restore the operator key list.'
+touch "$scratch/omit-deployment-key"
+prepare_key || fail "Could not prepare the deployment key with the simulated override."
+wait_for key_page_shows 'The deployment key is missing from generated/plan.json for node1'
+! grep -Fq 'Commit and push deployment key' "$scratch/response" ||
+  fail "A deployment plan missing the service key was offered for publication."
+rm "$scratch/omit-deployment-key"
+prepare_key || fail "Could not prepare the deployment key after fixing the plan."
+wait_for key_preview
+key_tree=$(preview_tree)
+printf '\n# Provider change made during review.\n' >> "$scratch/provider-origin/flake.nix"
+commit_origin 'Update the provider during review.'
+key_base=$(git_origin rev-parse HEAD)
+[[ -n "$key_tree" && $(key_action "$admin_session" "$admin_csrf" publish-deployment-key '&tree=wrong') == 200 &&
+   $(key_action "$admin_session" "$admin_csrf" publish-deployment-key "&tree=$key_tree") == 302 ]] ||
+  fail "The deployment key change did not require approval of the exact preview."
+wait_for key_page_shows 'The upstream branch has moved.'
+[[ $(git_origin rev-parse HEAD) == "$key_base" ]] && prepare_key ||
+  fail "Publishing a stale preview changed the branch or could not be retried."
+wait_for key_preview
+key_tree=$(preview_tree)
+touch "$scratch/reject-push"
+[[ -n "$key_tree" && $(key_action "$admin_session" "$admin_csrf" publish-deployment-key "&tree=$key_tree") == 302 ]] ||
+  fail "Could not submit the refreshed deployment key preview."
+wait_for key_page_shows 'Git did not confirm the push'
+grep -q '<div class="alert">Git did not confirm the push.*Commit and push deployment key' "$scratch/response" &&
+  [[ $(git_origin rev-parse HEAD) == "$key_base" ]] ||
+  fail "The rejected push changed the branch or its error was hidden in the log."
+rm "$scratch/reject-push"
+[[ $(key_action "$admin_session" "$admin_csrf" publish-deployment-key "&tree=$key_tree") == 302 ]] ||
+  fail "Could not retry publishing the reviewed deployment key."
+key_published() {
+  [[ $(http --cookie "hostenv_session=$admin_session" "$keys_url") == 200 ]] &&
+    grep -Fq 'The deployment key was published' "$scratch/response"
+}
+wait_for key_published
+[[ $(git -C "$scratch/managed-checkout" rev-parse HEAD) == "$(git -C "$scratch/provider-origin" rev-parse HEAD)" &&
+   $(git -C "$scratch/provider-origin" rev-parse HEAD^) == "$key_base" ]] &&
+  grep -Fq "$(cut -d' ' -f1,2 "$managed_key.pub")" "$scratch/provider-origin/flake.nix" &&
+  grep -Fq 'ssh-ed25519 existing-operator' "$scratch/provider-origin/flake.nix" ||
+  fail "Publishing the reviewed change did not add the deployment key alongside the existing key."
 
 managed_db -v fixture_host="$gitlab_host" <<'SQL'
 INSERT INTO projects (org, project, git_host, repo_id, repo_url, repo_path, flake_input, webhook_address)
@@ -845,13 +948,17 @@ managed_retry() { [[ $(managed_db -c 'SELECT count(*) FROM webhook_events WHERE 
 managed_pending() { [[ $(managed_db -c 'SELECT count(*) FROM provider_publication WHERE deploy_commit IS NULL') == 1 ]]; }
 managed_empty() { [[ $(managed_db -c 'SELECT count(*) FROM webhook_events') == 0 ]]; }
 resume_managed() { managed_db -c 'UPDATE webhook_events SET available_at = now()'; }
-git_origin() { git -C "$scratch/provider-origin" "$@"; }
 push_delivery() {
   local ref=$1 before=$2 after=$3
   [[ $(http -H 'X-Gitlab-Token: db-token' -H 'Content-Type: application/json' \
     --data "{\"ref\":\"$ref\",\"before\":\"$before\",\"after\":\"$after\"}" "http://localhost/webhook/$address") == 202 ]] ||
     fail "The provider rejected a push notification for $ref from $before to $after."
 }
+key_commit=$(git_origin rev-parse main)
+[[ $(managed_db -c "SELECT count(*) FROM provider_published_push WHERE ref = 'refs/heads/main' AND before_commit = '$key_base' AND after_commit = '$key_commit'") == 1 ]] ||
+  fail "Publishing the deployment key did not record its exact push transition."
+push_delivery refs/heads/main "$key_base" "$key_commit"
+managed_empty || fail "The deployment key push queued an automatic deployment."
 base=$(git_origin rev-parse main)
 printf '{"update":1}\n' > "$scratch/lock-content"
 touch "$scratch/reject-push" "$scratch/fail"
