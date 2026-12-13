@@ -181,6 +181,53 @@ let
       )
     ) infrastructure
   );
+  gitlabFixture = pkgs.writeText "provider-gitlab-fixture.py" ''
+    import base64
+    import http.server
+    import os
+    import ssl
+    import subprocess
+
+    class GitLab(http.server.BaseHTTPRequestHandler):
+        def serve_git(self):
+            expected = "Basic " + base64.b64encode(b"oauth2:fixture-provider-token").decode()
+            if self.headers.get("Authorization") != expected:
+                self.send_error(401)
+                return
+            path, _, query = self.path.partition("?")
+            prefix = "/example/provider.git/"
+            if not path.startswith(prefix):
+                self.send_error(404)
+                return
+            body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            result = subprocess.run(
+                ["${pkgs.git}/bin/git", "http-backend"], input=body, stdout=subprocess.PIPE,
+                env={**os.environ, "GIT_PROJECT_ROOT": "/root", "GIT_HTTP_EXPORT_ALL": "1",
+                     "PATH_INFO": "/provider-origin/" + path[len(prefix):],
+                     "QUERY_STRING": query, "REQUEST_METHOD": self.command,
+                     "CONTENT_TYPE": self.headers.get("Content-Type", ""),
+                     "CONTENT_LENGTH": str(len(body)), "REMOTE_USER": "oauth2"},
+                check=True,
+            )
+            head, data = result.stdout.split(b"\r\n\r\n", 1)
+            headers = [line.decode().split(": ", 1) for line in head.split(b"\r\n")]
+            self.send_response(next((int(value.split()[0]) for name, value in headers if name == "Status"), 200))
+            for name, value in headers:
+                if name.lower() not in {"status", "content-length"}:
+                    self.send_header(name, value)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        do_GET = serve_git
+        do_POST = serve_git
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 443), GitLab)
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain("/root/gitlab.crt", "/root/gitlab.key")
+    server.socket = tls.wrap_socket(server.socket, server_side=True)
+    server.serve_forever()
+  '';
   configFile = pkgs.writeText "provider-service.json" (
     builtins.toJSON {
       dataDir = "/root/provider";
@@ -190,7 +237,13 @@ let
       uiBasePath = "/ui";
       uiBaseUrl = "https://hosting.test";
       dbUri = "host=/run/postgresql dbname=hostenv_provider user=root";
-      gitlabOAuthSecretsFile = null;
+      gitlabOAuthSecretsFile = pkgs.writeText "fixture-oauth" "client_id=fixture\nclient_secret=fixture\n";
+      repository = {
+        url = "https://gitlab.test/example/provider.git";
+        branch = "main";
+        identity.host = "gitlab.test";
+      };
+      initialAdmin = { issuer = "https://gitlab.test"; username = "admin"; };
       gitlabHosts = [ "gitlab.test" ];
       gitConfigFile = "/root/provider-state/gitconfig";
       gitCredentialsFile = "/root/provider-state/git-credentials";
@@ -219,6 +272,7 @@ pkgs.testers.runNixOSTest {
       pkgs.postgresql
     ];
     networking.nameservers = [ "127.0.0.1" ];
+    networking.hosts."127.0.0.1" = [ "gitlab.test" ];
     services.dnsmasq = {
       enable = true;
       settings = {
@@ -243,6 +297,7 @@ pkgs.testers.runNixOSTest {
       ensureUsers = [ { name = "root"; } ];
     };
     systemd.services.provider-fixture = {
+      environment.GIT_SSL_CAINFO = "/root/gitlab.crt";
       after = [ "postgresql.service" ];
       path = [
         provider
@@ -379,11 +434,13 @@ pkgs.testers.runNixOSTest {
       git add .
       git commit -qm 'Prepare the native provider.'
       git init --bare -qb main /root/provider-origin
-      git init --bare -qb main /root/provider-push
       git remote add origin /root/provider-origin
       git push -u origin main
-      git push /root/provider-push main
-      git remote set-url --push origin /root/provider-push
+      git remote set-url origin https://gitlab.test/example/provider.git
+      git -C /root/provider-origin config http.receivepack true
+      ${pkgs.openssl}/bin/openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=gitlab.test \\
+        -addext subjectAltName=DNS:gitlab.test -keyout /root/gitlab.key -out /root/gitlab.crt
+      systemd-run --unit provider-gitlab-fixture ${pkgs.python3}/bin/python ${gitlabFixture}
       git rev-parse HEAD > /root/native-revision
     """)
     controller.succeed("systemctl start provider-fixture.service")
@@ -392,6 +449,8 @@ pkgs.testers.runNixOSTest {
       set -eu
       psql hostenv_provider -v ON_ERROR_STOP=1 \
         -c "INSERT INTO users (gitlab_user_id, username, name, role) VALUES (1, 'admin', 'Admin', 'admin'), (2, 'viewer', 'Viewer', 'user')" \
+        -c "INSERT INTO provider_git_account (provider_url, user_id) SELECT 'https://gitlab.test/example/provider.git', id FROM users WHERE username = 'admin'" \
+        -c "INSERT INTO gitlab_tokens (user_id, git_host, token, scopes) SELECT id, 'gitlab.test', 'fixture-provider-token', 'api read_repository' FROM users WHERE username = 'admin'" \
         -c "INSERT INTO sessions (id, user_id, csrf_token, expires_at) SELECT username, id, 'fixture-csrf', now() + interval '1 day' FROM users"
       url=http://localhost/ui/migration
       socket=/run/hostenv-provider.sock
@@ -425,17 +484,21 @@ pkgs.testers.runNixOSTest {
       test -n "$tree"
       test "$(curl -s -o /dev/null -w '%{http_code}' --unix-socket "$socket" -b hostenv_session=admin -d csrf=fixture-csrf -d tree=wrong "$url")" = 409
       printf '%s' "$tree" > /root/reviewed-tree
-      git -C /root/provider-push update-ref refs/heads/main HEAD^
+      git -C /root/provider-origin update-ref refs/heads/main HEAD^
       curl --fail --silent --unix-socket "$socket" -b hostenv_session=admin -d csrf=fixture-csrf -d "tree=$tree" "$url"
     """)
-    controller.wait_until_succeeds(migration_page + " | grep -F 'The upstream branch has moved'")
+    conflict = controller.wait_until_succeeds(
+      migration_page + " | grep -E 'The upstream branch has moved|Command failed|The branch is missing'",
+      timeout=timedelta(seconds=30),
+    )
+    if "The upstream branch has moved" not in conflict:
+      raise Exception(conflict)
     controller.succeed("""
       set -eu
       cd /root/provider
       test "$(git rev-parse HEAD)" = "$(cat /root/native-revision)"
-      test "$(git -C /root/provider-origin rev-parse main)" = "$(cat /root/native-revision)"
-      test "$(git -C /root/provider-push rev-parse main)" = "$(git rev-parse HEAD^)"
-      git -C /root/provider-push update-ref refs/heads/main "$(cat /root/native-revision)"
+      test "$(git -C /root/provider-origin rev-parse main)" = "$(git rev-parse HEAD^)"
+      git -C /root/provider-origin update-ref refs/heads/main "$(cat /root/native-revision)"
       url=http://localhost/ui/migration
       socket=/run/hostenv-provider.sock
       tree=$(cat /root/reviewed-tree)
@@ -461,8 +524,7 @@ pkgs.testers.runNixOSTest {
     controller.succeed("""
       set -eu
       cd /root/provider
-      test "$(git rev-parse HEAD)" = "$(git -C /root/provider-push rev-parse main)"
-      test "$(git -C /root/provider-origin rev-parse main)" = "$(cat /root/native-revision)"
+      test "$(git rev-parse HEAD)" = "$(git -C /root/provider-origin rev-parse main)"
       test "$(git rev-parse HEAD^)" = "$(cat /root/native-revision)"
       jq -e '.fixture__site.rev and .fixture__other.rev' .tack/pins.lock.json
       nix eval --impure --json --expr '(builtins.fromTOML (builtins.readFile /root/provider/.tack/pins.toml)).inputs.fixture__other.follows' |

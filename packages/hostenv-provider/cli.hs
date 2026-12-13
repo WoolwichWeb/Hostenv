@@ -5,7 +5,9 @@
 
 import Control.Concurrent (threadDelay)
 import Control.Exception (ErrorCall, IOException, SomeException, displayException, finally, try)
-import Control.Monad (forM, forM_, unless, when)
+import Control.Monad (forM, forM_, unless, void, when)
+import Control.Monad.Trans.Class (lift)
+import Control.Monad.Trans.Except (ExceptT(..), runExceptT, throwE)
 import Data.Aeson ((.!=), (.:), (.:?), (.=))
 import Data.Aeson qualified as A
 import Data.Aeson.Key qualified as K
@@ -13,9 +15,11 @@ import Data.Aeson.KeyMap qualified as KM
 import Data.Aeson.Types (iparseEither, parseEither, parseJSON)
 import Data.ByteString.Lazy qualified as BL
 import Data.ByteString.Lazy.Char8 qualified as BLC
+import Data.Bits ((.&.))
+import Data.ByteString qualified as BS
 import Data.Char (isAlphaNum, isHexDigit, toUpper)
 import Data.Foldable (asum, toList)
-import Data.List ((\\))
+import Data.List ((\\), partition)
 import Data.Map.Strict qualified as M
 import Data.Maybe (catMaybes, fromMaybe, isNothing, listToMaybe, mapMaybe)
 import Data.Set qualified as S
@@ -53,6 +57,8 @@ import System.FilePath qualified as FP
 import System.IO.Error (tryIOError)
 import System.IO (hClose, hFlush, openBinaryTempFile, openTempFile, stderr, stdout)
 import System.Process (readProcessWithExitCode)
+import System.Posix.Files (fileMode, fileOwner, getSymbolicLinkStatus, isRegularFile)
+import System.Posix.User (getEffectiveUserID)
 import Turtle (FilePath, (<|>))
 import Turtle qualified as Sh
 import Prelude hiding (FilePath)
@@ -69,11 +75,15 @@ data Command
         , skipVerification :: Bool
         , skipMigrations :: [Text]
         , migrationSources :: [Text]
+        , cancelledCopies :: [(Text, Text)]
         , ignoreMigrationErrors :: Bool
+        , prepareProviderHandoff :: Maybe Text
         , signingKeyFile :: Maybe Text
         , dryRun :: Bool
         }
     | CmdDeployProfile Text (Maybe Text) (Maybe Text) Bool
+    | CmdCutoverProviderHandoff Text (Maybe Text) (Maybe Text) Bool
+    | CmdRetireProviderSource Text Text Text Text Bool [Text]
 
 data TackMigrationMode = PreviewTack | ApplyTack | ApplyTackJson
     deriving (Eq)
@@ -158,7 +168,19 @@ cliParser =
             ( OA.command "plan" (OA.info (CmdPlan <$> dryRunOpt <*> updateProjectsOpt <*> webhookProjectOpt) (OA.progDesc "Generate the provider plan, state, and deployment flake"))
                 <> OA.command "migrate-tack" (OA.info migrateTackParser (OA.progDesc "Convert this provider checkout to Tack"))
                 <> OA.command "deploy" (OA.info deployParser (OA.progDesc "Deploy the fleet, one node or one existing environment"))
+                <> OA.command "cutover-provider-handoff" (OA.info cutoverParser (OA.progDesc "Point the webhook hostnames at the new server"))
+                <> OA.command "retire-provider-source" (OA.info retirementParser (OA.progDesc "Remove the old provider service account after a move"))
             )
+  where
+    cutoverParser =
+        CmdCutoverProviderHandoff
+            <$> (T.pack <$> OA.strOption (OA.long "ticket" <> OA.metavar "FILE"))
+            <*> tokenOpt <*> zoneOpt
+            <*> OA.switch (OA.long "verify-only" <> OA.help "Check the current webhook targets without changing DNS")
+    retirementParser =
+        CmdRetireProviderSource <$> argument "REVISION" <*> argument "PROFILE" <*> argument "SOURCE" <*> argument "DESTINATION" <*> remoteBuildOpt
+            <*> OA.some (T.pack <$> OA.strOption (OA.long "webhook-host" <> OA.metavar "HOST"))
+    argument name = T.pack <$> OA.strArgument (OA.metavar name)
 
 migrateTackParser :: OA.Parser Command
 migrateTackParser =
@@ -172,11 +194,16 @@ migrateTackParser =
 deployParser :: OA.Parser Command
 deployParser =
     ( (CmdDeployProfile <$> environmentOpt <*> OA.optional expectedNodeOpt)
-        <|> (CmdDeploy <$> nodeOpt <*> tokenOpt <*> zoneOpt <*> remoteBuildOpt <*> skipVerificationOpt <*> skipMigrationsOpt <*> migrationSourceOpt <*> ignoreMigrationErrorsOpt)
+        <|> (CmdDeploy <$> nodeOpt <*> tokenOpt <*> zoneOpt <*> remoteBuildOpt <*> skipVerificationOpt <*> skipMigrationsOpt <*> migrationSourceOpt <*> OA.many cancelledCopyOpt <*> ignoreMigrationErrorsOpt
+                <*> OA.optional (T.pack <$> OA.strOption (OA.long "prepare-provider-handoff" <> OA.metavar "TICKET" <> OA.internal)))
     )
         <*> signingKeyFileOpt
         <*> dryRunOpt
   where
+    cancelledCopyOpt = OA.option (OA.eitherReader parseCopy) (OA.long "cancelled-handoff" <> OA.internal)
+    parseCopy raw = case parseMigrationSource (T.pack raw) of
+        Just pair@(profile, node) | validProfileName profile && validNodeName node -> Right pair
+        _ -> Left "Use --cancelled-handoff PROFILE=NODE with the service account and cancelled destination from the move notice."
     expectedNodeOpt =
         T.pack <$> OA.strOption
             (OA.long "expected-node" <> OA.metavar "NODE" <> OA.help "With --environment, require the profile to be assigned to this node")
@@ -1573,8 +1600,286 @@ data MigrationSourceResolution
     | UnresolvedMigrationSource [Text] Text
     | DeferredMigrationSource [Text] Text
 
-runDeploy :: Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Bool -> Bool -> [Text] -> [Text] -> Bool -> Bool -> IO ()
-runDeploy mNode mCfTokenOverride mCfZoneOverride mSigningKeyPath forceRemoteBuild skipVerification skipMigrations migrationSourceSpecs ignoreMigrationErrors dryRun = do
+data ProviderHandoffPreparation = ProviderHandoffPreparation
+    { handoffId :: Text
+    , credential :: Text
+    , profile :: Text
+    , destination :: Text
+    , revision :: Text
+    , reservation :: A.Value
+    , ticket :: A.Value
+    }
+
+validProfileName :: Text -> Bool
+validProfileName name = not (T.null name) && T.all (\c -> isAlphaNum c || c == '-' || c == '_') name
+
+validNodeName :: Text -> Bool
+validNodeName = all validProfileName . T.splitOn "."
+
+readProviderHandoff :: Text -> IO (Either Text ProviderHandoffPreparation)
+readProviderHandoff file = do
+    uid <- getEffectiveUserID
+    result <- tryIOError $ do
+        status <- getSymbolicLinkStatus (T.unpack file)
+        if isRegularFile status && fileOwner status == uid && fileMode status .&. 0o077 == 0
+            then Just <$> BS.readFile (T.unpack file)
+            else pure Nothing
+    pure $ case result of
+        Left err -> Left ("Could not read the private handoff ticket at " <> file <> ". " <> T.pack (show err))
+        Right Nothing -> Left ("Check " <> file <> ". The ticket must be a regular file owned by your account, with no access for other users.")
+        Right (Just raw) ->
+            case A.eitherDecodeStrict' raw >>= parseEither parseTicket of
+                Right preparation -> Right preparation
+                Left _ -> Left ("Hostenv could not read the ticket for the move at " <> file <> ". Use the ticket saved for this move.")
+  where
+    parseTicket ticket = flip (A.withObject "provider handoff ticket") ticket $ \o -> do
+        handoff <- o .: "handoff"
+        revision <- o .: "revision"
+        profile <- o .: "profile"
+        source <- o .: "source"
+        destination <- o .: "destination"
+        token <- o .: "token"
+        tokenDigest <- o .: "tokenHash"
+        ownershipDigest <- o .: "ownershipHash"
+        let hex widths value = T.length value `elem` widths && T.all (\c -> c `elem` ("0123456789abcdef" :: String)) value
+        unless (hex [48] handoff && hex [40, 64] revision && all (hex [64]) [token, tokenDigest, ownershipDigest] &&
+            validProfileName profile && all validNodeName [source, destination] && source /= destination) $
+            fail "Incomplete provider handoff ticket."
+        let reservation = A.object
+                [ "handoff" .= handoff, "revision" .= revision
+                , "tokenHash" .= tokenDigest, "ownershipHash" .= ownershipDigest
+                ]
+        pure ProviderHandoffPreparation { handoffId = handoff, credential = token, profile, destination, revision, reservation, ticket }
+
+checkReviewedHandoffCheckout :: Text -> IO (Either Text ())
+checkReviewedHandoffCheckout revision = runExceptT $ do
+    headCommit <- inspect ["rev-parse", "HEAD"]
+    unless (T.strip headCommit == revision) (throwE mismatch)
+    void (inspect ["ls-files", "--error-unmatch", "--", "generated/plan.json", "generated/state.json"])
+    void (inspect ["diff", "--quiet", "HEAD", "--", "."])
+  where
+    mismatch = "Run from a checkout of provider commit " <> revision <> " with generated/plan.json and generated/state.json from that commit."
+    inspect args = do
+        let failure detail = throwE ("Could not inspect provider commit " <> revision <> " with git " <>
+                T.unwords (map T.pack args) <> ". Check the checkout and its permissions. " <> detail)
+        result <- lift (tryIOError (readProcessWithExitCode "git" args ""))
+        case result of
+            Left err -> failure (T.pack (displayException err))
+            Right (ExitSuccess, out, _) -> pure (T.pack out)
+            Right (ExitFailure 1, _, _) | "diff" : _ <- args -> throwE mismatch
+            Right (ExitFailure code, _, err) -> failure ("Exit status " <> T.pack (show code) <> ". " <> T.strip (T.pack err))
+
+verifyEnvironmentHealth :: Text -> EnvInfo -> Verify.EnvVerificationSpec -> IO Bool
+verifyEnvironmentHealth namespace environment verificationSpec
+    | not verificationSpec.evEnable || null verificationSpec.evChecks = pure True
+    | otherwise = do
+        let envName = environment.userName
+        let verificationHost = Verify.canonicalNodeHostname namespace environment.node
+        let statusSuffix mStatus =
+                case mStatus of
+                    Nothing -> ""
+                    Just status -> " (HTTP " <> T.pack (show status) <> ")"
+        printProviderLine ("Verifying deployment for " <> envName <> " via " <> verificationHost)
+        verificationRes <- try (Verify.runEnvVerification verificationHost verificationSpec) :: IO (Either SomeException [Verify.VerificationCheckResult])
+        case verificationRes of
+            Left err -> do
+                let message = "verification failed for " <> envName <> ": " <> T.pack (displayException err)
+                if verificationSpec.evEnforce
+                    then do
+                        printProviderErrLine (sentenceCase message)
+                        pure False
+                    else do
+                        printProviderErrLine ("Warning: " <> message)
+                        pure True
+            Right checkResults -> do
+                let failedChecks = filter (not . (.vcrPassed)) checkResults
+                forM_ checkResults $ \checkResult ->
+                    if checkResult.vcrPassed
+                        then
+                            printProviderLine
+                                ( "Verification check "
+                                    <> checkResult.vcrName
+                                    <> " passed for "
+                                    <> envName
+                                    <> statusSuffix checkResult.vcrHttpStatus
+                                )
+                        else
+                            printProviderErrLine
+                                ( "Warning: verification check "
+                                    <> checkResult.vcrName
+                                    <> " failed for "
+                                    <> envName
+                                    <> statusSuffix checkResult.vcrHttpStatus
+                                    <> " ("
+                                    <> T.intercalate "; " checkResult.vcrFailures
+                                    <> ")"
+                                )
+                if null failedChecks
+                    then pure True
+                    else
+                        if verificationSpec.evEnforce
+                            then pure False
+                            else do
+                                printProviderErrLine ("Warning: verification failures ignored for " <> envName <> " (deploymentVerification.enforce=false)")
+                                pure True
+
+cutoverProviderHandoff :: ProviderHandoffPreparation -> Maybe Text -> Maybe Text -> Bool -> IO (Either Text ())
+cutoverProviderHandoff handoff tokenOverride zoneOverride verifyOnly = runExceptT $ do
+    ExceptT (checkReviewedHandoffCheckout handoff.revision)
+    raw <- lift (BL.readFile "generated/plan.json")
+    plan <- either (throwE . ("Could not read generated/plan.json for the move. " <>) . T.pack) pure (A.eitherDecode raw)
+    namespace <- maybe (throwE "The plan is missing the provider hostname. Set provider.hostenvHostname in the provider configuration and generate the plan again.") pure (lookupText "hostenvHostname" plan)
+    envs <- maybe (throwE "The plan for the move lists no environments. Check the service project's configuration and generate the plan again.") pure (lookupObj "environments" plan)
+    (environment, verification) <- case KM.lookup (K.fromText handoff.profile) envs of
+        Just value@(A.Object definition) -> case A.fromJSON value of
+            A.Success entry | entry.userName == handoff.profile && entry.node == handoff.destination -> do
+                spec <- either (throwE . verificationError . (: [])) pure (Verify.parseEnvVerificationSpec definition)
+                pure (entry, spec)
+            _ -> missing
+        _ -> missing
+    let destination = mkSshTarget (PlanTransition.planDeployUser plan) (nodeConnectionFor plan namespace handoff.destination)
+        target = destination { targetSshOpts = ["-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no", "-o", "ConnectTimeout=5"] <> destination.targetSshOpts }
+        action = "cd \"$HOME\" && " <> T.unwords (map shellEscape ["exec", "hostenv-provider-handoff", "--check-handoff-owner", handoff.handoffId, handoff.revision])
+        command = T.unwords (map shellEscape ["sudo", "-n", "-H", "-u", handoff.profile, "--", "bash", "-lc", action])
+        checkOwner = do
+            (code, out, err) <- lift (runSshOutput target command (handoff.credential <> "\n"))
+            case (code, T.words out) of
+                (ExitSuccess, hosts@(_:_)) -> pure hosts
+                _ -> throwE ("Hostenv could not confirm that " <> handoff.destination <> " can take over deployments and receive webhooks. Check the provider service log on that server before changing DNS. " <>
+                    T.replace handoff.credential "[redacted]" err)
+    webhookHosts <- checkOwner
+    when verification.evEnforce $ do
+        let errors = Verify.verificationSettingsErrors verification
+        unless (null errors) (throwE (verificationError errors))
+        passed <- lift (verifyEnvironmentHealth namespace environment verification)
+        unless passed $
+            throwE ("The health checks for " <> handoff.profile <> " on " <> handoff.destination <>
+                " failed before DNS cutover. Correct the failures reported above before retrying the move.")
+    items <- webhookDnsItems namespace envs environment webhookHosts
+    unless verifyOnly $ do
+        cache <- lift Dns.newLookupCache
+        let managed = filter (isHostenvManagedDnsItem namespace) items
+        unless (null managed) $
+            ExceptT (ensureEnvironmentDns cache tokenOverride zoneOverride plan environment managed)
+        waitForDns cache items
+    let tls = [(item.diDiscoveryHost, item.diExpectedHost) | item <- items, item.diTlsEnabled]
+    unless (null tls) $ do
+        unless verifyOnly $ ExceptT (retryCertificates target handoff.destination (map fst tls))
+        unresolved <- lift (TlsReadiness.waitForTrustedHttpsWith
+            (\seconds -> threadDelay (seconds * 1000000)) (backoffDelays 1 30 1200)
+            TlsReadiness.trustedHttpsReady tls)
+        unless (null unresolved) $
+            throwE ("Trusted HTTPS is still unavailable on " <> handoff.destination <> " for " <> T.intercalate ", " (map fst unresolved) <>
+                ". Check the certificate service log on the new server. The old server remains in place while Hostenv verifies HTTPS.")
+    confirmed <- checkOwner
+    unless (confirmed == webhookHosts) $
+        throwE "The new server reported different webhook hostnames after the DNS update. Check the service project's virtualHosts and the current DNS records before retrying."
+    -- Earlier checks can finish at different times. Recheck all the records
+    -- together before allowing the old server to stop accepting deliveries.
+    verifyWebhookDns items
+  where
+    waitForDns cache items = do
+        convergence <- lift (waitForAuthoritativeDnsPropagation cache items)
+        case convergence of
+            Left problem -> dnsFailure problem
+            Right (_, unresolved) -> unless (null unresolved) (dnsMismatch unresolved)
+
+    verificationError reasons =
+        "Hostenv could not run the provider service's health checks before DNS cutover. Correct deploymentVerification in the service project's .hostenv/hostenv.nix and regenerate the plan. " <>
+            T.intercalate " " reasons
+
+    missing = throwE "The plan and the ticket for the move name different destinations for the provider service. Check generated/plan.json and use the ticket for that move."
+
+webhookDnsItems :: Text -> KM.KeyMap A.Value -> EnvInfo -> [Text] -> ExceptT Text IO [DnsItem]
+webhookDnsItems namespace envs environment webhookHosts = do
+    let planned = environmentDnsItems namespace envs environment
+    forM webhookHosts $ \host ->
+        case [entry | entry <- planned, Dns.normalizeName entry.diDiscoveryHost == Dns.normalizeName host] of
+            [entry] -> pure entry
+            _ -> throwE ("Hostenv needs one DNS entry for " <> host <> " in generated/plan.json. Check that the service project lists it in virtualHosts, then generate the plan again.")
+
+verifyWebhookDns :: [DnsItem] -> ExceptT Text IO ()
+verifyWebhookDns items = do
+    finalCache <- lift Dns.newLookupCache
+    finalDns <- lift $ forM items $ \item ->
+        fmap ((,) item) (Dns.checkAuthoritativeTarget finalCache item.diDiscoveryHost item.diExpectedHost)
+    forM_ finalDns $ \(item, result) ->
+        case result of
+            Left problem -> dnsFailure problem
+            Right True -> pure ()
+            Right False -> dnsMismatch [item]
+
+dnsFailure :: Dns.DnsLookupFailure -> ExceptT Text IO a
+dnsFailure problem =
+    throwE ("Could not confirm authoritative DNS for the webhook hostnames. Check that their nameservers are responding, then retry the move. " <>
+        Dns.renderLookupFailure problem)
+
+dnsMismatch :: [DnsItem] -> ExceptT Text IO a
+dnsMismatch items =
+    throwE (T.unlines
+        [ "Point " <> item.diDiscoveryHost <> " to " <> item.diExpectedHost <>
+            " on all authoritative nameservers so Hostenv can finish the move."
+        | item <- items
+        ])
+
+retryCertificates :: SshTarget -> Text -> [Text] -> IO (Either Text ())
+retryCertificates target nodeName hosts
+    | null hosts = pure (Right ())
+    | otherwise = do
+        attempt <- tryAny $
+            runRemoteOutput target (["sudo", "-n", "/run/current-system/sw/bin/hostenv-acme-deploy", "retry", "--"] <> hosts)
+        let failure = "Could not request certificates on " <> nodeName <> " for " <> T.intercalate ", " hosts
+            nextStep = ". Check the certificate service log on that server before trying again."
+        pure $ case attempt of
+            Left err -> Left (failure <> nextStep <> " " <> T.pack (displayException err))
+            Right (ExitSuccess, _, _) -> Right ()
+            Right (ExitFailure code, out, err) ->
+                let details = filter (not . T.null) (map T.strip (T.lines (out <> "\n" <> err)))
+                    explanation = case reverse details of
+                        [] -> ""
+                        detail : _ -> " " <> detail
+                 in Left (failure <> " (exit code " <> T.pack (show code) <> ")" <> nextStep <> explanation)
+
+installProviderHandoff :: SshTarget -> EnvInfo -> ProviderHandoffPreparation -> IO (Either Text ())
+installProviderHandoff target env preparation = do
+    -- Send credentials on standard input. The public reservation contains
+    -- only hashes and is installed first so a reboot still reserves the queue.
+    let script = T.unlines
+            [ "set -euo pipefail"
+            , "umask 077"
+            , "test \"$(id -u)\" = \"$2\""
+            , "state=$HOME/.local/state/hostenv-provider"
+            , "reservation=$state/handoff-reservation.json"
+            , "ticket=$1/hostenv-provider-handoff.json"
+            , "mkdir -p -- \"$state\""
+            , "staged=$(mktemp -- \"$state/.reservation.XXXXXX\")"
+            , "private=$(mktemp -- \"$1/.handoff.XXXXXX\")"
+            , "trap 'rm -f -- \"$staged\" \"$private\"' EXIT"
+            , "IFS= read -r metadata"
+            , "printf '%s\\n' \"$metadata\" > \"$staged\""
+            , "cat > \"$private\""
+            , "if ! ln -T -- \"$staged\" \"$reservation\" 2>/dev/null; then"
+            , "  if [[ ! -f $reservation || -L $reservation ]] || ! cmp -s -- \"$staged\" \"$reservation\"; then"
+            , "    echo 'Could not save the move record on the new server. Check whether the service account already has a record from a previous move.' >&2"
+            , "    exit 1"
+            , "  fi"
+            , "fi"
+            , "mv -fT -- \"$private\" \"$ticket\""
+            ]
+        command = T.unwords (map shellEscape
+            ["sudo", "-n", "-H", "-u", env.userName, "--", "bash", "-c", script, "hostenv-prepare-handoff", env.runtimeDir, T.pack (show env.uid)])
+        request = TE.decodeUtf8 (BL.toStrict (A.encode preparation.reservation <> "\n" <> A.encode preparation.ticket <> "\n"))
+        strictTarget = target { targetSshOpts = ["-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no"] <> target.targetSshOpts }
+    attempt <- tryIOError (runSshOutput strictTarget command request)
+    pure $ case attempt of
+        Right (ExitSuccess, _, _) -> Right ()
+        Right (code, _, err) -> Left ("Could not install the ticket for the move on " <> env.node <> ". SSH exited with status " <> T.pack (show code) <> ". " <> err)
+        Left err -> Left ("Could not open the deployment SSH connection to " <> env.node <> ". " <> T.pack (show err))
+
+data ProviderSourceRetirement = ProviderSourceRetirement Text Text Text Text [Text]
+
+runDeploy :: Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Bool -> Bool -> [Text] -> [Text] -> [(Text, Text)] -> Bool -> Bool -> Maybe ProviderHandoffPreparation -> Maybe ProviderSourceRetirement -> IO ()
+runDeploy mNode mCfTokenOverride mCfZoneOverride mSigningKeyPath forceRemoteBuild skipVerification skipMigrations migrationSourceSpecs copies ignoreMigrationErrors dryRun mHandoff mRetirement = do
     let planPath = "generated/plan.json"
     let statePath = "generated/state.json"
     planExists <- Sh.testfile (fromString (T.unpack planPath))
@@ -1631,16 +1936,32 @@ runDeploy mNode mCfTokenOverride mCfZoneOverride mSigningKeyPath forceRemoteBuil
 
             let envRows = [row | Right row <- envRowsParsed]
             let desiredNodesByUser = M.fromList [(envInfo.userName, envInfo.node) | (envInfo, _) <- envRows]
+            forM_ mRetirement $ \(ProviderSourceRetirement revision profile source destination _) -> do
+                reviewed <- checkReviewedHandoffCheckout revision
+                either (profileDeployFailure 1) pure reviewed
+                unless (M.lookup profile desiredNodesByUser == Just destination && source /= destination) $
+                    profileDeployFailure 1 "The plan does not match the servers recorded for this move. Check the provider service's server assignment in generated/plan.json."
 
             -- Filter environments to node requested by the user.
             let selectedRows =
-                    case mNode of
-                        Nothing -> envRows
-                        Just n -> filter (\(e, _) -> e.node == n) envRows
+                    case (mHandoff, mRetirement, mNode) of
+                        (_, Just _, _) -> []
+                        (Just handoff, _, _) -> filter (\(e, _) -> e.node == handoff.destination && e.userName == handoff.profile) envRows
+                        (Nothing, Nothing, Nothing) -> envRows
+                        (Nothing, Nothing, Just n) -> filter (\(e, _) -> e.node == n) envRows
+            forM_ mHandoff $ \handoff -> do
+                unless (length selectedRows == 1) $ do
+                    printProviderErrLine ("Assign " <> handoff.profile <> " to " <> handoff.destination <> " in the deployment plan before preparing the move.")
+                    Sh.exitWith (ExitFailure 1)
+                reviewed <- checkReviewedHandoffCheckout handoff.revision
+                either (\err -> printProviderErrLine err >> Sh.exitWith (ExitFailure 1)) pure reviewed
+            let verificationRows = case mRetirement of
+                    Just (ProviderSourceRetirement _ profile _ _ _) -> filter (\(envInfo, _) -> envInfo.userName == profile) envRows
+                    Nothing -> selectedRows
             let verificationSpecs =
                     [ (envInfo, Verify.parseEnvVerificationSpec env)
                     | not skipVerification
-                    , (envInfo, A.Object env) <- selectedRows
+                    , (envInfo, A.Object env) <- verificationRows
                     ]
             forM_ verificationSpecs $ \(envInfo, parsed) ->
                 forM_ (either (const []) Verify.verificationSettingsWarnings parsed) $ \warning ->
@@ -1661,6 +1982,8 @@ runDeploy mNode mCfTokenOverride mCfZoneOverride mSigningKeyPath forceRemoteBuil
                     forM_ errors printProviderErrLine
                     printProviderErrLine ("Correct environments.<name>." <> field <> " in the project's .hostenv/hostenv.nix, replacing <name> with the environment name.")
                 printProviderErrLine "For a Git-backed project, publish the fix and run 'nix flake update INPUT' from the provider directory, using the project's input name. Then run 'nix run .#hostenv-provider -- plan' from the provider directory."
+                forM_ mRetirement $ \_ ->
+                    profileDeployFailure 1 "Hostenv could not run the provider service's health checks. Correct the deploymentVerification settings before removing the old account."
             let initiallyDeferredNodes = S.fromList [envInfo.node | (envInfo, _, _) <- invalidChecks]
             let envInfosSelected = map fst selectedRows
             -- Keep skipped applications in desiredNodesByUser so the source
@@ -1716,7 +2039,7 @@ runDeploy mNode mCfTokenOverride mCfZoneOverride mSigningKeyPath forceRemoteBuil
                     let remoteBuildArgs =
                             if forceRemoteBuild then ["--remote-build"] else []
                         targetArgs = case deployArgM of
-                            Just dArg -> [flakeRef <> "#" <> quoteDeployTarget dArg]
+                            Just (node, profile) -> [flakeRef <> "#" <> quoteDeployTarget node profile]
                             Nothing -> [flakeRef]
                         sigArgs = if useCheckSigs then ["--checksigs"] else []
                         dryActivateArgs = if useDryActivate then ["--dry-activate"] else []
@@ -1749,16 +2072,14 @@ runDeploy mNode mCfTokenOverride mCfZoneOverride mSigningKeyPath forceRemoteBuil
                 let dryArgs = deployArgs "generated/." False True
                 systemDeployRes <-
                     forM selectedNodes $ \nodeName -> do
-                        let target = nodeName <> ".system"
-                        let args = dryArgs (Just target)
+                        let args = dryArgs (Just (nodeName, "system"))
                         printProviderLine ("Running nix " <> T.unwords args)
                         res <- Sh.proc "nix" args Sh.empty
                         deployGuard res args
                         pure (nodeName, res)
 
                 envDeployRes <- forM (toNamed envInfosSelected) $ \(envName, envInfo) -> do
-                    let target = envInfo.node <> "." <> envInfo.userName
-                    let args = dryArgs (Just target)
+                    let args = dryArgs (Just (envInfo.node, envInfo.userName))
                     let systemStatus = case filter ((==) envInfo.node . fst) systemDeployRes of
                             [] -> Left "node not in system deployment list"
                             (_, ExitSuccess) : [] -> Right ExitSuccess
@@ -1834,6 +2155,9 @@ runDeploy mNode mCfTokenOverride mCfZoneOverride mSigningKeyPath forceRemoteBuil
                 forM observationNodes $
                     UserLifecycle.readNodeUsers userLifecycleOps
             stopOnObservationErrors observedResults
+            -- A cancelled destination may still have the same account and
+            -- runtime as the live service. Never restore its stale backups.
+            let abandoned user node = (user, node) `elem` copies && M.lookup user desiredNodesByUser /= Just node
             let observedNodeUsers =
                     M.fromList [row | Right row <- observedResults]
 
@@ -1900,11 +2224,13 @@ runDeploy mNode mCfTokenOverride mCfZoneOverride mSigningKeyPath forceRemoteBuil
 
             migrationResolutions <-
                 forM candidateEnvironments $ \envInfo -> fmap ((,) envInfo) $ do
-                    let accountSources = EnvironmentState.observedNodesForUser envInfo.userName envInfo.uid observedNodeUsers
+                    let discoveryUsers = M.filterWithKey (\node _ -> not (abandoned envInfo.userName node)) observedNodeUsers
+                    let accountSources = EnvironmentState.observedNodesForUser envInfo.userName envInfo.uid discoveryUsers
                     let orphanRuntimeSources =
                             [ nodeName
                             | (nodeName, runtimeUsers) <- M.toList observedNodeRuntimeUsers
                             , nodeName /= envInfo.node
+                            , not (abandoned envInfo.userName nodeName)
                             , S.member envInfo.userName runtimeUsers
                             ]
                     let possibleSources otherSources =
@@ -1932,7 +2258,7 @@ runDeploy mNode mCfTokenOverride mCfZoneOverride mSigningKeyPath forceRemoteBuil
                                         envInfo.userName
                                         envInfo.uid
                                         explicitSource
-                                        observedNodeUsers
+                                        discoveryUsers
                             case resolution of
                                 Right (Just sourceNode)
                                     | sourceNode `notElem` inventoryNodes ->
@@ -2380,6 +2706,7 @@ runDeploy mNode mCfTokenOverride mCfZoneOverride mSigningKeyPath forceRemoteBuil
             let protectedSourceUsers =
                     S.fromList (skipHits ++ ignoredMigrationFailures)
 
+            let protectedOn node user = abandoned user node || user `S.member` protectedSourceUsers
             let envsForNode nodeName =
                     filter (\envInfo -> envInfo.node == nodeName) envInfosFiltered
             let envInfoByUser =
@@ -2413,7 +2740,7 @@ runDeploy mNode mCfTokenOverride mCfZoneOverride mSigningKeyPath forceRemoteBuil
                             printProviderErrLine ("Could not sign deployment target " <> target)
                             pure signRes
                         else do
-                            let args = deployArgs generatedFlake True False (Just target)
+                            let args = deployArgs generatedFlake True False (Just (nodeName, "system"))
                             printProviderLine ("Running nix " <> T.unwords args)
                             res <- Sh.proc "nix" args Sh.empty
                             deployGuard res args
@@ -2425,7 +2752,7 @@ runDeploy mNode mCfTokenOverride mCfZoneOverride mSigningKeyPath forceRemoteBuil
                     let envName = envInfo.userName
                     let target = envInfo.node <> "." <> envInfo.userName
                     let targetInstallable = deployProfilePathInstallableAt generatedFlake envInfo.node envInfo.userName
-                    let args = deployArgs generatedFlake True False (Just target)
+                    let args = deployArgs generatedFlake True False (Just (envInfo.node, envInfo.userName))
                     signRes <-
                         if S.member envInfo.node localPushSet
                             then case signingKeyInfo of
@@ -2451,37 +2778,7 @@ runDeploy mNode mCfTokenOverride mCfZoneOverride mSigningKeyPath forceRemoteBuil
                                 | item <- M.findWithDefault [] envInfo.userName dnsItemsByUser
                                 , item.diTlsEnabled
                                 ]
-                    if null hosts
-                        then pure (Right ())
-                        else do
-                            let target = mkSshTarget deployUser (resolveNodeConnection envInfo.node)
-                            attempt <- tryAny $
-                                runRemoteOutput target
-                                    ([ "sudo", "-n", "/run/current-system/sw/bin/hostenv-acme-deploy", "retry", "--" ] ++ hosts)
-                            let failure =
-                                    "Could not request certificates on "
-                                        <> envInfo.node
-                                        <> " for "
-                                        <> T.intercalate ", " hosts
-                                nextStep = ". Check the certificate service logs on that node, then rerun deploy."
-                            pure $ case attempt of
-                                Left err ->
-                                    Left (failure <> ": " <> T.pack (displayException err) <> nextStep)
-                                Right (ExitSuccess, _, _) -> Right ()
-                                Right (ExitFailure code, out, err) ->
-                                    let details = filter (not . T.null) (map T.strip (T.lines (out <> "\n" <> err)))
-                                        explanation =
-                                            case reverse details of
-                                                [] -> ""
-                                                detail : _ -> ": " <> T.dropWhileEnd (== '.') detail
-                                     in Left
-                                            ( failure
-                                                <> " (exit code "
-                                                <> T.pack (show code)
-                                                <> ")"
-                                                <> explanation
-                                                <> nextStep
-                                            )
+                    retryCertificates (mkSshTarget deployUser (resolveNodeConnection envInfo.node)) envInfo.node hosts
 
             let reconcileDnsAfterDeployment envInfo = do
                     dnsResult <-
@@ -2542,63 +2839,11 @@ runDeploy mNode mCfTokenOverride mCfZoneOverride mSigningKeyPath forceRemoteBuil
             when skipVerification $
                 printProviderLine "--skip-verification is enabled; skipping post-deployment verification checks"
 
-            let verifyDeployedEnvironment envInfo =
-                    if skipVerification
-                        then pure (True, Nothing)
-                        else do
-                            let envName = envInfo.userName
-                            let verificationSpec = verificationSpecFor envName
-                            if not verificationSpec.evEnable || null verificationSpec.evChecks
-                                then pure (True, Nothing)
-                                else do
-                                    let verificationHost = Verify.canonicalNodeHostname hostenvHostname envInfo.node
-                                    let statusSuffix mStatus =
-                                            case mStatus of
-                                                Nothing -> ""
-                                                Just status -> " (HTTP " <> T.pack (show status) <> ")"
-                                    printProviderLine ("Verifying deployment for " <> envName <> " via " <> verificationHost)
-                                    verificationRes <- try (Verify.runEnvVerification verificationHost verificationSpec) :: IO (Either SomeException [Verify.VerificationCheckResult])
-                                    case verificationRes of
-                                        Left err -> do
-                                            let message = "verification failed for " <> envName <> ": " <> T.pack (displayException err)
-                                            if verificationSpec.evEnforce
-                                                then do
-                                                    printProviderErrLine (sentenceCase message)
-                                                    pure (False, Just envName)
-                                                else do
-                                                    printProviderErrLine ("Warning: " <> message)
-                                                    pure (True, Nothing)
-                                        Right checkResults -> do
-                                            let failedChecks = filter (not . (.vcrPassed)) checkResults
-                                            forM_ checkResults $ \checkResult ->
-                                                if checkResult.vcrPassed
-                                                    then
-                                                        printProviderLine
-                                                            ( "Verification check "
-                                                                <> checkResult.vcrName
-                                                                <> " passed for "
-                                                                <> envName
-                                                                <> statusSuffix checkResult.vcrHttpStatus
-                                                            )
-                                                    else
-                                                        printProviderErrLine
-                                                            ( "Warning: verification check "
-                                                                <> checkResult.vcrName
-                                                                <> " failed for "
-                                                                <> envName
-                                                                <> statusSuffix checkResult.vcrHttpStatus
-                                                                <> " ("
-                                                                <> T.intercalate "; " checkResult.vcrFailures
-                                                                <> ")"
-                                                            )
-                                            if null failedChecks
-                                                then pure (True, Nothing)
-                                                else
-                                                    if verificationSpec.evEnforce
-                                                        then pure (False, Just envName)
-                                                        else do
-                                                            printProviderErrLine ("Warning: verification failures ignored for " <> envName <> " (deploymentVerification.enforce=false)")
-                                                            pure (True, Nothing)
+            let verifyDeployedEnvironment envInfo = do
+                    let envName = envInfo.userName
+                    accepted <- if skipVerification then pure True
+                        else verifyEnvironmentHealth hostenvHostname envInfo (verificationSpecFor envName)
+                    pure (accepted, if accepted then Nothing else Just envName)
 
             let deployEnvironmentAndVerify envInfo = do
                     envResult@(envName, deployCode) <- deployEnvironment envInfo
@@ -2644,10 +2889,65 @@ runDeploy mNode mCfTokenOverride mCfZoneOverride mSigningKeyPath forceRemoteBuil
                                                                 )
                                                             pure ((envName, ExitFailure 1), False, verificationFailure)
 
+            forM_ mHandoff $ \handoff -> case (targetNodes, envInfosFiltered) of
+                ([nodeName], [envInfo])
+                    | nodeName == handoff.destination && null (retirementsForNode nodeName) -> do
+                        systemCode <- deploySystemNode nodeName
+                        unless (systemCode == ExitSuccess) (Sh.exitWith systemCode)
+                        staged <- installProviderHandoff (mkSshTarget deployUser (resolveNodeConnection nodeName)) envInfo handoff
+                        case staged of
+                            Left err -> printProviderErrLine err >> Sh.exitWith (ExitFailure 1)
+                            Right () -> do
+                                (_, code) <- deployEnvironment envInfo
+                                Sh.exitWith code
+                _ -> do
+                    printProviderErrLine ("Hostenv cannot prepare " <> handoff.profile <> " on " <> handoff.destination <>
+                        " while that server has a deployment on hold or accounts to remove. Check the deployment output for the cause before trying the move again.")
+                    Sh.exitWith (ExitFailure 1)
+
+            forM_ mRetirement $ \(ProviderSourceRetirement _ profile source destination hosts) -> do
+                environment <- maybe (profileDeployFailure 1 "Restore the provider service environment in generated/plan.json before removing the old account.") pure $
+                    listToMaybe [entry | (entry, _) <- envRows, entry.userName == profile]
+                let sourceUsers = M.findWithDefault M.empty source observedNodeUsers
+                    sourceRuntime = M.findWithDefault S.empty source observedNodeRuntimeUsers
+                    expectedUid = environment.uid
+                unless (lookup profile managedIdentities == Just expectedUid &&
+                    maybe True (== expectedUid) (M.lookup profile sourceUsers)) $
+                    profileDeployFailure 1 ("The service account or its numeric user ID on " <> source <> " differs from the one saved in the provider repository. Compare the account with generated/plan.json and generated/state.json before removing it.")
+                unless (targetNodes == [source] && all ((== profile) . fst) (retirementsForNode source)) $
+                    profileDeployFailure 1 ("Hostenv cannot remove the service account on " <> source <> " while that server has a deployment on hold or another account to remove. Check the deployment output and the plan before retrying.")
+                (verified, _) <- verifyDeployedEnvironment environment
+                unless verified $
+                    profileDeployFailure 1 ("The health checks for " <> profile <> " on " <> destination <>
+                        " failed. Correct the failures reported above before Hostenv removes the old account.")
+                runExceptT (webhookDnsItems hostenvHostname envs environment hosts >>= verifyWebhookDns)
+                    >>= either (profileDeployFailure 1) pure
+                cleaned <- UserLifecycle.prepareManagedUserCleanupOnNode
+                    userLifecycleOps
+                    desiredNodesByUser
+                    sourceUsers
+                    sourceRuntime
+                    state
+                    source
+                    (\_ _ -> pure ())
+                (cleanedUsers, cleanupFailures) <- either (profileDeployFailure 1) pure cleaned
+                unless (null cleanupFailures) $
+                    profileDeployFailure 1 ("Could not stop the provider service on " <> source <> ". Check the service log on that server before trying to remove the account again.")
+                systemCode <- deploySystemNode source
+                when (systemCode /= ExitSuccess) $ do
+                    UserLifecycle.rollbackManagedUserCleanupOnNode userLifecycleOps source cleanedUsers
+                    Sh.exitWith systemCode
+                observation <- UserLifecycle.readNodeUsers userLifecycleOps source
+                (_, users) <- either (profileDeployFailure 1 . (.observationReason)) pure observation
+                when (M.member profile users) $
+                    profileDeployFailure 1 ("The provider service account still exists on " <> source <> ". Check the system deployment on that server before trying to remove the account again.")
+                printProviderLine ("Removed the provider service account " <> profile <> " on " <> source <> ".")
+                Sh.exitWith ExitSuccess
+
             let deployReadyNodes pendingNodes systemResults envResults successfulEnvironments verificationFailures =
                     let ready nodeName =
                             let movedUsers = movedSourceUsers nodeName
-                                hasProtectedSource = any (`S.member` protectedSourceUsers) movedUsers
+                                hasProtectedSource = any (protectedOn nodeName) movedUsers
                                 destinationsSucceeded =
                                     all (`S.member` successfulEnvironments) movedUsers
                              in not hasProtectedSource && destinationsSucceeded
@@ -2875,20 +3175,27 @@ runDeploy mNode mCfTokenOverride mCfZoneOverride mSigningKeyPath forceRemoteBuil
             let pendingNodeDetails =
                     [ ( nodeName
                       , movedSourceUsers nodeName
-                      , filter (`S.member` protectedSourceUsers) (movedSourceUsers nodeName)
+                      , filter (protectedOn nodeName) (movedSourceUsers nodeName)
                       , filter
                             (\userName ->
-                                not (S.member userName protectedSourceUsers)
+                                not (protectedOn nodeName userName)
                                     && not (S.member userName successfulEnvironments)
                             )
                             (movedSourceUsers nodeName)
                       )
                     | nodeName <- pendingNodes
                     ]
+            let cancelledDestinations =
+                    [ (node, user)
+                    | (node, _, protected, _) <- pendingNodeDetails
+                    , user <- protected
+                    , abandoned user node
+                    ]
             let deferredOnly =
                     [ (nodeName, protected)
                     | (nodeName, movedUsers, protected, blocked) <- pendingNodeDetails
                     , null blocked
+                    , not (any (\user -> abandoned user nodeName) protected)
                     , not (null movedUsers)
                     , not (null protected)
                     ]
@@ -2922,15 +3229,24 @@ runDeploy mNode mCfTokenOverride mCfZoneOverride mSigningKeyPath forceRemoteBuil
             when verificationFailures $
                 printProviderErrLine ("Deployment verification failed for: " <> T.intercalate ", " verificationFatalFailures)
             let failures = deploymentFailures || verificationFailures
+            -- Exit 4 keeps the deployment queued until the operator clears the copy.
+            unless (null cancelledDestinations) $ do
+                forM_ cancelledDestinations $ \(node, user) ->
+                    printProviderErrLine
+                        ( "Deployment incomplete. Skipped " <> node <> " because a cancelled move left a copy of "
+                            <> user <> " there. Other servers may already have been updated. "
+                            <> "Follow docs/provider-service-reference.md#recover-a-provider-service-handoff to remove the abandoned copy, then select Retry deployment on Projects."
+                        )
+                Sh.exitWith (ExitFailure 4)
             Sh.exitWith $ if failures then ExitFailure 1 else ExitSuccess
 
 -- Profile-only deployments are for existing accounts. The full deploy
 -- command handles placement, system profiles and environment migrations.
 runDeployProfile :: Text -> Maybe Text -> Maybe Text -> Bool -> IO ()
 runDeployProfile profile expectedNode mSigningKeyPath dryRun = do
-    unless (validName profile && profile /= "system") $
+    unless (validProfileName profile && profile /= "system") $
         profileDeployFailure 1 "Specify an environment profile from generated/plan.json with --environment."
-    unless (all validName expectedNode) $
+    unless (all validNodeName expectedNode) $
         profileDeployFailure 1 "Specify a node name from generated/plan.json with --expected-node."
     readPlan <- tryIOError (BL.readFile "generated/plan.json")
     raw <- either (profileDeployFailure 1 . ("Could not read generated/plan.json. Review or regenerate the provider plan. " <>) . T.pack . show) pure readPlan
@@ -2938,7 +3254,7 @@ runDeployProfile profile expectedNode mSigningKeyPath dryRun = do
     let env = lookupObj "environments" plan >>= KM.lookup (K.fromText profile)
     environment <- case env of
         Just value -> case A.fromJSON value :: A.Result EnvInfo of
-            A.Success info | validName info.node && info.userName == profile -> pure info
+            A.Success info | validNodeName info.node && info.userName == profile -> pure info
             _ -> profileDeployFailure 3 ("The plan entry for " <> profile <> " needs a valid node and matching account. Review generated/plan.json and regenerate the plan.")
         Nothing -> profileDeployFailure 3 ("Environment profile " <> profile <> " is missing from generated/plan.json. Review the plan and use an existing profile name.")
     let nodeName = environment.node
@@ -2950,8 +3266,6 @@ runDeployProfile profile expectedNode mSigningKeyPath dryRun = do
         else do
             printProviderLine ("Deploying environment profile " <> profile <> " on " <> nodeName <> ".")
             deployExistingProfile plan environment mSigningKeyPath
-  where
-    validName name = not (T.null name) && T.all (\c -> isAlphaNum c || c == '-' || c == '_') name
 
 deployExistingProfile :: KM.KeyMap A.Value -> EnvInfo -> Maybe Text -> IO ()
 deployExistingProfile plan environment mSigningKeyPath = do
@@ -2985,19 +3299,13 @@ deployExistingProfile plan environment mSigningKeyPath = do
     forM_ key $ \signingKey -> do
         result <- signInstallable signingKey path target
         unless (result == ExitSuccess) (Sh.exitWith result)
-    Sh.procs "nix" ["run", flakeRef <> "#deploy-rs", "--", "--checksigs", flakeRef <> "#" <> quoteDeployTarget target] Sh.empty
+    Sh.procs "nix" ["run", flakeRef <> "#deploy-rs", "--", "--checksigs", flakeRef <> "#" <> quoteDeployTarget nodeName profile] Sh.empty
 
 profileDeployFailure :: Int -> Text -> IO a
 profileDeployFailure status reason = printProviderErrLine reason >> Sh.exitWith (ExitFailure status)
 
-quoteDeployTarget :: Text -> Text
-quoteDeployTarget deployTarget =
-    case T.breakOn "." deployTarget of
-        (nodeName, profileWithDot)
-            | not (T.null profileWithDot) ->
-                let profileName = T.drop 1 profileWithDot
-                 in quoteDeployToken nodeName <> "." <> quoteDeployToken profileName
-        _ -> deployTarget
+quoteDeployTarget :: Text -> Text -> Text
+quoteDeployTarget node profile = quoteDeployToken node <> "." <> quoteDeployToken profile
   where
     quoteDeployToken token =
         "\"" <> T.replace "\"" "\\\"" token <> "\""
@@ -3050,11 +3358,33 @@ main = do
                 Left reason -> planFailure 1 reason
                 Right (Left (ProjectUpdates.UpdateFailed reason)) -> planFailure 1 reason
                 Right (Left (ProjectUpdates.WebhookProjectUnavailable reason)) -> planFailure 2 reason
-                Right (Left (ProjectUpdates.WebhookFleetDeployRequired reason)) -> planFailure 3 reason
                 Right (Right targets) -> forM_ webhookProject $ \_ -> BLC.putStrLn (A.encode targets)
         CmdMigrateTack importOnly mode -> runTackMigration importOnly mode
         CmdDeployProfile profile expectedNode mSigningKeyPath dryRun -> runDeployProfile profile expectedNode mSigningKeyPath dryRun
-        CmdDeploy mNode mTok mZone forceRemoteBuild skipVerification skipMigrations migrationSources ignoreMigrationErrors mSigningKeyPath dryRun ->
-            runDeploy mNode mTok mZone mSigningKeyPath forceRemoteBuild skipVerification skipMigrations migrationSources ignoreMigrationErrors dryRun
+        CmdCutoverProviderHandoff file mTok mZone verifyOnly -> do
+            ticket <- readProviderHandoff file >>= either (planFailure 1) pure
+            cutoverProviderHandoff ticket mTok mZone verifyOnly >>= either (planFailure 1) pure
+        CmdRetireProviderSource revision profile source destination forceRemoteBuild hosts -> do
+            unless (T.length revision `elem` [40, 64] && T.all isHexDigit revision &&
+                validProfileName profile && all validNodeName [source, destination]) $
+                planFailure 1 "Copy the full commit ID, the service account name and both server names from the move notice on Projects."
+            runDeploy (Just source) Nothing Nothing Nothing forceRemoteBuild False [] [] [] False False Nothing
+                (Just (ProviderSourceRetirement revision profile source destination hosts))
+        CmdDeploy mNode mTok mZone forceRemoteBuild skipVerification skipMigrations migrationSources copies ignoreMigrationErrors mTicket mSigningKeyPath dryRun ->
+            case mTicket of
+                Nothing ->
+                    runDeploy mNode mTok mZone mSigningKeyPath forceRemoteBuild skipVerification skipMigrations migrationSources copies ignoreMigrationErrors dryRun Nothing Nothing
+                Just file -> do
+                    result <- readProviderHandoff file
+                    case result of
+                        Left err -> planFailure 1 err
+                        Right _
+                            | skipVerification ->
+                                planFailure 1 "Omit --skip-verification when preparing a provider service move."
+                        Right handoff
+                            | maybe True (== handoff.destination) mNode
+                            , null skipMigrations, null migrationSources, null copies, not ignoreMigrationErrors ->
+                                runDeploy (Just handoff.destination) mTok mZone mSigningKeyPath forceRemoteBuild False [handoff.profile] [] [] False dryRun (Just handoff) Nothing
+                        Right _ -> planFailure 1 "Use the new server named in the ticket for this move and omit the migration options."
   where
     planFailure status reason = printProviderErrLine reason >> Sh.exitWith (ExitFailure status)

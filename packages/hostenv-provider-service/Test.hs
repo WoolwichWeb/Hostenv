@@ -28,9 +28,10 @@ main = do
   testGitLabToken
   testCommandSequence
   testNodeDeployFailureIsReported
-  testRemovedEnvironmentRequiresUnfilteredDeploy
+  testFleetDeployment
   testProjectWithoutDeploymentTargets
   testProjectIdentityForPin
+  testServiceHostInPlan
   testTemplateRender
   testGitCredentials
   testReadGitlabSecrets
@@ -78,18 +79,6 @@ testNodeDeployFailureIsReported = do
       assert (not res.webhookOk) "failed node-scoped deploy should make the webhook fail"
       assert (res.webhookNodes == ["new-node"]) "the failed deployment should identify its node"
 
-testRemovedEnvironmentRequiresUnfilteredDeploy :: IO ()
-testRemovedEnvironmentRequiresUnfilteredDeploy = do
-  commands <- newIORef []
-  let message = "The updated plan removes environments prod."
-  let runner = recordRunner commands (Left (CommandError webhookPlanCommand (ExitFailure 3) "" message))
-  result <- runWebhookWith runner (const (pure ())) webhookConfig "acme__site"
-  case result of
-    Left (WebhookFleetDeployRequired reason) -> assert (reason == message) "keep the planner's fleet-deploy guidance"
-    _ -> assert False ("expected a fleet-deploy refusal from the planner, got " <> show result)
-  cmds <- readIORef commands
-  assert (cmds == [webhookPlanCommand]) "the worker must stop when the planner asks for a fleet deployment"
-
 testProjectWithoutDeploymentTargets :: IO ()
 testProjectWithoutDeploymentTargets = do
   commands <- newIORef []
@@ -102,6 +91,16 @@ testProjectWithoutDeploymentTargets = do
   cmds <- readIORef commands
   assert (cmds == [webhookPlanCommand]) "the worker must stop when the planner reports no deployment targets"
 
+testFleetDeployment :: IO ()
+testFleetDeployment = do
+  commands <- newIORef []
+  let runner = recordRunner commands (Right (CommandOutput "Prepared project updates.\n[]\n" ""))
+  result <- runWebhookWith runner (const (pure ())) webhookConfig "acme__site"
+  assert (either (const False) (.webhookOk) result) "the planned fleet deployment should succeed"
+  actual <- readIORef commands
+  let fleet = CommandSpec "nix" ["run", ".#hostenv-provider", "--", "deploy"] webhookConfig.whWorkDir
+  assert (actual == [webhookPlanCommand, fleet]) "a project move or removal should invoke the unfiltered deployment"
+
 testProjectIdentityForPin :: IO ()
 testProjectIdentityForPin = do
   let plan = "{\"environments\":{\"first\":{\"providerInput\":\"imported__alias\",\"hostenv\":{\"organisation\":\"acme\",\"project\":\"site\"}},\"second\":{\"providerInput\":\"imported__alias\",\"hostenv\":{\"organisation\":\"acme\",\"project\":\"site\"}}}}"
@@ -109,6 +108,16 @@ testProjectIdentityForPin = do
     "a migrated pin should use the deployment plan's project identity"
   assert (either (const True) (const False) (projectIdentityForPin "acme__site" plan))
     "registration should require an environment owned by the actual pin"
+
+testServiceHostInPlan :: IO ()
+testServiceHostInPlan = do
+  let plan = "{\"environments\":{\"provider\":{\"canonicalHost\":\"provider.example.test\"},\"incomplete\":{}}}"
+  assert (serviceHostInPlan "provider" plan == Right (Just "provider.example.test"))
+    "use the canonical hostname saved in the plan"
+  assert (serviceHostInPlan "external" plan == Right Nothing)
+    "allow a service outside the fleet managed by the plan"
+  assert (either (const True) (const False) (serviceHostInPlan "incomplete" plan))
+    "reject a provider environment without a canonical hostname"
 
 webhookConfig :: WebhookConfig
 webhookConfig = WebhookConfig "/provider" "/provider/generated/plan.json"

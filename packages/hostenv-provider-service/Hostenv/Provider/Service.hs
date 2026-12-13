@@ -13,6 +13,7 @@ module Hostenv.Provider.Service
   , GitlabSecrets(..)
   , readGitlabSecrets
   , WebhookConfig(..)
+  , ServiceCheckout(..)
   , CommandSpec(..)
   , CommandOutput(..)
   , CommandError(..)
@@ -21,17 +22,30 @@ module Hostenv.Provider.Service
   , WebhookError(..)
   , CommandRunner
   , runWebhookWith
-  , runWebhookWithProfile
   , planWebhook
+  , planWebhookForHandoff
   , deployWebhook
+  , DeploymentTargets
+  , deploymentScope
+  , checkServicePlacement
+  , serviceNodeInPlan
+  , serviceRepositoryInPlan
+  , serviceHostInPlan
+  , serviceServingHostsInPlan
+  , handoffNodes
+  , externalRunnerStatus
+  , cleanupRequired
+  , cleanupStatus
   ) where
 
+import Control.Monad (unless, when)
 import Control.Monad.Trans.Class (lift)
-import Control.Monad.Trans.Except (ExceptT (..), runExceptT, throwE)
+import Control.Monad.Trans.Except (ExceptT (..), catchE, runExceptT, throwE)
 import Data.Aeson (Value (..))
 import qualified Data.Aeson as A
 import qualified Data.Aeson.Key as K
 import qualified Data.Aeson.KeyMap as KM
+import Data.Aeson.Types (parseEither)
 import qualified "memory" Data.ByteArray as BA
 import qualified "memory" Data.ByteArray.Encoding as BAE
 import qualified Data.ByteString as BS
@@ -115,6 +129,73 @@ decodeEnvironments raw = do
   root <- decodePlanRoot raw
   decodeEnvironmentsFromRoot root
 
+serviceNodeInPlan :: Text -> BL.ByteString -> Either Text Text
+serviceNodeInPlan name raw = do
+  envs <- decodeEnvironments raw
+  maybe (Left ("The plan names no server for the provider service environment " <> name <> "."))
+    Right (lookupObj (K.fromText name) envs >>= lookupText "node")
+
+serviceRepositoryInPlan :: Text -> BL.ByteString -> Either Text (Text, Text)
+serviceRepositoryInPlan name raw = do
+  envs <- decodeEnvironments raw
+  let repository = lookupObj (K.fromText name) envs >>= lookupObj "providerServiceRepository"
+  case (repository >>= lookupText "url", repository >>= lookupText "branch") of
+    (Just url, Just branch) -> Right (url, branch)
+    _ -> Left ("The plan for " <> name <> " is missing providerServiceRepository.url or providerServiceRepository.branch. " <>
+      "Update Hostenv in the provider checkout and regenerate generated/plan.json before moving the service.")
+
+serviceHostInPlan :: Text -> BL.ByteString -> Either Text (Maybe Text)
+serviceHostInPlan name raw = do
+  envs <- decodeEnvironments raw
+  case KM.lookup (K.fromText name) envs of
+    Nothing -> Right Nothing
+    Just (Object env) | Just host <- lookupText "canonicalHost" env -> Right (Just host)
+    _ -> Left ("The plan names no canonical hostname for the provider service environment " <> name <>
+      ". Check the environment's virtual hosts and regenerate generated/plan.json.")
+
+-- A redirecting virtual host cannot accept webhook POST requests.
+serviceServingHostsInPlan :: Text -> BL.ByteString -> Either Text [Text]
+serviceServingHostsInPlan name raw = do
+  envs <- decodeEnvironments raw
+  case lookupObj (K.fromText name) envs >>= lookupObj "virtualHosts" of
+    Just hosts -> Right
+      [ K.toText key
+      | (key, Object host) <- KM.toList hosts
+      , maybe True (== Null) (KM.lookup "globalRedirect" host)
+      ]
+    Nothing -> Left ("The plan lists no virtual hosts for the provider service environment " <> name <>
+      ". Check its virtualHosts and regenerate generated/plan.json.")
+
+handoffNodes :: Text -> BL.ByteString -> BL.ByteString -> Either Text (Text, Text)
+handoffNodes profile current proposed = do
+  before <- placements current
+  after <- placements proposed
+  source <- serviceNode before
+  destination <- serviceNode after
+  when (source == destination) $
+    Left ("The reviewed plan still places " <> profile <> " on " <> source <> ".")
+  -- The destination preparation and source retirement can only handle
+  -- account removals for the service being moved.
+  let otherRetirements =
+        [ K.toText name <> " on " <> node
+        | (name, node) <- KM.toAscList before
+        , name /= key
+        , node == source || node == destination
+        , KM.lookup name after /= Just node
+        ]
+  unless (null otherRetirements) $
+    Left ("The plan also moves or removes " <> T.intercalate ", " otherRetirements <>
+      ". Apply those changes separately, then retry the provider service move.")
+  pure (source, destination)
+  where
+    key = K.fromText profile
+    serviceNode envs = maybe (Left ("The plan names no server for the provider service environment " <> profile <> ".")) Right
+      (KM.lookup key envs)
+    placements raw = do
+      envs <- decodeEnvironments raw
+      either (Left . T.pack) Right $
+        traverse (parseEither (A.withObject "environment" (A..: "node"))) envs
+
 decodePlanRoot :: BL.ByteString -> Either Text (KM.KeyMap Value)
 decodePlanRoot raw =
   case A.eitherDecode' raw of
@@ -189,6 +270,12 @@ readGitlabSecrets path = do
               _ -> Nothing
 
 
+data ServiceCheckout = ServiceCheckout
+  { serviceName :: Text
+  , repositoryUrl :: Text
+  , repositoryBranch :: Text
+  }
+
 data WebhookConfig = WebhookConfig
   { whWorkDir :: FilePath
   , whPlanPath :: FilePath
@@ -252,66 +339,165 @@ data WebhookError
   | WebhookPlanError Text
   | WebhookFleetDeployRequired Text
   | WebhookProjectUnavailable Text
+  | WebhookExternalRunnerRequired Text
+  | WebhookMoveConfirmation Text
+  | WebhookHandoffStarted Text
+  | WebhookWaitingForHostKeys Text
+  | WebhookCleanupRequired Text
   deriving (Eq, Show)
 
 
 type CommandRunner = CommandSpec -> IO (Either CommandError CommandOutput)
 
+-- Nothing selects the fleet. A saved empty list represents registration only.
+type DeploymentTargets = Maybe [(Text, Maybe Text)]
+
+deploymentScope :: DeploymentTargets -> Text
+deploymentScope Nothing = "Deploying all servers to apply changes that affect more than one server or remove an environment."
+deploymentScope (Just []) = "Adding the project to the provider repository. The next project push can trigger a deployment."
+deploymentScope (Just [(node, Just profile)]) =
+  "Deploying " <> profile <> " on " <> node <> " because its system configuration and required secrets are unchanged."
+deploymentScope (Just targets) =
+  "Deploying " <> T.intercalate ", " (map fst targets) <> " to update the project and any affected server settings."
+
 runWebhookWith :: CommandRunner -> (DeployResult -> IO ()) -> WebhookConfig -> Text -> IO (Either WebhookError WebhookResult)
-runWebhookWith runner reportDeploy cfg = runWebhookWithProfile runner reportDeploy cfg Nothing
+runWebhookWith runner reportDeploy cfg inputName = runExceptT $ do
+  targets <- ExceptT (planWebhook runner cfg Nothing inputName)
+  ExceptT (deployWebhook runner reportDeploy (pure ()) cfg targets)
 
-runWebhookWithProfile :: CommandRunner -> (DeployResult -> IO ()) -> WebhookConfig -> Maybe Text -> Text -> IO (Either WebhookError WebhookResult)
-runWebhookWithProfile runner reportDeploy cfg profile inputName = runExceptT $ do
-  targets <- ExceptT (planWebhook runner cfg profile inputName)
-  ExceptT (deployWebhook runner reportDeploy cfg targets)
+planWebhook :: CommandRunner -> WebhookConfig -> Maybe ServiceCheckout -> Text -> IO (Either WebhookError DeploymentTargets)
+planWebhook = planWebhookWithPlacement False
 
-planWebhook :: CommandRunner -> WebhookConfig -> Maybe Text -> Text -> IO (Either WebhookError [(Text, Maybe Text)])
-planWebhook runner cfg profile inputName = runExceptT $ do
-  selfTarget <- case profile of
+planWebhookForHandoff :: CommandRunner -> WebhookConfig -> Maybe ServiceCheckout -> Text -> IO (Either WebhookError DeploymentTargets)
+planWebhookForHandoff = planWebhookWithPlacement True
+
+planWebhookWithPlacement :: Bool -> CommandRunner -> WebhookConfig -> Maybe ServiceCheckout -> Text -> IO (Either WebhookError DeploymentTargets)
+planWebhookWithPlacement allowMove runner cfg profile inputName = runExceptT $ do
+  service <- case profile of
     Nothing -> pure Nothing
-    Just name -> do
-      envs <- environments
+    Just checkout -> do
+      let name = checkout.serviceName
+      plan <- readPlan
+      envs <- parseEnvironments plan
       case lookupObj (K.fromText name) envs of
-        Just env | lookupText "providerInput" env == Just inputName -> do
+        Just env -> do
           node <- maybe (throwE (WebhookPlanError "The provider-service profile has no node in the saved plan.")) pure (lookupText "node" env)
-          pure (Just (node, name))
+          pure (Just (node, checkout, env, plan))
         _ -> pure Nothing
-  planned <- lift (runner (CommandSpec "nix" ["run", ".#hostenv-provider", "--", "plan", "--update-projects", inputName, "--webhook-project", inputName] cfg.whWorkDir))
+  let args = ["run", ".#hostenv-provider", "--", "plan", "--update-projects", inputName, "--webhook-project", inputName]
+  planned <- lift (runner (CommandSpec "nix" args cfg.whWorkDir))
   nodes <- case planned of
     Left err | err.errExit == ExitFailure 2 -> throwE (WebhookProjectUnavailable (commandDetails err))
-    Left err | err.errExit == ExitFailure 3 -> throwE (WebhookFleetDeployRequired (commandDetails err))
     Left err -> throwE (WebhookCommandError err)
     Right out -> either (throwE . WebhookPlanError) pure (planTargets out.outStdout)
-  case selfTarget of
-    Nothing -> pure [(node, Nothing) | node <- nodes]
-    Just (node, name)
-      | nodes == [node] -> do
-          envs <- environments
-          let profiles = [key | (key, Object env) <- KM.toList envs, lookupText "providerInput" env == Just inputName]
-          if profiles == [K.fromText name]
-            then pure [(node, Just name)]
-            else throwE (WebhookFleetDeployRequired "The provider-service project defines another profile. Review the saved plan and deploy it manually.")
-      | otherwise -> throwE (WebhookFleetDeployRequired "The provider-service project changed deployment nodes. Review the saved plan and deploy it manually.")
+  selfTarget <- case service of
+    Just (node, checkout, env, previousPlan) -> do
+      envs <- readPlan >>= parseEnvironments
+      ensurePlacement allowMove checkout node envs
+      if lookupText "providerInput" env == Just inputName
+        then do
+          oldNodes <- nodeConfigs previousPlan
+          pure (Just (node, checkout.serviceName, env, oldNodes))
+        else pure Nothing
+    Nothing -> pure Nothing
+  case (nodes, selfTarget) of
+    ([], _) -> pure Nothing
+    (_, Nothing) -> pure (Just [(node, Nothing) | node <- nodes])
+    ([target], Just (node, name, previousEnv, previousNodes))
+      | target == node -> do
+          plan <- readPlan
+          envs <- parseEnvironments plan
+          newNodes <- nodeConfigs plan
+          let key = K.fromText node
+          let profiles = [profileKey | (profileKey, Object env) <- KM.toList envs, lookupText "providerInput" env == Just inputName]
+              requiredSecrets = KM.lookup "requiredSecretFiles"
+              sameSecrets = (lookupObj (K.fromText name) envs >>= requiredSecrets) == requiredSecrets previousEnv
+              profileOnly = profiles == [K.fromText name] && previousNodes == newNodes && sameSecrets
+          if KM.delete key previousNodes /= KM.delete key newNodes
+            then pure Nothing
+            else pure (Just [(node, if profileOnly then Just name else Nothing)])
+    _ -> pure (Just [(node, Nothing) | node <- nodes])
   where
-    environments = do
-      raw <- lift (BL.readFile cfg.whPlanPath)
-      either (throwE . WebhookPlanError) pure (decodeEnvironments raw)
+    readPlan = readPlanRoot cfg
+    parseEnvironments = either (throwE . WebhookPlanError) pure . decodeEnvironmentsFromRoot
+    nodeConfigs = maybe (throwE (WebhookPlanError "generated/plan.json is missing the nodes object. Regenerate the plan before deploying.")) pure . lookupObj "nodes"
 
-deployWebhook :: CommandRunner -> (DeployResult -> IO ()) -> WebhookConfig -> [(Text, Maybe Text)] -> IO (Either WebhookError WebhookResult)
-deployWebhook runner reportDeploy cfg targets = runExceptT $ do
-  deployments <- traverse deployNode targets
-  pure (WebhookResult (map fst targets) deployments (all (.deploySuccess) deployments))
+cleanupStatus :: Text
+cleanupStatus = "Deployment incomplete after a cancelled move"
+
+-- Only the worker's guarded node and fleet deployments reserve exit 4.
+cleanupRequired :: CommandError -> Bool
+cleanupRequired err = err.errExit == ExitFailure 4 && "--cancelled-handoff" `elem` err.errSpec.cmdArgs
+
+externalRunnerStatus :: Text
+externalRunnerStatus = "Deploy this change from another machine"
+
+readPlanRoot :: WebhookConfig -> ExceptT WebhookError IO (KM.KeyMap Value)
+readPlanRoot cfg = do
+  raw <- lift (BL.readFile cfg.whPlanPath)
+  either (throwE . WebhookPlanError) pure (decodePlanRoot raw)
+
+checkServicePlacement :: Maybe ServiceCheckout -> WebhookConfig -> WebhookConfig -> ExceptT WebhookError IO ()
+checkServicePlacement Nothing _ _ = pure ()
+checkServicePlacement (Just checkout) current candidate = do
+  let name = checkout.serviceName
+  let environments cfg = readPlanRoot cfg >>= either (throwE . WebhookPlanError) pure . decodeEnvironmentsFromRoot
+  before <- environments current
+  case lookupObj (K.fromText name) before of
+    Just env | Just source <- lookupText "node" env ->
+      environments candidate >>= ensurePlacement False checkout source
+    _ -> pure ()
+
+ensurePlacement :: Bool -> ServiceCheckout -> Text -> KM.KeyMap Value -> ExceptT WebhookError IO ()
+ensurePlacement allowMove checkout source envs =
+  let candidate = lookupObj (K.fromText name) envs
+      repository = candidate >>= lookupObj "providerServiceRepository"
+  in case candidate >>= lookupText "node" of
+    Nothing -> block ("removes the environment " <> name <> " from " <> source)
+    Just target
+      | Nothing <- repository ->
+          throwE (WebhookExternalRunnerRequired
+            ("This change disables the provider service in " <> name <> " on " <> source <>
+             ". Automatic deployments and webhook processing would stop. " <>
+             "To disable the service, review the plan and run nix run .#hostenv-provider -- deploy from a separate provider checkout on another machine."))
+      | (repository >>= lookupText "url") /= Just checkout.repositoryUrl -> changed "url"
+      | (repository >>= lookupText "branch") /= Just checkout.repositoryBranch -> changed "branch"
+      | allowMove || target == source -> pure ()
+      | otherwise -> block ("moves the environment " <> name <> " from " <> source <> " to " <> target)
   where
-    deployNode (node, requestedProfile) = do
+    name = checkout.serviceName
+    changed field = throwE (WebhookExternalRunnerRequired
+      ("This change sets a different services.hostenv-provider.repository." <> field <> " for " <> name <>
+       ". The worker cannot use its current checkout with that setting. Restore the previous value or prepare a matching checkout and deploy from another machine."))
+    block change = throwE (WebhookExternalRunnerRequired
+      ("This change " <> change <> ". The deployment worker runs on " <> source <> "."))
+
+deployWebhook :: CommandRunner -> (DeployResult -> IO ()) -> IO () -> WebhookConfig -> DeploymentTargets -> IO (Either WebhookError WebhookResult)
+deployWebhook runner reportDeploy saveFleetScope cfg targets = runExceptT $ do
+  case targets of
+    Nothing -> deployFleet
+    Just scoped ->
+      (result (map fst scoped) <$> traverse deployNode scoped) `catchE` \failure ->
+        case failure of
+          WebhookFleetDeployRequired _ -> lift saveFleetScope >> deployFleet
+          _ -> throwE failure
+  where
+    result nodes deployments = WebhookResult nodes deployments (all (.deploySuccess) deployments)
+    deployFleet = result [] . (:[]) <$> deploy "fleet" ["deploy"]
+    deployNode (node, requestedProfile) =
       let args = case requestedProfile of
             Nothing -> ["deploy", "--node", node]
             Just name -> ["deploy", "--environment", name, "--expected-node", node]
+      in deploy node args
+    deploy node args = do
       outcome <- lift (runner (CommandSpec "nix" (["run", ".#hostenv-provider", "--"] <> args) cfg.whWorkDir))
       result <- case outcome of
         Right out -> pure (DeployResult node True out.outStdout out.outStderr)
-        Left err | err.errExit == ExitFailure 3 ->
-          throwE (WebhookFleetDeployRequired ("Deployment on " <> node <> " requires an unfiltered deploy.\n"
-            <> commandDetails err))
+        Left err | cleanupRequired err -> throwE (WebhookCleanupRequired (commandDetails err))
+        Left err | err.errExit == ExitFailure 3 && args /= ["deploy"] -> do
+          let details = "Deployment on " <> node <> " needs a deployment across all servers.\n" <> commandDetails err
+          lift (reportDeploy (DeployResult node False "" details))
+          throwE (WebhookFleetDeployRequired details)
         Left err -> pure (DeployResult node False err.errStdout err.errStderr)
       lift (reportDeploy result)
       pure result
@@ -326,5 +512,4 @@ planTargets output =
     Nothing -> Left "The provider CLI did not return deployment nodes."
     Just line -> case A.eitherDecodeStrict' (TE.encodeUtf8 line) of
       Left err -> Left ("Could not read deployment nodes from the provider CLI. " <> T.pack err)
-      Right [] -> Left "The provider CLI returned an empty deployment node list."
       Right nodes -> Right nodes

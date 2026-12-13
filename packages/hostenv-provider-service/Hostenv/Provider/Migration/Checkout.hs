@@ -77,6 +77,7 @@ instance A.ToJSON Upstream
 
 data Snapshot = Snapshot
   { base :: Text
+  , checkoutHead :: Text
   , upstream :: Upstream
   , reviewedTree :: Text
   } deriving (Generic)
@@ -129,12 +130,10 @@ decodeJson :: A.FromJSON a => Text -> BL.ByteString -> Work a
 decodeJson description = either (throwE . (("Could not read " <> description <> ". ") <>) . T.pack) pure . A.eitherDecode
 
 remoteGit :: AppConfig -> FilePath -> [Text] -> Work Text
-remoteGit cfg directory args = case cfg.appRepository of
-  Just _ -> commandOutput (runProviderGit cfg directory args)
-  Nothing -> git directory args
+remoteGit cfg directory args = commandOutput (runProviderGit cfg directory args)
 
-readUpstream :: AppConfig -> Change -> FilePath -> Work (Upstream, Text)
-readUpstream cfg change root = do
+readUpstream :: AppConfig -> FilePath -> Work (Upstream, Text)
+readUpstream cfg root = do
   branch <- currentBranch root
   target <- git root ["for-each-ref", "--format=%(upstream:remotename)%00%(upstream:remoteref)", "refs/heads/" <> branch]
   let (remote, separatorAndRef) = T.breakOn "\0" target
@@ -144,13 +143,11 @@ readUpstream cfg change root = do
   destinations <- T.lines <$> remoteGit cfg root ["remote", "get-url", "--push", "--all", "--", remote]
   case destinations of
     [destination] -> do
-      case (change, cfg.appRepository) of
-        (DeploymentKey _, Just repository) -> do
-          fetchUrls <- T.lines <$> remoteGit cfg root ["remote", "get-url", "--all", "--", remote]
-          unless (branch == repository.branch && ref == "refs/heads/" <> repository.branch
-                  && remote == "origin" && fetchUrls == [repository.url] && destination == repository.url) $
-            throwE "The checkout's upstream differs from the configured provider repository or branch. Restore the configured origin and branch before preparing or publishing the deployment key change."
-        _ -> pure ()
+      let repository = cfg.appRepository
+      fetchUrls <- T.lines <$> remoteGit cfg root ["remote", "get-url", "--all", "--", remote]
+      unless (branch == repository.branch && ref == "refs/heads/" <> repository.branch
+              && remote == "origin" && fetchUrls == [repository.url] && destination == repository.url) $
+        throwE "The service's copy of the provider repository tracks a different repository or branch. Check its Git remote and branch against services.hostenv-provider.repository before retrying."
       let digest = T.pack (show (hash (TE.encodeUtf8 destination) :: Digest SHA256))
       pure (Upstream branch remote ref digest, destination)
     _ -> throwE "Configure a single push destination for the provider's upstream remote before preparing the change."
@@ -214,16 +211,18 @@ prepareCheckout cfg change = runWork $ do
       candidate = normalise (worktree </> relative)
       snapshotPath = worktree <> ".json"
   requireClean root relative
-  (upstream, _) <- readUpstream cfg change root
-  forM_ (deploymentKey change) $ \_ -> do
-    logStep "Refreshing the service checkout from the provider branch."
-    _ <- remoteGit cfg root ["fetch", "--no-tags", "--", upstream.remote, upstream.ref]
-    remoteTip <- revision root "FETCH_HEAD"
-    gitLogged root ["merge", "--ff-only", remoteTip]
-    current <- revision root "HEAD"
-    unless (current == remoteTip) $
-      throwE "The service checkout is ahead of the configured provider branch. Review its local commits before preparing a deployment key change."
-  base <- revision root "HEAD"
+  (upstream, _) <- readUpstream cfg root
+  checkoutHead <- revision root "HEAD"
+  base <- case change of
+    TackMigration -> pure checkoutHead
+    DeploymentKey _ -> do
+      logStep "Fetching the provider branch for the preview."
+      _ <- remoteGit cfg root ["fetch", "--no-tags", "--", upstream.remote, upstream.ref]
+      remoteTip <- revision root "FETCH_HEAD"
+      common <- T.strip <$> git root ["merge-base", checkoutHead, remoteTip]
+      unless (common == checkoutHead) $
+        throwE "The service's copy of the provider repository has commits missing from the remote branch. Compare both histories before preparing a deployment key change."
+      pure remoteTip
   io (createDirectoryIfMissing True state >> setFileMode state 0o700)
   io (ignoreMissing (removeFile snapshotPath))
   exists <- io (doesDirectoryExist worktree)
@@ -253,7 +252,7 @@ prepareCheckout cfg change = runWork $ do
   gitLogged candidate ["add", "-A", "--", "generated"]
   tree <- T.strip <$> git candidate ["write-tree"]
   diff <- git candidate ["diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color"]
-  io (BL.writeFile snapshotPath (A.encode (Snapshot base upstream tree)))
+  io (BL.writeFile snapshotPath (A.encode (Snapshot base checkoutHead upstream tree)))
   pure (Preview tree diff (upstream.remote <> " " <> upstream.ref) warnings)
 
 migrateToTack :: FilePath -> Work [Text]
@@ -275,9 +274,10 @@ publishCheckout cfg change reviewedTree = runWork $ do
       candidate = normalise (worktree </> relative)
       snapshotPath = worktree <> ".json"
   snapshot <- io (BL.readFile snapshotPath) >>= decodeJson @Snapshot "the saved preview"
-  (upstream, pushDestination) <- readUpstream cfg change root
-  base <- revision root "HEAD"
-  unless (reviewedTree == snapshot.reviewedTree && upstream == snapshot.upstream && base == snapshot.base) $
+  (upstream, pushDestination) <- readUpstream cfg root
+  checkoutHead <- revision root "HEAD"
+  let base = snapshot.base
+  unless (reviewedTree == snapshot.reviewedTree && upstream == snapshot.upstream && checkoutHead == snapshot.checkoutHead) $
     throwE "The provider branch, upstream or reviewed change has changed. Prepare a new preview."
   requireClean root relative
   preparedTree <- T.strip <$> git candidate ["write-tree"]
@@ -302,8 +302,8 @@ publishCheckout cfg change reviewedTree = runWork $ do
     [] -> throwE "The branch is missing from the push destination. Restore or configure the upstream branch before publishing."
     _ -> throwE $ case change of
       TackMigration -> "The upstream branch has moved. Review it and update the checkout before preparing a new preview."
-      DeploymentKey _ -> "The upstream branch has moved. Select Prepare again to refresh the checkout and review a new preview."
-  (currentUpstream, _) <- readUpstream cfg change root
+      DeploymentKey _ -> "The upstream branch has moved. Select Prepare again to fetch the branch and review a new preview."
+  (currentUpstream, _) <- readUpstream cfg root
   unless (currentUpstream == upstream) $
     throwE "The provider's push destination changed. Prepare a new preview."
   logStep "Pushing the commit to the configured upstream."
@@ -315,21 +315,26 @@ publishCheckout cfg change reviewedTree = runWork $ do
         throwE ("Git did not confirm the push of " <> headCommit <> " to " <> upstream.ref
           <> ". Check the branch and publication log before retrying. The service checkout has not been updated.")
     unless (T.null pushed) (logStep pushed)
-  forM_ (deploymentKey change) $ \_ ->
-    forM_ cfg.appRepository $ \repo -> do
-      saved <- io $ try @SqlError $ withDb cfg $ \conn ->
-        recordProviderPush conn repo.identity upstream.ref base headCommit
-      case saved of
-        Left err -> throwE ("The change was pushed, but its webhook suppression record could not be saved. Retry publishing the same preview to record "
-          <> headCommit <> ". " <> T.pack (displayException err))
-        Right () -> pure ()
-  logStep "Updating the service checkout to the published commit."
-  branch <- currentBranch root
-  headBeforeMerge <- revision root "HEAD"
-  unless (branch == upstream.branch && headBeforeMerge == base) $
-    throwE "The change was pushed but the service checkout changed. Review its branch and fast-forward it to the published commit."
-  (requireClean root relative >> gitLogged root ["merge", "--ff-only", headCommit])
-    `catchE` \err -> throwE ("The change was pushed but the service checkout could not be updated. Review it and fast-forward it to " <> headCommit <> ". " <> err)
+  forM_ (deploymentKey change) $ \_ -> do
+    let repo = cfg.appRepository
+    saved <- io $ try @SqlError $ withDb cfg $ \conn ->
+      recordProviderPush conn repo upstream.ref base headCommit
+    case saved of
+      Left err -> throwE ("Git accepted the change. Hostenv could not save a record of the push. Retry publishing the same preview so Hostenv can recognise its own push for commit "
+        <> headCommit <> ". " <> T.pack (displayException err))
+      Right () -> pure ()
+  -- If the preview includes upstream commits beyond the checkout, the
+  -- deployment worker still needs the checkout as its placement baseline.
+  if checkoutHead == base
+    then do
+      logStep "Updating the service checkout to the published commit."
+      branch <- currentBranch root
+      headBeforeMerge <- revision root "HEAD"
+      unless (branch == upstream.branch && headBeforeMerge == checkoutHead) $
+        throwE "The change was pushed but the service checkout changed. Check the local branch and any pending deployments before retrying."
+      (requireClean root relative >> gitLogged root ["merge", "--ff-only", headCommit])
+        `catchE` \err -> throwE ("The change was pushed but the service checkout could not be updated. Check the local branch and any pending deployments before retrying. " <> err)
+    else logStep "Hostenv will compare the provider branch with its current copy when it next plans a deployment."
   logStep ("Published " <> headCommit <> ".")
   (gitLogged root ["worktree", "remove", T.pack worktree] >> io (removeFile snapshotPath))
-    `catchE` \err -> logStep ("Could not remove the preview worktree. The provider checkout is already updated. " <> err)
+    `catchE` \err -> logStep ("Could not remove the preview worktree. The change has been published. " <> err)

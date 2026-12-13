@@ -22,7 +22,7 @@ import qualified Data.Text as T
 
 import Hostenv.Provider.Config (AppConfig)
 import Hostenv.Provider.Migration.Checkout (Change(..), Preview(..), changeDescription, prepareCheckout, publishCheckout)
-import Hostenv.Provider.Repo (withCheckoutLock)
+import Hostenv.Provider.Repo (withCheckoutLock, withQueueChanges)
 
 data ChangeState
   = AwaitingPreview Text
@@ -56,7 +56,8 @@ publishChange cfg change job activate reviewedTree =
   launch job start $ \current ->
     case current of
       ReadyToPublish preview _ _ -> do
-        (result, logOutput) <- withCheckoutLock cfg (publishCheckout cfg change reviewedTree)
+        guarded <- withQueueChanges cfg (Right <$> publishCheckout cfg change reviewedTree)
+        let (result, logOutput) = either (\reason -> (Left reason, "")) id guarded
         case result of
           Left reason -> pure (ReadyToPublish preview logOutput (Just reason))
           Right () -> do

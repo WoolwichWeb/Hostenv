@@ -118,6 +118,11 @@ Tack, run `nix shell "gitlab:woolwichweb/hostenv/HOSTENV_REF#hostenv-provider-ta
 first. Replace `HOSTENV_REF` with the Hostenv release or commit in
 `.tack/pins.toml`.
 
+For private `gitlab:` inputs, the provider development shell lets Tack
+use your Nix credentials by default. In a standalone `nix shell`, prefix
+the update command with `TACK_NIX_CONF_TOKENS=1`.
+[Configure private GitLab access or opt out](provider-service-reference.md#private-gitlab-repositories)
+
 ```sh
 tack update -- acme__website &&
   git add .tack/pins.toml .tack/pins.lock.json

@@ -60,8 +60,13 @@ let
   serviceEnvironment = outputs.lib.hostenv.makeHostenv.${system} (projectModules ++ [ {
     services.hostenv-provider = {
       enable = true;
-      source = ./fixtures/flake-api;
-      haskellDeps = [ ];
+      repository = {
+        url = "https://gitlab.com/example/provider.git";
+        branch = "main";
+        identity.host = "gitlab.com";
+      };
+      initialAdmin = { issuer = "https://gitlab.com"; username = "fixture-admin"; };
+      package = overriddenService;
     };
   } ]) "main";
   moduleService = serviceEnvironment.config.services.hostenv-provider.package;
@@ -93,17 +98,17 @@ let
     { assertion = packages.hostenv-provider.src == ../../packages/hostenv-provider
         && overriddenProvider.src == providerOverrideSource
         && overriddenService.src == ./fixtures/flake-api
-        && overriddenService.haskellDeps == [ ]
-        && moduleService.src == ./fixtures/flake-api
-        && moduleService.haskellDeps == [ ];
+        && overriddenService.haskellDeps == [ ];
       message = "Default sources must not resolve to pkgs.src; explicit source and dependency overrides must still work."; }
+    { assertion = moduleService.drvPath == overriddenService.drvPath;
+      message = "The provider service must use the package selected in its configuration."; }
   ];
   failures = map (item: item.message) (builtins.filter (item: !item.assertion) assertions);
 in
 assert lib.assertMsg (failures == [ ]) (lib.concatStringsSep "\n" failures);
 pkgs.runCommand "hostenv-flake-api" { } ''
   set -euo pipefail
-  ${overriddenService}/bin/hostenv-provider-service > actual
+  ${moduleService}/bin/hostenv-provider-service > actual
   grep -Fx 'Hostenv package override fixture' actual
   touch "$out"
 ''

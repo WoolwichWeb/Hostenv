@@ -1,5 +1,5 @@
 { pkgs }:
 let
-  raw = pkgs.haskellPackages.callPackage ./generated.nix { };
+  raw = (import ../../lib/haskell-packages.nix pkgs).callPackage ./generated.nix { };
 in
 pkgs.haskell.lib.justStaticExecutables (pkgs.haskell.lib.dontHaddock raw)

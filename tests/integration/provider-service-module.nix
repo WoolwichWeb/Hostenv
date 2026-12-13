@@ -1,8 +1,6 @@
 { pkgs, makeHostenv }:
 let
   lib = pkgs.lib;
-  support = import ../support { inherit pkgs lib; };
-  asserts = support.asserts;
 
   env = makeHostenv [
     ({ ... }: {
@@ -13,6 +11,12 @@ let
         root = ./.;
       };
       services.hostenv-provider.enable = true;
+      services.hostenv-provider.repository = {
+        url = "https://gitlab.com/example/provider.git";
+        branch = "main";
+        identity.host = "gitlab.com";
+      };
+      services.hostenv-provider.initialAdmin.username = "hosting-admin";
       services.nginx.virtualHosts."example.test" = { };
       environments.main = {
         enable = true;
@@ -26,36 +30,40 @@ let
   nginxPreStart = builtins.tryEval env.config.systemd.services.nginx.preStart;
   expectedHost = env.config.hostenv.hostname;
   canonicalEnv = env.extendModules {
-    modules = [ { environments.main.virtualHosts."console.example.test".canonical = true; } ];
-  };
-  explicitHostEnv = canonicalEnv.extendModules {
     modules = [ {
-      services.hostenv-provider.webhookHost = "hooks.example.test";
-      services.hostenv-provider.gitlabOAuthSecretsFile = null;
+      environments.main.virtualHosts = {
+        "console.example.test".canonical = true;
+        "previous.example.test" = { };
+        "redirect.example.test".globalRedirect = "console.example.test";
+      };
     } ];
   };
-  externalDbEnv = env.extendModules {
-    modules = [ { services.hostenv-provider.dbUri = "host=/run/shared-postgresql dbname=provider"; } ];
+  canonicalServiceConfig =
+    lib.last (lib.splitString " --config " canonicalEnv.config.systemd.services.hostenv-provider.serviceConfig.ExecStart);
+  retainedGeneratedHostEnv = canonicalEnv.extendModules {
+    modules = [ { environments.main.virtualHosts.${expectedHost}.globalRedirect = lib.mkForce null; } ];
+  };
+  noOAuthEnv = canonicalEnv.extendModules {
+    modules = [ { services.hostenv-provider.gitlabOAuthSecretsFile = null; } ];
+  };
+  alternateIssuerEnv = env.extendModules {
+    modules = [ {
+      services.hostenv-provider.gitlabHosts = [ "gitlab.com" "gitlab.example.test" ];
+      services.hostenv-provider.initialAdmin.issuer = "https://gitlab.example.test";
+    } ];
+  };
+  customDatabaseSocketEnv = env.extendModules {
+    modules = [ { services.postgresql.runtimeDir = "/run/provider-postgresql"; } ];
+  };
+  customConnectionEnv = env.extendModules {
+    modules = [ { services.hostenv-provider.dbUri = "host=/run/provider-postgresql dbname=provider"; } ];
   };
   disabledDbEnv = env.extendModules {
-    modules = [ { services.postgresql.enable = false; } ];
-  };
-  managed = (env.extendModules {
     modules = [ {
-      services.hostenv-provider.repository = {
-        url = "ssh://git@gitlab.com/example/provider.git";
-        branch = "main";
-        identity = {
-          host = "gitlab.com";
-          id = "123456";
-        };
-      };
-      services.hostenv-provider.initialAdmin = {
-        issuer = "https://gitlab.com";
-        username = "hosting-admin";
-      };
+      services.postgresql.enable = false;
+      services.hostenv-provider.dbUri = "host=/run/provider-postgresql dbname=provider";
     } ];
-  }).config;
+  };
   locations = env.config.services.nginx.virtualHosts.${expectedHost}.locations;
   proxySocket = "http://unix:${env.config.services.hostenv-provider.listenSocket}:";
   service = env.config.systemd.services.hostenv-provider;
@@ -63,6 +71,13 @@ let
   tackOnPath = lib.any (pkg: (pkg.pname or "") == "tack") servicePath;
   providerOnPath = lib.any (pkg: lib.getName pkg == "hostenv-provider") servicePath;
   worker = env.config.systemd.services.hostenv-provider-worker;
+  withoutTackCredentials = env.extendModules {
+    modules = [ { systemd.services.hostenv-provider.environment.TACK_NIX_CONF_TOKENS = "0"; } ];
+  };
+  tackCredentialsMatch = evaluatedEnv: expected:
+    let units = evaluatedEnv.config.systemd.services;
+    in lib.all (unit: unit.environment.TACK_NIX_CONF_TOKENS == expected)
+      [ units.hostenv-provider units.hostenv-provider-worker ];
   db = env.config.services.postgresql;
   hasDatabaseDependency = unit:
     builtins.elem "postgresql.service" unit.after
@@ -75,6 +90,7 @@ let
     && lib.all (unit:
       !builtins.elem "postgresql.service" unit.after
       && !builtins.elem "postgresql.service" unit.requires
+      && builtins.elem cfg.services.postgresql.package unit.path
     ) [ cfg.systemd.services.hostenv-provider cfg.systemd.services.hostenv-provider-worker ];
   ok =
     vhostNames.success
@@ -84,12 +100,15 @@ let
     && nginxPreStart.success
     && locations."/ui".proxyPass == proxySocket
     && locations."~ ^/webhook/".proxyPass == proxySocket
-    && canonicalEnv.config.services.hostenv-provider.webhookHost == "console.example.test"
-    && canonicalEnv.config.services.hostenv-provider.uiHost == "console.example.test"
+    && canonicalEnv.config.services.nginx.virtualHosts."console.example.test".locations."/ui".proxyPass == proxySocket
     && canonicalEnv.config.services.nginx.virtualHosts."console.example.test".locations."~ ^/webhook/".proxyPass == proxySocket
-    && explicitHostEnv.config.services.hostenv-provider.uiHost == "hooks.example.test"
+    && canonicalEnv.config.services.nginx.virtualHosts."previous.example.test".locations."~ ^/webhook/".proxyPass == proxySocket
+    && !(canonicalEnv.config.services.nginx.virtualHosts."previous.example.test".locations ? "/ui")
+    && !(canonicalEnv.config.services.nginx.virtualHosts ? "redirect.example.test")
+    && !(canonicalEnv.config.services.nginx.virtualHosts ? ${expectedHost})
+    && retainedGeneratedHostEnv.config.services.nginx.virtualHosts.${expectedHost}.locations."~ ^/webhook/".proxyPass == proxySocket
     && env.config.services.hostenv-provider.gitlabOAuthSecretsFile == "${env.config.hostenv.stateDir}/hostenv-provider/gitlab-oauth"
-    && explicitHostEnv.config.services.hostenv-provider.gitlabOAuthSecretsFile == null
+    && noOAuthEnv.config.services.hostenv-provider.gitlabOAuthSecretsFile == null
     && db.enable
     && db.user == env.config.hostenv.userName
     && db.runtimeDir == env.config.hostenv.runtimeDir
@@ -97,13 +116,18 @@ let
     && env.config.services.hostenv-provider.dbUri == "host=${db.runtimeDir} dbname=hostenv-provider user=${db.user}"
     && hasDatabaseDependency service
     && hasDatabaseDependency worker
-    && independentOfDatabaseUnit externalDbEnv
-    && externalDbEnv.config.services.postgresql.ensureDatabases == [ ]
+    && builtins.elem db.package servicePath
+    && builtins.elem db.package worker.path
+    && customDatabaseSocketEnv.config.services.hostenv-provider.dbUri == "host=/run/provider-postgresql dbname=hostenv-provider user=${db.user}"
+    && customConnectionEnv.config.services.postgresql.enable
+    && hasDatabaseDependency customConnectionEnv.config.systemd.services.hostenv-provider
+    && hasDatabaseDependency customConnectionEnv.config.systemd.services.hostenv-provider-worker
     && independentOfDatabaseUnit disabledDbEnv
-    && managed.services.hostenv-provider.initialAdmin.username == "hosting-admin"
-    && managed.services.hostenv-provider.repository.identity.id == "123456"
-    && managed.systemd.services.hostenv-provider.serviceConfig.WorkingDirectory == "/"
-    && managed.systemd.services.hostenv-provider-worker.serviceConfig.WorkingDirectory == "/"
+    && env.config.services.hostenv-provider.initialAdmin.username == "hosting-admin"
+    && env.config.services.hostenv-provider.initialAdmin.issuer == "https://gitlab.com"
+    && alternateIssuerEnv.config.services.hostenv-provider.initialAdmin.issuer == "https://gitlab.example.test"
+    && env.config.systemd.services.hostenv-provider.serviceConfig.WorkingDirectory == "/"
+    && env.config.systemd.services.hostenv-provider-worker.serviceConfig.WorkingDirectory == "/"
     && tackOnPath
     && providerOnPath
     && !worker.restartIfChanged
@@ -112,6 +136,11 @@ let
     && lib.hasInfix "--worker --config" worker.serviceConfig.ExecStart
     && lib.hasInfix "try-restart hostenv-provider.service" env.config.activate;
 in
-asserts.assertTrue "provider-service-module-eval"
-  ok
-  "Check the provider service's nginx routes, OAuth file, PostgreSQL defaults and systemd units."
+assert lib.assertMsg (tackCredentialsMatch env "1" && tackCredentialsMatch withoutTackCredentials "0")
+  "The provider web service and worker should both use Nix credentials for Tack unless the operator disables them.";
+assert lib.assertMsg ok "Check the provider service's nginx routes, OAuth file, PostgreSQL defaults and systemd units.";
+pkgs.runCommand "provider-service-module-eval" { } ''
+  ${lib.getExe pkgs.jq} -e '
+    .uiBaseUrl == "https://console.example.test" and .uiBasePath == "/ui"
+  ' ${lib.escapeShellArg canonicalServiceConfig} > "$out"
+''

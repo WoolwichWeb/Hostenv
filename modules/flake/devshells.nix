@@ -6,8 +6,9 @@ in
 {
   options.perSystem = fp.mkPerSystemOption ({ config, pkgs, ... }:
     let
+      haskellPackages = import ../../lib/haskell-packages.nix pkgs;
       ghcPackageNames = lib.unique config.hostenv.haskell.devPackages;
-      ghcWithPackages = pkgs.haskell.packages.ghc912.ghcWithPackages.override {
+      ghcWithPackages = haskellPackages.ghcWithPackages.override {
         installDocumentation = config.documentation.haskell.dependencies.enable;
       };
       devGhc = ghcWithPackages (p: map (name: p.${name}) ghcPackageNames);
@@ -42,7 +43,7 @@ in
                 pkgs.jq
                 pkgs.sops
                 pkgs.age
-                pkgs.haskellPackages.cabal-install
+                haskellPackages.cabal-install
                 devGhc
               ];
             startup.cabal-project = { text = cabalHook; };

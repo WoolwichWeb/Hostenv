@@ -2,7 +2,6 @@
 let
   lib = pkgs.lib;
   system = pkgs.stdenv.hostPlatform.system;
-  asserts = import ../support/assert.nix { inherit pkgs lib; };
   expectedPlan = pkgs.writeText "provider-tooling-plan.json" "{}";
   expectedState = pkgs.writeText "provider-tooling-state.json" "{}";
   expectedFlake = pkgs.writeText "provider-tooling-flake.nix" "{}";
@@ -57,6 +56,7 @@ let
   perSystem = evaluation.config.allSystems.${system};
   providerPackage = perSystem.packages.hostenv-provider;
   tack = perSystem.packages.hostenv-provider-tack;
+  tackEnv = lib.filter (entry: entry.name == "TACK_NIX_CONF_TOKENS") perSystem.devshells.default.env;
   defaultPackage = perSystem.packages.default;
   providerApp = perSystem.apps.hostenv-provider;
   defaultApp = perSystem.apps.default;
@@ -69,11 +69,28 @@ let
     (drv: lib.isDerivation drv && builtins.seq drv.drvPath true)
     toolingDerivations;
 in
-asserts.assertTrue "provider-tooling-plan-paths-eval" (
+assert lib.assertMsg (
   perSystem.provider.planPaths.plan == expectedPlan
   && defaultPackage.outPath == providerPackage.outPath
   && defaultApp.program == providerApp.program
   && builtins.elem tack providerPackage.runtimeInputs
   && builtins.elem tack perSystem.devshells.default.devshell.packages
   && toolingDerivationsEvaluate
-) "provider tooling should evaluate its plan paths and include Tack in the CLI and development shell"
+) "Provider tooling should evaluate its plan paths and include Tack in the CLI and development shell.";
+pkgs.runCommand "provider-tooling-plan-paths-eval" { } ''
+  enterProviderShell() {
+    ${lib.concatMapStringsSep "\n" toString tackEnv}
+    printenv TACK_NIX_CONF_TOKENS
+  }
+  unset TACK_NIX_CONF_TOKENS
+  [[ $(enterProviderShell) == 1 ]] || {
+    echo "The provider shell did not enable Nix credentials for Tack by default." >&2
+    exit 1
+  }
+  export TACK_NIX_CONF_TOKENS=0
+  [[ $(enterProviderShell) == 0 ]] || {
+    echo "The provider shell overrode the operator's opt-out from Nix credentials for Tack." >&2
+    exit 1
+  }
+  echo ok > "$out"
+''

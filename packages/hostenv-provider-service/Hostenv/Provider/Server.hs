@@ -9,28 +9,32 @@ module Hostenv.Provider.Server
   , runSetupServer
   ) where
 
+import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (link, withAsync)
 import Control.Concurrent.MVar (modifyMVar, newEmptyMVar, newMVar, readMVar, tryPutMVar, tryReadMVar)
 import Control.Exception (bracket)
-import Control.Monad (void)
+import Control.Monad (unless, void)
 import qualified Data.ByteString.Lazy as BL
 import Data.Text (Text)
 import qualified Data.Text.IO as TIO
 import Data.Maybe (fromMaybe, isJust)
-import Network.HTTP.Types (methodPost, status503)
+import Network.HTTP.Types (methodGet, methodPost, status204, status503)
 import qualified Network.Socket as Socket
 import Network.Wai (Application, pathInfo, requestMethod, responseLBS)
 import Network.Wai.Handler.Warp (defaultSettings, runSettingsSocket, setBeforeMainLoop)
 import Servant
+import System.Directory (doesDirectoryExist, doesFileExist)
 import System.IO (stderr)
 
 import Hostenv.Provider.Config (AppConfig(..), ProviderRepository)
+import Hostenv.Provider.DB (WebhookIntake(..), lockWebhookIntake, withDb)
+import Database.PostgreSQL.Simple (withTransaction)
 import Hostenv.Provider.HostKeys (ensureDeploymentIdentity)
 import Hostenv.Provider.Migration (ReviewedChange, newReviewedChange)
 import Hostenv.Provider.Repo (openUnixSocket, withCheckoutLock)
 import Hostenv.Provider.UI.Router (uiApp)
 import Hostenv.Provider.UI.Handlers (handleRepositorySetup)
-import Hostenv.Provider.Webhook (runWebhookWorker, webhookHandler)
+import Hostenv.Provider.Webhook (runWebhookWorker, webhookHandler, webhookPausedForMove)
 
 
 -- GitHub signatures cover the original body bytes.
@@ -63,7 +67,8 @@ serveProvider :: AppConfig -> Either (ProviderRepository, IO (Either Text (Maybe
 serveProvider cfg initial = do
   ready <- newEmptyMVar
   connection <- newMVar initial
-  deploymentKey <- traverse (const (newReviewedChange "")) cfg.appRepository
+  reserved <- maybe (pure False) doesFileExist cfg.appHandoffReservationFile
+  deploymentKey <- Just <$> newReviewedChange ""
   let markReady = void (tryPutMVar ready ())
       prepareSsh = do
         result <- withCheckoutLock cfg (ensureDeploymentIdentity cfg)
@@ -79,7 +84,10 @@ serveProvider cfg initial = do
             Left problem -> pure (current, Left problem)
             Right migration -> do
               path <- case migration of
-                Nothing -> prepareSsh >> markReady >> pure "/host-keys"
+                Nothing -> do
+                  unless reserved prepareSsh
+                  markReady
+                  pure "/host-keys"
                 Just _ -> pure "/migration"
               pure (Right migration, Right path)
   case initial of
@@ -90,24 +98,43 @@ serveProvider cfg initial = do
           current <- fromMaybe initial <$> tryReadMVar connection
           active <- isJust <$> tryReadMVar ready
           case current of
-            Left (repository, _) -> app cfg False Nothing deploymentKey (Just (handleRepositorySetup cfg repository completeSetup)) request respond
-            Right migration -> app cfg active (activate migration) deploymentKey Nothing request respond
-  case cfg.appWorkerGenerationFile of
-    Just _ -> serveSocket
-    Nothing -> withAsync (readMVar ready >> runWebhookWorker cfg) $ \worker -> do
-      link worker
-      serveSocket
+            Left (repository, _) -> app cfg False reserved Nothing deploymentKey (Just (handleRepositorySetup cfg repository completeSetup)) request respond
+            Right migration -> app cfg active False (activate migration) deploymentKey Nothing request respond
+      runWithWorker = case cfg.appWorkerGenerationFile of
+        Just _ -> serveSocket
+        Nothing -> withAsync (readMVar ready >> runWebhookWorker cfg) $ \worker -> do
+          link worker
+          serveSocket
+      waitForImport = do
+        imported <- doesDirectoryExist cfg.appDataDir
+        if imported
+          then do
+            result <- completeSetup
+            case result of
+              Right _ -> pure ()
+              Left err -> TIO.hPutStrLn stderr err >> retryImport
+          else retryImport
+      retryImport = threadDelay 1000000 >> waitForImport
+  case initial of
+    Left _ | reserved -> withAsync waitForImport $ \setup -> link setup >> runWithWorker
+    _ -> runWithWorker
   where
     AppConfig { appListenSocket = listenSocket } = cfg
     settings = setBeforeMainLoop (putStrLn ("hostenv-provider-service: listening on " <> listenSocket)) defaultSettings
 
-app :: AppConfig -> Bool -> Maybe (ReviewedChange, IO ()) -> Maybe ReviewedChange -> Maybe Application -> Application
-app cfg active migration deploymentKey setup request respond =
+app :: AppConfig -> Bool -> Bool -> Maybe (ReviewedChange, IO ()) -> Maybe ReviewedChange -> Maybe Application -> Application
+app cfg active preparingMove migration deploymentKey setup request respond =
   case pathInfo request of
-    ["webhook", address] | address /= "" && requestMethod request == methodPost ->
-      if active
-        then serve api (webhookHandler cfg) request respond
-        else respond (responseLBS status503 [] (case setup of
-          Just _ -> "Complete provider repository setup before retrying this webhook."
-          Nothing -> "Migrate the provider checkout before retrying this webhook."))
+    ["hostenv-handoff-ready"] | requestMethod request == methodGet -> do
+      intake <- if active then withDb cfg (\conn -> withTransaction conn (lockWebhookIntake conn)) else pure Nothing
+      respond $ responseLBS (case intake of Just QueueDeliveries -> status204; _ -> status503) [] ""
+    ["webhook", address]
+      | address /= "" && requestMethod request == methodPost ->
+          if active
+            then serve api (webhookHandler cfg) request respond
+            else if preparingMove
+              then respond (responseLBS status503 [("Retry-After", "5")] webhookPausedForMove)
+              else respond (responseLBS status503 [] (case setup of
+                Just _ -> "Open Hostenv and select Connect repository before resending this webhook."
+                Nothing -> "Open Hostenv and finish the migration to Tack before resending this webhook."))
     _ -> uiApp cfg active migration deploymentKey setup request respond

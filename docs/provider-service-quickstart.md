@@ -43,14 +43,12 @@ nix flake init -t "gitlab:woolwichweb/hostenv/HOSTENV_REF#project"
 
 Replace the contents of the service project's `.hostenv/hostenv.nix` with
 the example below. It deploys a single environment from the `main` branch.
-Replace `provider.example.com` with the hostname you have
-chosen. Point its DNS records to the server that will run the service.
-If you use Hostenv's Let's Encrypt setup, Hostenv uses this hostname to
-request the HTTPS certificate. Replace the repository URL and branch with
-those of your provider repository. On the provider project's GitLab overview,
-select **Actions → Copy project ID** and replace `123456` with that ID.
-Use the hostname from the project overview for `identity.host`.
-[Find the GitLab project ID](https://docs.gitlab.com/user/project/working_with_projects/#find-the-project-id)
+Replace `provider.example.com` with the hostname you want to use for the
+service. Point its DNS records to the server that will run it. If Hostenv
+manages your Let's Encrypt certificates, it requests one for this hostname.
+Under `repository`, enter the provider repository's HTTPS clone URL and
+the branch you deploy from. Set `identity.host` to the hostname in that
+repository's GitLab address and include the port if it specifies one.
 
 Replace `hosting-admin` with the username
 shown on your GitLab profile, without the `@` prefix. If you rename the
@@ -67,17 +65,11 @@ account before its first sign-in to Hostenv, update the configured username.
   services.hostenv-provider = {
     enable = true;
     repository = {
-      url = "ssh://git@gitlab.com/example/hosting.git";
+      url = "https://gitlab.com/example/hosting.git";
       branch = "main";
-      identity = {
-        host = "gitlab.com";
-        id = "123456";
-      };
+      identity.host = "gitlab.com";
     };
-    initialAdmin = {
-      issuer = "https://gitlab.com";
-      username = "hosting-admin";
-    };
+    initialAdmin.username = "hosting-admin";
   };
 }
 ```
@@ -159,28 +151,19 @@ server with `journalctl --user -u hostenv-provider.service -n 50`.
 
 ## 4. Connect the provider repository
 
-Sign in as the GitLab user named in `initialAdmin`. On **Connect provider
-repository**, select **Generate deploy key** or use a credential already
-provisioned for this Linux account. Add the public key to the **provider
-repository** in GitLab and grant write access to the branch it will
-publish to. The service uses OpenSSH host verification, so
-install GitLab's verified SSH host key in the service account's
-`~/.ssh/known_hosts` before connecting.
-[GitLab deploy key instructions](https://docs.gitlab.com/user/project/deploy_keys/)
+Sign in as the GitLab user named in `initialAdmin`. Hostenv makes this
+account its first administrator. The account needs permission to push to
+the provider branch so Hostenv can save changes there.
 
-At the first matching sign-in, Hostenv grants the administrator role to
-that GitLab account. Hostenv keeps the role tied to the account's numeric
-ID on that GitLab instance even if its username changes later.
+Select **Connect repository**. Hostenv clones the configured branch into
+the service account's home directory at `.local/share/hostenv-provider`.
+The branch needs the `generated/state.json` and `generated/plan.json`
+files from step 2. For an existing provider, use the files from the last
+deployment so Hostenv keeps the existing environment accounts.
 
-Select **Connect repository**. Hostenv clones the configured branch to
-`$HOME/.local/share/hostenv-provider`. The branch must already contain
-`generated/state.json` and `generated/plan.json` from step 2. For an
-existing fleet, restore the last deployed state if the files are missing.
-Hostenv uses it to keep the existing environment accounts.
-
-When the checkout is ready, Hostenv opens **SSH host keys**. If your
-provider uses ordinary Nix flake inputs, complete the Tack migration first
-and select **Set up deployment SSH**.
+Continue to **SSH host keys**. If Hostenv asks you to move the project
+revisions from Nix flake inputs to Tack, finish the migration before
+selecting **Set up deployment SSH**.
 
 ## 5. Set up deployment SSH
 
@@ -191,9 +174,9 @@ can be used if it is authorised on the nodes.
 [Verify a deployment node's fingerprint](provider-service-reference.md#approve-a-deployment-nodes-ssh-host-key)
 
 If Hostenv generated a key, select **Preview provider configuration change**,
-review the diff and select **Commit and push deployment key**. If the
-provider branch moves during review, select **Prepare again** to refresh
-the checkout and review the new diff.
+review the diff and select **Commit and push deployment key**. If someone
+pushes to the provider branch during your review, select **Prepare again**
+and review the updated preview.
 
 If the preview reports that a node's plan is missing the key, check whether
 another provider module overrides `provider.deployPublicKeys`. Update the
@@ -216,13 +199,21 @@ keys**, select **Check access and retry**, then open **Projects**.
 
 ## 6. Check your first automatic deployment
 
-On the **Projects** page, select **Add project from GitLab**. Choose a
-repository with a Hostenv project in `.hostenv/`. You need permission to
-manage that repository's webhooks. Select **Add project**. The service
-adds the project to the provider's deployment plan and creates a webhook
-in GitLab.
+To deploy all servers when the provider branch changes, open **Projects**
+and select **Set up provider webhook** under **Deployment status**. Use a
+GitLab account that can manage webhooks for the provider repository.
+[Deploy changes to the provider branch](provider-service-reference.md#deploy-changes-to-the-provider-branch)
 
-Push a change to a branch that the project is set up to deploy and check
-the service log for the deployment result. If it did not deploy, check
-the webhook in GitLab as well.
+On the **Projects** page, select **Add project from GitLab** and choose a
+repository you can manage webhooks for. In **Hostenv configuration branch**,
+enter the branch whose `.hostenv/` directory defines the environments you
+want to host, or leave the field blank to use that repository's default
+branch. Select **Add project** to save your choice and set up GitLab to
+notify Hostenv of pushes.
+
+To check that deployment works, push a small application change to the
+branch used by one of the project's environments. For example, if its test
+site runs from `testing`, push to `testing`. Open **Projects** and look
+under **Deployment status** for the result. If no deployment appears,
+check whether GitLab sent the webhook.
 [Check a webhook deployment](provider-service-reference.md#check-a-webhook-deployment)

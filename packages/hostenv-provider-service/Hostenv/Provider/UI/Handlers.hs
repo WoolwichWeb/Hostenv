@@ -8,6 +8,7 @@ module Hostenv.Provider.UI.Handlers
   , handleLogout
   , handleMigration
   , handleIndex
+  , handleDeploymentAction
   , handleHostKeys
   , handleRegisterProject
   , handleAddProjectGet
@@ -21,23 +22,26 @@ import qualified Data.ByteString.Lazy as BL
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
+import Database.PostgreSQL.Simple (Only(..), execute, execute_, query, query_)
 import Network.HTTP.Types (Status, hLocation, methodGet, methodPost, status200, status302, status400, status403, status404, status409, status500)
 import Network.HTTP.Types.URI (renderSimpleQuery)
 import qualified Network.Wai as Wai
 import Network.Wai (strictRequestBody)
 
-import Hostenv.Provider.Config (AppConfig(..), ProviderRepository, uiPath)
-import Hostenv.Provider.DB (SessionInfo(..), User(..), getSessionInfo, loadProjects, logoutCookie, renderSessionCookie, withDb)
+import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..), uiPath)
+import Hostenv.Provider.DB (SessionInfo(..), User(..), getSessionInfo, loadProjects, logoutCookie, providerProjectId, renderSessionCookie, withDb, withQueueSettings)
 import Hostenv.Provider.Gitlab (GitlabTokenResponse(..), consumeOauthState, createOauthState, exchangeOAuthCode, fetchGitlabUser, loadUserProjects, oauthRedirectUri, requireSecrets, selectGitlabHost, upsertUserSession)
+import Hostenv.Provider.Handoff (sourceHandoffStatus)
 import Hostenv.Provider.HostKeys (DeploymentIdentity(..), checkHostKeys, deploymentIdentity, generateDeploymentIdentity, resumeSshDeployments, sshDeploymentsWaiting, trustHostKey)
-import Hostenv.Provider.Repo (generateRepositoryKey, repositoryPublicKey, withCheckoutLock)
-import Hostenv.Provider.Project (PinnedProject(..), addProjectFlow, loadPinnedProjects, registerPinnedProject)
+import Hostenv.Provider.Repo (withQueueChanges)
+import Hostenv.Provider.Project (PinnedProject(..), addProjectFlow, loadPinnedProjects, registerPinnedProject, setupProviderWebhook)
 import Hostenv.Provider.Publication (publicationStatus, repositoryStatus)
 import Hostenv.Provider.Migration (Change(..), ReviewedChange, reviewedChangeState, prepareChange, publishChange)
 import Hostenv.Provider.Service (GitlabSecrets(..))
 import Hostenv.Provider.UI.Helpers (respondHtml, respondHtmlWithHeaders, respondRedirect)
 import Hostenv.Provider.UI.Views (accessDeniedPage, addProjectPage, errorPage, hostKeysPage, indexPage, loginPage, migrationPage, registerProjectPage, repositorySetupPage, successPage)
 import Hostenv.Provider.Util (lookupParam, parseForm, readInt64)
+import Hostenv.Provider.WebhookHost (pendingWebhookUpdates)
 
 
 csrfFieldName :: BSC.ByteString
@@ -64,15 +68,13 @@ handleRepositorySetup cfg repository connect req respond = do
           if lookupParam csrfFieldName params /= Just sess.sessionCsrf then
             respondHtml respond status403 (errorPage cfg "This form is no longer valid. Open repository setup and try again.")
           else case lookupParam "action" params of
-            Just "generate-key" -> generateRepositoryKey cfg >>= finish sess . fmap (const "/setup")
             Just "connect" -> connect >>= finish sess
             _ -> respond (Wai.responseLBS status400 [] BL.empty)
       | otherwise -> respond (Wai.responseLBS status404 [] BL.empty)
   where
     render :: SessionInfo -> Status -> Maybe Text -> IO Wai.ResponseReceived
-    render sess status problem = do
-      key <- repositoryPublicKey cfg
-      respondHtml respond status (repositorySetupPage cfg repository sess.sessionCsrf key problem)
+    render sess status problem =
+      respondHtml respond status (repositorySetupPage cfg repository sess.sessionCsrf problem)
     finish sess = either (render sess status409 . Just) (respondRedirect respond cfg)
 
 handleMigration :: AppConfig -> ReviewedChange -> IO () -> Wai.Request -> (Wai.Response -> IO a) -> IO a
@@ -111,8 +113,74 @@ handleIndex cfg req respond = do
           pins <- loadPinnedProjects cfg
           waiting <- sshDeploymentsWaiting cfg
           publication <- publicationStatus cfg
+          handoff <- sourceHandoffStatus cfg
+          webhookUpdates <- pendingWebhookUpdates cfg
           repository <- repositoryStatus cfg
-          respondHtml respond status200 (indexPage cfg sess projects pins waiting publication repository)
+          (fleet, project, notices, moves, providerHook) <- withDb cfg $ \conn -> do
+            let repo = cfg.appRepository
+            fleet <- query conn "SELECT status, COALESCE(attempted_commit, deployed_commit, seen_commit), details, (waiting_for_cleanup OR (retry_at IS NOT NULL AND status IN ('Fleet deployment failed', 'Could not check the provider branch'))) FROM provider_branch_deployment WHERE (provider_url, provider_branch) = (?, ?) AND status <> ''" (repo.url, repo.branch)
+            providerProject <- providerProjectId conn repo
+            hook <- query conn "SELECT EXISTS (SELECT FROM webhooks WHERE (provider_host, provider_repo_id) = (?, ?) AND webhook_id IS NOT NULL)"
+              (repo.identityHost, snd <$> providerProject)
+            project <- query_ conn
+              "SELECT status, details, false FROM provider_project_deployment AS deployment \
+              \WHERE NOT EXISTS (SELECT FROM webhook_events WHERE id = deployment.event_id AND failure IS NOT NULL) \
+              \UNION ALL SELECT failure, COALESCE(failure_details, ''), (waiting_for_cleanup OR (available_at > now() AND NOT waiting_for_host_key)) \
+              \FROM webhook_events WHERE failure IS NOT NULL"
+            notices <- query_ conn "SELECT event_id, generation, details FROM provider_project_manual_notice ORDER BY event_id DESC, generation DESC"
+            moves <- query_ conn
+              "SELECT e.id, e.generation, p.org || '/' || p.project, e.cancelled_destination FROM webhook_events e \
+              \JOIN projects p ON p.id = e.project_id WHERE e.generation = e.move_review_generation AND e.cancelled_destination IS NOT NULL"
+            pure (fleet, project, notices, moves, Just (hook == [Only True]))
+          respondHtml respond status200 (indexPage cfg sess projects pins waiting publication handoff webhookUpdates repository providerHook fleet project notices moves)
+
+handleDeploymentAction :: AppConfig -> Wai.Request -> (Wai.Response -> IO a) -> IO a
+handleDeploymentAction cfg req respond = do
+  session <- getSessionInfo cfg req
+  case session of
+    Nothing -> respondRedirect respond cfg "/login"
+    Just sess
+      | sess.sessionUser.userRole /= "admin" -> respondHtml respond status403 (accessDeniedPage cfg)
+      | otherwise -> do
+          params <- parseForm <$> strictRequestBody req
+          if lookupParam csrfFieldName params /= Just sess.sessionCsrf
+            then respondHtml respond status403 (errorPage cfg "Hostenv could not verify this form. Open Projects and try again.")
+            else case lookupParam "action" params of
+              Just "retry" -> retry
+              Just "retry-move"
+                | Just eventId <- lookupParam "event" params >>= readInt64
+                , Just generation <- lookupParam "generation" params >>= readInt64 -> do
+                    result <- withQueueSettings cfg $ \conn ->
+                      execute conn
+                        "UPDATE webhook_events SET cancelled_destination = NULL, move_review_generation = NULL, available_at = now() \
+                        \WHERE id = ? AND generation = ? AND move_review_generation = generation"
+                        (eventId, generation)
+                    case result of
+                      Right 1 -> respondRedirect respond cfg "/"
+                      Right _ -> respondHtml respond status409 (errorPage cfg "The saved push changed. Review the latest move on Projects.")
+                      Left msg -> respondHtml respond status409 (errorPage cfg msg)
+              Just "dismiss-manual-notice"
+                | Just eventId <- lookupParam "event" params >>= readInt64
+                , Just generation <- lookupParam "generation" params >>= readInt64 -> do
+                    result <- withQueueSettings cfg $ \conn ->
+                      execute conn "DELETE FROM provider_project_manual_notice WHERE event_id = ? AND generation = ?" (eventId, generation)
+                    either (respondHtml respond status409 . errorPage cfg) (const (respondRedirect respond cfg "/")) result
+              Just "setup-provider-webhook" -> do
+                result <- setupProviderWebhook cfg sess cfg.appRepository
+                either (respondHtml respond status409 . errorPage cfg) (const (respondRedirect respond cfg "/")) result
+              _ -> respondHtml respond status400 (errorPage cfg "Go back to Projects and choose an action under Deployment status.")
+  where
+    retry = do
+      result <- withQueueSettings cfg $ \conn -> do
+        let repo = cfg.appRepository
+        fleet <- execute conn "UPDATE provider_branch_deployment SET retry_at = now(), waiting_for_cleanup = false WHERE (provider_url, provider_branch) = (?, ?) AND (waiting_for_cleanup OR (retry_at IS NOT NULL AND status IN ('Fleet deployment failed', 'Could not check the provider branch')))"
+          (repo.url, repo.branch)
+        if fleet > 0 then pure fleet else execute_ conn
+          "UPDATE webhook_events SET available_at = now(), waiting_for_cleanup = false WHERE failure IS NOT NULL AND (waiting_for_cleanup OR (available_at > now() AND NOT waiting_for_host_key))"
+      case result of
+        Right changed | changed > 0 -> respondRedirect respond cfg "/"
+        Right _ -> respondHtml respond status409 (errorPage cfg "There is no deployment to retry. Check Deployment status on Projects.")
+        Left msg -> respondHtml respond status409 (errorPage cfg msg)
 
 handleHostKeys :: AppConfig -> Maybe ReviewedChange -> Wai.Request -> (Wai.Response -> IO a) -> IO a
 handleHostKeys cfg deploymentKey req respond = do
@@ -131,7 +199,7 @@ handleHostKeys cfg deploymentKey req respond = do
                 Just "prepare-deployment-key" -> updateKeyChange sess Nothing
                 Just "publish-deployment-key" | Just tree <- lookupParam "tree" params -> updateKeyChange sess (Just tree)
                 action -> do
-                  result <- withCheckoutLock cfg (updateSsh action params)
+                  result <- withQueueChanges cfg (updateSsh action params)
                   showKeys sess (Just (either id id result))
   where
     updateSsh action params = case action of
@@ -163,7 +231,7 @@ handleHostKeys cfg deploymentKey req respond = do
     retry = fmap (fmap resumed) (resumeSshDeployments cfg)
     resumed count
       | count == 0 = "SSH access verified. No deliveries are waiting for host keys."
-      | otherwise = "SSH access verified. Queued deployments can now retry."
+      | otherwise = "SSH access verified. Hostenv can now retry the waiting deployments."
 
 handleRegisterProject :: AppConfig -> Wai.Request -> (Wai.Response -> IO a) -> IO a
 handleRegisterProject cfg req respond = do
@@ -231,7 +299,7 @@ handleAddProjectPost cfg req respond = do
                   case mRepoId of
                     Nothing -> respondHtml respond status400 (errorPage cfg "Select a repository.")
                     Just repoId -> do
-                      result <- addProjectFlow cfg sess repoId orgInput projectInput
+                      result <- addProjectFlow cfg sess repoId orgInput projectInput (lookupParam "branch" params)
                       case result of
                         Left msg -> respondHtml respond status500 (errorPage cfg msg)
                         Right successMsg -> respondHtml respond status200 (successPage cfg successMsg)
@@ -284,7 +352,10 @@ handleOauthCallback cfg req respond = do
               case mUser of
                 Left msg -> respondHtml respond status500 (errorPage cfg msg)
                 Right glUser -> do
-                  session <- upsertUserSession cfg glHost glUser token
-                  let cookieHeader = ("Set-Cookie", renderSessionCookie session)
-                  respondHtmlWithHeaders respond status302 [(hLocation, TE.encodeUtf8 (uiPath cfg "/")), cookieHeader] mempty
+                  result <- upsertUserSession cfg glHost glUser token
+                  case result of
+                    Left msg -> respondHtml respond status409 (errorPage cfg msg)
+                    Right session -> do
+                      let cookieHeader = ("Set-Cookie", renderSessionCookie session)
+                      respondHtmlWithHeaders respond status302 [(hLocation, TE.encodeUtf8 (uiPath cfg "/")), cookieHeader] mempty
     _ -> respondHtml respond status400 (errorPage cfg "GitLab did not return the information needed to sign in. Start again.")

@@ -106,9 +106,9 @@ cat >> flake.nix <<'EOF'
         plan = builtins.toFile "plan.json" (builtins.toJSON {
           projectInputs = projects;
           environments = byEnvironment (name: input: {
-            release = input.release;
+            release = if name == "alpha" && inputs.org__beta.release == "change-alpha" then "unexpected" else input.release;
             providerInput = "org__${projectFor name}";
-            node = if name == "beta-canary" then "node-arm" else "node-x86";
+            node = if name == "beta-canary" || (name == "beta" && input.release == "move-beta") then "node-arm" else "node-x86";
             hostenv.environmentName = if name == "beta-canary" then "canary" else "main";
             deploymentVerification.checks = [{
               request.virtualHost = "${name}.example.test";
@@ -273,14 +273,6 @@ assert_revision flake.lock org__beta "$manual_beta"
 assert_revision generated/flake.lock beta "${latest[beta]}"
 git commit -qm 'Save the accepted webhook update'
 
-# Evaluate the removal in the scratch checkout and refuse it before publishing.
-set_revision beta remove-canary >/dev/null
-status=0
-"$cli" plan --update-projects org__beta --webhook-project org__beta > "$fixture/plan.log" 2>&1 || status=$?
-if [[ $status != 3 ]]; then cat "$fixture/plan.log" >&2; exit 1; fi
-grep -Fq 'The updated plan removes environments beta-canary' "$fixture/plan.log"
-test -z "$(git status --porcelain)"
-
 # Removing the input can leave the old pin in flake.lock until the next manual plan.
 sed -i '/inputs\.org__beta\.url/d' flake.nix
 status=0
@@ -292,7 +284,6 @@ git show HEAD:flake.nix > flake.nix
 
 # A pre-existing broken lock outside a named update still fails the final check.
 set_revision alpha next >/dev/null
-set_revision beta invalid-check >/dev/null
 nix flake update org__beta
 git add flake.lock
 git commit -qm 'Advance the beta lock manually'
@@ -302,4 +293,27 @@ if "$cli" plan --update-projects org__alpha > "$fixture/plan.log" 2>&1; then
 fi
 cat "$fixture/plan.log"
 grep -Fq 'The combined plan was rejected before saving updates' "$fixture/plan.log"
+test -z "$(git status --porcelain)"
+
+git revert --no-edit HEAD
+# An authorised project removal is saved and selects a fleet deployment.
+set_revision beta remove-canary >/dev/null
+"$cli" plan --update-projects org__beta --webhook-project org__beta > "$fixture/plan.log"
+tail -n 1 "$fixture/plan.log" | jq -e '. == []'
+git show :generated/plan.json | jq -e '.environments | has("beta-canary") | not'
+git commit -qm 'Save the removal for fleet deployment.'
+
+# Moving an existing project environment also needs the source node.
+set_revision beta move-beta >/dev/null
+"$cli" plan --update-projects org__beta --webhook-project org__beta > "$fixture/plan.log"
+tail -n 1 "$fixture/plan.log" | jq -e '. == []'
+git show :generated/plan.json | jq -e '.environments.beta.node == "node-arm"'
+git commit -qm 'Save the move for fleet deployment.'
+
+set_revision beta change-alpha >/dev/null
+if "$cli" plan --update-projects org__beta --webhook-project org__beta > "$fixture/plan.log" 2>&1; then
+  echo "The webhook accepted a change to another project's environment." >&2
+  exit 1
+fi
+grep -Fq 'The update would change the plan for another project.' "$fixture/plan.log"
 test -z "$(git status --porcelain)"

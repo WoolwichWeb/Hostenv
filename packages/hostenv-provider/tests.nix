@@ -7,7 +7,7 @@ let
   };
   cliPkg = providerCliPackage.unwrapped;
   ghc =
-    (pkgs.haskellPackages.ghcWithPackages.override {
+    ((import ../../lib/haskell-packages.nix pkgs).ghcWithPackages.override {
       installDocumentation = documentationEnabled;
     })
       (p: [
@@ -911,7 +911,7 @@ in
     echo ok > "$out"
   '';
 
-  provider-cli-move-finalization-order = pkgs.runCommand "provider-cli-move-finalization-order" { nativeBuildInputs = providerCliPackage.runtimeInputs; } ''
+  provider-cli-move-finalization-order = pkgs.runCommand "provider-cli-move-finalization-order" { nativeBuildInputs = providerCliPackage.runtimeInputs ++ [ pkgs.git ]; } ''
     set -euo pipefail
 
     work="$TMPDIR/provider"
@@ -1000,6 +1000,9 @@ in
     printf '%s\n' "$*" >> "$NIX_LOG"
     printf 'NIX %s\n' "$*" >> "$EVENT_LOG"
 
+    if [[ "''${RETIRE_PROVIDER_SOURCE:-0}" == 1 && "$*" == *'#"old-node"."system"'* ]]; then
+      touch "$SOURCE_STATE_DIR/provider-retired"
+    fi
     if [ "''${FAIL_DEST_ENV:-0}" = 1 ] \
       && printf '%s\n' "$*" | ${pkgs.gnugrep}/bin/grep -Fq '#"new-node"."acme-prod"'; then
       exit 41
@@ -1024,6 +1027,31 @@ in
     set -euo pipefail
     script="$(cat)"
     target="$*"
+
+    if [[ "$target" == *--check-handoff-owner* ]]; then
+      [[ "$target" == *new-node.hosting.test* && "$target" == *StrictHostKeyChecking=yes* && "$script" == "$(printf '%064d' 1)" ]]
+      printf 'PROVIDER_HANDOFF_OWNER_CHECK\n' >> "$EVENT_LOG"
+      if [[ "''${HANDOFF_NOT_OWNED:-0}" == 1 ]]; then
+        echo 'Destination queue is still paused.' >&2
+        exit 43
+      fi
+      printf 'acme-prod.hosting.test\n'
+      exit 0
+    fi
+    if [[ "$target" == *hostenv-prepare-handoff* ]]; then
+      [[ "$target" == *new-node.hosting.test* && "$target" == *StrictHostKeyChecking=yes* ]]
+      reservation="''${script%%$'\n'*}"
+      ticket="''${script#*$'\n'}"
+      printf '%s\n' "$reservation" | grep -q '"tokenHash"'
+      if [[ "$reservation" == *'"token":'* ]]; then
+        echo "The public handoff reservation contains the private ticket credential." >&2
+        exit 1
+      fi
+      printf '%s\n' "$ticket" | grep -q '"token":'
+      printf 'PROVIDER_HANDOFF_TICKET acme-prod\n' >> "$EVENT_LOG"
+      [ "''${FAIL_PROVIDER_HANDOFF_TICKET:-0}" != 1 ]
+      exit $?
+    fi
 
     printf 'target=%s\n%s\n' "$target" "$script" >> "$SSH_LOG"
 
@@ -1105,7 +1133,7 @@ in
     if printf '%s\n' "$script" | ${pkgs.gnugrep}/bin/grep -Fq "'getent' 'passwd'"; then
       case "$target" in
         *old-node.hosting.test*)
-          if [ "''${ORPHAN_SOURCE:-0}" != 1 ] && [ "''${SOURCE_REMOVED:-0}" != 1 ]; then
+          if [ "''${ORPHAN_SOURCE:-0}" != 1 ] && [ "''${SOURCE_REMOVED:-0}" != 1 ] && [ ! -f "$SOURCE_STATE_DIR/provider-retired" ]; then
             printf 'acme-prod:x:2000:100::/home/acme-prod:/bin/sh\n'
             if [ "''${MULTI_MOVE:-0}" = 1 ]; then
               printf 'acme-stage:x:2001:100::/home/acme-stage:/bin/sh\n'
@@ -1289,8 +1317,10 @@ in
     fi
 
     if [ "''${VERIFY_FAIL:-0}" = 1 ]; then
+      printf 'VERIFY_FAILED %s\n' "$args" >> "$EVENT_LOG"
       printf '%s' broken
     else
+      printf 'VERIFY_PASSED %s\n' "$args" >> "$EVENT_LOG"
       # A 64 KiB health page exercises pipe draining in the compiled CLI.
       printf '%65529s%s' "" healthy
     fi
@@ -1306,6 +1336,15 @@ in
       mkdir -p "$HANDOFF_DIR" "$SOURCE_STATE_DIR" "$DNS_STATE_DIR"
       cp generated/state.json "$TMPDIR/state-before.json"
       cp generated/plan.json "$TMPDIR/canonical-plan.json"
+
+      forbidEvent() {
+        if grep "$1" "$2" "$3" >&2; then
+          echo "$4 See $3 at test line $BASH_LINENO." >&2
+          exit 1
+        else
+          test "$?" = 1 || exit 1
+        fi
+      }
 
       handoff_file="$HANDOFF_DIR/new-node-acme-prod"
       for bad_handoff in directory malformed whitespace; do
@@ -1352,7 +1391,7 @@ in
         exit 1
       fi
       test ! -s "$nixLog"
-      ! ${pkgs.gnugrep}/bin/grep -Fq 'CLEANUP acme-prod' "$eventLog"
+      forbidEvent -F 'CLEANUP acme-prod' "$eventLog" "Unexpected CLEANUP acme-prod during move recovery."
 
       # A destination-only filtered deploy must not activate the destination
       # while silently leaving its discovered migration source live.
@@ -1370,8 +1409,8 @@ in
       fi
       grep -F 'run an unfiltered deploy' "$TMPDIR/filtered-move.out"
       test ! -s "$nixLog"
-      ! ${pkgs.gnugrep}/bin/grep -Fq 'snapshots --latest 1' "$sshLog"
-      ! ${pkgs.gnugrep}/bin/grep -Fq 'CLEANUP acme-prod' "$eventLog"
+      forbidEvent -F 'snapshots --latest 1' "$sshLog" "Unexpected snapshots --latest 1 during move recovery."
+      forbidEvent -F 'CLEANUP acme-prod' "$eventLog" "Unexpected CLEANUP acme-prod during move recovery."
 
       # The same guard applies to a move with no backup hooks. Moving between
       # nodes is a lifecycle transaction even when there is no data snapshot.
@@ -1386,7 +1425,7 @@ in
         exit 1
       fi
       test ! -s "$nixLog"
-      ! ${pkgs.gnugrep}/bin/grep -Fq 'CLEANUP acme-prod' "$eventLog"
+      forbidEvent -F 'CLEANUP acme-prod' "$eventLog" "Unexpected CLEANUP acme-prod during move recovery."
       cp "$TMPDIR/canonical-plan.json" generated/plan.json
 
       : > "$nixLog"
@@ -1400,8 +1439,8 @@ in
 
       ${pkgs.gnugrep}/bin/grep -Fq '#"new-node"."system"' "$nixLog"
       ${pkgs.gnugrep}/bin/grep -Fq '#"new-node"."acme-prod"' "$nixLog"
-      ! ${pkgs.gnugrep}/bin/grep -Fq '#"old-node"."system"' "$nixLog"
-      ! ${pkgs.gnugrep}/bin/grep -Fq 'CLEANUP acme-prod' "$eventLog"
+      forbidEvent -F '#"old-node"."system"' "$nixLog" "Unexpected #old-node.system during move recovery."
+      forbidEvent -F 'CLEANUP acme-prod' "$eventLog" "Unexpected CLEANUP acme-prod during move recovery."
       ${pkgs.diffutils}/bin/cmp "$TMPDIR/state-before.json" generated/state.json
 
       # Activation alone is not enough to retire the source when verification
@@ -1424,8 +1463,8 @@ in
         exit 1
       fi
       ${pkgs.gnugrep}/bin/grep -Fq '#"new-node"."acme-prod"' "$nixLog"
-      ! ${pkgs.gnugrep}/bin/grep -Fq '#"old-node"."system"' "$nixLog"
-      ! ${pkgs.gnugrep}/bin/grep -Fq 'CLEANUP acme-prod' "$eventLog"
+      forbidEvent -F '#"old-node"."system"' "$nixLog" "Unexpected #old-node.system during move recovery."
+      forbidEvent -F 'CLEANUP acme-prod' "$eventLog" "Unexpected CLEANUP acme-prod during move recovery."
       ${pkgs.diffutils}/bin/cmp "$TMPDIR/state-before.json" generated/state.json
 
       : > "$nixLog"
@@ -1436,8 +1475,151 @@ in
 
       ${pkgs.gnugrep}/bin/grep -Fq '#"new-node"."system"' "$nixLog"
       ${pkgs.gnugrep}/bin/grep -Fq '#"new-node"."acme-prod"' "$nixLog"
-      ! ${pkgs.gnugrep}/bin/grep -Fq '#"old-node"."system"' "$nixLog"
-      ! ${pkgs.gnugrep}/bin/grep -Fq 'CLEANUP acme-prod' "$eventLog"
+      forbidEvent -F '#"old-node"."system"' "$nixLog" "Unexpected #old-node.system during move recovery."
+      forbidEvent -F 'CLEANUP acme-prod' "$eventLog" "Unexpected CLEANUP acme-prod during move recovery."
+
+      : > "$sshLog"
+      : > "$eventLog"
+      : > "$nixLog"
+      result=0
+      PATH="$fakeBin:$PATH" NIX_LOG="$nixLog" SSH_LOG="$sshLog" EVENT_LOG="$eventLog" \
+        ${cliPkg}/bin/hostenv-provider deploy --remote-build --skip-verification --cancelled-handoff acme-prod=old-node \
+        >cancelled.out 2>&1 || result=$?
+      if [[ "$result" != 4 ]] || ! grep -Fq 'Skipped old-node' cancelled.out; then
+        cat cancelled.out >&2
+        echo "Expected a cancelled move to defer old-node with exit status 4, got $result." >&2
+        exit 1
+      fi
+      forbidEvent -F '#"old-node"."system"' "$nixLog" "Recovery deployed the cancelled destination."
+      grep -Fq '#"new-node"."acme-prod"' "$nixLog"
+      forbidEvent -F 'snapshots --latest 1' "$sshLog" "Recovery looked for backups on the cancelled destination."
+      forbidEvent -E 'HANDOFF_ACCEPTED|CLEANUP' "$eventLog" "A cancelled copy was used for migration or removed during recovery."
+
+      # Provision a provider service destination without the ordinary migration
+      # or DNS phase. The system creates the account before SSH writes the ticket.
+      git init -q -b main
+      git add generated/plan.json generated/state.json
+      git -c user.name=Fixture -c user.email=fixture@example.test commit -qm 'Review provider service move.'
+      reviewed=$(git rev-parse HEAD)
+      ticket="$TMPDIR/provider-handoff-ticket.json"
+      (umask 077; printf '{"handoff":"%048d","revision":"%s","profile":"acme-prod","source":"old-node","destination":"new-node","token":"%064d","tokenHash":"%064d","ownershipHash":"%064d"}\n' 1 "$reviewed" 1 2 3 > "$ticket")
+      : > "$nixLog"
+      : > "$eventLog"
+      if PATH="$fakeBin:$PATH" NIX_LOG="$nixLog" SSH_LOG="$sshLog" EVENT_LOG="$eventLog" \
+        ${cliPkg}/bin/hostenv-provider deploy --remote-build --skip-verification --prepare-provider-handoff "$ticket"; then
+        echo "Preparing the provider service move accepted --skip-verification."
+        exit 1
+      fi
+      test ! -s "$nixLog"
+      cat > "$fakeBin/git" <<'EOF'
+    #!${pkgs.runtimeShell}
+    if [[ $1 == diff ]]; then
+      echo 'Fixture cannot read the Git index.' >&2
+      exit 128
+    fi
+    exec ${pkgs.git}/bin/git "$@"
+    EOF
+      chmod +x "$fakeBin/git"
+      if PATH="$fakeBin:$PATH" ${cliPkg}/bin/hostenv-provider cutover-provider-handoff --ticket "$ticket" >git-error 2>&1; then
+        echo "Cutover continued after Git could not compare the checkout."
+        exit 1
+      fi
+      grep -Fq 'Fixture cannot read the Git index.' git-error || { cat git-error; exit 1; }
+      rm "$fakeBin/git"
+      if PATH="$fakeBin:$PATH" NIX_LOG="$nixLog" SSH_LOG="$sshLog" EVENT_LOG="$eventLog" FAIL_PROVIDER_HANDOFF_TICKET=1 \
+        ${cliPkg}/bin/hostenv-provider deploy --remote-build --prepare-provider-handoff "$ticket"; then
+        echo "The destination activation continued after SSH failed to write the handoff ticket."
+        exit 1
+      fi
+      forbidEvent -F '#"new-node"."acme-prod"' "$nixLog" "Hostenv activated the destination after ticket installation failed."
+      : > "$nixLog"
+      : > "$eventLog"
+      PATH="$fakeBin:$PATH" NIX_LOG="$nixLog" SSH_LOG="$sshLog" EVENT_LOG="$eventLog" \
+        ${cliPkg}/bin/hostenv-provider deploy --remote-build --prepare-provider-handoff "$ticket"
+      awk '
+        /NIX .*#"new-node"."system"/ { sysOrder = NR }
+        /PROVIDER_HANDOFF_TICKET acme-prod/ { ticketOrder = NR }
+        /NIX .*#"new-node"."acme-prod"/ { profileOrder = NR }
+        END { exit !(sysOrder && sysOrder < ticketOrder && ticketOrder < profileOrder) }
+      ' "$eventLog"
+      forbidEvent -E 'old-node.*system|CLEANUP|DNS_UPSERT|HTTPS_READY' "$eventLog" "Destination preparation changed the source or started cutover."
+
+      : > "$eventLog"
+      : > "$nixLog"
+      rm -f "$DNS_STATE_DIR/acme-prod-new"
+      if PATH="$fakeBin:$PATH" NIX_LOG="$nixLog" SSH_LOG="$sshLog" EVENT_LOG="$eventLog" \
+        DNS_AUTOMATIC=1 HANDOFF_NOT_OWNED=1 \
+        ${cliPkg}/bin/hostenv-provider cutover-provider-handoff --ticket "$ticket" --cf-token fixture --cf-zone zone; then
+        echo "DNS cutover accepted a destination without queue ownership."
+        exit 1
+      fi
+      forbidEvent -E 'DNS_UPSERT' "$eventLog" "Hostenv changed DNS before confirming ownership."
+      grep -q PROVIDER_HANDOFF_OWNER_CHECK "$eventLog"
+      : > "$eventLog"
+      if PATH="$fakeBin:$PATH" NIX_LOG="$nixLog" SSH_LOG="$sshLog" EVENT_LOG="$eventLog" \
+        DNS_AUTOMATIC=1 VERIFY_FAIL=1 \
+        ${cliPkg}/bin/hostenv-provider cutover-provider-handoff --ticket "$ticket" --cf-token fixture --cf-zone zone; then
+        echo "DNS cutover continued after an enforced destination health check failed."
+        exit 1
+      fi
+      grep -Eq 'VERIFY_FAILED .*new-node\.hosting\.test' "$eventLog"
+      forbidEvent -E 'DNS_UPSERT|HTTPS_READY|CLEANUP' "$eventLog" "Hostenv continued cutover after the health check failed."
+      test ! -e "$DNS_STATE_DIR/acme-prod-new"
+
+      : > "$eventLog"
+      PATH="$fakeBin:$PATH" NIX_LOG="$nixLog" SSH_LOG="$sshLog" EVENT_LOG="$eventLog" DNS_AUTOMATIC=1 \
+        ${cliPkg}/bin/hostenv-provider cutover-provider-handoff --ticket "$ticket" --cf-token fixture --cf-zone zone
+      awk '
+        /PROVIDER_HANDOFF_OWNER_CHECK/ { if (!first) first = NR; last = NR }
+        /VERIFY_PASSED .*new-node\.hosting\.test/ { verify = NR }
+        /DNS_UPSERT acme-prod/ { dns = NR }
+        /HTTPS_READY acme-prod/ { https = NR }
+        END { exit !(first && first < verify && verify < dns && dns < https && https < last) }
+      ' "$eventLog"
+      test ! -s "$nixLog"
+      forbidEvent -E 'CLEANUP' "$eventLog" "Hostenv removed the old account during DNS cutover."
+
+      : > "$eventLog"
+      if PATH="$fakeBin:$PATH" NIX_LOG="$nixLog" SSH_LOG="$sshLog" EVENT_LOG="$eventLog" DNS_OLD=1 \
+        ${cliPkg}/bin/hostenv-provider cutover-provider-handoff --ticket "$ticket" --cf-token fixture --cf-zone zone --verify-only; then
+        echo "The resumed drain accepted DNS pointing back to the old server." >&2
+        exit 1
+      fi
+      grep -Fq 'DNS_OLD acme-prod' "$eventLog" || { echo "The resumed drain did not check DNS." >&2; exit 1; }
+      forbidEvent -F 'DNS_UPSERT' "$eventLog" "The resumed drain overwrote the DNS rollback."
+      PATH="$fakeBin:$PATH" NIX_LOG="$nixLog" SSH_LOG="$sshLog" EVENT_LOG="$eventLog" \
+        ${cliPkg}/bin/hostenv-provider cutover-provider-handoff --ticket "$ticket" --cf-token fixture --cf-zone zone --verify-only
+
+      : > "$eventLog"
+      if PATH="$fakeBin:$PATH" NIX_LOG="$nixLog" SSH_LOG="$sshLog" EVENT_LOG="$eventLog" RETIRE_PROVIDER_SOURCE=1 VERIFY_FAIL=1 \
+        ${cliPkg}/bin/hostenv-provider retire-provider-source "$reviewed" acme-prod old-node new-node --remote-build --webhook-host acme-prod.hosting.test; then
+        echo "The old provider service account was retired despite an enforced health check failure."
+        exit 1
+      fi
+      grep -Eq 'VERIFY_FAILED .*new-node\.hosting\.test' "$eventLog"
+      forbidEvent -E 'old-node.*system|CLEANUP' "$eventLog" "Hostenv changed the source despite a failed retirement health check."
+      test ! -e "$SOURCE_STATE_DIR/provider-retired"
+
+      : > "$eventLog"
+      if PATH="$fakeBin:$PATH" NIX_LOG="$nixLog" SSH_LOG="$sshLog" EVENT_LOG="$eventLog" RETIRE_PROVIDER_SOURCE=1 DNS_OLD=1 \
+        ${cliPkg}/bin/hostenv-provider retire-provider-source "$reviewed" acme-prod old-node new-node --remote-build --webhook-host acme-prod.hosting.test; then
+        echo "Hostenv retired the source after DNS changed back to it." >&2
+        exit 1
+      fi
+      grep -Fq 'DNS_OLD acme-prod' "$eventLog" || { echo "Retirement did not check DNS." >&2; exit 1; }
+      forbidEvent -E 'DNS_UPSERT|old-node.*system|CLEANUP' "$eventLog" "Retirement changed DNS or the source after a DNS rollback."
+
+      : > "$eventLog"
+      PATH="$fakeBin:$PATH" NIX_LOG="$nixLog" SSH_LOG="$sshLog" EVENT_LOG="$eventLog" RETIRE_PROVIDER_SOURCE=1 \
+        ${cliPkg}/bin/hostenv-provider retire-provider-source "$reviewed" acme-prod old-node new-node --remote-build --webhook-host acme-prod.hosting.test
+      awk '
+        /CLEANUP acme-prod/ { cleanup = NR }
+        /NIX .*#"old-node"."system"/ { sourceSystem = NR }
+        END { exit !(cleanup && cleanup < sourceSystem) }
+      ' "$eventLog"
+      test -f "$SOURCE_STATE_DIR/provider-retired"
+      forbidEvent -E 'new-node.*system|new-node.*acme-prod|DNS_UPSERT' "$eventLog" "Retirement redeployed the destination or changed DNS."
+      rm -f "$SOURCE_STATE_DIR/provider-retired" "$SOURCE_STATE_DIR/acme-prod-quiesced"
 
       # A completed marker from an older lifecycle cannot suppress a real live
       # source. It must be discarded and a fresh backup attempted.
@@ -1468,8 +1650,8 @@ in
       fi
       ${pkgs.gnugrep}/bin/grep -Fq 'HANDOFF_ACCEPTED acme-prod' "$eventLog"
       ${pkgs.gnugrep}/bin/grep -Fq 'CLEANUP_QUERY_FAIL acme-prod' "$eventLog"
-      ! ${pkgs.gnugrep}/bin/grep -Fq 'HANDOFF_QUIESCED acme-prod' "$eventLog"
-      ! ${pkgs.gnugrep}/bin/grep -Fq '#"old-node"."system"' "$nixLog"
+      forbidEvent -F 'HANDOFF_QUIESCED acme-prod' "$eventLog" "Unexpected HANDOFF_QUIESCED acme-prod during move recovery."
+      forbidEvent -F '#"old-node"."system"' "$nixLog" "Unexpected #old-node.system during move recovery."
       ${pkgs.gnugrep}/bin/grep -Fq 'could not inspect user@2000.service' "$sshLog"
       ${pkgs.gnugrep}/bin/grep -Fq 'could not verify user@2000.service after clean-up' "$sshLog"
 
@@ -1487,7 +1669,7 @@ in
       ${pkgs.gnugrep}/bin/grep -Fq 'HANDOFF_ACCEPTED acme-prod' "$eventLog"
       ${pkgs.gnugrep}/bin/grep -Fq 'HANDOFF_QUIESCED_WRITE_FAIL acme-prod' "$eventLog"
       ${pkgs.gnugrep}/bin/grep -qx 'accepted old-node' "$HANDOFF_DIR/new-node-acme-prod"
-      ! ${pkgs.gnugrep}/bin/grep -Fq '#"old-node"."system"' "$nixLog"
+      forbidEvent -F '#"old-node"."system"' "$nixLog" "Unexpected #old-node.system during move recovery."
 
       : > "$nixLog"
       : > "$sshLog"
@@ -1497,7 +1679,7 @@ in
         echo "retry after quiesced marker write failure was reported as success"
         exit 1
       fi
-      ! ${pkgs.gnugrep}/bin/grep -Fq 'snapshots --latest 1' "$sshLog"
+      forbidEvent -F 'snapshots --latest 1' "$sshLog" "Unexpected snapshots --latest 1 during move recovery."
       ${pkgs.gnugrep}/bin/grep -Fq 'HANDOFF_QUIESCED acme-prod' "$eventLog"
 
       # Migration finalization waits for every authoritative nameserver. If
@@ -1515,7 +1697,7 @@ in
       test "$split_status" -eq 124
       ${pkgs.gnugrep}/bin/grep -Fq 'CLEANUP acme-prod' "$eventLog"
       ${pkgs.gnugrep}/bin/grep -Fq 'HANDOFF_QUIESCED acme-prod' "$eventLog"
-      ! ${pkgs.gnugrep}/bin/grep -Fq '#"old-node"."system"' "$nixLog"
+      forbidEvent -F '#"old-node"."system"' "$nixLog" "Unexpected #old-node.system during move recovery."
 
       # The same rule applies when the vhost uses direct A/AAAA records
       # instead of a CNAME. A union of split authoritative answers is not enough
@@ -1532,7 +1714,7 @@ in
       test "$split_addr_status" -eq 124
       ${pkgs.gnugrep}/bin/grep -Fq 'CLEANUP acme-prod' "$eventLog"
       ${pkgs.gnugrep}/bin/grep -Fq 'HANDOFF_QUIESCED acme-prod' "$eventLog"
-      ! ${pkgs.gnugrep}/bin/grep -Fq '#"old-node"."system"' "$nixLog"
+      forbidEvent -F '#"old-node"."system"' "$nixLog" "Unexpected #old-node.system during move recovery."
 
       # Failure to discover authoritative nameservers is indeterminate, not a
       # reason to fall back to the recursive resolver. The source stays
@@ -1547,11 +1729,11 @@ in
       fi
       ${pkgs.gnugrep}/bin/grep -Fq 'CLEANUP acme-prod' "$eventLog"
       ${pkgs.gnugrep}/bin/grep -Fq 'HANDOFF_QUIESCED acme-prod' "$eventLog"
-      ! ${pkgs.gnugrep}/bin/grep -Fq '#"old-node"."system"' "$nixLog"
+      forbidEvent -F '#"old-node"."system"' "$nixLog" "Unexpected #old-node.system during move recovery."
       ${pkgs.gnugrep}/bin/grep -Fq 'Migration cannot finish after the source was stopped' "$TMPDIR/ns-fail.out"
       ${pkgs.gnugrep}/bin/grep -Fq 'Hostenv could not confirm the DNS updates for acme-prod.hosting.test' "$TMPDIR/ns-fail.out"
       ${pkgs.gnugrep}/bin/grep -Fq 'Check that their nameservers are responding, then rerun deploy.' "$TMPDIR/ns-fail.out"
-      ! ${pkgs.gnugrep}/bin/grep -Fq 'DNS server returned SERVFAIL' "$TMPDIR/ns-fail.out"
+      forbidEvent -F 'DNS server returned SERVFAIL' "$TMPDIR/ns-fail.out" "Unexpected DNS server returned SERVFAIL during move recovery."
 
       # DNS is part of migration finalization. If automatic updates are
       # unavailable, a moved source is quiesced but its account is not removed
@@ -1568,7 +1750,7 @@ in
       ${pkgs.gnugrep}/bin/grep -Fq 'CLEANUP acme-prod' "$eventLog"
       ${pkgs.gnugrep}/bin/grep -Fq 'HANDOFF_QUIESCED acme-prod' "$eventLog"
       ${pkgs.gnugrep}/bin/grep -Fq 'DNS_OLD acme-prod' "$eventLog"
-      ! ${pkgs.gnugrep}/bin/grep -Fq '#"old-node"."system"' "$nixLog"
+      forbidEvent -F '#"old-node"."system"' "$nixLog" "Unexpected #old-node.system during move recovery."
 
       : > "$nixLog"
       : > "$sshLog"
@@ -1578,7 +1760,7 @@ in
         echo "manual DNS cutover retry was reported as success"
         exit 1
       fi
-      ! ${pkgs.gnugrep}/bin/grep -Fq 'snapshots --latest 1' "$sshLog"
+      forbidEvent -F 'snapshots --latest 1' "$sshLog" "Unexpected snapshots --latest 1 during move recovery."
       ${pkgs.gnugrep}/bin/grep -Fq 'DNS_NEW acme-prod' "$eventLog"
       ${pkgs.gnugrep}/bin/grep -Fq '#"old-node"."system"' "$nixLog"
 
@@ -1595,9 +1777,9 @@ in
         exit 1
       fi
       test "$(${pkgs.gnugrep}/bin/grep -Fc '#"new-node"."system"' "$nixLog")" -eq 1
-      ! ${pkgs.gnugrep}/bin/grep -Fq '#"new-node"."acme-prod"' "$nixLog"
-      ! ${pkgs.gnugrep}/bin/grep -Fq 'DNS_UPSERT acme-prod' "$eventLog"
-      ! ${pkgs.gnugrep}/bin/grep -Fq 'CLEANUP acme-prod' "$eventLog"
+      forbidEvent -F '#"new-node"."acme-prod"' "$nixLog" "Unexpected #new-node.acme-prod during move recovery."
+      forbidEvent -F 'DNS_UPSERT acme-prod' "$eventLog" "Unexpected DNS_UPSERT acme-prod during move recovery."
+      forbidEvent -F 'CLEANUP acme-prod' "$eventLog" "Unexpected CLEANUP acme-prod during move recovery."
       ${pkgs.diffutils}/bin/cmp "$TMPDIR/canonical-plan.json" generated/plan.json
 
       # If cleanup mutates the source and then reports failure, the accepted
@@ -1613,8 +1795,8 @@ in
       fi
       ${pkgs.gnugrep}/bin/grep -Fq 'HANDOFF_ACCEPTED acme-prod' "$eventLog"
       ${pkgs.gnugrep}/bin/grep -Fq 'CLEANUP_QUIESCED_FAIL acme-prod' "$eventLog"
-      ! ${pkgs.gnugrep}/bin/grep -Fq 'HANDOFF_QUIESCED acme-prod' "$eventLog"
-      ! ${pkgs.gnugrep}/bin/grep -Fq '#"old-node"."system"' "$nixLog"
+      forbidEvent -F 'HANDOFF_QUIESCED acme-prod' "$eventLog" "Unexpected HANDOFF_QUIESCED acme-prod during move recovery."
+      forbidEvent -F '#"old-node"."system"' "$nixLog" "Unexpected #old-node.system during move recovery."
 
       : > "$nixLog"
       : > "$sshLog"
@@ -1624,7 +1806,7 @@ in
         echo "quiesced-source retry was reported as success"
         exit 1
       fi
-      ! ${pkgs.gnugrep}/bin/grep -Fq 'snapshots --latest 1' "$sshLog"
+      forbidEvent -F 'snapshots --latest 1' "$sshLog" "Unexpected snapshots --latest 1 during move recovery."
       ${pkgs.gnugrep}/bin/grep -Fq 'HANDOFF_QUIESCED acme-prod' "$eventLog"
 
       # A cleanup failure that leaves the source live records only acceptance.
@@ -1642,8 +1824,8 @@ in
       ${pkgs.gnugrep}/bin/grep -Fq '#"new-node"."acme-prod"' "$nixLog"
       ${pkgs.gnugrep}/bin/grep -Fq 'CLEANUP_FAIL acme-prod' "$eventLog"
       ${pkgs.gnugrep}/bin/grep -Fq 'HANDOFF_ACCEPTED acme-prod' "$eventLog"
-      ! ${pkgs.gnugrep}/bin/grep -Fq 'HANDOFF_QUIESCED acme-prod' "$eventLog"
-      ! ${pkgs.gnugrep}/bin/grep -Fq '#"old-node"."system"' "$nixLog"
+      forbidEvent -F 'HANDOFF_QUIESCED acme-prod' "$eventLog" "Unexpected HANDOFF_QUIESCED acme-prod during move recovery."
+      forbidEvent -F '#"old-node"."system"' "$nixLog" "Unexpected #old-node.system during move recovery."
 
       # On retry the accepted marker does not suppress a fresh backup while the
       # source is still live. Successful cleanup promotes it to quiesced before
@@ -1663,8 +1845,8 @@ in
       ${pkgs.gnugrep}/bin/grep -Fq 'HANDOFF_ACCEPTED acme-prod' "$eventLog"
       ${pkgs.gnugrep}/bin/grep -Fq 'HANDOFF_QUIESCED acme-prod' "$eventLog"
       ${pkgs.gnugrep}/bin/grep -Fq 'CLEANUP acme-prod' "$eventLog"
-      ! ${pkgs.gnugrep}/bin/grep -Fq 'ROLLBACK acme-prod' "$eventLog"
-      ! ${pkgs.gnugrep}/bin/grep -Fq 'UNEXPECTED_VANITY_DNS' "$eventLog"
+      forbidEvent -F 'ROLLBACK acme-prod' "$eventLog" "Unexpected ROLLBACK acme-prod during move recovery."
+      forbidEvent -F 'UNEXPECTED_VANITY_DNS' "$eventLog" "Unexpected UNEXPECTED_VANITY_DNS during move recovery."
       ${pkgs.gnugrep}/bin/grep -Fq 'HTTPS_READY_VANITY acme-prod' "$eventLog"
       dest_system_line="$(${pkgs.gnugrep}/bin/grep -n -F '#"new-node"."system"' "$eventLog" | head -n1 | cut -d: -f1)"
       dest_env_line="$(${pkgs.gnugrep}/bin/grep -n -F '#"new-node"."acme-prod"' "$eventLog" | head -n1 | cut -d: -f1)"
@@ -1753,7 +1935,7 @@ in
       handoff_clear_line="$(${pkgs.gnugrep}/bin/grep -n -F 'HANDOFF_CLEARED acme-prod' "$eventLog" | head -n1 | cut -d: -f1)"
       test "$source_system_line" -lt "$handoff_clear_line"
       test ! -f "$HANDOFF_DIR/new-node-acme-prod"
-      ! ${pkgs.gnugrep}/bin/grep -Fq 'snapshots --latest 1' "$sshLog"
+      forbidEvent -F 'snapshots --latest 1' "$sshLog" "Unexpected snapshots --latest 1 during move recovery."
 
       # A matching accepted handoff is also sufficient to resume finalization
       # when the source passwd entry has disappeared but runtime survives. There
@@ -1770,10 +1952,10 @@ in
       ${pkgs.gnugrep}/bin/grep -Fq 'Environment activation succeeded for acme-prod on new-node' "$TMPDIR/move.out"
       ${pkgs.gnugrep}/bin/grep -Fq "$completion" "$TMPDIR/move.out"
       ${pkgs.gnugrep}/bin/grep -Fq '#"old-node"."system"' "$nixLog"
-      ! ${pkgs.gnugrep}/bin/grep -Fq 'snapshots --latest 1' "$sshLog"
+      forbidEvent -F 'snapshots --latest 1' "$sshLog" "Unexpected snapshots --latest 1 during move recovery."
       ${pkgs.gnugrep}/bin/grep -Fq 'CLEANUP acme-prod' "$eventLog"
       ${pkgs.gnugrep}/bin/grep -Fq 'HANDOFF_QUIESCED acme-prod' "$eventLog"
-      ! ${pkgs.gnugrep}/bin/grep -Fq 'ROLLBACK acme-prod' "$eventLog"
+      forbidEvent -F 'ROLLBACK acme-prod' "$eventLog" "Unexpected ROLLBACK acme-prod during move recovery."
       ${pkgs.gnugrep}/bin/grep -Fq '/var/lib/systemd/linger/acme-prod' "$sshLog"
       ${pkgs.gnugrep}/bin/grep -Fq '/run/user/2000' "$sshLog"
 
@@ -1823,8 +2005,8 @@ in
       ${pkgs.gnugrep}/bin/grep -Fq 'HANDOFF_ACCEPTED acme-prod' "$eventLog"
       ${pkgs.gnugrep}/bin/grep -Fq 'HANDOFF_ACCEPTED acme-stage' "$eventLog"
       ${pkgs.gnugrep}/bin/grep -Fq 'HANDOFF_QUIESCED acme-prod' "$eventLog"
-      ! ${pkgs.gnugrep}/bin/grep -Fq 'HANDOFF_QUIESCED acme-stage' "$eventLog"
-      ! ${pkgs.gnugrep}/bin/grep -Fq '#"old-node"."system"' "$nixLog"
+      forbidEvent -F 'HANDOFF_QUIESCED acme-stage' "$eventLog" "Unexpected HANDOFF_QUIESCED acme-stage during move recovery."
+      forbidEvent -F '#"old-node"."system"' "$nixLog" "Unexpected #old-node.system during move recovery."
     )
 
     echo ok > "$out"
