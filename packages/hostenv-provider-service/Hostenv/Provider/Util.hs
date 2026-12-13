@@ -3,7 +3,9 @@
 {-# LANGUAGE PackageImports #-}
 
 module Hostenv.Provider.Util
-  ( randomToken
+  ( serviceFailure
+  , databaseConnectionFailure
+  , randomToken
   , parseForm
   , lookupParam
   , readInt64
@@ -14,6 +16,7 @@ module Hostenv.Provider.Util
   , validNodeName
   ) where
 
+import Control.Exception (SomeException, fromException)
 import "cryptonite" Crypto.Random (getRandomBytes)
 import qualified "memory" Data.ByteArray.Encoding as BAE
 import qualified Data.ByteString as BS
@@ -23,7 +26,30 @@ import Data.Int (Int64)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
+import Database.PostgreSQL.Simple (SqlError(..))
 import Network.HTTP.Types.URI (parseQuery)
+import System.IO.Error (ioeGetErrorString, ioeGetFileName, ioeGetLocation)
+
+databaseConnectionFailure :: Text
+databaseConnectionFailure =
+  "Could not connect to the provider database. Check that PostgreSQL is running and the service account can connect using dbUri. See docs/provider-service-reference.md#the-sign-in-page-does-not-load."
+
+-- The same failure can reach the journal, a saved deployment or the web UI.
+-- Never include a raw exception, SQL query or connection string.
+serviceFailure :: SomeException -> Text
+serviceFailure exception
+  | Just err <- fromException exception =
+      "PostgreSQL rejected a provider database operation (SQLSTATE " <> TE.decodeUtf8 (sqlState err) <>
+      "). Check the PostgreSQL log and the service account's database permissions."
+  -- postgresql-simple reports connection failures as I/O errors from libpq.
+  | Just err <- fromException exception, ioeGetLocation err == "libpq" =
+      databaseConnectionFailure
+  | Just err <- fromException exception =
+      "The provider service could not read or write data" <>
+      maybe "" ((" on " <>) . T.pack) (ioeGetFileName err) <>
+      " (" <> T.pack (ioeGetErrorString err) <> "). Check the service account's access to the configured files and sockets."
+  | otherwise =
+      "An unexpected error interrupted the operation. Check the provider service journal and the current deployment state before retrying. Report the failure if it persists."
 
 randomToken :: Int -> IO Text
 randomToken bytes = do

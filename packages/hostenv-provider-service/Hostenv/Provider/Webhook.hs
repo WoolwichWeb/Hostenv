@@ -12,7 +12,7 @@ module Hostenv.Provider.Webhook
   ) where
 
 import Control.Concurrent (threadDelay)
-import Control.Exception (SomeAsyncException, SomeException, displayException, fromException, tryJust)
+import Control.Exception (SomeAsyncException, SomeException, fromException, tryJust)
 import Control.Monad (forM_, unless, void, when)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Trans.Except (ExceptT(..), runExceptT)
@@ -29,6 +29,7 @@ import System.IO (stderr)
 import Servant
 
 import Hostenv.Provider.Command (commandErrorText, runProviderGit)
+import Hostenv.Provider.Util (serviceFailure)
 import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..))
 import Hostenv.Provider.DB (WebhookIntake(..), enqueueProjectPush, enqueueProviderPush, finishProjectDelivery, isOwnProviderPush, lockWebhookIntake, queueIsOpen, providerProjectId, providerPushProjectId, withDb)
 import Hostenv.Provider.HostKeys (isHostKeyFailure)
@@ -173,7 +174,7 @@ runWebhookIteration cfg = do
         pure False
   case result of
     Left err -> do
-      logOperator ("Could not process a saved delivery. " <> T.pack (displayException err))
+      logOperator ("Could not process a saved delivery. " <> serviceFailure err)
       threadDelay 5000000
     Right (Just True) -> pure ()
     Right _ -> threadDelay 1000000
@@ -383,7 +384,7 @@ trySynchronous = tryJust $ \err -> case fromException err :: Maybe SomeAsyncExce
 
 failureDetails :: Either SomeException (Either WebhookError a) -> Text
 failureDetails = \case
-  Left err -> T.pack (displayException err)
+  Left err -> serviceFailure err
   Right (Left (WebhookCommandError err)) -> commandErrorText err
   Right (Left (WebhookPlanError msg)) -> msg
   Right (Left (WebhookFleetDeployRequired msg)) -> msg

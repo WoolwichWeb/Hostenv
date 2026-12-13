@@ -85,6 +85,10 @@ in
     EOF
     cat > fake-bin/nix <<'EOF'
     #!${pkgs.runtimeShell}
+    if [[ -n "$FAIL_EVAL" ]]; then
+      echo 'Fixture plan evaluation failed.' >&2
+      exit 42
+    fi
     printf 'nix %s\n' "$*" >> calls
     EOF
     cat > fake-bin/ssh <<'EOF'
@@ -122,6 +126,31 @@ in
     grep -F backend-a result
     grep -F backend-b result
     expect_failure 3 deploy --environment missing
+
+    mv generated/plan.json saved-plan
+    printf '{' > generated/plan.json
+    expect_failure 1 deploy --dry-run
+    grep -F 'generated/plan.json' result
+    if grep -E 'CallStack|Uncaught exception|GHC[.]|cli[.]hs' result; then
+      echo 'A malformed plan exposed a Haskell diagnostic.' >&2
+      exit 1
+    fi
+    echo '{}' > generated/plan.json
+    expect_failure 1 deploy --dry-run
+    grep -F hostenvHostname result
+    echo '{"_tackLock": {}, "hostenvHostname": "hosting.test"}' > generated/plan.json
+    FAIL_EVAL=1 expect_failure 1 deploy --dry-run
+    grep -F 'Fixture plan evaluation failed.' result
+    grep -F '42' result
+    if grep -E 'ProcFailed|CallStack|Uncaught exception' result; then
+      echo 'A failed Nix command exposed a Haskell exception.' >&2
+      exit 1
+    fi
+    mv saved-plan generated/plan.json
+    expect_failure 1 deploy --dry-run --migration-source broken
+    grep -F 'ENV=NODE' result
+    expect_failure 1 deploy --dry-run
+    grep -F 'generated/state.json' result
 
     "$cli" deploy --environment acme-test
     grep '^nix run ' calls > deploy-calls
@@ -2375,6 +2404,10 @@ in
         printf '%s\n' "$NEW_FLAKE"
         ;;
       *" flake update "*)
+        if [[ -n "''${FAIL_STAGE:-}" ]]; then
+          echo update >> stages
+          if [[ "$FAIL_STAGE" == update ]]; then echo 'Fixture Nix failure' >&2; exit 42; fi
+        fi
         exit 0
         ;;
       *)
@@ -2387,6 +2420,12 @@ in
 
     cat > "$fakeBin/git" <<'EOF'
     #!${pkgs.runtimeShell}
+    if [[ $1 == add && -n "''${FAIL_STAGE:-}" ]]; then
+      stage=first
+      if [[ -e stages ]]; then stage=last; fi
+      echo "$stage" >> stages
+      if [[ "$FAIL_STAGE" == "$stage" ]]; then echo 'Fixture Git failure' >&2; exit 42; fi
+    fi
     exit 0
     EOF
     chmod +x "$fakeBin/git"
@@ -2508,6 +2547,31 @@ in
           ${cliPkg}/bin/hostenv-provider plan
         cmp "$newState" generated/state.json
       )
+
+      for stage in first update last; do
+        (
+          mkdir "$TMPDIR/$stage"
+          cd "$TMPDIR/$stage"
+          status=0
+          PATH="$fakeBin:$PATH" NEW_PLAN="$newPlan" NEW_STATE="$newState" NEW_FLAKE="$newFlake" NODE_EMPTY=1 FAIL_STAGE="$stage" \
+            ${cliPkg}/bin/hostenv-provider plan > result 2>&1 || status=$?
+          case "$stage" in
+            first) expected="first"; message="did not run the lock file update" ;;
+            update) expected="first update"; message="could not update generated/flake.lock" ;;
+            last) expected="first update last"; message="after Nix updated generated/flake.lock" ;;
+          esac
+          if [[ $status != 1 || $(paste -sd ' ' stages) != "$expected" ]] ||
+              ! grep -Fq "$message" result || ! grep -Eq 'Fixture (Git|Nix) failure' result ||
+              ! grep -Fq 'status 42' result || ! grep -Fq 'git diff --cached' result; then
+            cat result >&2
+            echo "Expected plan to stop at $stage and explain how to review staged files. Exit status was $status." >&2
+            exit 1
+          fi
+          cmp "$newState" generated/state.json
+          cmp "$newFlake" generated/flake.nix
+          jq -S . "$newPlan" | cmp - generated/plan.json
+        )
+      done
 
       # DNS is a node-removal safeguard, not a prerequisite for an ordinary
       # replan. A DNS outage must not block planning when the provider inventory

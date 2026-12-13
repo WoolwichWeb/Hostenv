@@ -493,7 +493,7 @@ jq -n --arg dir "$scratch" --arg gitlab "$gitlab_host" --arg remote "$fixture_re
   dataDir: ($dir + "/checkout"), flakeRoot: ".",
   listenSocket: ($dir + "/service.sock"),
   webhookHost: "hosting.test", uiBasePath: "/ui", uiBaseUrl: "https://hosting.test",
-  dbUri: ("host=" + $dir + " dbname=hostenv_provider"), gitlabOAuthSecretsFile: ($dir + "/oauth"), gitlabHosts: [$gitlab],
+  dbUri: ("host=" + $dir + " dbname=hostenv_provider password=private-marker"), gitlabOAuthSecretsFile: ($dir + "/oauth"), gitlabHosts: [$gitlab],
   repository: {url:$remote, branch:"main", identity:{host:$gitlab}},
   initialAdmin: {issuer:("https://" + $gitlab), username:"Admin"},
   gitConfigFile: ($dir + "/private files/gitconfig"), gitCredentialsFile: ($dir + "/private files/git-credentials")
@@ -534,12 +534,21 @@ fi
 
 expect_startup_error() {
   local config=$1 message=$2 log=$3 status=0
-  timeout 10 "$service" --config "$config" > "$log" 2>&1 || status=$?
-  if [[ $status != 1 ]] || ! grep -Fq "$message" "$log"; then
+  shift 3
+  timeout 10 "$service" "$@" --config "$config" > "$log" 2>&1 || status=$?
+  if [[ $status != 1 ]] || ! grep -Fq "$message" "$log" ||
+      grep -Eq 'HasCallStack|CallStack|Uncaught exception|GHC[.]|private-marker' "$log"; then
     cat "$log" >&2
     fail "Expected the service to stop with: $message"
   fi
 }
+expect_startup_error "$scratch/absent.json" "$scratch/absent.json" "$scratch/config-error.log"
+jq --arg path "$scratch/missing-oauth" '.gitlabOAuthSecretsFile = $path' "$scratch/config.json" > "$scratch/missing-oauth.json"
+expect_startup_error "$scratch/missing-oauth.json" "$scratch/missing-oauth" "$scratch/oauth-error.log"
+expect_startup_error "$scratch/missing-oauth.json" 'client_id and client_secret' "$scratch/worker-error.log" --worker
+jq --arg path "$scratch/absent" '.dbUri = ("host=" + $path + " password=private-marker")' "$scratch/config.json" > "$scratch/no-db.json"
+expect_startup_error "$scratch/no-db.json" 'PostgreSQL' "$scratch/database-error.log"
+
 expect_startup_error "$scratch/config.json" 'missing generated/plan.json' "$scratch/missing-plan.log"
 [[ ! -e "$scratch/service.sock" && ! -e "$checkout/generated/state.json" ]] ||
   fail "Startup without a plan opened the socket or created empty reservations."
@@ -718,6 +727,14 @@ flock -n -E 75 "$checkout/.hostenv-provider-service.lock" true || lock_status=$?
 rm "$scratch/hold"
 wait_for queue_empty
 deployments 3 || fail "The worker repeated a completed deployment after PostgreSQL restarted."
+
+# Leave PostgreSQL down long enough for the running worker to reconnect.
+pg_ctl -D "$scratch/db" -m fast -w stop
+wait_for grep -Fq 'Could not process a saved delivery. Could not connect to the provider database.' "$scratch/service.log"
+if grep -Eq 'private-marker|libpq|dbname=hostenv_provider' "$scratch/service.log"; then
+  fail "A worker connection failure exposed PostgreSQL connection details."
+fi
+pg_ctl -D "$scratch/db" -o "-h '' -k $scratch -c dynamic_shared_memory_type=mmap" -l "$scratch/postgres.log" -w start
 
 touch "$scratch/fail"
 delivery 202 "$retry_address" -H 'Content-Type: application/octet-stream' -H 'X-Gitlab-Token: db-token'

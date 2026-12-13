@@ -4,7 +4,8 @@
 module Main where
 
 import Control.Concurrent (myThreadId, threadDelay, throwTo)
-import Control.Exception (AsyncException(ThreadKilled))
+import Control.Exception (AsyncException(ThreadKilled), SomeAsyncException, catches, throwIO)
+import qualified Control.Exception as E
 import Control.Monad (forM_, void, when)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Trans.Except (ExceptT(..), runExceptT)
@@ -15,7 +16,8 @@ import qualified Data.ByteString.Lazy.Char8 as BL
 import Data.Maybe (isJust)
 import qualified Data.Text as T
 import Hostenv.Provider.Migration (ReviewedChange, newReviewedChange)
-import Hostenv.Provider.Config (AppConfig(..), deploymentSigningKey, handoffSigningKey, loadConfig, loadHandoffConfig)
+import Hostenv.Provider.Config (AppConfig(..), deploymentSigningKey, handoffSigningKey)
+import qualified Hostenv.Provider.Config as Config
 import qualified Data.Text.IO as TIO
 import Hostenv.Provider.DB (bindWebhookQueue)
 import Hostenv.Provider.Handoff (allowDroppedWebhookHosts, beginHandoff, checkHandoffDestination, checkHandoffOwner, confirmHandoffDestination, drainHandoff, finishHandoffDelivery, importHandoffCheckout, publishHandoff, receiveHandoffDelivery, renewPublishedHandoff, resumeRestoredSource, stageHandoffData, transferHandoff)
@@ -25,17 +27,28 @@ import Hostenv.Provider.HandoffSnapshot (restoreHandoffSnapshot, writeHandoffSna
 import Hostenv.Provider.Publication (checkHandoffCutover)
 import Hostenv.Provider.Repo (checkGitCredentialsPath, checkProviderCheckout, checkProviderPlan, checkTackCheckout, checkoutIdentity, connectRepository, ensureGitConfig, hasTackCheckout, withCheckoutLock, writeGitCredentials)
 import Hostenv.Provider.Server (runServer, runSetupServer)
+import Hostenv.Provider.Util (serviceFailure)
 import Hostenv.Provider.Webhook (runWebhookWorkerWhile)
 import System.Environment (getArgs, setEnv)
 import System.Directory (doesDirectoryExist, doesFileExist)
-import System.Exit (exitFailure)
+import System.Exit (ExitCode, exitFailure)
 import System.IO (hPutStrLn, stderr)
 import System.IO.Error (catchIOError, isDoesNotExistError)
 import System.Posix.Signals (Handler(Catch), installHandler, sigTERM)
 import Text.Read (readMaybe)
 
 main :: IO ()
-main = do
+main = runService `catches`
+  [ E.Handler (throwIO :: ExitCode -> IO ())
+  , E.Handler (throwIO :: SomeAsyncException -> IO ())
+  , E.Handler (startupError . serviceFailure)
+  ]
+
+loadConfig :: FilePath -> IO AppConfig
+loadConfig path = Config.loadConfig path >>= either startupError pure
+
+runService :: IO ()
+runService = do
     args <- getArgs
     case args of
       ["--config", path] -> serveProvider path
@@ -45,7 +58,7 @@ main = do
         takeOverFromTicket cfg ticket >>= either startupError pure
       ["--install-handoff-credentials", handoff, revision, "--config", path]
         | validHandoff handoff, validRevision revision -> do
-            cfg <- loadHandoffConfig path
+            cfg <- Config.loadHandoffConfig path >>= either startupError pure
             checkDestinationReservation cfg (T.pack handoff) (T.pack revision) >>= either startupError pure
             body <- BL.getContents
             case A.eitherDecode body of

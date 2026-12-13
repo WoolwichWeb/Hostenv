@@ -22,7 +22,7 @@ import Hostenv.Provider.DB (ensureSchema, reserveHandoffDestination, withDb)
 import Hostenv.Provider.Handoff (takeOverHandoff, tokenHash)
 import qualified Hostenv.Provider.HostKeys as SSH
 import Hostenv.Provider.Repo (withCheckoutLock, writePrivateFile)
-import Hostenv.Provider.Util (validNodeName)
+import Hostenv.Provider.Util (databaseConnectionFailure, validNodeName)
 
 data Reservation = Reservation Text Text Text Text
 
@@ -164,5 +164,10 @@ prepareQueue cfg = case cfg.appHandoffReservationFile of
                 Left _ -> pure (Left ("Hostenv could not read the move record at " <> T.pack file <> ". Check that the deployment installed the file for this move. See the move notice on Projects."))
           else pure (Left ("The handoff reservation at " <> T.pack file <> " must be a file owned by the service account and accessible only to that account."))
   where
-    normalStartup = Right <$> ensureSchema cfg
+    normalStartup = do
+      -- A connection error from libpq can include the connection string.
+      result <- tryIOError (ensureSchema cfg)
+      pure $ case result of
+        Left _ -> Left databaseConnectionFailure
+        Right () -> Right ()
     unreadable file err = "Could not read the handoff reservation at " <> T.pack file <> ". Check that the service account can read it. " <> T.pack (show err)

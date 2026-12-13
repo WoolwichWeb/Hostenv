@@ -156,7 +156,18 @@ testReadGitlabSecrets = do
   (path, handle) <- openTempFile tmpDir "gitlab-secrets"
   hClose handle
   writeFile path "client_id=abc123\n# comment\nclient_secret=def456\n"
-  secrets <- readGitlabSecrets path
+  result <- readGitlabSecrets path
+  secrets <- either (fail . T.unpack) pure result
+  writeFile path "client_secret=private-value"
+  invalid <- readGitlabSecrets path
+  assert (case invalid of
+    Left msg -> "client_id" `T.isInfixOf` msg && not ("private-value" `T.isInfixOf` msg)
+    Right _ -> False) "Incomplete OAuth credentials should identify the required fields without printing their values"
+  BS.writeFile path (BS.pack [255])
+  badEncoding <- readGitlabSecrets path
+  assert (either (T.isInfixOf "UTF-8") (const False) badEncoding) "An unreadable encoding should explain how to save the OAuth file"
   removeFile path
+  missing <- readGitlabSecrets path
+  assert (either (T.isInfixOf (T.pack path)) (const False) missing) "Missing OAuth credentials should identify the file to create"
   assert (secrets.gitlabClientId == "abc123") "readGitlabSecrets should parse client_id"
   assert (secrets.gitlabClientSecret == "def456") "readGitlabSecrets should parse client_secret"

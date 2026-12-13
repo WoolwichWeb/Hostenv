@@ -15,6 +15,8 @@ module Hostenv.Provider.PlanTransition
     ) where
 
 import Control.Monad (forM, forM_, unless, when)
+import Control.Monad.IO.Class (liftIO)
+import Control.Monad.Trans.Except (ExceptT, runExceptT, throwE)
 import Data.Aeson qualified as A
 import Data.Aeson.Key qualified as K
 import Data.Aeson.KeyMap qualified as KM
@@ -109,28 +111,29 @@ planEnvironmentHostnames plan =
         lookupText (K.fromString "hostname") hostenvObj
     hostnameFor _ = Nothing
 
-loadProviderState :: Text -> IO (KM.KeyMap A.Value)
+requireHostname :: Text -> KM.KeyMap A.Value -> ExceptT Text IO Text
+requireHostname source plan =
+    maybe (throwE ("Check hostenvHostname in " <> source <> ". It must be a string.")) pure (lookupText "hostenvHostname" plan)
+
+loadProviderState :: Text -> ExceptT Text IO (KM.KeyMap A.Value)
 loadProviderState statePath = do
-    stateExists <- Dir.doesFileExist (T.unpack statePath)
+    stateExists <- liftIO $ Dir.doesFileExist (T.unpack statePath)
     if not stateExists
         then pure KM.empty
         else do
-            stateRaw <- BL.readFile (T.unpack statePath)
+            stateRaw <- liftIO $ BL.readFile (T.unpack statePath)
             case A.eitherDecode' stateRaw of
                 Left err ->
-                    error ("Cannot read " <> T.unpack statePath <> ": " <> err)
+                    throwE ("Cannot read " <> statePath <> ". Compare it with the last deployed state. " <> T.pack err)
                 Right value -> pure value
 
 validatePlanDnsSafety ::
     Ops ->
     Maybe (KM.KeyMap A.Value) ->
     KM.KeyMap A.Value ->
-    IO ()
+    ExceptT Text IO ()
 validatePlanDnsSafety ops previousPlan newPlan = do
-    let hostenvHostname =
-            fromMaybe
-                (error "Generated plan is missing hostenvHostname")
-                (lookupText (K.fromString "hostenvHostname") newPlan)
+    hostenvHostname <- requireHostname "the generated plan" newPlan
     let inventory = S.fromList (map Dns.normalizeName (planSystemTargetNodes newPlan Nothing))
     let hostnames =
             S.toList . S.fromList $
@@ -139,7 +142,7 @@ validatePlanDnsSafety ops previousPlan newPlan = do
 
     lookupResults <-
         forM hostnames $ \hostname -> do
-            result <- queryPlanSafetyCnames hostname
+            result <- liftIO $ queryPlanSafetyCnames hostname
             pure (hostname, result)
 
     let lookupFailures =
@@ -147,9 +150,9 @@ validatePlanDnsSafety ops previousPlan newPlan = do
             | (hostname, Left err) <- lookupResults
             ]
     unless (null lookupFailures) $
-        error
+        throwE
             ( "Cannot generate the provider plan because DNS could not be checked: "
-                <> T.unpack (T.intercalate "; " lookupFailures)
+                <> T.intercalate "; " lookupFailures
             )
 
     let domain = Dns.normalizeName hostenvHostname
@@ -165,10 +168,9 @@ validatePlanDnsSafety ops previousPlan newPlan = do
             ]
 
     unless (null violations) $
-        error
+        throwE
             ( "Cannot remove provider nodes while Hostenv DNS still points to them: "
-                <> T.unpack
-                    ( T.intercalate
+                <> ( T.intercalate
                         ", "
                         [ hostname <> " -> " <> nodeName
                         | (hostname, nodeName) <- violations
@@ -181,23 +183,20 @@ validatePendingMigrationHandoffs ::
     Ops ->
     KM.KeyMap A.Value ->
     [Text] ->
-    IO ()
+    ExceptT Text IO ()
 validatePendingMigrationHandoffs ops plan inventoryNodes = do
-    let hostenvHostname =
-            fromMaybe
-                (error "Generated plan is missing hostenvHostname")
-                (lookupText (K.fromString "hostenvHostname") plan)
+    hostenvHostname <- requireHostname "the generated plan" plan
     let deployUser = planDeployUser plan
     let resolveConnection = nodeConnectionFor plan hostenvHostname
     let lifecycleOps = ops.makeUserLifecycleOps deployUser resolveConnection
     handoffResults <-
-        forM inventoryNodes $
+        liftIO $ forM inventoryNodes $
             UserLifecycle.readNodeMigrationHandoffs lifecycleOps
     let handoffErrors = [err | Left err <- handoffResults]
     unless (null handoffErrors) $
-        error
+        throwE
             ( "Cannot generate the provider plan because migration recovery state could not be checked: "
-                <> T.unpack (T.intercalate "; " handoffErrors)
+                <> T.intercalate "; " handoffErrors
             )
     let pendingRemovedSources =
             [ (destinationNode, uid, MigrationHandoff.handoffSourceNode handoff)
@@ -206,10 +205,9 @@ validatePendingMigrationHandoffs ops plan inventoryNodes = do
             , MigrationHandoff.handoffSourceNode handoff `notElem` inventoryNodes
             ]
     unless (null pendingRemovedSources) $
-        error
+        throwE
             ( "Cannot remove provider nodes while migration clean-up still refers to them: "
-                <> T.unpack
-                    ( T.intercalate
+                <> ( T.intercalate
                         ", "
                         [ "uid "
                             <> T.pack (show uid)
@@ -223,25 +221,25 @@ validatePendingMigrationHandoffs ops plan inventoryNodes = do
                 <> ".\n\nKeep each source node in provider.nodeSystems until deploy removes its old account and finishes migration clean-up."
             )
 
-validatePlanTransition :: Ops -> Text -> Text -> BL.ByteString -> IO ()
-validatePlanTransition ops planPath statePath newPlanRaw = do
+validatePlanTransition :: Ops -> Text -> Text -> BL.ByteString -> IO (Either Text ())
+validatePlanTransition ops planPath statePath newPlanRaw = runExceptT $ do
     newPlan <-
         case A.eitherDecode' newPlanRaw of
             Left err ->
-                error ("Generated plan is invalid JSON: " <> err)
+                throwE ("The generated plan contains invalid JSON. Check the plan output. " <> T.pack err)
             Right value -> pure (value :: KM.KeyMap A.Value)
 
     state <- loadProviderState statePath
 
-    previousPlanExists <- Dir.doesFileExist (T.unpack planPath)
+    previousPlanExists <- liftIO $ Dir.doesFileExist (T.unpack planPath)
     previousPlan <-
         if not previousPlanExists
             then pure Nothing
             else do
-                previousRaw <- BL.readFile (T.unpack planPath)
+                previousRaw <- liftIO $ BL.readFile (T.unpack planPath)
                 case A.eitherDecode' previousRaw of
                     Left err -> do
-                        ops.printLine
+                        liftIO $ ops.printLine
                             ( "Warning: existing "
                                 <> planPath
                                 <> " is invalid; using DNS checks instead of the previous plan ("
@@ -260,40 +258,40 @@ validatePlanTransition ops planPath statePath newPlanRaw = do
 
     let validateRemovedNode nodeName status lifecycleOps managedIdentityState = do
             unless (status == "retiring") $
-                error
+                throwE
                     ( "Cannot remove provider node "
-                        <> T.unpack nodeName
+                        <> nodeName
                         <> " directly.\n\nSet provider.nodeStatus."
-                        <> T.unpack nodeName
+                        <> nodeName
                         <> " = \"retiring\", move or retire its environments, deploy until clean-up is complete, then run plan again."
                     )
 
-            observedResult <- UserLifecycle.readNodeUsers lifecycleOps nodeName
+            observedResult <- liftIO $ UserLifecycle.readNodeUsers lifecycleOps nodeName
             observedUsers <-
                 case observedResult of
                     Left err ->
-                        error
+                        throwE
                             ( "Cannot remove retiring node "
-                                <> T.unpack nodeName
+                                <> nodeName
                                 <> " because Hostenv could not confirm that it is clean: "
-                                <> T.unpack err.observationReason
+                                <> err.observationReason
                             )
                     Right (_, users) -> pure users
 
             let identities = EnvironmentState.managedIdentities managedIdentityState
             runtimeResult <-
-                UserLifecycle.readNodeRuntimeUsers
+                liftIO $ UserLifecycle.readNodeRuntimeUsers
                     lifecycleOps
                     identities
                     nodeName
             runtimeUsers <-
                 case runtimeResult of
                     Left err ->
-                        error
+                        throwE
                             ( "Cannot remove retiring node "
-                                <> T.unpack nodeName
+                                <> nodeName
                                 <> " because Hostenv could not check its user runtime state: "
-                                <> T.unpack err.observationReason
+                                <> err.observationReason
                             )
                     Right (_, users) -> pure users
 
@@ -313,12 +311,11 @@ validatePlanTransition ops planPath statePath newPlanRaw = do
                         observedUsers
                         managedIdentityState
             unless (null managedUsers && null uidMismatches && null uidOwnerConflicts) $
-                error
+                throwE
                     ( "Cannot remove retiring node "
-                        <> T.unpack nodeName
+                        <> nodeName
                         <> " because it still contains Hostenv accounts or runtime state: "
-                        <> T.unpack
-                            ( T.intercalate
+                        <> ( T.intercalate
                                 ", "
                                 ( map fst managedUsers
                                     ++ [ userName <> " (UID mismatch)" | (userName, _, _) <- uidMismatches ]
@@ -340,10 +337,9 @@ validatePlanTransition ops planPath statePath newPlanRaw = do
                     ]
 
             unless (null removedAssignments) $
-                error
+                throwE
                     ( "Cannot remove provider nodes that still have assigned environments: "
-                        <> T.unpack
-                            ( T.intercalate
+                        <> ( T.intercalate
                                 ", "
                                 [ envName <> "@" <> nodeName
                                 | (envName, nodeName) <- removedAssignments
@@ -357,10 +353,7 @@ validatePlanTransition ops planPath statePath newPlanRaw = do
                         fromMaybe KM.empty (lookupObj (K.fromString "environments") oldPlan)
                 let managedIdentityState = KM.union state previousEnvironments
                 let deployUser = planDeployUser oldPlan
-                let oldHostname =
-                        fromMaybe
-                            (error ("Existing " <> T.unpack planPath <> " is missing hostenvHostname"))
-                            (lookupText (K.fromString "hostenvHostname") oldPlan)
+                oldHostname <- requireHostname planPath oldPlan
                 let resolveOldConnection = nodeConnectionFor oldPlan oldHostname
                 let lifecycleOps = ops.makeUserLifecycleOps deployUser resolveOldConnection
                 forM_ removedNodes $ \nodeName ->

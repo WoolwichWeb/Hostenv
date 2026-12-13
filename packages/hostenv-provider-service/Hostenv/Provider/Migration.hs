@@ -15,11 +15,11 @@ module Hostenv.Provider.Migration
 
 import Control.Concurrent (forkFinally)
 import Control.Concurrent.MVar (MVar, modifyMVar, newMVar, readMVar, swapMVar)
-import Control.Exception (SomeException, displayException, mask_, try)
+import Control.Exception (mask_, try)
 import Control.Monad (void)
 import Data.Text (Text)
-import qualified Data.Text as T
 
+import Hostenv.Provider.Util (serviceFailure)
 import Hostenv.Provider.Config (AppConfig)
 import Hostenv.Provider.Migration.Checkout (Change(..), Preview(..), changeDescription, prepareCheckout, publishCheckout)
 import Hostenv.Provider.Repo (withCheckoutLock, withQueueChanges)
@@ -64,7 +64,7 @@ publishChange cfg change job activate reviewedTree =
             activation <- try activate
             let detail = case activation of
                   Left err -> "\nPublished " <> changeDescription change <> ". Check the provider-service journal and restart the service. " <>
-                    T.pack (displayException (err :: SomeException))
+                    serviceFailure err
                   Right () -> ""
             pure (Published preview.warnings (logOutput <> detail))
       _ -> pure current
@@ -82,5 +82,5 @@ launch (ReviewedChange state) begin action = mask_ $ do
     Nothing -> pure False
     Just (previous, failed) -> do
       void $ forkFinally (action previous) $ \result ->
-        void (swapMVar state (either (failed . T.pack . displayException) id result))
+        void (swapMVar state (either (failed . serviceFailure) id result))
       pure True

@@ -16,11 +16,12 @@ module Hostenv.Provider.Config
   ) where
 
 import Control.Monad (when)
+import Control.Monad.IO.Class (liftIO)
+import Control.Monad.Trans.Except (ExceptT(..), runExceptT, throwE)
 import qualified Data.Aeson as A
 import Data.Aeson.Types (Parser)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BSC
-import qualified Data.ByteString.Lazy as BL
 import Data.Char (isAsciiLower, isAsciiUpper, isControl, isDigit, isSpace)
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
@@ -30,8 +31,7 @@ import Network.HTTP.Client.TLS (tlsManagerSettings)
 import Network.URI (URI(..), URIAuth(..), parseURI, unEscapeString)
 import System.Directory (doesFileExist, makeAbsolute)
 import System.Environment (lookupEnv)
-import System.Exit (exitFailure)
-import System.IO (hPutStrLn, stderr)
+import System.IO.Error (ioeGetErrorString, tryIOError)
 import System.FilePath (isAbsolute, splitDirectories, takeDirectory, (</>))
 
 import Hostenv.Provider.Service (GitlabSecrets, WebhookConfig(..), readGitlabSecrets)
@@ -198,23 +198,23 @@ normalizeBasePath t =
       trimmed = T.dropWhileEnd (== '/') withSlash
    in if trimmed == "" then "/" else trimmed
 
-loadConfig :: FilePath -> IO AppConfig
+loadConfig :: FilePath -> IO (Either Text AppConfig)
 loadConfig = loadServiceConfig True
 
-loadHandoffConfig :: FilePath -> IO AppConfig
+loadHandoffConfig :: FilePath -> IO (Either Text AppConfig)
 loadHandoffConfig = loadServiceConfig False
 
-loadServiceConfig :: Bool -> FilePath -> IO AppConfig
-loadServiceConfig loadSecrets configPath = do
+loadServiceConfig :: Bool -> FilePath -> IO (Either Text AppConfig)
+loadServiceConfig loadSecrets configPath = runExceptT $ do
   providerCfg <- readProviderConfig configPath
   when (isAbsolute providerCfg.flakeRoot || ".." `elem` splitDirectories providerCfg.flakeRoot) $
-    dieWith "flakeRoot must be a relative path inside the configured provider repository."
-  secrets <- if loadSecrets then traverse readGitlabSecrets providerCfg.gitlabOAuthSecretsFile else pure Nothing
+    throwE "flakeRoot must be a relative path inside the configured provider repository."
+  secrets <- if loadSecrets then traverse (ExceptT . readGitlabSecrets) providerCfg.gitlabOAuthSecretsFile else pure Nothing
 
-  manager <- Just <$> newManager tlsManagerSettings
-  gitConfigPath <- makeAbsolute providerCfg.gitConfigFile
-  providerGitConfig <- lookupEnv "GIT_CONFIG_GLOBAL"
-  gitCredentialsPath <- makeAbsolute providerCfg.gitCredentialsFile
+  manager <- liftIO $ Just <$> newManager tlsManagerSettings
+  gitConfigPath <- liftIO $ makeAbsolute providerCfg.gitConfigFile
+  providerGitConfig <- liftIO $ lookupEnv "GIT_CONFIG_GLOBAL"
+  gitCredentialsPath <- liftIO $ makeAbsolute providerCfg.gitCredentialsFile
 
   let workDir = providerCfg.dataDir </> providerCfg.flakeRoot
   let planPath = workDir </> "generated" </> "plan.json"
@@ -245,19 +245,12 @@ loadServiceConfig loadSecrets configPath = do
       , appInitialAdmin = providerCfg.initialAdmin
       }
 
-readProviderConfig :: FilePath -> IO ProviderConfigFile
+readProviderConfig :: FilePath -> ExceptT Text IO ProviderConfigFile
 readProviderConfig path = do
-  exists <- doesFileExist path
-  if not exists
-    then dieWith ("Configuration file not found: " <> path)
-    else do
-      bytes <- BL.readFile path
-      case A.eitherDecode' bytes of
-        Left err -> dieWith ("Could not read provider configuration file " <> path <> ": " <> err)
-        Right cfg -> pure cfg
-
-
-dieWith :: String -> IO a
-dieWith msg = do
-  hPutStrLn stderr ("hostenv-provider-service: " <> msg)
-  exitFailure
+  result <- liftIO (tryIOError (BS.readFile path))
+  case result of
+    Left err -> throwE ("Could not read the provider configuration at " <> T.pack path <>
+      " (" <> T.pack (ioeGetErrorString err) <> "). Check the path supplied to --config and the service account's read permissions.")
+    Right bytes -> case A.eitherDecodeStrict' bytes of
+      Left err -> throwE ("Check the provider configuration in " <> T.pack path <> ". " <> T.pack err)
+      Right cfg -> pure cfg

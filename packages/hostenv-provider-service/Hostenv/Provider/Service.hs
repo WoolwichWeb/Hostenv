@@ -57,7 +57,8 @@ import Data.Maybe (catMaybes, listToMaybe, mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
-import System.Exit (ExitCode (..), die)
+import System.Exit (ExitCode (..))
+import System.IO.Error (ioeGetErrorString, isDoesNotExistError, tryIOError)
 
 import "cryptonite" Crypto.Hash (SHA256)
 import "cryptonite" Crypto.MAC.HMAC (HMAC (..), hmac)
@@ -251,16 +252,26 @@ data GitlabSecrets = GitlabSecrets
   , gitlabClientSecret :: Text
   } deriving (Eq, Show)
 
-readGitlabSecrets :: FilePath -> IO GitlabSecrets
+readGitlabSecrets :: FilePath -> IO (Either Text GitlabSecrets)
 readGitlabSecrets path = do
-  raw <- T.pack <$> readFile path
-  let pairs = map parseLine (T.lines raw)
-  let kvs = catMaybes pairs
-  let lookupKey keys = listToMaybe [ v | (k, v) <- kvs, k `elem` keys ]
-  case (lookupKey ["client_id", "GITLAB_CLIENT_ID"], lookupKey ["client_secret", "GITLAB_CLIENT_SECRET"]) of
-    (Just cid, Just secret) | not (T.null cid || T.null secret) -> pure (GitlabSecrets cid secret)
-    _ -> die ("Set client_id and client_secret in the GitLab sign-in secrets file " <> path <> ".")
+  result <- tryIOError (BS.readFile path)
+  pure $ case result of
+    Left err
+      | isDoesNotExistError err -> Left ("GitLab sign-in file " <> file <> " is missing. Create it with client_id and client_secret, readable only by the service account." <> guide)
+      | otherwise -> Left ("Could not read the GitLab sign-in file " <> file <> " (" <> T.pack (ioeGetErrorString err) <> "). Check the path and the service account's read permissions." <> guide)
+    Right bytes -> case TE.decodeUtf8' bytes of
+      Left _ -> Left ("Save the GitLab sign-in file " <> file <> " as UTF-8." <> guide)
+      Right raw -> parseGitlabSecrets raw
   where
+    file = T.pack path
+    guide = " See docs/provider-service-quickstart.md#3-set-up-gitlab-sign-in."
+    parseGitlabSecrets raw = do
+      let pairs = map parseLine (T.lines raw)
+      let kvs = catMaybes pairs
+      let lookupKey keys = listToMaybe [ v | (k, v) <- kvs, k `elem` keys ]
+      case (lookupKey ["client_id", "GITLAB_CLIENT_ID"], lookupKey ["client_secret", "GITLAB_CLIENT_SECRET"]) of
+        (Just cid, Just secret) | not (T.null cid || T.null secret) -> pure (GitlabSecrets cid secret)
+        _ -> Left ("Set client_id and client_secret in the GitLab sign-in file " <> file <> "." <> guide)
     parseLine line =
       let trimmed = T.strip line
        in if trimmed == "" || T.isPrefixOf "#" trimmed

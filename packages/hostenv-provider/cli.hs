@@ -4,7 +4,8 @@
 -- hostenv-provider CLI: plan | deploy
 
 import Control.Concurrent (threadDelay)
-import Control.Exception (ErrorCall, IOException, SomeException, displayException, finally, try)
+import Control.Exception (ErrorCall(..), IOException, SomeException, displayException, finally, try)
+import Control.Exception qualified as E
 import Control.Monad (forM, forM_, unless, void, when)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Except (ExceptT(..), runExceptT, throwE)
@@ -54,7 +55,7 @@ import System.Directory qualified as Dir
 import System.Environment qualified as Env
 import System.Exit (ExitCode (..), exitFailure)
 import System.FilePath qualified as FP
-import System.IO.Error (tryIOError)
+import System.IO.Error (ioeGetErrorString, ioeGetFileName, tryIOError)
 import System.IO (hClose, hFlush, openBinaryTempFile, openTempFile, stderr, stdout)
 import System.Process (readProcessWithExitCode)
 import System.Posix.Files (fileMode, fileOwner, getSymbolicLinkStatus, isRegularFile)
@@ -569,7 +570,7 @@ cfUpsertCname token zoneId name target = do
     existingRes <- try (cfListByName token zoneId name) :: IO (Either SomeException [CFRecord])
     existing <- case existingRes of
         Left err ->
-            pure (Left ("failed to list existing DNS records: " <> T.pack (displayException err)))
+            pure (Left ("failed to list existing DNS records: " <> commandFailure err))
         Right rows ->
             pure (Right rows)
     case existing of
@@ -843,7 +844,7 @@ ensureEnvironmentDns dnsCache mTokenOverride mZoneOverride plan envInfo items = 
                     pure
                         ( Left
                             ( "Hostenv could not read its Cloudflare settings: "
-                                <> T.pack (displayException err)
+                                <> commandFailure err
                                 <> ". Check the configured token file and zone, then rerun deploy."
                             )
                         )
@@ -966,17 +967,16 @@ checkCandidateHealthChecks planRaw =
                 printProviderErrLine "Plan rejected before publishing generated files. See 'Fix a rejected health check' in docs/provider-reference.md."
                 Sh.exitWith (ExitFailure 1)
 
+validateCandidate :: Text -> Text -> BL.ByteString -> IO (Either Text ())
+validateCandidate plan state candidate = do
+    result <- tryIOError (PlanTransition.validatePlanTransition planTransitionOps plan state candidate)
+    pure (either (Left . fileFailure) id result)
+
 projectUpdateOps :: ProjectUpdates.Ops
 projectUpdateOps =
     ProjectUpdates.Ops
         { checkHealth = healthDiagnostics
-        , validatePlan = \candidate -> do
-            result <- try $ try $
-                PlanTransition.validatePlanTransition planTransitionOps "generated/plan.json" "generated/state.json" candidate
-            pure $ case result of
-                Left (err :: IOException) -> Left (T.pack (displayException err))
-                Right (Left (err :: ErrorCall)) -> Left (T.pack (displayException err))
-                Right (Right ()) -> Right ()
+        , validatePlan = validateCandidate "generated/plan.json" "generated/state.json"
         , formatPlan = prettyJson
         , previewFile = \path candidate -> do
             _ <- printDiffAgainstFile path candidate
@@ -985,7 +985,7 @@ projectUpdateOps =
         , reportError = printProviderErrLine
         }
 
-runPlan :: Bool -> IO ()
+runPlan :: Bool -> IO (Either ProjectUpdates.UpdateError [Text])
 runPlan dryRun = do
     let dest = "generated" :: Text
     let planDest = dest <> "/plan.json"
@@ -1006,11 +1006,12 @@ runPlan dryRun = do
     planRaw <- BL.readFile (T.unpack planSource)
     checkCandidateHealthChecks planRaw
     planPretty <- prettyJson planRaw
-    PlanTransition.validatePlanTransition planTransitionOps planDest stateDest planPretty
+    validateCandidate planDest stateDest planPretty >>= either (profileDeployFailure 1) pure
     if dryRun
         then do
             _ <- printDiffAgainstFile planDest planPretty
             printProviderLine "Dry run: generated/plan.json was not modified"
+            pure (Right [])
         else
             withSameDirectoryTempFile planDest planPretty $ \candidatePlanPath -> do
                 stateSource <- nixBuildPath (planAttrBase <> ".state")
@@ -1026,11 +1027,27 @@ runPlan dryRun = do
                 -- generated/, so POSIX rename replaces plan.json atomically.
                 Dir.renameFile candidatePlanPath (T.unpack planDest)
 
-                _ <- Sh.procs "git" ["add", dest] Sh.empty
-                _ <- Sh.procs "nix" (nixCommonArgs ++ ["flake", "update", "--flake", "./" <> dest]) Sh.empty
-                _ <- Sh.procs "git" ["add", dest] Sh.empty
-                BLC.putStrLn ("✅ Infrastructure configuration written to " <> BLC.pack (T.unpack dest))
+                runExceptT $ do
+                    publish "git" ["add", dest]
+                        "Git could not stage the generated files. Hostenv did not run the lock file update."
+                    publish "nix" (nixCommonArgs ++ ["flake", "update", "--flake", "./" <> dest])
+                        "Nix could not update generated/flake.lock. Git already staged the generated files. The lock file may have changed since then."
+                    publish "git" ["add", dest]
+                        "Git could not stage the generated files after Nix updated generated/flake.lock. The index may still contain the previous lock file."
+                    lift $ BLC.putStrLn ("✅ Infrastructure configuration written to " <> BLC.pack (T.unpack dest))
+                    pure []
   where
+    publish command args stage = do
+        result <- lift $ tryIOError (Sh.proc command args Sh.empty)
+        let failed detail = throwE $ ProjectUpdates.UpdateFailed $
+                stage <> " " <> detail <>
+                " Hostenv wrote generated/plan.json, generated/state.json and generated/flake.nix." <>
+                " Before retrying, run 'git status --short -- generated', 'git diff -- generated' and 'git diff --cached -- generated' to review the working tree and index."
+        case result of
+            Left err -> failed (command <> " failed (" <> T.pack (ioeGetErrorString err) <> ").")
+            Right (ExitFailure code) -> failed (command <> " exited with status " <> T.pack (show code) <> ".")
+            Right ExitSuccess -> pure ()
+
     nixCommonArgs :: [Text]
     nixCommonArgs = ["--extra-experimental-features", "nix-command flakes"]
 
@@ -1266,7 +1283,7 @@ ensureSigningKeyInfo hostenvHostname mKeyPath = do
             sidecarRes <- try (writeFile pubPathS (T.unpack pub <> "\n") >> chmodPath "0644" pubPath) :: IO (Either SomeException ())
             case sidecarRes of
                 Left err ->
-                    printProviderErrLine ("Warning: could not update the public key file at " <> pubPath <> ": " <> T.pack (displayException err))
+                    printProviderErrLine ("Warning: could not update the public key file at " <> pubPath <> ": " <> commandFailure err)
                 Right _ -> pure ()
             pure
                 SigningKeyInfo
@@ -1378,7 +1395,7 @@ detectFlakeKeyStatus key = do
             flakeRead <- try (readFile flakePath) :: IO (Either SomeException String)
             pure $ case flakeRead of
                 Left err ->
-                    FlakeKeyUnknown (T.pack (displayException err))
+                    FlakeKeyUnknown (commandFailure err)
                 Right contents ->
                     if key `T.isInfixOf` T.pack contents
                         then FlakeKeyPresent
@@ -1683,7 +1700,7 @@ verifyEnvironmentHealth namespace environment verificationSpec
         verificationRes <- try (Verify.runEnvVerification verificationHost verificationSpec) :: IO (Either SomeException [Verify.VerificationCheckResult])
         case verificationRes of
             Left err -> do
-                let message = "verification failed for " <> envName <> ": " <> T.pack (displayException err)
+                let message = "verification failed for " <> envName <> ": " <> commandFailure err
                 if verificationSpec.evEnforce
                     then do
                         printProviderErrLine (sentenceCase message)
@@ -1831,7 +1848,7 @@ retryCertificates target nodeName hosts
         let failure = "Could not request certificates on " <> nodeName <> " for " <> T.intercalate ", " hosts
             nextStep = ". Check the certificate service log on that server before trying again."
         pure $ case attempt of
-            Left err -> Left (failure <> nextStep <> " " <> T.pack (displayException err))
+            Left err -> Left (failure <> nextStep <> " " <> commandFailure err)
             Right (ExitSuccess, _, _) -> Right ()
             Right (ExitFailure code, out, err) ->
                 let details = filter (not . T.null) (map T.strip (T.lines (out <> "\n" <> err)))
@@ -1889,7 +1906,7 @@ runDeploy mNode mCfTokenOverride mCfZoneOverride mSigningKeyPath forceRemoteBuil
 
     raw <- BL.readFile (T.unpack planPath)
     case A.eitherDecode' raw of
-        Left err -> error err
+        Left err -> profileDeployFailure 1 ("Could not parse generated/plan.json. Review the file and run plan again. " <> T.pack err)
         Right (plan :: KM.KeyMap A.Value) -> do
             -- Check the accepted Tack pins before starting migration or DNS work.
             when (KM.member "_tackLock" plan) $
@@ -1897,19 +1914,19 @@ runDeploy mNode mCfTokenOverride mCfZoneOverride mSigningKeyPath forceRemoteBuil
                     [ "eval", "--no-update-lock-file", "--no-write-lock-file", "--raw"
                     , "generated/.#deploy.nodes", "--apply", "nodes: builtins.seq nodes \"\""
                     ] Sh.empty
-            let hostenvHostname = case lookupText (K.fromString "hostenvHostname") plan of
-                    Nothing -> error "generated/plan.json is missing hostenvHostname"
-                    Just hostname -> hostname
+            hostenvHostname <- case lookupText "hostenvHostname" plan of
+                Nothing -> profileDeployFailure 1 "Check hostenvHostname in generated/plan.json. It must be a string. Correct the provider configuration and run plan again."
+                Just hostname -> pure hostname
             let resolveNodeConnection = nodeConnectionFor plan hostenvHostname
             let envs = fromMaybe KM.empty (lookupObj (K.fromString "environments") plan)
             migrationSources <-
                 forM migrationSourceSpecs $ \raw ->
                     case parseMigrationSource raw of
                         Just parsed -> pure parsed
-                        Nothing -> error ("Invalid --migration-source value '" <> T.unpack raw <> "'. Expected ENV=NODE.")
+                        Nothing -> profileDeployFailure 1 ("Invalid --migration-source value '" <> raw <> "'. Expected ENV=NODE.")
             let duplicateOverrides = duplicateValues (map fst migrationSources)
             unless (null duplicateOverrides) $
-                error ("Duplicate --migration-source values for: " <> T.unpack (T.intercalate ", " duplicateOverrides))
+                profileDeployFailure 1 ("Specify --migration-source only once per environment. Duplicate entries for " <> T.intercalate ", " duplicateOverrides <> ".")
 
             -- Reconciliation is destructive: the desired environment set must
             -- decode atomically before any node observation or cleanup begins.
@@ -2030,10 +2047,11 @@ runDeploy mNode mCfTokenOverride mCfZoneOverride mSigningKeyPath forceRemoteBuil
             -- receives one final system deployment to retire lingering users.
             let selectedNodes = PlanTransition.planSystemTargetNodes plan mNode
             let candidateNodes = filter (`S.notMember` initiallyDeferredNodes) selectedNodes
-            stateRaw <- BL.readFile (T.unpack statePath)
-            state <- case A.eitherDecode' stateRaw of
-                Left err -> error ("Could not parse " <> T.unpack statePath <> ": " <> err)
-                Right value -> pure (value :: KM.KeyMap A.Value)
+            stateResult <- tryIOError (BS.readFile (T.unpack statePath))
+            let stateFailure reason = profileDeployFailure 1 $
+                    "Could not load " <> statePath <> " (" <> reason <> "). Compare it with the last deployed state before retrying. See docs/provider-reference.md#a-plan-or-deployment-failed."
+            stateRaw <- either (stateFailure . T.pack . ioeGetErrorString) pure stateResult
+            state <- either (stateFailure . T.pack) pure (A.eitherDecodeStrict' stateRaw :: Either String (KM.KeyMap A.Value))
 
             let deployArgs flakeRef useCheckSigs useDryActivate deployArgM =
                     let remoteBuildArgs =
@@ -2684,7 +2702,7 @@ runDeploy mNode mCfTokenOverride mCfZoneOverride mSigningKeyPath forceRemoteBuil
                                         case res of
                                             Right _ -> pure Nothing
                                             Left err -> do
-                                                printProviderErrLine ("Warning: migration failed for " <> envInfo.userName <> ": " <> T.pack (displayException err))
+                                                printProviderErrLine ("Warning: migration failed for " <> envInfo.userName <> ": " <> commandFailure err)
                                                 pure (Just envInfo.userName)
                                 when (not (null failures)) $
                                     printProviderErrLine
@@ -3336,8 +3354,30 @@ runTackMigration importOnly mode = do
         exitFailure
 
 -- -------- Main --------
+fileFailure :: IOException -> Text
+fileFailure err =
+    "Could not complete the operation" <> maybe "" ((" on " <>) . T.pack) (ioeGetFileName err)
+        <> " (" <> T.pack (ioeGetErrorString err) <> "). Check the path and your permissions before retrying."
+
+-- Keep the command's diagnostic, without GHC's call site or the argument
+-- list (which can include an authorisation header).
+commandFailure :: SomeException -> Text
+commandFailure exception
+    | Just err <- E.fromException exception = fileFailure err
+    | Just (Sh.ProcFailed command _ (ExitFailure code)) <- E.fromException exception =
+        command <> " exited with status " <> T.pack (show code) <> ". Check the command output above before retrying."
+    | Just (ErrorCall reason) <- E.fromException exception = T.pack reason
+    | otherwise = "An unexpected error interrupted the command. Check the preceding output and the deployment state before retrying. Report the failure if it persists."
+
 main :: IO ()
-main = do
+main = runCommand `E.catches`
+    [ E.Handler (E.throwIO :: ExitCode -> IO ())
+    , E.Handler (E.throwIO :: E.SomeAsyncException -> IO ())
+    , E.Handler (profileDeployFailure 1 . ("hostenv-provider: " <>) . commandFailure)
+    ]
+
+runCommand :: IO ()
+runCommand = do
     CLI cmd <- OA.execParser cliOpts
     case cmd of
         CmdPlan dryRun updates webhookProject -> do
@@ -3353,7 +3393,7 @@ main = do
                     (Left reason, _) -> pure (Left reason)
                     (Right backend, Just request) -> ProjectUpdates.updateProjects backend projectUpdateOps request
                     (Right ProjectUpdates.TackPins, Nothing) -> ProjectUpdates.planTack dryRun projectUpdateOps
-                    (Right ProjectUpdates.NativePins, Nothing) -> runPlan dryRun >> pure (Right [])
+                    (Right ProjectUpdates.NativePins, Nothing) -> runPlan dryRun
             case result of
                 Left reason -> planFailure 1 reason
                 Right (Left (ProjectUpdates.UpdateFailed reason)) -> planFailure 1 reason
