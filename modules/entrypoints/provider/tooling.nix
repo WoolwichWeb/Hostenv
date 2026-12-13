@@ -63,9 +63,10 @@ in
         ...
       }:
       let
+        haskellPackages = import ../../../lib/haskell-packages.nix pkgs;
         providerHsDeps = p: map (name: p.${name}) config.provider.haskellDevPackages;
         providerGhc =
-          (pkgs.haskellPackages.ghcWithPackages.override {
+          (haskellPackages.ghcWithPackages.override {
             installDocumentation = config.documentation.haskell.dependencies.enable;
           })
             providerHsDeps;
@@ -138,12 +139,16 @@ in
             pkgs.bind
             pkgs.deploy-rs
             pkgs.postgresql
-            pkgs.haskellPackages.cabal-install
+            haskellPackages.cabal-install
           ];
           env = [
             {
               name = "DEVSHELL_NO_MOTD";
               value = 1;
+            }
+            {
+              name = "TACK_NIX_CONF_TOKENS";
+              eval = "\${TACK_NIX_CONF_TOKENS-1}";
             }
           ];
         };

@@ -3,25 +3,36 @@
 
 module Main where
 
-import Control.Concurrent (threadDelay)
-import Control.Monad (when)
+import Control.Concurrent (myThreadId, threadDelay, throwTo)
+import Control.Exception (AsyncException(ThreadKilled))
+import Control.Monad (forM_, void, when)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Trans.Except (ExceptT(..), runExceptT)
 import Data.Text (Text)
+import qualified Data.Aeson as A
 import qualified Data.ByteString as BS
+import qualified Data.ByteString.Lazy.Char8 as BL
 import Data.Maybe (isJust)
+import qualified Data.Text as T
 import Hostenv.Provider.Migration (ReviewedChange, newReviewedChange)
-import Hostenv.Provider.Config (AppConfig(..), loadConfig)
+import Hostenv.Provider.Config (AppConfig(..), deploymentSigningKey, handoffSigningKey, loadConfig, loadHandoffConfig)
 import qualified Data.Text.IO as TIO
-import Hostenv.Provider.DB (bindWebhookQueue, ensureSchema)
+import Hostenv.Provider.DB (bindWebhookQueue)
+import Hostenv.Provider.Handoff (allowDroppedWebhookHosts, beginHandoff, checkHandoffDestination, checkHandoffOwner, confirmHandoffDestination, drainHandoff, finishHandoffDelivery, importHandoffCheckout, publishHandoff, receiveHandoffDelivery, renewPublishedHandoff, resumeRestoredSource, stageHandoffData, transferHandoff)
+import Hostenv.Provider.HandoffCredentials (installHandoffCredentials)
+import Hostenv.Provider.HandoffReservation (checkDestinationReservation, destinationWaitingForOwnership, installRenewedTicket, prepareQueue, reserveFromTicket, restorePrivateTicket, takeOverFromTicket)
+import Hostenv.Provider.HandoffSnapshot (restoreHandoffSnapshot, writeHandoffSnapshot)
+import Hostenv.Provider.Publication (checkHandoffCutover)
 import Hostenv.Provider.Repo (checkGitCredentialsPath, checkProviderCheckout, checkProviderPlan, checkTackCheckout, checkoutIdentity, connectRepository, ensureGitConfig, hasTackCheckout, withCheckoutLock, writeGitCredentials)
 import Hostenv.Provider.Server (runServer, runSetupServer)
 import Hostenv.Provider.Webhook (runWebhookWorkerWhile)
 import System.Environment (getArgs, setEnv)
-import System.Directory (doesDirectoryExist)
+import System.Directory (doesDirectoryExist, doesFileExist)
 import System.Exit (exitFailure)
 import System.IO (hPutStrLn, stderr)
 import System.IO.Error (catchIOError, isDoesNotExistError)
+import System.Posix.Signals (Handler(Catch), installHandler, sigTERM)
+import Text.Read (readMaybe)
 
 main :: IO ()
 main = do
@@ -29,32 +40,132 @@ main = do
     case args of
       ["--config", path] -> serveProvider path
       ["--worker", "--config", path] -> serveWorker path
+      ["--take-over-handoff", ticket, "--config", path] -> do
+        cfg <- loadConfig path
+        takeOverFromTicket cfg ticket >>= either startupError pure
+      ["--install-handoff-credentials", handoff, revision, "--config", path]
+        | validHandoff handoff, validRevision revision -> do
+            cfg <- loadHandoffConfig path
+            checkDestinationReservation cfg (T.pack handoff) (T.pack revision) >>= either startupError pure
+            body <- BL.getContents
+            case A.eitherDecode body of
+              Right payload -> do
+                installHandoffCredentials cfg payload >>= either startupError pure
+                prepareQueue cfg >>= either startupError pure
+              Left _ -> startupError "Could not read the credentials sent by the old server. Check the deployment log on that server."
+      "--begin-handoff" : base : revision : options
+        | validRevision base, validRevision revision ->
+            startHandoff base revision 3600 False options
+      ["--allow-dropped-webhook-hosts", revision, "--config", path]
+        | validRevision revision -> do
+            cfg <- loadConfig path
+            allowDroppedWebhookHosts cfg (T.pack revision) >>= either startupError pure
+      ["--reserve-handoff-destination", handoff, revision, "--config", path]
+        | validHandoff handoff, validRevision revision -> do
+            cfg <- loadConfig path
+            credentials <- BL.getContents
+            reserveFromTicket cfg (T.pack handoff) (T.pack revision) credentials >>= either startupError pure
+      ["--install-renewed-handoff-ticket", handoff, revision, serial, "--config", path]
+        | validHandoff handoff, validRevision revision
+        , Just generation <- readMaybe serial, generation > 0 -> do
+            cfg <- loadConfig path
+            ticket <- BL.getContents
+            installRenewedTicket cfg (T.pack handoff) (T.pack revision) generation ticket >>= either startupError pure
+      ["--restore-private-handoff-ticket", handoff, revision, "--config", path]
+        | validHandoff handoff, validRevision revision -> do
+            cfg <- loadConfig path
+            ticket <- BL.getContents
+            restorePrivateTicket cfg (T.pack handoff) (T.pack revision) ticket >>= either startupError pure
+      ["--check-handoff-owner", handoff, revision, "--config", path]
+        | validHandoff handoff, validRevision revision -> do
+            cfg <- loadConfig path
+            token <- privateSecret
+            checkHandoffOwner cfg (T.pack handoff) (T.pack revision) token >>= either startupError (mapM_ TIO.putStrLn)
+      ["--confirm-handoff-destination", handoff, revision, "--config", path]
+        | validHandoff handoff, validRevision revision -> do
+            cfg <- loadConfig path
+            receipt <- BL.getContents
+            case A.eitherDecode receipt of
+              Right value -> confirmHandoffDestination cfg (T.pack handoff) (T.pack revision) value >>= either startupError pure
+              Left _ -> startupError "Send the ownership receipt from the old server on standard input."
+      [operation, "--config", path]
+        | Just receive <- lookup operation [("--receive-handoff-delivery", receiveHandoffDelivery), ("--finish-handoff-delivery", finishHandoffDelivery)] -> do
+            cfg <- loadConfig path
+            body <- BL.getContents
+            case A.eitherDecode body of
+              Right payload -> receive cfg payload >>= either startupError (const (putStrLn "stored"))
+              Left _ -> startupError "Could not read the GitLab notification forwarded by the old server. Check its deployment log."
+      [operation, handoff, revision, destination, "--config", path]
+        | operation == "--stage-handoff-data"
+        , validHandoff handoff, validRevision revision -> do
+            cfg <- loadConfig path
+            token <- privateSecret
+            stageHandoffData cfg (T.pack handoff) (T.pack revision) (T.pack destination) token >>= either startupError pure
+      [operation, handoff, revision, destination, "--config", path]
+        | operation `elem` ["--drain-handoff", "--close-and-drain-handoff"]
+        , validHandoff handoff, validRevision revision -> do
+            cfg <- loadConfig path
+            token <- privateSecret
+            drainHandoff cfg (T.pack handoff) (T.pack revision) (T.pack destination) token
+              (if operation == "--close-and-drain-handoff"
+                then Just (\file -> checkHandoffCutover cfg (T.pack revision) file True)
+                else Nothing) >>= either startupError pure
+      [operation, handoff, revision, destination, "--config", path]
+        | operation `elem` ["--publish-handoff", "--transfer-handoff"]
+        , validHandoff handoff, validRevision revision -> do
+            cfg <- loadConfig path
+            token <- privateSecret
+            if operation == "--publish-handoff"
+              then publishHandoff cfg (T.pack handoff) (T.pack revision) (T.pack destination) token >>= either startupError pure
+              else transferHandoff cfg (T.pack handoff) (T.pack revision) (T.pack destination) token >>= either startupError (BL.putStrLn . A.encode)
+      [operation, handoff, revision, "--config", path]
+        | Just action <- lookup operation handoffCommands
+        , validHandoff handoff, validRevision revision -> do
+            cfg <- loadConfig path
+            action cfg (T.pack handoff) (T.pack revision) >>= either startupError pure
       _ -> dieWithUsage
+  where
+    startHandoff base revision deadline allowDropped ["--config", path] = do
+      cfg <- loadConfig path
+      beginHandoff cfg (T.pack base) (T.pack revision) deadline allowDropped >>= either startupError (BL.putStrLn . A.encode)
+    startHandoff base revision _ allowDropped ("--deadline-seconds" : seconds : options)
+      | Just deadline <- readMaybe seconds, deadline > 0, deadline <= 3600 =
+          startHandoff base revision deadline allowDropped options
+    startHandoff base revision deadline False ("--allow-dropped-webhook-hosts" : options) =
+      startHandoff base revision deadline True options
+    startHandoff _ _ _ _ _ = dieWithUsage
+    hex = all (`elem` ("0123456789abcdef" :: String))
+    validSecret value = T.length value == 64 && hex (T.unpack value)
+    privateSecret = do
+      secret <- TIO.getLine
+      if validSecret secret
+        then pure secret
+        else startupError "Send the 64-character handoff credential on standard input."
+    validHandoff value = length value == 48 && hex value
+    validRevision value = length value `elem` [40, 64] && hex value
+    handoffCommands =
+      [ ("--write-handoff-snapshot", writeHandoffSnapshot)
+      , ("--restore-handoff-snapshot", restoreHandoffSnapshot)
+      , ("--check-handoff-destination", checkHandoffDestination)
+      , ("--renew-published-handoff", renewPublishedHandoff)
+      , ("--resume-restored-handoff-source", resumeRestoredSource)
+      , ("--import-handoff-checkout", importHandoffCheckout)
+      ]
 
 serveProvider :: FilePath -> IO ()
 serveProvider configPath = do
     cfg <- loadConfig configPath
     checkGitCredentialsPath cfg
-    ensureSchema cfg
-    case cfg.appRepository of
-      Nothing -> do
-        checkProviderCheckout cfg
-        prepared <- prepareProvider cfg
-        either startupError (runServer cfg) prepared
-      Just repository -> do
-        exists <- doesDirectoryExist cfg.appDataDir
-        let connect = runExceptT $ do
-              ExceptT (connectRepository cfg repository)
-              ExceptT (prepareProvider cfg)
-        prepared <- if exists then connect else pure (Left "The provider needs a checkout.")
-        case prepared of
-          Right migration -> runServer cfg migration
-          Left reason -> do
-            TIO.hPutStrLn stderr reason
-            runSetupServer cfg repository $ runExceptT $ do
-              ExceptT (connectRepository cfg repository)
-              liftIO (prepareGit cfg)
-              ExceptT (prepareProvider cfg)
+    prepareQueue cfg >>= either startupError pure
+    exists <- doesDirectoryExist cfg.appDataDir
+    if exists
+      then do
+        connectRepository cfg cfg.appRepository >>= either startupError pure
+        prepareProvider cfg >>= either startupError (runServer cfg)
+      else runSetupServer cfg cfg.appRepository $ runExceptT $ do
+        ExceptT (connectRepository cfg cfg.appRepository)
+        liftIO (prepareGit cfg)
+        ExceptT (prepareProvider cfg)
 
 prepareProvider :: AppConfig -> IO (Either Text (Maybe (ReviewedChange, IO ())))
 prepareProvider cfg = do
@@ -78,6 +189,10 @@ prepareProvider cfg = do
 
 serveWorker :: FilePath -> IO ()
 serveWorker configPath = do
+    -- Treat shutdown as cancellation even when runghc supplies its own
+    -- signal handler. The deployment retry loop must let it propagate.
+    worker <- myThreadId
+    void (installHandler sigTERM (Catch (throwTo worker ThreadKilled)) Nothing)
     cfg <- loadConfig configPath
     case cfg.appWorkerGenerationFile of
       Nothing -> dieWithUsage
@@ -92,19 +207,31 @@ serveWorker configPath = do
                 if usesTack
                   then do
                     checkProviderCheckout cfg
-                    case cfg.appRepository of
-                      Nothing -> pure ()
-                      Just repository -> do
-                        connected <- connectRepository cfg repository
-                        either startupError pure connected
+                    connectRepository cfg cfg.appRepository >>= either startupError pure
                     checkGitCredentialsPath cfg
-                    ensureSchema cfg
+                    prepareQueue cfg >>= either startupError pure
                     prepareGit cfg
                     initialiseProvider cfg >>= either startupError pure
+                    keyTransferred <- doesFileExist (handoffSigningKey cfg)
+                    when keyTransferred (deploymentSigningKey cfg >>= setEnv "HOSTENV_SIGNING_KEY_FILE")
+                    forM_ cfg.appHandoffTicketFile $ \ticket ->
+                      awaitTakeover cfg ticket current
                     runWebhookWorkerWhile cfg current
                   else threadDelay 1000000 >> waitForTack
         waitForTack
   where
+    awaitTakeover cfg ticket current = do
+      running <- current
+      waiting <- destinationWaitingForOwnership cfg
+      when (running && waiting) $ do
+        present <- doesFileExist ticket
+        result <- if present then takeOverFromTicket cfg ticket else pure (Left "Waiting for the old server to send the ticket for the move.")
+        case result of
+          Right () -> pure ()
+          Left reason -> do
+            TIO.hPutStrLn stderr ("Deployments on this server are paused while Hostenv moves the provider service. " <> reason)
+            threadDelay 15000000
+            awaitTakeover cfg ticket current
     readGeneration path = (Just <$> BS.readFile path) `catchIOError` \err ->
       if isDoesNotExistError err then pure Nothing else ioError err
 
@@ -130,4 +257,11 @@ startupError reason = TIO.hPutStrLn stderr ("hostenv-provider-service: " <> reas
 dieWithUsage :: IO a
 dieWithUsage = do
   hPutStrLn stderr "Usage: hostenv-provider-service [--worker] --config PATH"
+  hPutStrLn stderr "       hostenv-provider-service {--reserve-handoff-destination|--write-handoff-snapshot|--restore-handoff-snapshot|--confirm-handoff-destination} ID REVISION --config PATH"
+  hPutStrLn stderr "       hostenv-provider-service --begin-handoff BASE REVISION [--deadline-seconds SECONDS] [--allow-dropped-webhook-hosts] --config PATH"
+  hPutStrLn stderr "       hostenv-provider-service --allow-dropped-webhook-hosts REVISION --config PATH"
+  hPutStrLn stderr "       hostenv-provider-service --renew-published-handoff ID REVISION --config PATH"
+  hPutStrLn stderr "       hostenv-provider-service --resume-restored-handoff-source ID RESTORED_REVISION --config PATH"
+  hPutStrLn stderr "       hostenv-provider-service {--publish-handoff|--transfer-handoff} ID REVISION DESTINATION --config PATH"
+  hPutStrLn stderr "       hostenv-provider-service {--drain-handoff|--close-and-drain-handoff} ID REVISION DESTINATION --config PATH"
   exitFailure

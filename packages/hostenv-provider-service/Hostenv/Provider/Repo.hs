@@ -6,6 +6,7 @@ module Hostenv.Provider.Repo
   ( checkProviderCheckout
   , checkProviderPlan
   , checkTackCheckout
+  , checkGitlabPinAccess
   , hasTackCheckout
   , checkGitCredentialsPath
   , ensureGitConfig
@@ -15,69 +16,73 @@ module Hostenv.Provider.Repo
   , writePrivateFile
   , openUnixSocket
   , withCheckoutLock
+  , withQueueChanges
   , tryWithCheckoutLock
   , checkoutIdentity
   , connectRepository
-  , repositoryPublicKey
-  , generateRepositoryKey
   ) where
 
 import Control.Exception (bracketOnError, finally)
-import Control.Monad (forM_, unless, void, when)
+import Control.Monad (forM, forM_, unless, void, when)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Except (ExceptT(..), runExceptT, throwE)
+import qualified Data.Aeson as A
+import qualified Data.Aeson.KeyMap as KM
+import Data.Aeson.Types (parseEither)
+import qualified Data.Map.Strict as Map
+import qualified Data.Set as Set
 import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
 import qualified Data.Text.IO as TIO
 import Database.PostgreSQL.Simple (Connection, query_)
 import System.Directory (XdgDirectory (XdgState), canonicalizePath, createDirectoryIfMissing, doesFileExist, doesPathExist, getXdgDirectory, removeFile, renameDirectory, renameFile)
 import System.Environment (setEnv)
 import System.Exit (exitFailure)
 import System.FileLock (SharedExclusive (Exclusive), withFileLock, withTryFileLock)
-import System.FilePath ((</>), isAbsolute, makeRelative, takeDirectory)
+import System.FilePath ((</>), isAbsolute, makeRelative, normalise, takeDirectory)
 import System.IO (hClose, openTempFile, stderr)
 import System.IO.Error (isDoesNotExistError, tryIOError)
-import System.IO.Temp (withTempDirectory)
+import System.IO.Temp (withSystemTempDirectory, withTempDirectory)
 import System.Posix.Files (setFileMode)
 import Network.Socket (Family (AF_UNIX), Socket, SocketType (Stream), SockAddr (SockAddrUnix), bind, defaultProtocol, listen, socket)
+import Network.HTTP.Types.URI (urlEncode)
 
 import Hostenv.Provider.Command (commandErrorText, runCommand, runProviderGit)
 import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..), appWorkDir)
-import Hostenv.Provider.DB (withDb)
+import Hostenv.Provider.DB (queueIsOpen, queuePausedMessage, withDb)
+import Hostenv.Provider.Gitlab (accessGitlabConnection)
 import Hostenv.Provider.Service (CommandOutput(..), CommandSpec(..), renderGitAuthConfig, renderGitCredentials)
 import Hostenv.Provider.Util (randomToken)
 
-projectGitCredentials :: Connection -> IO [(T.Text, T.Text)]
-projectGitCredentials conn =
-  -- Only the GitLab account already assigned to a project can renew its token.
-  query_ conn
-    "SELECT project.repo_url, COALESCE(renewal.token, assigned.token) \
+projectGitCredentials :: AppConfig -> Connection -> IO [(T.Text, T.Text)]
+projectGitCredentials cfg conn = do
+  -- Projects assigned to the same account on the same host use one grant.
+  projects <- query_ conn
+    "SELECT project.repo_url, renewal.id, assigned.token \
     \FROM projects AS project JOIN gitlab_tokens AS assigned ON assigned.project_id = project.id \
-    \LEFT JOIN LATERAL (SELECT personal.token FROM gitlab_tokens AS personal \
+    \LEFT JOIN LATERAL (SELECT personal.id FROM gitlab_tokens AS personal \
     \WHERE personal.project_id IS NULL AND personal.user_id = assigned.user_id \
     \AND personal.git_host = assigned.git_host AND personal.git_host = project.git_host \
     \AND string_to_array(personal.scopes, ' ') @> ARRAY['api', 'read_repository'] \
     \ORDER BY personal.id DESC LIMIT 1) AS renewal ON TRUE ORDER BY project.repo_url"
+  let connections = Set.fromList [ident | (_, Just ident, _) <- projects]
+  credentials <- fmap Map.fromList $ forM (Set.toList connections) $ \ident -> do
+    token <- accessGitlabConnection cfg conn ident
+    pure (ident, token)
+  -- Keep other repositories usable when one account needs to reconnect.
+  pure [(url, token) | (url, ident, saved) <- projects, Just (Right token) <- [maybe (Just (Right saved)) (`Map.lookup` credentials) ident]]
 
 writeGitCredentials :: AppConfig -> IO ()
 writeGitCredentials cfg =
   case cfg.appDbConnString of
     Nothing -> pure ()
-    Just _ -> withDb cfg projectGitCredentials >>= writeCredentials cfg
+    Just _ -> withDb cfg (projectGitCredentials cfg) >>= writeCredentials cfg
 
 writeCredentials :: AppConfig -> [(T.Text, T.Text)] -> IO ()
 writeCredentials cfg entries = do
   checkGitCredentialsPath cfg
   writePrivateFile cfg.appGitCredentialsPath (renderGitCredentials entries)
   writePrivateFile (cfg.appGitCredentialsPath <> ".config") (renderGitAuthConfig entries)
-
-repositoryKeyPath :: AppConfig -> FilePath
-repositoryKeyPath cfg = takeDirectory cfg.appGitConfigPath </> "repository-ssh" </> "id_ed25519"
-
-repositoryPublicKey :: AppConfig -> IO (Maybe T.Text)
-repositoryPublicKey cfg = do
-  let publicKey = repositoryKeyPath cfg <> ".pub"
-  exists <- doesFileExist publicKey
-  if exists then Just . T.strip <$> TIO.readFile publicKey else pure Nothing
 
 withRepositorySetup :: AppConfig -> ExceptT T.Text IO a -> IO (Either T.Text a)
 withRepositorySetup cfg action = do
@@ -86,20 +91,6 @@ withRepositorySetup cfg action = do
     createDirectoryIfMissing True state
     withFileLock (state </> "repository-setup.lock") Exclusive (const (runExceptT action))
   pure (either (Left . T.pack . show) id result)
-
-generateRepositoryKey :: AppConfig -> IO (Either T.Text ())
-generateRepositoryKey cfg = withRepositorySetup cfg $ do
-  let identity = repositoryKeyPath cfg
-      directory = takeDirectory identity
-      parent = takeDirectory directory
-  exists <- lift (doesPathExist directory)
-  unless exists $ ExceptT $ withTempDirectory parent "repository-ssh-" $ \staging -> runExceptT $ do
-    let key = staging </> "id_ed25519"
-    _ <- ExceptT $ fmap (either (Left . commandErrorText) Right) $
-      runCommand cfg (CommandSpec "ssh-keygen" ["-q", "-t", "ed25519", "-N", "", "-f", T.pack key] staging)
-    lift $ do
-      setFileMode staging 0o700
-      renameDirectory staging directory
 
 connectRepository :: AppConfig -> ProviderRepository -> IO (Either T.Text ())
 connectRepository cfg repository = withRepositorySetup cfg $ do
@@ -132,14 +123,7 @@ connectRepository cfg repository = withRepositorySetup cfg $ do
   if exists then check cfg.appDataDir
     else ExceptT $ withTempDirectory parent "provider-checkout-" $ \temporary -> runExceptT $ do
       let candidate = temporary </> "repository"
-          identity = repositoryKeyPath cfg
-          quote value = "'" <> T.replace "'" "'\"'\"'" (T.pack value) <> "'"
-          ssh = "ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 -o IdentitiesOnly=yes -i " <> quote identity
-      useKey <- lift (doesFileExist identity)
-      _ <- git temporary $
-        ["clone"]
-        <> (if useKey && "ssh://" `T.isPrefixOf` repository.url then ["-c", "core.sshCommand=" <> ssh] else [])
-        <> ["--single-branch", "--branch", repository.branch, "--", repository.url, T.pack candidate]
+      _ <- git temporary ["clone", "--single-branch", "--branch", repository.branch, "--", repository.url, T.pack candidate]
       check candidate
       lift (renameDirectory candidate cfg.appDataDir)
 
@@ -173,6 +157,13 @@ checkoutLockPath cfg = appWorkDir cfg </> ".hostenv-provider-service.lock"
 withCheckoutLock :: AppConfig -> IO a -> IO a
 withCheckoutLock cfg action =
   withFileLock (checkoutLockPath cfg) Exclusive (const action)
+
+withQueueChanges :: AppConfig -> IO (Either T.Text a) -> IO (Either T.Text a)
+withQueueChanges cfg action = withCheckoutLock cfg $ do
+  open <- queueIsOpen cfg
+  if open
+    then action
+    else pure (Left queuePausedMessage)
 
 tryWithCheckoutLock :: AppConfig -> IO a -> IO (Maybe a)
 tryWithCheckoutLock cfg action =
@@ -229,6 +220,43 @@ checkTackCheckout cfg = runExceptT $ do
   check "tack" ["--version"]
   check "git" ["ls-files", "--error-unmatch", "--", ".tack/default.nix", ".tack/pins.toml", ".tack/pins.lock.json"]
   check "nix" ["eval", "--json", "--no-update-lock-file", ".#lib.provider.tackProjects"]
+
+checkGitlabPinAccess :: AppConfig -> Set.Set T.Text -> IO (Either T.Text ())
+checkGitlabPinAccess cfg revisions = runExceptT $ do
+  repos <- concat <$> traverse gitlabPins (Set.toAscList revisions)
+  unless (null repos) $
+    ExceptT $ withSystemTempDirectory "hostenv-gitlab-pin-access-" $ \cache -> runExceptT $
+      forM_ (Set.fromList repos) (checkAccess cache)
+  where
+    gitlabPins revision = do
+      let path = T.pack (normalise (cfg.appFlakeRoot </> ".tack/pins.lock.json"))
+          unreadable detail = "Could not read " <> path <> " at " <> revision <>
+            " on the new server. Check the Tack lock file on the provider branch. " <> detail
+      result <- lift (runProviderGit cfg cfg.appDataDir ["show", revision <> ":" <> path])
+      output <- either (throwE . unreadable . commandErrorText) pure result
+      pins <- either (throwE . unreadable . T.pack) pure (A.eitherDecodeStrict' (TE.encodeUtf8 output.outStdout))
+      either (throwE . unreadable . T.pack) pure $ traverse (parseEither repoSource)
+        [pin | A.Object pin <- KM.elems pins, KM.lookup "type" pin == Just (A.String "gitlab")]
+    repoSource pin = (,,)
+      <$> (pin A..:? "host" A..!= "gitlab.com")
+      <*> pin A..: "owner"
+      <*> pin A..: "repo"
+    urlPart = TE.decodeUtf8 . urlEncode False . TE.encodeUtf8
+
+    -- Resolve the default branch without a locked revision. Nix can fall
+    -- back to a stale cache even with --refresh, so give the probe its own.
+    checkAccess cache (host, owner, repo) = do
+      let ref = "gitlab:" <> urlPart owner <> "/" <> urlPart repo <> "?host=" <> urlPart host
+          recovery =
+            "Nix could not read " <> host <> "/" <> owner <> "/" <> repo <> " as the provider service account on the new server. " <>
+            "Check its network access and Nix access-tokens in ~/.config/nix/nix.conf. " <>
+            "See docs/provider-service-reference.md#private-gitlab-repositories. Hostenv will retry before removing the old account. "
+          args =
+            [ "XDG_CACHE_HOME=" <> T.pack cache, "nix", "--option", "flake-registry", ""
+            , "flake", "prefetch", "--refresh", "--", ref
+            ]
+      result <- lift (runCommand cfg (CommandSpec "env" args (appWorkDir cfg)))
+      either (throwE . (recovery <>) . commandErrorText) (const (pure ())) result
 
 checkGitCredentialsPath :: AppConfig -> IO ()
 checkGitCredentialsPath cfg = do

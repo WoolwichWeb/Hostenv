@@ -10,6 +10,8 @@ module Hostenv.Provider.Util
   , escapeHtml
   , sanitizeName
   , splitNamespace
+  , validProfileName
+  , validNodeName
   ) where
 
 import "cryptonite" Crypto.Random (getRandomBytes)
@@ -66,3 +68,9 @@ splitNamespace path =
 
 sanitizeName :: Text -> Text
 sanitizeName = T.filter isAlphaNum . T.toLower
+
+validProfileName :: Text -> Bool
+validProfileName name = not (T.null name) && T.all (\c -> isAlphaNum c || c == '-' || c == '_') name
+
+validNodeName :: Text -> Bool
+validNodeName = all validProfileName . T.splitOn "."

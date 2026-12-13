@@ -1,18 +1,28 @@
 # Hostenv provider service reference
 
-Use this reference to configure the provider service, manage the GitLab
-projects it deploys and diagnose problems. For a first installation, see the
-[provider service quickstart](provider-service-quickstart.md).
+The Hostenv provider service deploys projects when GitLab tells it about
+changes. It uses the provider repository, which records the servers,
+projects and versions to deploy. Use this page to configure the service,
+manage deployments and resolve problems.
+[Set up the provider service](provider-service-quickstart.md)
 
 ## Contents
 
 - [Configure the service](#configure-the-service)
+  - [Change the service hostname](#change-the-service-hostname)
   - [Private GitLab repositories](#private-gitlab-repositories)
 - [Run and maintain the service](#run-and-maintain-the-service)
   - [Add a project](#add-a-project)
+  - [Publish changes to the provider repository](#publish-changes-to-the-provider-repository)
+  - [Deploy changes to the provider branch](#deploy-changes-to-the-provider-branch)
   - [Stop the service for manual work](#stop-the-service-for-manual-work)
   - [Review changes and update the provider checkout](#review-changes-and-update-the-provider-checkout)
-  - [Publish changes to the provider repository](#publish-changes-to-the-provider-repository)
+  - [Update the provider service through a project webhook](#update-the-provider-service-through-a-project-webhook)
+  - [Move or remove the provider service](#move-or-remove-the-provider-service)
+    - [Move between servers](#move-between-servers)
+    - [Recover a provider service handoff](#recover-a-provider-service-handoff)
+    - [Disable the service and keep its environment](#disable-the-service-and-keep-its-environment)
+    - [Remove the service](#remove-the-service)
   - [Renew GitLab credentials](#renew-gitlab-credentials)
 - [Troubleshoot the service](#troubleshoot-the-service)
   - [The sign-in page does not load](#the-sign-in-page-does-not-load)
@@ -27,41 +37,92 @@ projects it deploys and diagnose problems. For a first installation, see the
 ## Configure the service
 
 Set these options under `services.hostenv-provider` in the service project's
-`.hostenv/hostenv.nix`. After changing the configuration, deploy the project
-again and restart `hostenv-provider.service` as the service account.
-[Find the account and check the service](#the-sign-in-page-does-not-load)
+`.hostenv/hostenv.nix`. Deploy the project again after changing the
+configuration.
 
 | Setting | What it controls |
 | --- | --- |
 | `dataDir` | The path to the provider repository clone. It defaults to `$HOME/.local/share/hostenv-provider` for the service account. |
-| `repository` | The Git URL and branch Hostenv uses for its checkout and publishes to, and the host-assigned repository identity. Leave it unset to use a manually managed checkout. |
-| `initialAdmin` | The GitLab HTTPS origin and username authorised to become the first administrator. |
+| `repository` | The required HTTPS clone URL, deployment branch and GitLab host of the provider repository. Hostenv reads and pushes updates to this branch. |
+| `initialAdmin` | The GitLab username of the first Hostenv administrator. If you set `issuer`, use the HTTPS address of `repository.identity.host`, including its port if set. Include that host in `gitlabHosts`. |
 | `flakeRoot` | The directory within that clone containing the provider's `flake.nix`. It defaults to `.`. |
-| `webhookHost` | The hostname for GitLab webhooks and the web interface. It defaults to the environment's canonical public hostname, which falls back to the generated Hostenv hostname. Set this explicitly to serve the provider on a different virtual host or keep an existing webhook address when the environment's canonical hostname changes. |
 | `uiBasePath` | The web interface path. It defaults to `/ui`. |
-| `uiHost` and `uiScheme` | The hostname and scheme used for the GitLab sign-in redirect. They default to `webhookHost` and `https`. |
+| `uiScheme` | The protocol in the address GitLab sends you to after sign-in. It defaults to `https`. The callback uses the service's canonical hostname. |
 | `gitlabHosts` | The GitLab hosts allowed for sign-in. The default is `[ "gitlab.com" ]`. |
-| `gitlabOAuthSecretsFile` | The path to the private file with the GitLab application's ID and secret. The default is `$HOME/.local/state/hostenv-provider/gitlab-oauth` for the service account. Set a different path if you provision the file elsewhere, or set `null` to run without GitLab sign-in. |
+| `gitlabOAuthSecretsFile` | The required path to the private file with the GitLab application's ID and secret. The default is `$HOME/.local/state/hostenv-provider/gitlab-oauth` for the service account. Set a different path if you provision the file elsewhere. |
 | `dbUri` | The PostgreSQL connection string. By default it uses the local socket, the `hostenv-provider` database and the service's Linux account. Keep passwords out of this option because Nix writes it to the store. |
 
-With the default connection string, Hostenv enables PostgreSQL for the
-service account, creates the database and starts PostgreSQL before either
-provider service unit. If you supply a different connection string,
-arrange for that PostgreSQL instance and database to be available yourself.
+The service saves pending deployments in PostgreSQL. By default, Hostenv
+creates the `hostenv-provider` database on the same server and starts
+PostgreSQL before starting the service. To use a PostgreSQL database you
+manage separately, create the database and give the service account
+access to it. In the service project's `.hostenv/hostenv.nix`, set
+`services.hostenv-provider.dbUri` to its connection string and
+`services.postgresql.enable = false` to turn off the local database service.
+The [automatic move between servers](#move-between-servers) requires a
+local PostgreSQL connection on both servers.
 
-If you change the web address, update the redirect URI in the GitLab OAuth
-application. The service appends `/oauth/gitlab/callback` to the web
-interface path. If the webhook hostname changes, add each registered
-project again under its existing name so the service updates its webhook.
-[GitLab sign-in settings](provider-service-quickstart.md#3-set-up-gitlab-sign-in)
+### Change the service hostname
+
+When you change the service's public hostname, GitLab may still send
+push notifications to the old address. Keep that address working
+while Hostenv updates the webhooks in GitLab.
+
+Make the changes below in `.hostenv/hostenv.nix` in the Git repository
+for the project that runs the service. The example uses
+`environments.main`. If your service uses a different entry under
+`environments`, use that entry instead. Push each change to the
+service project's Hostenv configuration branch. If you deploy the
+service by hand, update the project's revision in the provider
+repository and deploy from there.
+[Update and deploy a project manually](provider-reference.md#update-project-revisions)
+
+1. Add the new hostname alongside the current one under `virtualHosts`.
+   Set `canonical = true` on the current hostname so it stays the main
+   address while you set up the new one. If you manage the new hostname's
+   DNS record, point it at the server running the service. Deploy the
+   change and check that the new hostname resolves and has a valid HTTPS
+   certificate.
+2. Move `canonical = true` to the new hostname. Keep the old hostname
+   in `virtualHosts` without a redirect so it can still receive
+   webhooks. For a change from `provider.example.com` to
+   `new-provider.example.com`, the two entries look like this.
+
+   ```nix
+   environments.main.virtualHosts = {
+     "provider.example.com" = { };
+     "new-provider.example.com".canonical = true;
+   };
+   ```
+
+   If the service was using a hostname generated by Hostenv, set
+   `globalRedirect = lib.mkForce null;` in the old hostname's entry to
+   keep it serving webhooks. Include `lib` in the arguments at the
+   top of `.hostenv/hostenv.nix` if it is missing there.
+3. Deploy the change and update the redirect URI in the GitLab OAuth
+   application to use the new canonical hostname before signing in.
+   With the default web interface path, use
+   `https://new-provider.example.com/ui/oauth/gitlab/callback`.
+   If you changed the web interface path, use that path in place of
+   `/ui`.
+   [GitLab sign-in settings](provider-service-quickstart.md#3-set-up-gitlab-sign-in)
+4. Open **Projects** at the new address. Hostenv updates the webhooks
+   it can manage and lists the remaining repositories under **Webhooks
+   awaiting an address update**. If GitLab revoked access, sign in
+   again with the account shown for that repository. Hostenv retries
+   that account's pending updates. If the account has lost permission
+   or the webhook has been deleted, sign in with a GitLab account that
+   can manage the repository's webhooks. Use **Refresh provider webhook**
+   for the repository that defines your servers and projects. For a
+   registered project, use **Add project from GitLab** and enter its
+   existing organisation and project names.
+
+Keep the old hostname in `virtualHosts` for as long as you want it to
+receive webhooks. Before removing it, check **Projects** for pending
+updates and confirm in GitLab that deliveries are reaching the new
+address. [Check a webhook delivery](#check-a-webhook-deployment)
 
 ### Private GitLab repositories
-
-For a private HTTPS provider repository, configure a Git credential helper
-for the repository URL in the service account's Git configuration. The
-credential needs read and write access to the configured provider branch.
-Hostenv uses the helper when connecting the checkout and when fetching or
-publishing updates. Keep the credential itself outside the repository.
 
 For private repositories listed with a `gitlab:` URL, use a version of Nix
 that supports those URLs. Set `access-tokens` in the Nix configuration
@@ -69,15 +130,20 @@ read by the account running Tack. For the web service, use the service
 account's `~/.config/nix/nix.conf`.
 [Example of the Nix access token setting](provider-secrets.md#4-create-the-secrets-file)
 
-From the provider directory, use `TACK_NIX_CONF_TOKENS=1 tack update`
-when updating these revisions by hand. For automatic updates and
-migration through the web page, add this setting to the service project's
-`.hostenv/hostenv.nix` and redeploy it. This allows Tack to use tokens and
-`netrc-file` credentials from Nix configuration when contacting Git hosts.
-The deployment worker inherits this setting from the web service.
+The provider development shell, web service and deployment worker let
+Tack read `access-tokens` and `netrc-file` credentials from the account's
+Nix configuration by default. From the provider directory, run
+`nix develop`, then `tack update`. Outside the provider development
+shell, use `TACK_NIX_CONF_TOKENS=1 tack update` to enable this behaviour.
+
+To disable it for a development session, run
+`TACK_NIX_CONF_TOKENS=0 nix develop`. To disable it for both the web
+service and the worker, add the following setting to the service project's
+`.hostenv/hostenv.nix` and redeploy it. The worker inherits the web
+service's environment.
 
 ```nix
-systemd.services.hostenv-provider.environment.TACK_NIX_CONF_TOKENS = "1";
+systemd.services.hostenv-provider.environment.TACK_NIX_CONF_TOKENS = "0";
 ```
 
 If the service account's Nix settings are in a separate file, set
@@ -96,61 +162,96 @@ systemd.services.hostenv-provider.environment.NIX_USER_CONF_FILES =
 
 Sign in to the service as an administrator and select **Add project from
 GitLab**. Choose a repository with at least one enabled Hostenv
-environment in `.hostenv/`. You need permission to manage the
-repository's webhooks. Leave the organisation and project fields blank
-to use the repository path, or enter the existing Hostenv names if the
-project is already in the provider configuration.
+environment in `.hostenv/`. The GitLab account you sign in with needs
+permission to manage the repository's webhooks.
 
-When you select **Add project**, the service records the project in the
-provider plan and sets up the GitLab webhook. With a configured
-`repository`, the service publishes the plan and pin together. Once the
-registration is on the provider branch, a push to the project's branch
-triggers deployment. Use the service log to check the result.
+In **Hostenv configuration branch**, choose the branch whose `.hostenv/`
+directory defines the project's environments, such as its live and test
+sites. The form starts with the repository's default branch. Protect the
+chosen branch to control who can change those definitions. Each environment
+can run application code from a branch specified in its own configuration.
+
+Leave the organisation and project names blank to use the names from the
+repository path. If you have already set up the project in Hostenv, enter
+its existing names. Select **Add project**. Hostenv sets up a GitLab
+webhook and saves the repository, branch and deployment plan in the
+provider repository.
+
+When GitLab reports a push, Hostenv checks for updates using the saved
+configuration branch and the application branches it defines. Hostenv
+deploys the servers needed to apply the change. For instance, a redirect
+change deploys the server that handles it. Moving an environment to another
+server or removing it triggers a deployment across the provider's servers
+so Hostenv can carry out the move or retire the old account. Check the
+result under **Deployment status** on the **Projects** page.
 [Check a webhook deployment](#check-a-webhook-deployment)
 
 ### Publish changes to the provider repository
 
-With `services.hostenv-provider.repository` configured, project
-registrations and webhook updates push changes to the pins and plan
-directly to the configured branch. Give the service account's repository
-credential permission to push to that branch.
+When you add or update a project, Hostenv commits the project revision
+and deployment plan to the provider repository, which defines your
+servers and projects. Set the repository and branch in the service
+project's `.hostenv/hostenv.nix`.
 
 ```nix
 services.hostenv-provider.repository = {
-  url = "ssh://git@gitlab.com/example/hosting.git";
+  url = "https://gitlab.com/example/hosting.git";
   branch = "main";
-  identity = {
-    host = "gitlab.com";
-    id = "123456";
-  };
+  identity.host = "gitlab.com";
 };
 ```
 
-Set `identity.host` to the Git service hostname and port shown on the
-project's web page. For GitLab, copy the **project ID** from the project's
-**Actions** menu and put it in `identity.id` as a string. This lets Hostenv
-recognise its own pushes when it also watches the provider repository as a
-project. If you clone through an SSH alias, keep the web hostname in
-`identity.host`.
+Use the provider repository's HTTPS clone URL. Set `identity.host` to
+the hostname in its GitLab address, including the port if it has one.
+Connect the repository using a GitLab account with permission to push
+to the configured branch.
+[Connect the provider repository](provider-service-quickstart.md#4-connect-the-provider-repository)
 
-The worker records the published revision before deploying and retries
-that revision if deployment fails. Check
-`journalctl --user -u hostenv-provider-worker.service` for the revision
-and deployment result. If Git rejects a push, check the error in the
-journal and make sure the service account's repository credential can
-push to the configured branch. The worker retries publication before
-deploying.
+If Git rejects a push, check **Deployment status** for the error. Make
+sure the account that connected the repository can still push to the
+branch. If GitLab rejected the project changes themselves, correct the
+project and push again. If the earlier update reached the provider
+branch, Hostenv deploys that revision before it handles the new push.
 
-If the Git service rejects the contents of an unpublished project update,
-correct the project and push again so it sends a new webhook. On the next
-attempt, the worker checks the provider branch for the original proposal.
-If it is still unpublished, the worker prepares a fresh plan from the
-newer delivery. If the original push reached the branch, the worker
-deploys that revision first and then processes the newer delivery.
+If someone pushed to the provider branch while Hostenv was preparing a
+project update, Hostenv waits for that provider change to deploy before
+planning the update again. If you were adding a project, add it again
+after the provider deployment finishes.
+[Deploy changes to the provider branch](#deploy-changes-to-the-provider-branch)
 
-If the branch advances before the push, the worker plans a webhook update
-again from the new revision. For a new registration, add the same project
-again to prepare the registration against the new revision.
+### Deploy changes to the provider branch
+
+Sign in to Hostenv with a GitLab account that is a Hostenv administrator
+and can manage webhooks for the provider repository. On **Projects**,
+under **Deployment status**, select **Set up provider webhook**.
+
+When you push or merge a change to the branch set in
+`services.hostenv-provider.repository.branch`, GitLab tells Hostenv to
+deploy all the provider's servers using the committed plan. Protect that
+branch and restrict who can push or merge to it.
+
+To control when changes go live, prepare them on a separate branch. Before
+preparing a release, bring in any project updates Hostenv has committed to
+the deployment branch. In your working copy, change to the directory
+containing the provider's `flake.nix` and run
+`nix run .#hostenv-provider -- plan`. Review `generated/plan.json` to check
+which environments will run on each server. Commit the configuration,
+project revisions and generated files together, then merge into the
+deployment branch when ready.
+[Plan and deploy the provider](provider-reference.md#planning-and-deployment)
+
+On the **Projects** page, **Deployment status** shows the revision and any
+errors. If the problem was temporary, select **Retry deployment**. If the
+plan or configuration caused the failure, correct it, regenerate the plan
+and push the fix to the deployment branch. Hostenv picks up the new
+revision and resumes waiting project updates after a successful deployment.
+
+If no deployment appears, open **Settings → Webhooks** in the provider
+repository on GitLab. Check **Recent events** for the Hostenv webhook and
+resend the push if delivery failed. If you find a missing webhook or an
+incorrect address, use the provider webhook button under **Deployment
+status** to set it up again.
+[Check a webhook deployment](#check-a-webhook-deployment)
 
 ### Stop the service for manual work
 
@@ -165,65 +266,293 @@ systemctl --user stop hostenv-provider.service hostenv-provider-worker.service
 
 ### Review changes and update the provider checkout
 
-The service keeps one Git clone of the provider repository. Set
-`services.hostenv-provider.repository` to let it publish updates
-automatically. With a manually managed clone, project registration and
-automatic deployments can leave changes for you to review and commit.
-Stop the service before changing the clone.
-[Stop the service for manual work](#stop-the-service-for-manual-work)
+Make changes in your own copy of the provider repository and push them
+to the configured branch when they are ready to deploy.
+[Deploy changes to the provider branch](#deploy-changes-to-the-provider-branch)
 
-On the server, open a shell as the service account. From the directory
-containing the provider's `flake.nix`, check the changes since the last
-commit.
+If you deploy by hand and project updates are still waiting, check
+**Deployment status**. The service records the deployments it runs
+itself. If GitLab could not deliver the push that tells the service to
+deploy the provider branch, resend it from the provider repository's
+webhook in GitLab.
+
+### Update the provider service through a project webhook
+
+Add the project that runs the provider service from **Projects**, as
+you would any other project. Push to its configuration branch to deploy
+updates to the service itself. If a change moves it to another server,
+follow the move notice on **Projects**.
+[Add a project](#add-a-project)
+[Move the service between servers](#move-between-servers)
+
+Hostenv runs deployments in a separate process. A deployment can finish
+and record its result while the web interface restarts. Check
+**Deployment status** once the web interface is available again. For more
+detail, run the following on the server as the account that runs the service.
 
 ```sh
-git status --short
-git diff HEAD -- .tack/ generated/
+journalctl --user -u hostenv-provider-worker.service -n 100
 ```
 
-Review the changes to project settings and revisions in `.tack/` together
-with the plan and account reservations in `generated/`. Commit the files
-that belong to the same update together. If you also manage the provider
-from another clone, bring the reviewed changes into the branch you deploy
-from before making further changes there.
+Before registering the service's own project, make sure the installation
+runs the separate `hostenv-provider-worker.service` unit and the provider
+checkout uses a Hostenv revision that supports
+`deploy --environment PROFILE --expected-node NODE`. If the project uses
+the Hostenv revision pinned by the provider, update that pin when you want
+to upgrade the service code.
 
-To bring a published provider change into the service's clone, use
-`git pull --ff-only` once you have dealt with any local changes. If Git
-reports that the branches have diverged, compare the histories and
-reconcile them before restarting the service. Check that the clone still
-has the plan and state for the reviewed configuration, then restart the
-service and check its log.
-[Resume webhook processing](#resume-webhook-processing)
+### Move or remove the provider service
 
-### Deploy the provider-service environment from a webhook
+#### Move between servers
 
-Register the project that defines the provider-service environment in the
-same way as other projects. When a webhook updates that project, the worker
-deploys the existing provider-service profile on its current node. A move
-to another node, an account change or additional profiles in the same
-project need a full provider deployment.
+When you move the provider service, Hostenv copies its list of
+registered projects and any deployments waiting to run to the new
+server. Follow the move on the **Projects** page. The notice includes
+a handoff ID you can use if the move stalls.
 
-The deployment queue runs in the separate `hostenv-provider-worker.service`
-user unit. The activation hook restarts the HTTP service when its
-configuration changes and checks its Unix socket before activation
-completes. The worker records the deployment outcome before switching to the
-new generation. Use the worker’s journal for deployment outcomes.
+Before you start, register the project that runs the service so GitLab
+notifies Hostenv when you push to that project's configuration branch.
+[Add a project](#add-a-project)
 
-The project can update its own Hostenv configuration. If its `hostenv`
-input follows the provider’s infrastructure pin, update that pin to upgrade
-the provider-service code. Install the separate worker and update the
-planning checkout to a Hostenv revision that provides
-`deploy --environment PROFILE --expected-node NODE`
-before registering the service’s own project.
+Keep `services.hostenv-provider.repository.url` and
+`services.hostenv-provider.repository.branch` the same on both servers.
+The new server needs them to finish pending deployments. Hostenv checks
+the proposed settings before pausing the queue and checks the new
+server's settings before asking the old server to publish the move or
+transfer ownership. If the plan lacks `providerServiceRepository`, update
+Hostenv in the provider checkout and regenerate the plan.
+
+Leave the service running on the old server. Hostenv copies the SSH key
+it generated for deployments. If you set up the service's deployment SSH
+key yourself, give the service account on the new server SSH access to
+the servers it deploys to before starting the move.
+
+If any provider pins use private `gitlab:` repositories, set up Nix
+access for the service account on the new server. Provision its
+`~/.config/nix/nix.conf` and any credential files it refers to when the
+account is created. Hostenv checks this access before removing the old
+account. If the move stalls at this check, follow the error on
+**Projects** and correct the credentials on the new server.
+[Private GitLab repositories](#private-gitlab-repositories)
+
+If you also need to move or remove another environment on either
+server, do that in a separate project update.
+
+1. Check the server assignments in the provider repository. In the
+   service project's `.hostenv/hostenv.nix`, set the service environment's
+   `type` to the type assigned to the new server in `provider.nodeFor`.
+   For example, set `environments.main.type = "testing";` to move the
+   `main` environment to the server already assigned to `testing`.
+   If you are changing the service's hostname at the same time, keep
+   any old hostnames that GitLab still uses in `virtualHosts` without a
+   redirect so they can receive webhooks on the new server.
+   [Assign environment types to servers](provider-reference.md#nodes-and-environment-placement)
+   [Change the service hostname](#change-the-service-hostname)
+2. Sign in to the service and open **Projects**. Then commit the change
+   and push it to the service project's configuration branch. If Hostenv
+   asks you to review an SSH host key, verify it and approve it so the
+   move can continue.
+   [Check and approve SSH host keys](#approve-a-deployment-nodes-ssh-host-key)
+3. Follow the move in the notice at the top of **Projects**. Hostenv
+   pauses deployments and gives the new server an hour to take over.
+   The old server keeps accepting GitLab notifications. After the new
+   server takes over and passes its required health checks, Hostenv
+   points the DNS records it manages to the new server. If you manage
+   any of the records yourself, wait for the notice that tells you
+   which hostnames to point at the new server. While the DNS
+   changes take effect, the old server forwards the notifications it
+   saved and any it still receives.
+4. Open **Projects** at the service's main address once it points to
+   the new server. Before removing the old service account, Hostenv
+   checks DNS and any Let's Encrypt certificates for the main hostname
+   and any old hostnames you kept for webhooks. It also makes sure the
+   new server has saved the forwarded notifications, can read its
+   `gitlab:` pins and still passes its required deployment health
+   checks. When the notice confirms removal of the old account, the
+   new server can finish the deployment that started the move, including
+   updates to other environments in the project.
+
+If the move drops or redirects a hostname that GitLab still uses,
+Hostenv lists the affected hostnames on **Projects** and stops before
+pausing deployments. If you are handling delivery for those hostnames
+separately, you can allow the move. As the provider service account on
+the old server, run the following with the full commit ID shown in the
+deployment notice.
+
+```sh
+hostenv-provider-handoff --allow-dropped-webhook-hosts REVIEWED_REVISION
+```
+
+This applies to that pending revision. GitLab deliveries to the dropped
+hostnames may fail until the hooks use an address that can receive them.
+
+#### Recover a provider service handoff
+
+If the move stalls, check the notice at the top of **Projects** on the old
+server. It gives the handoff ID, both server names and the commit Hostenv
+prepared for the move. In GitLab, open the provider repository on the
+branch set in `services.hostenv-provider.repository.branch`. Check the
+latest commit ID and use `generated/plan.json` in that commit to see
+which server the plan assigns to the service.
+
+To check the deployment log, run the following as the Linux account that
+runs the service on the server you are checking.
+[Find the service account](#the-sign-in-page-does-not-load)
+
+```sh
+journalctl --user -u hostenv-provider-worker.service -n 100
+```
+
+- **Hostenv cancelled the move.** The old server has resumed deployments
+  and kept the notifications it saved. Correct the problem reported in
+  the notice. If the new server still holds a copy of the service set up
+  for that handoff, ask the hosting provider to set up a clean service
+  account and local database there. Give them the handoff ID and confirm
+  that the old server has resumed before they clear the copy. If a saved
+  push would repeat the cancelled move, Hostenv waits for you to select
+  **Retry move** on **Projects**. A corrected push that keeps the service
+  in place can proceed without confirmation. If there is no saved push,
+  resend the original notification from the service project's webhook in
+  GitLab. [Find and resend a webhook delivery](#check-a-webhook-deployment)
+- **Hostenv started publishing the move.** Check the old server's
+  deployment log to see whether Hostenv published the commit. Leave
+  deployments paused until you know which server is responsible.
+- **The new server is responsible for deployments.** Check the deployment
+  log on the new server. If the move is still in progress, check the old
+  server's log for errors updating DNS or forwarding notifications. If the
+  branch has changed, check that it still contains the commit in the
+  notice. The latest plan must assign the service to the new server,
+  keep the same provider repository URL and branch, and preserve the
+  webhook addresses prepared for the move. If any have changed, correct the service
+  project's configuration and generate a new plan. Commit and push
+  the plan to the provider branch so Hostenv can retry.
+  [Plan and deploy the provider](provider-reference.md#planning-and-deployment)
+- **Forwarding stopped after the old server closed webhook intake.**
+  Check that every authoritative nameserver points each webhook hostname
+  to the new server. Hostenv checks DNS again before it retries final
+  delivery and leaves the records alone at this stage. Correct any records
+  that still point to the old server. Check GitLab for failed deliveries
+  and [resend them](#check-a-webhook-deployment) once DNS has converged.
+
+If the move is still paused after the deadline and the old server is
+still responsible for deployments, you can continue the move or keep the
+service there. Run the relevant command below as the service account on
+the old server.
+
+To continue the move, first check that the latest commit on the provider
+branch is the commit in the notice. Replace `HANDOFF_ID` and
+`REVIEWED_REVISION` with the handoff ID and full commit ID from the notice.
+
+```sh
+hostenv-provider-handoff --renew-published-handoff HANDOFF_ID REVIEWED_REVISION
+```
+
+This gives the new server another hour to take over. Check the notice on
+**Projects** to see whether the move continues.
+
+To keep the service on the old server, prepare and push a new commit to
+the provider branch with the service enabled on that server. Check that
+`generated/plan.json` assigns it to the old server and that
+`providerServiceRepository` retains the original URL and branch. Prepare the change in a separate checkout of the
+provider repository. Use the handoff ID from the notice and replace
+`RESTORED_REVISION` with the full ID of the new commit on the provider
+branch. [Generate and review the deployment plan](provider-reference.md#planning-and-deployment)
+
+```sh
+hostenv-provider-handoff --resume-restored-handoff-source HANDOFF_ID RESTORED_REVISION
+```
+
+Hostenv checks the plan and confirms that the old server is still
+responsible for deployments. It then puts the saved GitLab notifications
+back in the deployment queue and schedules deployment of the new plan.
+
+The new server may still have a paused copy of the service. The worker
+excludes that copy from migration. If the account or its runtime files
+remain, Hostenv skips the entire server, including unrelated applications.
+Other servers may already have received the update. The deployment command
+returns exit status 4 and **Projects** shows **Deployment incomplete after
+a cancelled move**. Hostenv keeps saving incoming pushes and waits for
+you to resume deployments.
+
+1. Confirm on **Projects** that the old server has resumed. Open
+   **Deployment output** to identify the skipped server and account.
+2. Give the hosting provider the handoff ID and ask them to remove the
+   abandoned account, its runtime files and its local database on the
+   skipped server. Avoid deploying by hand during recovery. A separate
+   checkout cannot see the worker's record of cancelled moves.
+3. Once the copy is gone, select **Retry deployment** on **Projects**.
+   Hostenv can redeploy servers that already succeeded. If the provider
+   branch has advanced, Hostenv checks the latest revision first.
+   Check **Deployment status** for the result.
+
+#### Disable the service and keep its environment
+
+Setting `services.hostenv-provider.enable = false` stops webhook processing
+and automatic deployments. The worker cannot confirm the result after it
+stops. When **Projects** shows **Deploy this change from another machine**,
+follow these steps if you intended to disable the service. Otherwise,
+restore the setting and push the correction to the same branch.
+
+1. Wait for any running deployment to finish. Review queued updates on
+   **Projects** and arrange to deploy them manually if still needed.
+   [Stop the service for manual work](#stop-the-service-for-manual-work)
+2. On another machine, open a separate provider checkout in the directory
+   containing `flake.nix`. If the change came from a project webhook,
+   Hostenv stopped before publishing the project update. Run
+   `nix run .#hostenv-provider -- plan --update-projects INPUT`, replacing
+   `INPUT` with the service environment's `providerInput` in
+   `generated/plan.json`. If the change is already on the provider branch,
+   check out that revision.
+3. Review `generated/plan.json`. The service environment should still be
+   on its original server and should no longer have a
+   `providerServiceRepository` entry. Check for other changes before
+   running `nix run .#hostenv-provider -- deploy`. Confirm that deployment
+   succeeded from the command output.
+
+#### Remove the service
+
+Remove the service from another machine that can deploy to the provider's
+servers. This lets deployment finish after Hostenv removes the Linux
+account that runs the service.
+
+1. Wait for any deployment to finish, then stop the provider service and
+   its worker on the server that runs them.
+   [Stop the service for manual work](#stop-the-service-for-manual-work)
+2. In a separate checkout of the provider repository, prepare the change
+   that removes the service environment. If the service is the only
+   environment in its project, remove the project's entry under
+   `inputs.projects` in `.tack/pins.toml`. Generate the plan and check
+   `generated/plan.json` to confirm that it now omits that environment.
+   [Generate and review the deployment plan](provider-reference.md#planning-and-deployment)
+3. From that checkout, run `nix run .#hostenv-provider -- deploy` in the
+   directory containing the provider's `flake.nix`. Check the deployment
+   result to confirm that Hostenv removed the old account.
 
 ### Renew GitLab credentials
+
+Hostenv renews GitLab access automatically when it needs to use the
+connection. An installation upgrading from a version that did not save
+refresh tokens needs a fresh GitLab sign-in for each connected account.
 
 If you replace the GitLab application's secret, update the private file
 named by `gitlabOAuthSecretsFile`, restart the service and sign in again to
 check the new secret.
 [GitLab sign-in settings](provider-service-quickstart.md#3-set-up-gitlab-sign-in)
 
-To renew the credential the service uses for an individual repository,
+If GitLab has revoked access, sign in again with the administrator
+account that connected the provider repository. Hostenv uses the renewed
+access when it retries the deployment.
+
+During a move, check the **Projects** notice and deployment logs to find
+the server where GitLab refused access. Sign in to Hostenv on that
+server while deployments are paused. If the usual sign-in address still
+points to the other server, find the IP address of the server that needs
+access. In the hosts file on your computer, temporarily point the
+canonical hostname of the server you need to sign in to at that IP
+address. Open Hostenv at that hostname and sign in, then remove the
+hosts file entry.
+
+To renew the credential the service uses for a registered project,
 sign in with a GitLab account that can read the repository and manage its
 webhooks. Add the repository again under its existing Hostenv name.
 
@@ -320,7 +649,11 @@ Tack records the selected revisions in `.tack/pins.lock.json`.
   queues the provider update only after webhook setup succeeds. Make sure
   the GitLab account used to add the project can manage webhooks. Open
   **Settings → Webhooks** in the GitLab project to see whether a webhook
-  already exists, then retry with the same Hostenv project name.
+  already exists, then retry with the same Hostenv project name. If
+  GitLab lost the reply, Hostenv looks for the attempted address and
+  updates the matching hook. If several match, keep one in GitLab and
+  retry setup. For the provider repository, use **Set up provider
+  webhook** on **Projects**.
 
 ### A push did not deploy
 
@@ -341,66 +674,38 @@ the Hostenv webhook and check **Recent events** for the push.
 - **HTTP 503 with a message asking you to migrate.** Complete the
   [migration to Tack](#migrate-a-provider-to-tack) and send the webhook
   again.
-- **HTTP 202.** The service accepted the delivery. Check the service log
-  for the deployment result.
+- **HTTP 202.** The service accepted the delivery. Open **Projects** in the
+  provider service and check **Deployment status** for the result.
 
 On the server, run this as the service account.
 
 ```sh
-journalctl --user -u hostenv-provider.service -n 100
+journalctl --user -u hostenv-provider.service -u hostenv-provider-worker.service -n 100
 ```
 
-If the log says the service will retry, fix the reported problem. The
-request is eligible for retry after 30 seconds. If the service was
+If the log says the service will retry, fix the reported problem. Hostenv
+can try again after 30 seconds. Use **Retry deployment** when it appears
+on the **Projects** page to request an earlier retry. If the service was
 interrupted during a deployment, check the affected servers before
 starting another deployment by hand.
 
-If the log says the project is missing or has no enabled environments,
-correct the project configuration and send a new webhook. If the log
-says the change needs a deployment across servers, follow the steps below.
-
-#### Finish a move or removal by hand
-
-Stop the service before working in its clone. If the log reports an
-environment move, check the destination in the saved plan. If the move
-is intended, follow the provider reference and deploy from the service's
-clone across all servers. Then
-[restart the service](#resume-webhook-processing).
-[Stop the service for manual work](#stop-the-service-for-manual-work) ·
-[Move an environment to another server](provider-reference.md#moving-an-environment-to-another-node)
-
-#### Handle an environment removal from a webhook
-
-Follow the [steps to stop the service](#stop-the-service-for-manual-work),
-then preview the update from the directory containing the provider's
-`flake.nix`. Replace `acme__website` with the project name under
-`inputs.projects` in `.tack/pins.toml`.
-
-```sh
-nix run .#hostenv-provider -- plan --dry-run --update-projects acme__website
-```
-
-If the removal is unexpected, ask the project owner to correct the
-configuration. Once the fix is pushed, restart the service and send a new
-webhook.
-
-If the removal is intended, save the plan and check the staged changes.
-The project's revision may have changed since the preview.
-
-```sh
-nix run .#hostenv-provider -- plan --update-projects acme__website &&
-  git diff --cached -- .tack/pins.lock.json generated/
-```
-
-Once planning succeeds and the saved plan contains the intended changes,
-run `nix run .#hostenv-provider -- deploy` from the same directory to
-deploy across all servers.
+If Hostenv reports that it cannot find the project, check its entry in
+`.tack/pins.toml` in the provider repository. It should point to the right
+repository and configuration branch. If Hostenv reports that there are no
+enabled environments, check the project's `.hostenv/` configuration on
+that branch. After correcting the problem, push a change to the
+configuration branch and check **Deployment status** on the **Projects**
+page.
 
 #### Approve a deployment node’s SSH host key
 
-If SSH cannot verify a deployment node’s host key, provider-service keeps
-the delivery in its queue. Sign in as an administrator and open **SSH host
-keys**. The page recommends the offered key that comes first in the deployment
+If Hostenv cannot verify a server's SSH host key, the deployment waits.
+Sign in as an administrator and select **Review SSH host keys** on
+the **Projects** page. **Servers waiting for SSH approval** lists the
+servers that need approval for a provider branch deployment. This can
+include servers being added in that deployment.
+
+The page recommends the offered key that comes first in the deployment
 connection’s SSH preferences. Expand **Other host keys** to see any other
 compatible keys. Compare the fingerprint for the key you want to approve
 with a trusted copy. For an Ed25519 key, run this on the node’s console.
@@ -414,10 +719,10 @@ rotates a key previously approved in the UI, review the old and new
 fingerprints and select **Replace trusted key and retry**.
 
 The service stores approved keys in its Unix account’s `~/.ssh/known_hosts`.
-It checks SSH access using the deployment user and connections in the saved
-plan before resuming queued deliveries. If authentication fails, set up the
-service account’s deployment credential. Hostenv generates a deployment
-key during setup if it needs one. On an existing installation without a
+Once Hostenv can sign in to all the servers it needs, deployments resume
+automatically. If key approval succeeds but Hostenv still cannot sign
+in, check the key the service uses to sign in to those servers. Hostenv
+generates a deployment key during setup if it needs one. On an existing installation without a
 key, select **Generate deployment key**. The private key is stored alongside
 the service’s Git configuration in the `deployment-ssh` directory and linked
 to the service account’s default OpenSSH Ed25519 identity path.
@@ -434,6 +739,10 @@ as its service account.
 ```sh
 systemctl --user start hostenv-provider.service hostenv-provider-worker.service
 ```
+
+If GitLab could not deliver a provider branch push while the service was
+stopped, resend it from **Recent events** on the provider repository's
+webhook once the service is running.
 
 ## Migrate a provider to Tack
 
@@ -545,8 +854,9 @@ plan and keep existing accounts. Keep a copy of `flake.lock` and
    nix shell gitlab:woolwichweb/hostenv#hostenv-provider-tack
    ```
 
-   From the provider directory, lock and stage the revisions. For private
-   `gitlab:` repositories, prefix `tack update` with
+   From the provider directory, lock and stage the revisions. If you use
+   private `gitlab:` repositories outside the provider development shell,
+   prefix `tack update` with
    `TACK_NIX_CONF_TOKENS=1`.
 
    ```sh

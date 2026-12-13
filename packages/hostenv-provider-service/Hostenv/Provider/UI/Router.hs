@@ -19,6 +19,7 @@ import Hostenv.Provider.UI.Handlers
   ( handleAddProjectGet
   , handleAddProjectPost
   , handleIndex
+  , handleDeploymentAction
   , handleHostKeys
   , handleRegisterProject
   , handleLogin
@@ -75,6 +76,8 @@ routeUi cfg active migration deploymentKey segments req respond =
       handleMigration cfg job activate req respond
     ["host-keys"] | active, Wai.requestMethod req `elem` [methodGet, methodPost] ->
       handleHostKeys cfg deploymentKey req respond
+    ["deployment"] | active, Wai.requestMethod req == methodPost ->
+      handleDeploymentAction cfg req respond
     ["register-project"] | active, Wai.requestMethod req `elem` [methodGet, methodPost] ->
       handleRegisterProject cfg req respond
     ["add-project"] | active ->

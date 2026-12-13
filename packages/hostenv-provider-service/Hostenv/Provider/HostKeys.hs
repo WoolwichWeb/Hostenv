@@ -5,13 +5,19 @@
 
 module Hostenv.Provider.HostKeys
   ( HostKey(..)
+  , Connection(..)
+  , planConnections
+  , sshArgs
   , NodeTrust(..)
   , DeploymentIdentity(..)
   , deploymentIdentity
+  , defaultIdentityPath
+  , managedIdentityDir
   , ensureDeploymentIdentity
   , generateDeploymentIdentity
   , keyFingerprints
   , checkHostKeys
+  , fleetHostKeysToApprove
   , trustHostKey
   , sshDeploymentsWaiting
   , resumeSshDeployments
@@ -19,26 +25,28 @@ module Hostenv.Provider.HostKeys
   ) where
 
 import Control.Concurrent.Async (mapConcurrently)
-import Control.Monad (forM, unless, when)
+import Control.Monad (filterM, forM, unless, when)
 import Control.Monad.Trans.Except (ExceptT(..), runExceptT, throwE)
 import Control.Monad.Trans.Class (lift)
 import "cryptonite" Crypto.Hash (Digest, SHA256, hash)
 import qualified Data.Aeson as A
+import qualified Data.ByteString.Lazy as BL
 import qualified Data.Aeson.Key as K
 import qualified Data.Aeson.KeyMap as KM
-import Data.Aeson.Types (Parser)
+import Data.Int (Int64)
+import Data.Aeson.Types (Parser, parseEither)
 import qualified "memory" Data.ByteArray.Encoding as BAE
 import qualified Data.ByteString as BS
 import Data.Char (isAsciiLower, isAsciiUpper, isDigit)
 import Data.List (nub, sort)
 import Data.List.NonEmpty (NonEmpty)
 import qualified Data.List.NonEmpty as NE
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, isNothing)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.Text.IO as TIO
-import Database.PostgreSQL.Simple (Only(..), execute_, query_)
+import Database.PostgreSQL.Simple (Only(..), execute, execute_, query, query_)
 import System.Directory (createDirectoryIfMissing, createFileLink, doesFileExist, getHomeDirectory, getSymbolicLinkTarget, pathIsSymbolicLink, renameDirectory)
 import System.Environment (lookupEnv)
 import System.Exit (ExitCode(..))
@@ -51,7 +59,7 @@ import System.Timeout (timeout)
 import Text.Read (readMaybe)
 
 import Hostenv.Provider.Command (commandErrorText, runCommand)
-import Hostenv.Provider.Config (AppConfig(..), appWorkDir)
+import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..), appWorkDir)
 import Hostenv.Provider.DB (withDb)
 import Hostenv.Provider.Repo (writePrivateFile)
 import Hostenv.Provider.Service (CommandError(..), CommandOutput(..), CommandSpec(..), WebhookConfig(..))
@@ -61,7 +69,7 @@ data Connection = Connection
   { node :: Text
   , destination :: Text
   , sshOpts :: [Text]
-  }
+  } deriving (Eq)
 
 data HostKey = HostKey
   { algorithm :: Text
@@ -78,24 +86,67 @@ instance A.FromJSON Connection where
   parseJSON = A.withObject "node connection" $ \o ->
     Connection "" <$> o A..: "hostname" <*> o A..:? "sshOpts" A..!= []
 
-readConnections :: AppConfig -> IO (Either Text [Connection])
-readConnections cfg = do
+readConnections :: Bool -> AppConfig -> IO (Either Text [Connection])
+readConnections includeDiscovery cfg = do
   result <- A.eitherDecodeFileStrict' cfg.appWebhookConfig.whPlanPath
-  pure $ either (Left . ("Could not read deployment connections from generated/plan.json. " <>) . T.pack) (\(Connections nodes) -> Right nodes) result
+  pure $ either (Left . ("Could not read deployment connections from generated/plan.json. " <>) . T.pack) Right $
+    result >>= parseEither (planConnections includeDiscovery)
 
-newtype Connections = Connections [Connection]
+planConnections :: Bool -> A.Value -> Parser [Connection]
+planConnections includeDiscovery = A.withObject "deployment plan" $ \o -> do
+  hostname <- o A..: "hostenvHostname"
+  user <- o A..:? "deployUser" A..!= "deploy"
+  nodes <- o A..: "nodes" :: Parser A.Object
+  connections <- o A..:? "nodeConnections" A..!= KM.empty
+  let discovery = if includeDiscovery then KM.keys connections else []
+  forM (sort (nub (KM.keys nodes <> discovery))) $ \key -> do
+    let name = K.toText key
+    conn <- traverse A.parseJSON (KM.lookup key connections)
+    let connection = fromMaybe (Connection name (name <> "." <> hostname) []) conn
+    pure connection { node = name, destination = user <> "@" <> connection.destination }
 
-instance A.FromJSON Connections where
-  parseJSON = A.withObject "deployment plan" $ \o -> do
-    hostname <- o A..: "hostenvHostname"
-    user <- o A..:? "deployUser" A..!= "deploy"
-    nodes <- o A..: "nodes" :: Parser A.Object
-    connections <- o A..:? "nodeConnections" A..!= KM.empty
-    Connections <$> forM (sort (KM.keys nodes)) (\key -> do
-      let name = K.toText key
-      conn <- traverse A.parseJSON (KM.lookup key connections)
-      let connection = fromMaybe (Connection name (name <> "." <> hostname) []) conn
-      pure connection { node = name, destination = user <> "@" <> connection.destination })
+-- Save the exact connections that need approval while the proposed worktree
+-- is available. The SSH page can review them without checking out the plan.
+fleetHostKeysToApprove :: AppConfig -> IO (Either Text (Maybe Text))
+fleetHostKeysToApprove cfg = runExceptT $ do
+  connections <- ExceptT (readConnections True cfg)
+  pending <- lift $ mapConcurrently (\conn -> do
+    result <- ssh cfg conn []
+    pure [ (conn.node, conn.destination, conn.sshOpts)
+         | Left err <- [result], isHostKeyFailure (err.errStdout <> err.errStderr) ]) connections
+  pure $ case concat pending of
+    [] -> Nothing
+    targets -> Just (TE.decodeUtf8 (BL.toStrict (A.encode targets)))
+
+pendingFleetConnections :: AppConfig -> IO (Either Text [Connection])
+pendingFleetConnections cfg = withDb cfg $ \conn -> do
+  let repo = cfg.appRepository
+  rows <- query conn "SELECT pending_ssh::text FROM provider_branch_deployment WHERE (provider_url, provider_branch) = (?, ?) AND pending_ssh IS NOT NULL" (repo.url, repo.branch)
+  pure $ case rows of
+    [Only raw] -> decodePendingConnections raw
+    _ -> Right []
+
+decodePendingConnections :: Text -> Either Text [Connection]
+decodePendingConnections raw =
+  either (Left . ("Could not read the pending SSH connections. " <>) . T.pack)
+    (Right . map (\(name, target, opts) -> Connection name target opts)) (A.eitherDecodeStrict' (TE.encodeUtf8 raw))
+
+pendingProjectConnections :: AppConfig -> IO (Either Text [(Int64, Maybe [Connection])])
+pendingProjectConnections cfg = withDb cfg $ \conn -> do
+  rows <- query_ conn "SELECT id, pending_ssh::text FROM webhook_events WHERE waiting_for_host_key"
+  pure $ traverse (\(eventId, raw) -> (,) eventId <$> traverse decodePendingConnections raw) rows
+
+reviewConnections :: AppConfig -> IO (Either Text [(Bool, Connection)])
+reviewConnections cfg = do
+  current <- readConnections False cfg
+  pending <- pendingFleetConnections cfg
+  projects <- pendingProjectConnections cfg
+  pure $ do
+    fleetTargets <- pending
+    projectTargets <- concatMap (fromMaybe [] . snd) <$> projects
+    let targets = nub (fleetTargets <> projectTargets)
+    if null targets then map (\conn -> (False, conn)) <$> current
+    else pure (map (\conn -> (True, conn)) targets <> [(False, conn) | conn <- either (const []) id current, conn `notElem` targets])
 
 sshArgs :: Connection -> [Text]
 sshArgs conn = ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no", "-o", "ConnectTimeout=4"]
@@ -114,10 +165,12 @@ isHostKeyFailure message = "Host key verification failed" `T.isInfixOf` message
 hostKeyChanged :: Text -> Bool
 hostKeyChanged = T.isInfixOf "REMOTE HOST IDENTIFICATION HAS CHANGED"
 
-checkHostKeys :: AppConfig -> IO (Either Text [NodeTrust])
+checkHostKeys :: AppConfig -> IO (Either Text [(Bool, NodeTrust)])
 checkHostKeys cfg = do
-  result <- readConnections cfg
-  traverse (mapConcurrently (checkConnection cfg)) result
+  result <- reviewConnections cfg
+  traverse (mapConcurrently (\(pending, conn) -> do
+    status <- checkConnection cfg conn
+    pure (pending, status))) result
 
 checkConnection :: AppConfig -> Connection -> IO NodeTrust
 checkConnection cfg conn = do
@@ -125,8 +178,8 @@ checkConnection cfg conn = do
   case result of
     Right _ -> pure (Connected conn.node)
     Left err
-      | isHostKeyFailure err.errStderr -> do
-          keys <- inspectKeys cfg conn (hostKeyChanged err.errStderr)
+      | isHostKeyFailure (err.errStdout <> err.errStderr) -> do
+          keys <- inspectKeys cfg conn (hostKeyChanged (err.errStdout <> err.errStderr))
           pure $ either (ConnectionProblem conn.node) (\(address, old, offered) -> ReviewKey conn.node address old offered) keys
       | otherwise -> pure (ConnectionProblem conn.node (commandErrorText err))
 
@@ -227,7 +280,7 @@ deploymentIdentity cfg = identityIO $ runExceptT $ do
   if linked
     then ManagedIdentity <$> ExceptT (readPublicIdentity key)
     else do
-      nodes <- ExceptT (readConnections cfg)
+      nodes <- ExceptT (readConnections False cfg)
       when (null nodes) $
         throwE "Generate the provider plan with at least one deployment node before setting up a deployment key."
       settings <- ExceptT $
@@ -339,45 +392,65 @@ parseKey kind raw = do
       in Just (HostKey kind raw ("SHA256:" <> T.dropWhileEnd (== '=') (TE.decodeUtf8 digest)))
 
 trustHostKey :: AppConfig -> Text -> Text -> Text -> Text -> IO (Either Text ())
-trustHostKey cfg name reviewedAddress previous fingerprint = do
-  nodes <- readConnections cfg
-  case nodes of
-    Left reason -> pure (Left reason)
-    Right connections -> case filter ((== name) . (.node)) connections of
-      [conn] -> do
-        status <- checkConnection cfg conn
-        case status of
-          ReviewKey _ address old offered
-            | address == reviewedAddress, previous == keyFingerprints old
-            , [key] <- NE.filter ((== fingerprint) . (.fingerprint)) offered -> do
-                path <- knownHostsPath
-                linesBefore <- T.lines <$> readKnownHosts path
-                let oldEntry line = case T.words line of
-                      [host, kind, raw] -> host == address && any (\k -> k.algorithm == kind && k.encoded == raw) old
-                      _ -> False
-                    line = T.unwords [address, key.algorithm, key.encoded]
-                writePrivateFile path (T.unlines (filter (not . oldEntry) linesBefore <> [line]))
-                TIO.hPutStrLn stderr ("Approved SSH host key for " <> name <> " (" <> address <> ") " <> fingerprint <> ".")
-                pure (Right ())
-          _ -> pure (Left "The SSH keys changed since you opened this page. Review the current fingerprints before approving a key.")
-      _ -> pure (Left "This deployment node is no longer in the plan.")
+trustHostKey cfg name reviewedAddress previous fingerprint = runExceptT $ do
+  connections <- ExceptT (reviewConnections cfg)
+  case [conn | (_, conn) <- connections, conn.node == name] of
+    [] -> throwE "Hostenv could not find this server in the deployment plan. Open SSH host keys again to see which servers need approval."
+    candidates -> do
+      statuses <- lift (mapConcurrently (checkConnection cfg) candidates)
+      case nub [(old, key) | ReviewKey _ address old offered <- statuses, address == reviewedAddress
+                            , previous == keyFingerprints old, key <- NE.toList offered, key.fingerprint == fingerprint] of
+        [(old, key)] -> lift $ do
+          path <- knownHostsPath
+          linesBefore <- T.lines <$> readKnownHosts path
+          let oldEntry line = case T.words line of
+                [host, kind, raw] -> host == reviewedAddress && any (\k -> k.algorithm == kind && k.encoded == raw) old
+                _ -> False
+              line = T.unwords [reviewedAddress, key.algorithm, key.encoded]
+          writePrivateFile path (T.unlines (filter (not . oldEntry) linesBefore <> [line]))
+          TIO.hPutStrLn stderr ("Approved SSH host key for " <> name <> " (" <> reviewedAddress <> ") " <> fingerprint <> ".")
+        _ -> throwE "The SSH keys changed since you opened this page. Review the current fingerprints before approving a key."
 
 keyFingerprints :: [HostKey] -> Text
 keyFingerprints = T.unwords . sort . map (.fingerprint)
 
-sshDeploymentsWaiting :: AppConfig -> IO Bool
-sshDeploymentsWaiting cfg = withDb cfg $ \conn -> do
+projectDeploymentsWaiting :: AppConfig -> IO Bool
+projectDeploymentsWaiting cfg = withDb cfg $ \conn -> do
   rows <- query_ conn "SELECT EXISTS (SELECT FROM webhook_events WHERE waiting_for_host_key)"
   pure (rows == [Only True])
 
+sshDeploymentsWaiting :: AppConfig -> IO Bool
+sshDeploymentsWaiting cfg = do
+  projects <- projectDeploymentsWaiting cfg
+  withDb cfg $ \conn -> do
+    let repo = cfg.appRepository
+    rows <- query conn "SELECT EXISTS (SELECT FROM provider_branch_deployment WHERE (provider_url, provider_branch) = (?, ?) AND pending_ssh IS NOT NULL)" (repo.url, repo.branch)
+    pure (projects || rows == [Only True])
+
 resumeSshDeployments :: AppConfig -> IO (Either Text Int)
-resumeSshDeployments cfg = do
-  status <- checkHostKeys cfg
-  case status of
-    Left reason -> pure (Left reason)
-    Right results | all connected results -> Right . fromIntegral <$> withDb cfg (\conn ->
-      execute_ conn "UPDATE webhook_events SET available_at = now(), waiting_for_host_key = false WHERE waiting_for_host_key")
-    Right _ -> pure (Left "The queue is waiting for SSH access. Check the nodes below.")
+resumeSshDeployments cfg = runExceptT $ do
+  pending <- ExceptT (pendingFleetConnections cfg)
+  projects <- ExceptT (pendingProjectConnections cfg)
+  fleetBlocked <- lift (unreachable pending)
+  current <- if any (isNothing . snd) projects || (null pending && null projects)
+    then ExceptT (readConnections False cfg) >>= lift . unreachable
+    else pure []
+  projectChecks <- lift $ forM projects $ \(eventId, connections) -> do
+    blocked <- maybe (pure current) unreachable connections
+    pure (eventId, blocked)
+  resumed <- lift $ withDb cfg $ \conn -> do
+    let repo = cfg.appRepository
+    fleet <- if not (null pending) && null fleetBlocked
+      then
+        execute conn "UPDATE provider_branch_deployment SET retry_at = now(), pending_ssh = NULL, status = 'Fleet deployment queued', details = '' WHERE (provider_url, provider_branch) = (?, ?) AND pending_ssh IS NOT NULL"
+          (repo.url, repo.branch)
+      else pure 0
+    readyProjects <- forM [eventId | (eventId, []) <- projectChecks] $ \eventId ->
+      execute conn "UPDATE webhook_events SET available_at = now(), waiting_for_host_key = false, pending_ssh = NULL WHERE id = ? AND waiting_for_host_key"
+        (Only eventId)
+    pure (fleet + sum readyProjects)
+  if null (fleetBlocked <> current <> concatMap snd projectChecks)
+    then pure (fromIntegral resumed)
+    else throwE "Hostenv still cannot sign in to some servers. Check the SSH errors below."
   where
-    connected (Connected _) = True
-    connected _ = False
+    unreachable = filterM (fmap (either (const True) (const False)) . (\conn -> ssh cfg conn []))

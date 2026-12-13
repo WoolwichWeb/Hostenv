@@ -177,6 +177,7 @@ let
       serviceResolution ? null,
       nodeAddresses ? { },
       projectHostenvOutput ? hostenvOutput,
+      projectEvaluator ? makeHostenv,
       projectInputName ? "org__proj",
       projectRepo ? {
         type = "git";
@@ -215,7 +216,7 @@ let
           __toString = self: toString projectDir;
           lib = {
             hostenv = projectHostenvOutput // {
-              makeHostenv.x86_64-linux = makeHostenv;
+              makeHostenv.x86_64-linux = projectEvaluator;
             };
           };
         };
@@ -830,6 +831,27 @@ in
         && !(lib.strings.hasInfix "phantom-main" flakeText)
       )
       "provider planning should use enabled project environments, not a disabled default leaked by evaluation";
+
+  provider-plan-service-repository =
+    let
+      repository = { url = "https://gitlab.com/example/provider.git"; branch = "release"; };
+      result = mkPlan {
+        projectEvaluator = modules: envName: makeHostenv (modules ++ [
+          {
+            services.hostenv-provider = {
+              enable = envName == "env1";
+              repository = repository // { identity.host = "gitlab.com"; };
+              initialAdmin.username = "admin";
+            };
+          }
+        ]) envName;
+      };
+      plan = lib.importJSON result.plan;
+    in
+    asserts.assertTrue "provider-plan-service-repository" (
+      plan.environments.${user1}.providerServiceRepository == repository
+      && !(plan.environments.${user2} ? providerServiceRepository)
+    ) "Check that the plan records the repository URL and branch only for the provider service.";
 
   provider-plan-hostname =
     let

@@ -19,7 +19,7 @@ import Data.Aeson ((.!=), (.:), (.:?))
 import Data.Aeson qualified as A
 import Data.Aeson.Key qualified as K
 import Data.Aeson.KeyMap qualified as KM
-import Data.Aeson.Types (Parser, parseEither)
+import Data.Aeson.Types (parseEither)
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as BL
 import Data.List (sort)
@@ -494,7 +494,6 @@ readPinBackend = runExceptT $ withExceptT UpdateFailed $ do
 data UpdateError
     = UpdateFailed Text
     | WebhookProjectUnavailable Text
-    | WebhookFleetDeployRequired Text
 
 updateProjects :: PinBackend -> Ops -> UpdateRequest -> IO (Either UpdateError [Text])
 updateProjects backend ops request =
@@ -645,16 +644,21 @@ webhookTargets :: Text -> Maybe BL.ByteString -> Candidate -> Either UpdateError
 webhookTargets input previous candidate = do
     previousBytes <- maybe (Left (UpdateFailed "Restore generated/plan.json or run plan before processing a webhook.")) Right previous
     previousEnvironments <- either (Left . UpdateFailed . ("Could not read the saved provider plan. " <>) . T.pack) Right $
-        A.eitherDecode' previousBytes >>= parseEither (A.withObject "provider plan" (\plan -> plan .: "environments" :: Parser A.Object))
-    let removed = sort (KM.keys (KM.difference previousEnvironments candidate.environments))
-    unless (null removed) $
-        Left (WebhookFleetDeployRequired ("The updated plan removes environments " <> T.intercalate ", " (map K.toText removed)
-            <> ". Follow 'Handle an environment removal from a webhook' in docs/provider-service-reference.md."))
-    nodes <- either (\err -> Left (UpdateFailed ("Could not read deployment nodes for " <> input <> ". " <> T.pack err))) Right $
-        parseEither (traverse (.: "node")) (filter ((== Just input) . owner) (KM.elems candidate.environments))
-    if null nodes
-        then Left (WebhookProjectUnavailable ("Provider input " <> input <> " has no enabled environments to deploy. Check the project configuration before sending another webhook."))
-        else Right (S.toList (S.fromList nodes))
+        A.eitherDecode' previousBytes >>= parseEither (A.withObject "provider plan" (\plan -> plan .: "environments"))
+    let project = KM.filter ((== Just input) . owner)
+    let otherProjects = KM.filter ((/= Just input) . owner)
+    unless (otherProjects previousEnvironments == otherProjects candidate.environments) $
+        Left (UpdateFailed ("The update for " <> input <> " changes another project's environments. Review the provider plan before deploying."))
+    let placements = parseEither (traverse (.: "node") . project)
+    before <- either (Left . UpdateFailed . T.pack) Right (placements previousEnvironments)
+    after <- either (Left . UpdateFailed . T.pack) Right (placements candidate.environments)
+    let movedOrRemoved = any (\(name, node) -> KM.lookup name after /= Just node) (KM.toList before)
+    -- An empty node list tells the service to deploy the fleet.
+    if movedOrRemoved
+        then Right []
+        else if KM.null after
+            then Left (WebhookProjectUnavailable ("Provider input " <> input <> " has no enabled environments to deploy. Check the project configuration before sending another webhook."))
+            else Right (S.toList (S.fromList (KM.elems after)))
 
 publish :: [(FilePath, Maybe BL.ByteString)] -> [(FilePath, Maybe BL.ByteString)] -> Planning ()
 publish original files = do

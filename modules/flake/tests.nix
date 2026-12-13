@@ -10,6 +10,13 @@ in
           makeHostenv = cfgTop.flake.lib.hostenv.makeHostenv.${system};
           envs = import ../../tests/environments.nix { inherit pkgs makeHostenv; };
           drupalRoot = import ../../tests/integration/drupal/source.nix { inherit pkgs; };
+          handoffTest = renewTicket: import ../../tests/integration/provider-service-handoff-vm.nix {
+            inherit pkgs renewTicket;
+            inherit (inputs) deploy-rs;
+            provider = (cfgTop.flake.lib.hostenv.packagesFor pkgs).hostenv-provider;
+            service = (cfgTop.flake.lib.hostenv.packagesFor pkgs).hostenv-provider-service;
+            tack = cfgTop.flake.lib.hostenv.tackPackage system;
+          };
           serviceEnv = import ../../tests/integration/systemd-services/environment.nix {
             inherit pkgs makeHostenv;
           };
@@ -230,6 +237,9 @@ in
               service = (cfgTop.flake.lib.hostenv.packagesFor pkgs).hostenv-provider-service;
               tack = cfgTop.flake.lib.hostenv.tackPackage system;
             };
+
+            provider-service-handoff-vm-test = handoffTest false;
+            provider-service-handoff-renewal-vm-test = handoffTest true;
 
             provider-independent-deploy-vm-test =
               import ../../tests/integration/provider-independent-deploy-vm.nix {

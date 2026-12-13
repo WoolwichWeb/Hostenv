@@ -52,28 +52,38 @@ fails belong in the [provider CLI tests](../packages/hostenv-provider/tests.nix)
 
 ## VM tests
 
-Run `nix build --no-link -L .#provider-tack-migration-vm-test` to exercise
-preparation, review and publication through provider-service for a provider
-with existing project inputs. The test uses local repositories and a
-PostgreSQL service in the VM.
+Run the VM tests manually from the repository root. They check how Hostenv
+builds and deploys services on NixOS.
 
-Heavier tests run in a VM (or VMs) and allow end-to-end testing of Hostenv
-builds and deployments.
+Use the migration test when changing how the provider service moves
+project revisions from Nix flake inputs to Tack. The test checks that
+an administrator can preview, review and publish the change in the
+web interface.
 
-These tests are not run by CI, instead they must be run manually by developers.
+```sh
+nix build --no-link -L .#provider-tack-migration-vm-test
+```
 
-For example:
+Use the handoff test when changing how Hostenv moves the provider service.
+It deploys to two VMs and sends push notifications to both. The test checks
+that the new server has saved the notifications before Hostenv removes
+the old account. It uses deploy-rs and local substitutes for GitLab and
+Cloudflare. Run both variants to cover the original ticket and recovery
+after the ticket expires.
+
+```sh
+nix build --no-link -L .#provider-service-handoff-vm-test .#provider-service-handoff-renewal-vm-test
+```
+
+To check deployment to another server with the same processor architecture,
+run the first command. To test deployment from x86-64 to ARM64,
+[set up ARM64 emulation](#running-cross-arch-tests-arm64-target-x86_64-host)
+and run the second command.
 
 ```sh
 nix build .#provider-independent-deploy-vm-test -L
-
-# This is designed to test running a deployment from an x86_64 controller to
-# an ARM64 target.
 nix build .#provider-arm64-deploy-vm-test -L
 ```
-
-Note that running the ARM64 test on x86_64 Linux (which is the intention),
-requires special software be installed on the machine where the test is running.
 
 ### Running cross-arch tests (ARM64 target, x86_64 host)
 

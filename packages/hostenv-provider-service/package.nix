@@ -29,6 +29,7 @@
     "temporary"
     "text"
     "time"
+    "tls"
     "transformers"
     "typed-process"
     "unix"
@@ -38,7 +39,7 @@
 }:
 let
   ghc =
-    (pkgs.haskellPackages.ghcWithPackages.override {
+    ((import ../../lib/haskell-packages.nix pkgs).ghcWithPackages.override {
       installDocumentation = dependencyDocumentationEnabled;
     }) (p: map (name: p.${name}) haskellDeps);
   service = pkgs.writeShellScriptBin "hostenv-provider-service" ''

@@ -15,7 +15,8 @@ module Hostenv.Provider.UI.Views
   , errorPage
   ) where
 
-import Control.Monad (unless, when)
+import Control.Monad (forM_, unless, when)
+import Data.Int (Int64)
 import Data.List (sortOn)
 import Data.List.NonEmpty (NonEmpty(..))
 import Data.Text (Text)
@@ -30,25 +31,20 @@ import Hostenv.Provider.Gitlab (GitlabProject(..))
 import Hostenv.Provider.HostKeys (DeploymentIdentity(..), HostKey(..), NodeTrust(..), keyFingerprints)
 import Hostenv.Provider.Migration (ChangeState(..), Preview(..))
 import Hostenv.Provider.Project (PinnedProject(..))
+import Hostenv.Provider.Service (cleanupStatus, externalRunnerStatus)
 
-repositorySetupPage :: AppConfig -> ProviderRepository -> Text -> Maybe Text -> Maybe Text -> Html ()
-repositorySetupPage cfg repository csrf publicKey problem =
+repositorySetupPage :: AppConfig -> ProviderRepository -> Text -> Maybe Text -> Html ()
+repositorySetupPage cfg repository csrf problem =
   page cfg "Connect provider repository" $ do
     h1_ "Connect provider repository"
     p_ $ do
       code_ (toHtml repository.url)
       " on branch "
       code_ (toHtml repository.branch)
+    p_ "Use a GitLab account that can push to this branch. After connecting the repository, set up its webhook on the Projects page to deploy changes automatically."
     maybe mempty alertBox problem
-    case publicKey of
-      Just key -> do
-        p_ "Authorise this deploy key on the provider repository."
-        pre_ (toHtml key)
-      Nothing -> pure ()
     form_ [method_ "post", action_ (uiPath cfg "/setup")] $ do
       input_ [type_ "hidden", name_ "csrf", value_ csrf]
-      when (publicKey == Nothing && "ssh://" `T.isPrefixOf` repository.url) $
-        button_ [type_ "submit", name_ "action", value_ "generate-key"] "Generate deploy key"
       button_ [type_ "submit", name_ "action", value_ "connect"] "Connect repository"
 
 
@@ -120,15 +116,33 @@ migrationPage cfg csrf migration =
       maybe mempty (\tree -> input_ [type_ "hidden", name_ "tree", value_ tree]) reviewed
       button_ [class_ "btn", type_ "submit"] (toHtml label)
 
-indexPage :: AppConfig -> SessionInfo -> [(ProjectRow, Bool)] -> Either Text [PinnedProject] -> Bool -> Maybe Text -> Maybe (FilePath, Text, Text) -> Html ()
-indexPage cfg sess projects pins waiting publication repository =
+indexPage :: AppConfig -> SessionInfo -> [(ProjectRow, Bool)] -> Either Text [PinnedProject] -> Bool -> Maybe Text -> Maybe Text -> [(Text, Text, Maybe Text, Maybe Text)] -> Maybe (FilePath, Text, Text) -> Maybe Bool -> [(Text, Text, Text, Bool)] -> [(Text, Text, Bool)] -> [(Int64, Int64, Text)] -> [(Int64, Int64, Text, Text)] -> Html ()
+indexPage cfg sess projects pins waiting publication handoff webhookUpdates repository providerHook fleet project notices moves =
   page cfg "Projects" $ do
     div_ [class_ "header"] $ do
       h1_ "Projects"
       div_ [class_ "actions"] $ do
         span_ [class_ "user"] (toHtml username)
         a_ [class_ "btn subtle", href_ (uiPath cfg "/logout")] "Sign out"
+    when waiting $ div_ [class_ "alert"] $ do
+      "A deployment is waiting for SSH host key approval. "
+      a_ [href_ (uiPath cfg "/host-keys")] "Review SSH host keys"
     maybe mempty alertBox publication
+    unless (null webhookUpdates) $ div_ [class_ "alert"] $ do
+      h2_ "Webhooks awaiting an address update"
+      p_ "Keep the old addresses working so GitLab can still send push notifications."
+      ul_ $ forM_ webhookUpdates $ \(repo, address, owner, failure) -> li_ $ do
+        strong_ (toHtml repo)
+        " · Webhook address "
+        code_ (toHtml address)
+        forM_ owner $ \username -> do
+          " · Connected GitLab account "
+          toHtml username
+        forM_ failure (p_ . toHtml)
+      a_ [href_ "https://gitlab.com/woolwichweb/hostenv/-/blob/main/docs/provider-service-reference.md#change-the-service-hostname"] "Change the service hostname"
+    forM_ handoff $ \message -> div_ [class_ "alert"] $ do
+      p_ (toHtml message)
+      a_ [href_ "https://gitlab.com/woolwichweb/hostenv/-/blob/main/docs/provider-service-reference.md#recover-a-provider-service-handoff"] "Recover a move that has stalled"
     case repository of
       Just (directory, branch, revision) -> p_ $ do
         "Provider checkout "
@@ -138,10 +152,33 @@ indexPage cfg sess projects pins waiting publication repository =
         " at "
         code_ (toHtml revision)
       Nothing -> pure ()
-    if waiting then div_ [class_ "alert"] $ do
-      "Deployments are waiting for SSH access. "
-      a_ [href_ (uiPath cfg "/host-keys")] "Review SSH host keys"
-    else mempty
+    section_ [class_ "card"] $ do
+      h2_ "Deployment status"
+      case providerHook of
+        Just True -> deploymentAction "setup-provider-webhook" "Refresh provider webhook"
+        Just False -> do
+          p_ "Deploy all your servers when changes reach the provider branch."
+          deploymentAction "setup-provider-webhook" "Set up provider webhook"
+        Nothing -> pure ()
+      mapM_ (\(status, revision, details, _) -> deploymentStatus status revision details) fleet
+      mapM_ (\(status, details, _) -> deploymentStatus status "" details) project
+      forM_ moves $ \(eventId, generation, name, node) -> do
+        p_ $ toHtml ("The saved pushes for " <> name <> " would move the provider service to " <> node <>
+          " again. Check the deployment plan and clear any abandoned copy on that server before retrying.")
+        form_ [method_ "post", action_ (uiPath cfg "/deployment")] $ do
+          input_ [type_ "hidden", name_ "csrf", value_ csrfToken]
+          input_ [type_ "hidden", name_ "event", value_ (T.pack (show eventId))]
+          input_ [type_ "hidden", name_ "generation", value_ (T.pack (show generation))]
+          button_ [class_ "btn", type_ "submit", name_ "action", value_ "retry-move"] "Retry move"
+      forM_ notices $ \(eventId, generation, details) -> do
+        deploymentStatus externalRunnerStatus "" details
+        form_ [method_ "post", action_ (uiPath cfg "/deployment")] $ do
+          input_ [type_ "hidden", name_ "csrf", value_ csrfToken]
+          input_ [type_ "hidden", name_ "event", value_ (T.pack (show eventId))]
+          input_ [type_ "hidden", name_ "generation", value_ (T.pack (show generation))]
+          button_ [class_ "btn subtle", type_ "submit", name_ "action", value_ "dismiss-manual-notice"] "Dismiss notice"
+      when (any (\(_, _, _, retry) -> retry) fleet || any (\(_, _, retry) -> retry) project) $
+        deploymentAction "retry" "Retry deployment"
     case pins of
       Left reason -> do
         alertBox ("Could not list the Tack project pins. " <> reason)
@@ -151,9 +188,36 @@ indexPage cfg sess projects pins waiting publication repository =
       a_ [class_ "btn", href_ (uiPath cfg "/add-project")] "Add project from GitLab"
       a_ [class_ "btn subtle", href_ (uiPath cfg "/host-keys")] "SSH host keys"
   where
-    SessionInfo { sessionUser = User { userUsername = username } } = sess
+    SessionInfo { sessionUser = User { userUsername = username }, sessionCsrf = csrfToken } = sess
+    deploymentAction :: Text -> Text -> Html ()
+    deploymentAction action label = form_ [method_ "post", action_ (uiPath cfg "/deployment")] $ do
+      input_ [type_ "hidden", name_ "csrf", value_ csrfToken]
+      button_ [class_ "btn", type_ "submit", name_ "action", value_ action] (toHtml label)
+    deploymentStatus :: Text -> Text -> Text -> Html ()
+    deploymentStatus status revision details
+      | cleanupStatus `T.isPrefixOf` status = div_ [class_ "alert"] $ do
+          strong_ title
+          p_ "Deployments are paused. Confirm which copy is abandoned and remove it before selecting Retry deployment."
+          a_ [href_ "https://gitlab.com/woolwichweb/hostenv/-/blob/main/docs/provider-service-reference.md#recover-a-provider-service-handoff"] "Review recovery instructions"
+          deploymentDetails details
+      | status == externalRunnerStatus = div_ [class_ "alert"] $ do
+          strong_ title
+          p_ (toHtml details)
+          p_ $
+            a_ [href_ "https://gitlab.com/woolwichweb/hostenv/-/blob/main/docs/provider-service-reference.md#move-or-remove-the-provider-service"] "Move or remove the provider service"
+      | otherwise = p_ title >> deploymentDetails details
+      where
+        title = do
+          toHtml status
+          when (not (T.null revision)) $ do
+            " at "
+            code_ (toHtml revision)
+    deploymentDetails :: Text -> Html ()
+    deploymentDetails details = when (not (T.null details)) $ details_ $ do
+      summary_ "Deployment output"
+      pre_ (toHtml details)
 
-hostKeysPage :: AppConfig -> SessionInfo -> Maybe Text -> Either Text [NodeTrust] -> Either Text DeploymentIdentity -> Maybe ChangeState -> Html ()
+hostKeysPage :: AppConfig -> SessionInfo -> Maybe Text -> Either Text [(Bool, NodeTrust)] -> Either Text DeploymentIdentity -> Maybe ChangeState -> Html ()
 hostKeysPage cfg sess message results identity change =
   page cfg "SSH host keys" $ do
     div_ [class_ "header"] $ do
@@ -182,7 +246,13 @@ hostKeysPage cfg sess message results identity change =
           p_ "After adding the key, apply the node configurations with your existing deployment access, then select Check access and retry."
     case results of
       Left reason -> alertBox reason
-      Right nodes -> mapM_ renderNode nodes
+      Right nodes -> do
+        let pending = [node | (True, node) <- nodes]
+        unless (null pending) $ section_ [class_ "card"] $ do
+          h2_ "Servers waiting for SSH approval"
+          p_ "Compare each fingerprint with a trusted copy before approving it. The deployment resumes once Hostenv can connect to these servers."
+          mapM_ renderNode pending
+        mapM_ renderNode [node | (False, node) <- nodes]
     form_ [method_ "post", action_ path] $ do
       hidden "csrf" sess.sessionCsrf
       hidden "action" "retry"
@@ -317,7 +387,10 @@ addProjectPage cfg sess repos =
     form_ [method_ "post", class_ "card"] $ do
       input_ [type_ "hidden", name_ "csrf", value_ csrfToken]
       label_ "Repository"
-      select_ [name_ "repo_id"] (mconcat (map renderRepoOption repos))
+      select_ [id_ "project-repository", name_ "repo_id"] (mconcat (map renderRepoOption repos))
+      label_ [for_ "project-branch"] "Hostenv configuration branch"
+      input_ [id_ "project-branch", type_ "text", name_ "branch", placeholder_ "Repository default branch"]
+      p_ "Leave this blank to use the selected repository's default branch, or enter the branch containing the project's .hostenv settings."
       label_ "Organisation (optional)"
       input_ [type_ "text", name_ "org", placeholder_ "organisation"]
       label_ "Project name (optional)"

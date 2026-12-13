@@ -291,6 +291,11 @@ let
             ''
           else
             effectiveEnvCfg
+            // lib.optionalAttrs (evaluatedHostenv.config.services.hostenv-provider.enable or false) {
+              providerServiceRepository = {
+                inherit (evaluatedHostenv.config.services.hostenv-provider.repository) url branch;
+              };
+            }
             // {
               providerInput = name;
               node = nodeFor.${effectiveEnvCfg.type} or nodeFor.default;

@@ -34,6 +34,12 @@ let
         {
           services.hostenv-provider = {
             enable = true;
+            repository = {
+              url = "https://gitlab.com/example/provider.git";
+              branch = "main";
+              identity.host = "gitlab.com";
+            };
+            initialAdmin = { issuer = "https://gitlab.com"; username = "fixture-admin"; };
             package = service;
             dataDir = home;
             listenSocket = providerSocket;

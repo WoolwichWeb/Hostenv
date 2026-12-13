@@ -182,6 +182,33 @@ root*, would keep its generation available until the run finishes, even
 if the provider prunes the corresponding profile link.
 [Nix garbage collection roots](https://nix.dev/manual/nix/2.28/package-management/garbage-collector-roots)
 
+### Retrying automatic deployments
+
+Each automatic retry would select the current accepted generation. The
+provider service would keep the original delivery and the change it
+requested. Before retrying, it would check which servers and environments
+still need that change. It would recalculate the targets if placement or
+dependencies had changed and retain fleet scope for a fleet deployment.
+If the current plan cannot account for the requested change, Hostenv
+would keep the delivery pending and ask the operator to review it.
+
+For example, a customer update could fail just before the provider
+service moves to another server. The new server would retry the update
+using the generation that places the service on the new server, even if
+the failed deployment used an earlier plan. Publishing a generation,
+transferring the queue or restarting the worker would leave deliveries
+pending until their changes were deployed or explicitly superseded.
+Completing an earlier delivery would preserve any later pushes.
+
+### Restoring a previous generation
+
+An operator would explicitly select and confirm the generation to
+restore. Before switching the profile, Hostenv would show the differences
+from the current plan and validate any change to the provider service's
+placement against the running service and outstanding moves. A return to
+a previous server would use the normal handoff procedure. If the placement
+could not be reconciled, the current generation would remain selected.
+
 ## Creating the first generation
 
 ### A new provider
@@ -228,6 +255,14 @@ use them to prepare the first generation.
 
 ## Acceptance criteria
 
+- After a handoff, a retry of an older deployment selects the current
+  generation and updates its targets without moving the service back.
+- A pending delivery survives publication, a handoff and a worker restart
+  until its change succeeds or is explicitly superseded. A newer delivery
+  remains queued when the earlier one finishes.
+- Restoring an older generation requires operator confirmation and a
+  successful placement check. An intentional move back can proceed
+  through a new handoff.
 - A generation uses its saved settings and both locks even when the
   checkout changes later. The saved source includes files from configured
   submodules and local edits to tracked settings.
