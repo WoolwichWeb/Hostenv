@@ -9,7 +9,9 @@ deploy changes automatically when someone updates a branch on GitLab.
 This proposal covers the first sign-in to the hosted service and the
 controls administrators need afterwards. The operator has already
 deployed the service using their existing access to the servers. They
-now need to give the service access of its own.
+now need to give the service access of its own. A [temporary local
+session](provider-operation.md#local-operation) opens the operator's
+provider directly and skips this GitLab setup.
 
 Today, an administrator who signs in for the first time has to piece
 together instructions from three screens. The connection page tells them
@@ -63,9 +65,13 @@ comparison. Give changed keys their own warning and review.
 Check access in the background for servers whose identities the
 administrator has verified. Once a manual repair restores access, show
 the result and clear the obsolete preview error, even if the browser
-was closed. Keep the existing actions for retrying waiting deployments
-and explain when approving a key will retry them. A background check
-alone must leave the queue untouched at this stage.
+was closed. Offer a retry only when it can resume a waiting deployment.
+Explain when approving a key will trigger that retry. A check on its
+own must leave the queue untouched at this stage.
+
+Apply the [stage 1b criteria](#stage-1b-acceptance-criteria) with the
+existing repository connection. The access page can show which servers
+allow sign-in before it can compare the provider branch in stage 1c.
 
 Until the [new command-line interface](README.md#3-deploy-locally-or-through-the-hosted-service)
 ships, use the [current planning and deployment instructions](../provider-reference.md#planning-and-deployment)
@@ -82,17 +88,18 @@ Hostenv can sign in to each server.
 
 The check works with or without a webhook. It leaves the working copy,
 deployment records, queue and GitLab settings alone. The administrator
-can use it even if the access page still has its original layout.
+can use it even if the access page still has its original layout. The
+[stage 1c criteria](#stage-1c-acceptance-criteria) cover both pages.
+Reviewing a deployment and updating the working copy follow in stage 5.
 
 ### Completing setup in stage 5
 
-The screens below show the full workflow. Once Hostenv can track
-[who controls deployments](provider-operation.md#transfer-responsibility)
-and what each server has received, it can safely resume outstanding
-work. Stage 5 also lets administrators review and apply repository
-changes and sets up automatic deployments when they connect GitLab.
-Until then, keep the existing option to enable automatic deployments
-on **Projects**.
+The screens below show the full workflow. Stage 5 combines the access
+page and repository check with [deployment records](provider-operation.md#keep-the-repository-and-deployment-records-distinct)
+and [transfers of responsibility](provider-operation.md#transfer-responsibility).
+It adds review and application of repository changes, automatic GitLab
+registration and automatic resumption of eligible work. Until then,
+keep the existing option to enable automatic deployments on **Projects**.
 
 ## Connect the provider repository
 
@@ -135,10 +142,10 @@ migration.
 
 For automatic deployments, register the webhook as soon as the service
 can save notifications. Check the branch again afterwards to catch
-changes made during setup.
-Show any waiting work on the access page. Connecting an unchanged branch
-should leave the servers alone. Existing installations should keep their
-current deployment settings when the service is upgraded.
+changes made during setup. Show waiting work on the access page.
+Connecting an unchanged branch should leave the servers alone. Existing
+installations should keep their deployment settings when the service is
+upgraded.
 
 While the operator's workstation still controls deployments, the hosted
 service can inspect the repository, propose changes and check access.
@@ -304,9 +311,9 @@ servers and a deployment branch called `main`.
 
 When the deployment succeeds, show the offer to **Move deployments to
 the hosted service** on the workstation. If the operator already chose to
-transfer control as part of setup, show progress instead. The service
-should retain the results of both the local deployment and its own
-connection checks.
+transfer control as part of setup, show progress instead. After the
+transfer, the service should show the results of both the local
+deployment and its own connection checks.
 
 If the hosted service already controls deployments, an ordinary CLI
 request runs there too. If it has lost access to a server, show which
@@ -422,21 +429,23 @@ Keep any unresolved registration or publication error visible.
 
 Only the installation responsible for deployments can resume waiting
 work. While a transfer is pending, the hosted service can confirm access
-and show which requests are waiting for the transfer.
+and show which requests are waiting for the transfer. Once it takes over,
+the worker schedules a retry. The [shared provider library](provider-operation.md#stage-1a-extract-the-shared-provider-library)
+checks the original request against the accepted plan and the results
+already confirmed for each target. It decides which changes are still
+needed and which connections they require.
 
-Before starting a deployment, the worker should check every connection
-it needs, including any servers it must contact to discover the current
-configuration. If access is blocked, save those targets with the waiting
-deployment. For example, a project that needs access only to `node-a`
-can proceed while `node-b` awaits approval. A deployment to both must
-wait.
+The service checks access to those servers, including any it must
+contact to discover the current configuration. If access is blocked,
+save those targets with the waiting deployment. For example, a project
+that needs access only to `node-a` can proceed while `node-b` awaits
+approval. A deployment that requires both must wait.
 
-Before an [automatic retry](provider-plan-generations.md#retrying-automatic-deployments),
-check the request against the current accepted plan. Recalculate the
-connections if an environment has moved. A request for an exact reviewed
-generation must still match that review. Preserve the requested scope
-and respect any pause for a service move or recovery. If there is nothing
-waiting, a successful check simply updates the page.
+If placement changes while a request waits, the library reassesses its
+scope and connections before an [automatic retry](provider-plan-generations.md#retrying-automatic-deployments).
+A request for an exact reviewed generation must still match that review.
+Keep deployments paused during a transfer or recovery. If there is
+nothing waiting, a successful check simply updates the page.
 
 As results arrive, update the page without losing keyboard focus,
 collapsing a row under review or clearing a pasted fingerprint. Once all
@@ -492,6 +501,12 @@ For example, after updating the working copy, the page might say
    the server's identity is verified. If evaluation fails, identify the
    revision Hostenv could not check and offer a retry.
 
+   Keep the most recent successful comparison with its time, repository,
+   branch, revisions and the key it checked. If a later check fails, show
+   the failure and label the earlier result as historical. Discard a
+   late result if a newer check has finished or the inputs have changed.
+   Never clear a current warning on the strength of a stale comparison.
+
 2. **Review changes** prepares a plan from the fetched revision in a
    separate directory. Compare it with the accepted plan and confirmed
    deployments, even when the working copy is up to date. Show the
@@ -542,102 +557,198 @@ outstanding changes to all servers. If a notification arrives during
 review and the worker applies the change, show the result in place of
 the deployment button.
 
-Compare incoming work with the deployment history, even if a manual
-refresh has already advanced the working copy. Recognise Hostenv's own
-commits and changes already verified by the local installation before
-transfer. Keep any other pushes and outstanding targets. For example, a
-successful key deployment to one server cannot clear pending work for the
-second server.
+Use the library's deployment records to compare incoming work with the
+confirmed result for each target, even if a manual refresh has already
+advanced the working copy. Recognise Hostenv's own commits and changes
+verified on the workstation before transfer. Keep any other pushes and
+outstanding targets. For example, a successful key deployment to one
+server cannot clear pending work for the second server.
 
 ## Implementation and acceptance tests
 
 Update the [quickstart](../provider-service-quickstart.md) and
 [service reference](../provider-service-reference.md) as the screens
 change. Use the [service tests](../../packages/hostenv-provider-service/Test.hs)
-for comparison and status rules and the
-[webhook queue tests](../../packages/hostenv-provider-service/test-webhook-queue.sh)
-for GitLab, SSH and restart scenarios.
+for comparisons and the [webhook queue tests](../../packages/hostenv-provider-service/test-webhook-queue.sh)
+for requests, Git operations and restarts. Include both the visible
+outcome and the resulting trust, repository or queue records in the
+[assessment for each stage](README.md#assessing-a-stage).
 
-### Tests for the initial improvements
+### Stage 1b acceptance criteria
 
-- **Stage 1b.** Test copying, pasting, manual comparison, a mismatch in
-  the middle of a fingerprint, replacement after rotation and a key
-  changing during review. Confirm that an expired form, a non-administrator
-  or a stale comparison cannot change trust. Define the provider's keys
-  outside `flake.nix`, close the browser and fix a failed preview by
-  deploying the key manually. Check that Hostenv detects restored access
-  and clears the error without requeuing work in the background. Repeat
-  with an existing SSH identity and check that Hostenv preserves it.
-- **Stage 1c.** Push a manual key fix while the webhook is absent. Select
-  **Check for updates** and confirm that the advice to add the key
-  disappears before review or deployment. Repeat with a key configured
-  for only one server, a configuration Hostenv cannot evaluate, a missing
-  branch and a failed lookup. Check that the page distinguishes each
-  outcome. Repeat with automatic deployments enabled and a missed
-  notification. In every case check that the working copy, deployment
-  records, queue and webhook settings remain unchanged.
+Use an existing provider connection. Start with two servers whose
+identities need verification and define the deployment key list outside
+`flake.nix` so that Hostenv can read it but cannot edit it automatically.
 
-### Tests for automatic setup in stage 5
+- **1b.01** After a failed preview the summary names the failure and
+  counts the outstanding servers. The first unfinished task opens. The
+  administrator can start with either key authorisation or identity
+  verification and completed tasks collapse.
+- **1b.02** The warning shows the setting to edit, **Copy public key**
+  and **View manual setup instructions**. The instructions identify the
+  repository, branch, working directory, commands and affected servers.
+  Copying preserves the whole key and confirms success. With clipboard
+  access blocked the administrator can still select it. Technical details
+  retain the original error and omit credentials.
+- **1b.03** Repeat with an existing service identity, then with none.
+  Preserve the existing identity and create a missing key only once.
+  Preview a supported edit, a key already present and a restricted key.
+  Only the first offers a new entry. Display the reviewed diff and reject
+  an attempt to push it after the branch advances.
+- **1b.04** For an unknown server, check the displayed address, port and
+  preferred key type. Copy the matching console command. Pasting a full
+  fingerprint or one complete output line permits comparison. A match
+  reveals a server-specific approval action. Only explicit approval
+  saves the key.
+- **1b.05** Paste a truncated value, two values and a value differing in
+  the middle. None permits approval. Edit a previously matching value
+  and check that approval becomes unavailable. Repeat without clipboard
+  access. Manual verification requires a deliberate confirmation against
+  the complete fingerprint.
+- **1b.06** Change a trusted key. The affected server appears first with
+  both fingerprints and a distinct replacement action. Change the key,
+  saved trust record or destination again during review. The server
+  rejects each stale submission. Repeat with an expired form, a missing
+  security token and a non-administrator. Trust and waiting work stay
+  unchanged in every rejected case.
+- **1b.07** Approve the correct host key while sign-in is refused. The
+  approval persists and the page directs the operator to authorise the
+  deployment key. Make the server unreachable. Show the address, last
+  successful check if available and an option to check again.
+- **1b.08** With identities verified, close the browser, restart the
+  service and repair access on one server at a time from the workstation.
+  Background checks discover both repairs, stop once access works and
+  clear the obsolete error. A background or manual access check neither
+  approves a key nor requeues work. With only one server ready, retry
+  a deployment to that server. The page explains what will run and a
+  request needing both servers stays on hold. Repeat with an empty
+  queue. The page offers an access check and no deployment retry.
+- **1b.09** Use the [browser scenarios](#usability-acceptance-tests) with
+  twenty servers. A status change during comparison preserves keyboard
+  focus, the expanded row and the pasted value. A changed destination
+  still requires a fresh comparison.
 
-Before enabling automatic deployments on connection, verify that the
-service can hold incoming work and recognise what the operator has
-already deployed.
+### Stage 1c acceptance criteria
 
-1. Test approval both before and after a manual deployment. Confirm that
-   a successful sign-in while the workstation controls deployments leaves
-   waiting work on hold. Close the browser, restart the service and check
-   that eligible work resumes once after transfer. Move an environment
-   while it waits and check that the retry uses its new server. Verify
-   that granting access alone starts no deployment.
-2. Review a manual fix and update the working copy without changing the
-   selected generation or deploying. Repeat with a conflicting local edit
-   and a push during review. Verify that the service neither loses work
-   nor performs it twice when notifications resume.
-3. Test a new connection, migration, insufficient permissions, a lost
-   GitLab reply and a push during setup. Check that retries leave one
-   registration. Connect another provider with automatic deployments off
-   and confirm that its project notifications still work. Verify that the
-   service checks each notification's credentials, project and branch.
-   If someone pushes during setup, their change should still deploy when
-   Hostenv publishes its own key change.
+Run each check from **Projects** and from the access page. Use the same
+branch with the webhook absent, then enabled with a missed notification.
+Keep a deployment waiting so that a change to the queue is observable.
 
-Use a test GitLab project and two disposable servers to check that an
-actual push waits for access and deploys the expected revision once the
-service controls deployments and both servers are ready.
+- **1c.01** Compare an unchanged branch, a newer remote commit, a local
+  commit missing from GitLab and divergent histories. Both pages show
+  the correct relationship, branch, compared revisions, last successful
+  check and automatic deployment setting. With automatic deployments
+  off, checking for updates is the primary repository action.
+- **1c.02** Push a correction for one of two servers while SSH still
+  refuses sign-in. Checking either page removes the obsolete advice for
+  that server on both pages without requiring a review. The second server
+  still needs the key. Repeat with a restricted key, then with both
+  servers configured. Existing restrictions remain visible and neither
+  configuration result implies successful access.
+- **1c.03** Restore SSH access before pushing the correction. Show
+  successful sign-in and identify the server at risk of losing access
+  on its next deployment. Neither fact confirms a deployment.
+- **1c.04** After a successful comparison, remove the remote branch,
+  interrupt a lookup and make the fetched configuration fail evaluation
+  in separate runs. Distinguish all three outcomes, retain the last
+  success as historical and identify the failing revision when known.
+  A successful retry clears only the resolved problem.
+- **1c.05** Finish two checks in reverse order. Repeat while changing
+  the configured branch, service key or working revision. Older results
+  cannot replace a newer result or dismiss a current warning. A failed
+  lookup cannot be reported as an up-to-date branch.
+- **1c.06** Compare the managed checkout, index, Git references,
+  reservations, accepted plan, deployment records, queue and webhook
+  settings before and after success and failure. The check changes only
+  observations and obsolete setup advice. Repeat while a deployment
+  advances the checkout and account separately for the worker's writes.
+
+### Stage 5 acceptance criteria
+
+Start after stages 1b, 1c and 4. Use a test GitLab project and two
+disposable servers for the complete connection and deployment. Simulate
+failures separately and record which checks used a substitute for GitLab.
+
+- **5.01** Before connection the administrator sees the GitLab account,
+  repository, branch and effect of a push on all servers. Connecting
+  registers one provider webhook and opens access setup. An unchanged
+  branch causes no activation. If migration is required, setup continues
+  after the reviewed migration is published.
+- **5.02** Connect without automatic deployments. No provider webhook
+  is created, manual checks work and project notifications still work
+  independently. Upgrading an existing provider preserves its settings.
+- **5.03** Fail cloning, then separately deny permission to register
+  the webhook. The first failure keeps the administrator on the connection
+  page. The second preserves the clone and lets access setup continue.
+  Correct the permission and retry without replacing the checkout or keys.
+  Lose the registration reply and restart. Reconciliation leaves one
+  registration, or requests review if several already match.
+- **5.04** Push during connection, then publish Hostenv's key change.
+  The branch check recovers the intervening update. Reject notifications
+  with incorrect credentials, project or branch. A valid delivery
+  survives restart while the workstation still controls deployments.
+- **5.05** Approve identities before and after a manual key deployment.
+  With access established but transfer pending, show where to finish the
+  transfer and keep hosted work on hold. With control transferred but
+  access missing, identify the affected servers and link to their checks.
+  When both conditions hold, eligible work resumes once. With no waiting
+  request, access checks start no deployment.
+- **5.06** Queue a request that needs only `node-a` and another that
+  needs both servers. With only `node-a` ready, the first proceeds and
+  the second stays pending. Move an environment while the second waits.
+  Trace the revised targets and required connections to the library.
+  The worker uses that decision unchanged. A stale exact review stops
+  for a new review.
+- **5.07** With automatic deployments off, review a pushed change and
+  select **Update working copy**. Only the clean working copy advances.
+  The accepted generation, latest reservations and confirmed deployments
+  remain intact. The page still shows which reviewed changes await
+  deployment. Repeat with local edits, conflicting history, a concurrent
+  push and a handoff pause. Each prevents the conflicting write.
+- **5.08** Select **Deploy changes** directly from review. Confirm that
+  the reviewed source and targets are used. Fail activation on one
+  server after updating the checkout. Show the successful update and
+  separate server results. Retry only outstanding work.
+- **5.09** Deliver a notification during review, again after a partial
+  local deployment and again after transfer. A request already running
+  keeps its identifier. The hosted worker skips the target verified
+  locally and completes only the remaining work. Repeat after success.
+  No activation repeats and a later push remains queued. Repairing
+  registration explains and processes the backlog without redeploying
+  completed work.
+- **5.10** Complete the [first connection and command-line scenarios](#usability-acceptance-tests).
+  The operator can identify outstanding work on either interface and
+  finish setup after leaving the browser.
 
 ### Usability acceptance tests
 
-Use the [three setup questions](#usability-criteria) to assess each
-scenario. Ask the administrator to explain what they see before giving
-them any help.
+Ask an administrator unfamiliar with Hostenv to answer the
+[three setup questions](#usability-criteria) without prompting. Record
+where they need help. Test both screens as they become available with
+a keyboard and at a width of 320 CSS pixels. Status must be clear without
+colour. Long addresses, keys and recovery instructions wrap without
+changing copied text. Only a diff or log may scroll horizontally.
 
-- **First connection.** Ask an administrator unfamiliar with Hostenv to
-  connect a test repository, recover from a failed preview and check
-  two servers. Give them a mismatched fingerprint for one server. They
-  should be able to identify which servers a push affects, explain why
-  the fingerprints matter and leave the mismatched key unapproved.
-- **Several problems at once.** Show a failed key preview and several
-  unverified servers in a list of twenty. The administrator should spot
-  the failure and the next action without opening a log. In the first
-  expanded row, they should find the comparison instructions before
-  encountering any action to trust the server. After a match, check
-  that the fingerprints remain more prominent than the approval button.
-- **Returning after several months.** Change one previously trusted
-  server's key. The administrator should reach that server directly from
-  **Projects**, see the old and new fingerprints together and recognise
-  why the change needs investigation. Completed setup tasks stay
-  collapsed.
-- **Finishing from the command line.** With server identities already
+- **Several problems at once (1b.09).** Show a failed key preview and
+  several unverified servers in a list of twenty. The administrator
+  should spot the failure and the next action without opening a log.
+  They should find the comparison instructions before any action to
+  trust the server. After a match, the fingerprints remain more prominent
+  than the approval button.
+- **Returning after several months (1b.09).** Change one previously
+  trusted server's key. The administrator should reach that server
+  directly from **Projects**, see the old and new fingerprints together
+  and recognise why the change needs investigation. Completed setup tasks
+  stay collapsed.
+- **First connection (5.10).** Connect a test repository, recover from
+  a failed preview and check two servers. Give the administrator a
+  mismatched fingerprint for one server. They should identify which
+  servers a push affects, explain why the fingerprints matter and leave
+  the mismatched key unapproved.
+- **Finishing from the command line (5.10).** With server identities
   verified, copy the public key and close the browser. Add the key,
   deploy from the workstation, authorise the transfer and publish the
-  correction. Check that the CLI reports the transfer and deployment
-  results. Hostenv should clear the obsolete error and resume only
-  outstanding work without asking the operator to reopen the page,
-  dismiss a warning or retry a deployment.
-
-In a browser, check both screens with a keyboard and at a width of 320 CSS
-pixels. Status must be clear without colour. Long addresses, keys and
-recovery instructions should wrap without changing copied text. Keep the
-proposed changes visible for review and logs under **Show technical
-details**. Where line breaks carry meaning, confine horizontal scrolling
-to the diff or log itself.
+  correction. The CLI reports the transfer and deployment results.
+  Hostenv clears the obsolete error and resumes only outstanding work
+  without asking the operator to reopen the page, dismiss a warning or
+  retry a deployment.
