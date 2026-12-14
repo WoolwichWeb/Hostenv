@@ -6,7 +6,9 @@
   providerTack ? null,
 }:
 let
-  raw = (import ../../lib/haskell-packages.nix pkgs).callCabal2nix "hostenv-provider-cli" sourceRoot { };
+  raw = (import ../../lib/haskell-packages.nix pkgs).callCabal2nix "hostenv-provider-cli" sourceRoot {
+    hostenv-provider-core = pkgs.callPackage ../hostenv-provider-core/package.nix { };
+  };
   unwrapped =
     if documentationEnabled then
       raw

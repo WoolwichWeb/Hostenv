@@ -8,6 +8,25 @@
 let
   inherit (pkgs) lib;
   inherit (pkgs.stdenv.hostPlatform) system;
+  # Keep Nix evaluation and the deployment decisions real. Only the
+  # connection to the application server and its activation are simulated.
+  deploymentTools = [
+    (pkgs.writeShellScriptBin "ssh" ''
+      script=$(cat)
+      case "$* $script" in
+        *"/etc/os-release"*) echo ID=nixos ;;
+        *"'id' '-u'"*) jq -er --arg name "$PROFILE" '.environments[$name].uid' generated/plan.json ;;
+        *) echo "Unexpected server check $* $script" >&2; exit 1 ;;
+      esac
+    '')
+    (pkgs.writeShellScriptBin "nix" ''
+      if [[ $1 == run && $2 == *#deploy-rs ]]; then
+        echo "''${!#}" > /root/activated
+      else
+        exec ${pkgs.nix}/bin/nix "$@"
+      fi
+    '')
+  ];
   infrastructure = {
     hostenv = inputs.self;
     inherit (inputs)
@@ -83,15 +102,8 @@ let
           provider = {
             hostenvHostname = "hosting.test";
             nodeSystems.node-a = "${system}";
+            nodeRemoteBuild.node-a = true;
             nodeFor.default = "node-a";
-          };
-          # Run the CLI already in the guest store when the service invokes
-          # nix run. The fixture's wrappers change the build inputs.
-          flake.apps = lib.mkForce {
-            "${system}".hostenv-provider = {
-              type = "app";
-              program = "${provider}/bin/hostenv-provider";
-            };
           };
           # Evaluate the real planner in the offline guest. Writing its three
           # outputs directly avoids building the guest's nixpkgs bootstrap.
@@ -300,13 +312,15 @@ pkgs.testers.runNixOSTest {
       environment.GIT_SSL_CAINFO = "/root/gitlab.crt";
       after = [ "postgresql.service" ];
       path = [
-        provider
+        pkgs.jq
+        pkgs.diffutils
+        pkgs.bind.dnsutils
         pkgs.git
         pkgs.nix
         pkgs.openssh
         tack
       ];
-      serviceConfig.ExecStart = "${service}/bin/hostenv-provider-service --config ${configFile}";
+      serviceConfig.ExecStart = "${pkgs.strace}/bin/strace -f -e execve -o /root/service.trace ${service}/bin/hostenv-provider-service --config ${configFile}";
     };
   };
   testScript = ''
@@ -428,6 +442,7 @@ pkgs.testers.runNixOSTest {
       grep -F 'diff --git a/flake.nix b/flake.nix' /root/provider.diff
       grep -F 'diff --git a/.tack/pins.toml b/.tack/pins.toml' /root/provider.diff
       git apply --check /root/provider.diff
+      hostenv-provider initialise
       hostenv-provider plan
       jq -e '.projectInputs == ["fixture__other", "fixture__site"]' generated/plan.json
       cp generated/plan.json /root/native-plan.json
@@ -436,6 +451,10 @@ pkgs.testers.runNixOSTest {
       git init --bare -qb main /root/provider-origin
       git remote add origin /root/provider-origin
       git push -u origin main
+      cd /root
+      mv provider native
+      git clone provider-origin provider
+      cd provider
       git remote set-url origin https://gitlab.test/example/provider.git
       git -C /root/provider-origin config http.receivepack true
       ${pkgs.openssl}/bin/openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=gitlab.test \\
@@ -545,6 +564,16 @@ pkgs.testers.runNixOSTest {
     controller.succeed("""
       set -eu
       cd /root/provider
+      systemctl stop provider-fixture.service
+      if grep -E '/(hostenv-provider|runghc|ghc)"|#hostenv-provider"' /root/service.trace; then
+        echo 'The migration started a provider command or compiler.' >&2
+        exit 1
+      fi
+      cd /root
+      mv provider hosted
+      git clone hosted provider
+      cd provider
+      hostenv-provider adopt
       cp .tack/pins.lock.json /root/initial-pins.json
       sha256sum flake.nix .tack/pins.toml .tack/pins.lock.json generated/* > /root/accepted.sha256
       printf 'throw "Broken Tack project fixture."\n' > /root/projects/other/.hostenv/hostenv.nix
@@ -578,6 +607,13 @@ pkgs.testers.runNixOSTest {
       test ! -e generated/flake.lock
       cmp flake.nix /root/migrated-flake.nix
       cmp generated/flake.nix /root/deployment-flake.nix
+      export PROFILE="''${app#env-}"
+      export PATH="${lib.makeBinPath deploymentTools}:$PATH"
+      hostenv-provider deploy --environment "$PROFILE" --expected-node node-a
+      selected=$(readlink -f .hostenv-provider/provider-plan)
+      grep -Fx "path:$selected?dir=generated#\\"node-a\\".\\"$PROFILE\\"" /root/activated
+      jq -e --arg plan "$selected" '.confirmed == $plan and .verification == "passed"' \
+        ".hostenv-provider/results/node-a.$PROFILE.json"
     """)
   '';
 }

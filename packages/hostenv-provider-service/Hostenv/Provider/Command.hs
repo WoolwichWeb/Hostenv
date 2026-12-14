@@ -31,18 +31,8 @@ import Hostenv.Provider.Gitlab (accessGitlabConnection)
 import Hostenv.Provider.Service (CommandError(..), CommandOutput(..), CommandRunner, CommandSpec(..))
 import qualified Hostenv.Provider.Service as Service
 
--- Pass cancelled destinations explicitly so an older CLI rejects the
--- deployment before it can restore a stale copy of the service.
 runCommand :: AppConfig -> CommandRunner
-runCommand cfg spec
-  | spec.cmdName == "nix"
-  , Just profile <- cfg.appServiceProfile
-  , "run" : ".#hostenv-provider" : "--" : "deploy" : options <- spec.cmdArgs
-  , all (`notElem` options) ["--environment", "--prepare-provider-handoff"] = do
-      nodes <- withDb cfg $ \conn -> query_ conn "SELECT node FROM provider_cancelled_destination"
-      let exclusions = concat [["--cancelled-handoff", profile <> "=" <> node] | Only node <- nodes]
-      runCommandSpec spec { Service.cmdArgs = spec.cmdArgs <> exclusions }
-  | otherwise = runCommandSpec spec
+runCommand _ = runCommandSpec
 
 runCommandSpec :: CommandRunner
 runCommandSpec = runWithEnvironment Nothing

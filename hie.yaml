@@ -1,8 +1,12 @@
 cradle:
   cabal:
-    - path: "packages/hostenv-provider-service"
-      component: "exe:hostenv-provider-service"
+    - path: "packages/hostenv-provider-core/test"
+      component: "test:operations"
+    - path: "packages/hostenv-provider-core"
+      component: "lib:hostenv-provider-core"
     - path: "packages/hostenv-provider-service/Test.hs"
       component: "test:hostenv-provider-service-tests"
+    - path: "packages/hostenv-provider-service"
+      component: "exe:hostenv-provider-service"
     - path: "packages/hostenv-provider"
       component: "exe:hostenv-provider"

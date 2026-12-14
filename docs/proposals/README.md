@@ -19,7 +19,7 @@ dependencies and acceptance criteria of each stage.
 
 | Stage | Deliverable | Suggested branch |
 | --- | --- | --- |
-| `[ ]` 1a | [Extract the shared provider library](#1a-extract-the-shared-provider-library) | `refactor/provider-operations` |
+| `[~]` 1a | [Extract the shared provider library](#1a-extract-the-shared-provider-library) | `refactor/provider-operations` |
 | `[~]` 1b | [Improve deployment access](#1b-improve-deployment-access) | `feature/provider-service-deployment-access` |
 | `[ ]` 1c | [Show provider repository status](#1c-show-provider-repository-status) | `feature/provider-service-repository-status` |
 | `[ ]` 2 | [Save deployment plans as generations](#2-save-deployment-plans-as-generations) | `feature/provider-plan-generations` |
@@ -93,6 +93,8 @@ The [stage 1a checks](provider-operation.md#stage-1a-acceptance-criteria)
 trace each deployment decision into the library, compare local and
 hosted requests and exercise the packaged service and worker without
 the provider CLI or a Haskell compiler at runtime.
+The [implementation report](provider-operation-assessment.md) records
+the evidence for each check.
 
 ### 1b. Improve deployment access
 

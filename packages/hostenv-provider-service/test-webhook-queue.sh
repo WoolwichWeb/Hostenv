@@ -6,6 +6,7 @@ scratch=$(mktemp -d /tmp/hostenv-webhook.XXXXXX)
 checkout=$scratch/checkout
 mkdir -p "$scratch/bin" "$scratch/repository" "$scratch/home"
 export HOME="$scratch/home"
+unset SSH_AUTH_SOCK
 export WEBHOOK_TEST_DIR="$scratch"
 export WEBHOOK_TEST_SERVICE="$service"
 export XDG_STATE_HOME="$scratch/local-state"
@@ -38,168 +39,172 @@ if [[ $* == 'eval --json --no-update-lock-file .#lib.provider.tackProjects' ]]; 
   cat "$d/tack-projects.json"
   exit
 fi
-case "$PWD" in
-  "$d/checkout"|"$d/managed-checkout"|"$d/imported-checkout"|*/hostenv-provider-publication-*/checkout|*/deployment-key-*) ;;
-  *) exit 9 ;;
+case "$*" in
+  'run .#hostenv-provider '*) echo "Unexpected provider CLI" >&2; exit 99 ;;
 esac
-case " $* " in
-  *' -- retire-provider-source '*)
-    [[ "$PWD" == "$d/imported-checkout" && "$5" == "$(git rev-parse HEAD)" ]]
-    [[ "$6 $7 $8 $9 ${10}" == 'main node1 node2 --webhook-host hosting.test' ]]
-    [[ "$HOSTENV_SIGNING_KEY_FILE" == "$d/destination-state/nix-signing/secret.key" ]]
-    [[ $(cat "$HOSTENV_SIGNING_KEY_FILE") == 'fixture signing key' ]]
-    touch "$d/retirement-started"
-    while [[ ! -e "$d/allow-retirement" ]]; do sleep .05; done
-    touch "$d/source-retired"
-    ;;
-  *' flake prefetch --refresh -- gitlab:fixture/private?host=gitlab.example.test ')
-    [[ "$PWD" == "$d/imported-checkout" ]]
-    test -d "$XDG_CACHE_HOME"
+if [[ $1 == --extra-experimental-features ]]; then
+  shift 2
+  case "$*" in
+    *'#lib.provider.pinBackend') echo tack ;;
+    *'#lib.provider.tackProjects')
+      if [[ -e $d/missing-input ]]; then echo '{"manual__site":{}}'; else echo '{"acme__site":{},"manual__site":{}}'; fi ;;
+    *'#lib.provider.tackPinDeclarations.'*) echo '{}' ;;
+    *'builtins.currentSystem') echo x86_64-linux ;;
+    'config show max-jobs') echo 2 ;;
+    'hash file '*) sha256sum "${!#}" | cut -d' ' -f1 ;;
+    'store add-path '*)
+      store=$(mktemp -d "$d/store.XXXXXX")
+      cp -R "${!#}/." "$store/"
+      echo "$store" ;;
+    *'#deploy.nodes --apply builtins.attrNames')
+      {
+        path=${5#path:}
+        rm -f "${path%%\?*}/attempt"
+        jq -c '.nodes | keys' "${path%%\?*}/generated/plan.json"
+      } ;;
+    *'.drvPath') echo checked ;;
+    *'.state') echo "$PWD/generated/state.json" ;;
+    *'.flake') echo "$PWD/flake.nix" ;;
+    *'.plan')
+      if [[ ! -f .git/base-plan ]]; then cp generated/plan.json .git/base-plan; fi
+      cp .git/base-plan .git/evaluated
+      if [[ -e "$d/access-plan" ]]; then cp "$d/access-plan" .git/evaluated; fi
+      if [[ -e .git/project ]]; then
+        jq --arg input "$(cat .git/project)" --slurpfile update "$d/candidate-plan.json" '
+          . as $original | $update[0] as $new |
+          .nodes = $new.nodes | .nodeConnections = $new.nodeConnections |
+          .environments = ((.environments | with_entries(select(.value.providerInput != $input))) +
+            ($new.environments | with_entries(select(.value.providerInput == $input))))' .git/base-plan > .git/evaluated
+        if [[ -e $d/project-fleet && ! -e $d/test-worker-handoff ]]; then
+          jq '.nodes.node2 = {}' .git/evaluated >.git/tmp && mv .git/tmp .git/evaluated
+        fi
+      fi
+      if [[ -f "$d/managed-state/deployment-ssh/id_ed25519.pub" && ! -f "$d/omit-deployment-key" ]]; then
+        key=$(cut -d' ' -f1,2 "$d/managed-state/deployment-ssh/id_ed25519.pub")
+        if grep -Fq "\"$key\"" flake.nix; then
+          jq --arg key "$key" '.nodes.node1.provider.deployPublicKeys |= ((. + [$key]) | unique)' .git/evaluated >.git/tmp && mv .git/tmp .git/evaluated
+        fi
+      fi
+      if grep -q 'fixture__new' .tack/pins.toml; then
+        cp .tack/pins.toml "$d/registration-pins"
+        jq '.environments.registration = {providerInput:"fixture__new", node:"node1", hostenv:{organisation:"fixture", project:"new"}}' .git/evaluated >.git/tmp && mv .git/tmp .git/evaluated
+      fi
+      jq -f "$d/complete.jq" .git/evaluated >.git/output
+      if [[ -e $d/truncate ]]; then printf '{"nodes":' >.git/output; fi
+      echo "$PWD/.git/output" ;;
+    *) echo "Unexpected Nix operation $*" >&2; exit 9 ;;
+  esac
+  exit
+fi
+case "$*" in
+  *'flake prefetch --refresh -- gitlab:fixture/private?host=gitlab.example.test')
+    [[ "$PWD" == "$d/imported-checkout" && -d "$XDG_CACHE_HOME" ]]
     if [[ ! -e "$d/allow-private-pin" ]]; then
       printf '%s\n' 'Private repository returned HTTP 403 in the fixture.' >&2
       exit 1
-    fi
-    ;;
-  *' -- cutover-provider-handoff --ticket '*)
-    [[ $(stat -c '%a' "$6") == 600 ]]
-    [[ $(jq -er .revision "$6") == "$(git rev-parse HEAD)" ]]
-    if [[ -e "$d/dns-rolled-back" ]]; then
-      [[ ${7:-} == --verify-only ]] || exit 9
-      echo 'Webhook DNS points back to the old server.' >&2
-      exit 1
-    fi
-    touch "$d/cutover-started"
-    while [[ ! -e "$d/allow-cutover" ]]; do sleep .05; done
-    ;;
-  ' run .#hostenv-provider -- plan ')
-    if [[ "$PWD" == */deployment-key-* ]]; then
-      if [[ -e "$d/access-plan" ]]; then
-        cp "$d/access-plan" generated/plan.json
-        exit
-      fi
-      if [[ ! -e "$d/omit-deployment-key" ]] &&
-         grep -Fq "\"$(cut -d' ' -f1,2 "$d/managed-state/deployment-ssh/id_ed25519.pub")\"" flake.nix; then
-        jq --arg key "$(cut -d' ' -f1,2 "$d/managed-state/deployment-ssh/id_ed25519.pub")" \
-          '.nodes.node1.provider.deployPublicKeys += [$key]' generated/plan.json > generated/next.json
-        mv generated/next.json generated/plan.json
-      fi
-      exit
-    fi
-    test "$PWD" != "$d/checkout"
-    cp .tack/pins.toml "$d/registration-pins"
-    jq '.environments.registration = {providerInput:"fixture__new", node:"node1", hostenv:{organisation:"fixture", project:"new"}}' \
-      generated/plan.json > generated/next.json
-    mv generated/next.json generated/plan.json
-    git add -- generated/plan.json ;;
-  ' run .#hostenv-provider -- plan --update-projects '*)
-    test "$7" = --webhook-project
-    test "$6" = "$8"
-    test "$#" = 8
-    case "$6" in
-      acme__site) org=acme ;;
-      manual__site) org=manual ;;
-      *) exit 9 ;;
-    esac
-    if [[ -e "$d/plan-failure" && $6 == manual__site ]]; then
-      echo 'Could not read the manual project in the fixture.' >&2
-      exit 1
-    fi
-    if [[ -e "$d/missing-input" ]]; then
-      printf 'Provider input %s is missing from flake.nix.\n' "$6" >&2
-      exit 2
-    fi
-    cp "$d/candidate-plan.json" generated/plan.json
-    cp "$d/lock-content" .tack/pins.lock.json
-    if [[ "$PWD" == */hostenv-provider-publication-*/checkout ]]; then
-      git add -- generated/plan.json .tack/pins.lock.json
-    fi
-    if [[ -e "$d/project-fleet" ]]; then
-      printf '[]\n'
-    else
-      jq -c --arg org "$org" '[.environments[] | select(.hostenv.organisation == $org) | .node] | unique' generated/plan.json
     fi ;;
-  *' -- deploy --prepare-provider-handoff '*)
-    [[ $(stat -c '%a' "$6") == 600 ]]
-    [[ $(jq -er .revision "$6") == "$(git rev-parse HEAD)" ]]
-    [[ $(jq -er .destination "$6") == node2 ]]
-    if [[ ! -e "$d/provision-handoff" ]]; then
-      printf 'The fixture could not activate the destination.\n' >&2
-      exit 41
-    fi
-    (umask 077; jq '{handoff, revision, tokenHash, ownershipHash}' "$6" > "$d/destination-reservation.json")
-    ;;
-  *' -- deploy --node node1 --cancelled-handoff main=node2 '|*' -- deploy --signing-key-file '*' --cancelled-handoff main=node2 ')
-    if [[ -e "$d/abandoned-copy" ]]; then
-      git rev-parse HEAD >> "$d/incomplete-attempts"
-      echo "Deployment incomplete. Skipped node2 because a cancelled move left a copy of main there." >&2
-      exit 4
-    fi
-    ;;&
-  *' -- deploy --node node1 '*|*' -- deploy --environment main --expected-node node1 ')
-    printf '%s\n' 'attempt' >> "$d/deployments"
-    if [[ "$PWD" == "$d/managed-checkout" || "$PWD" == */hostenv-provider-publication-*/checkout ]]; then
-      git rev-parse HEAD >> "$d/deployment-commits"
-    fi
-    if [[ -e "$d/project-discovery" ]] && ! ssh -- deploy@discovery.test true; then
-      exit 1
-    fi
-    if [[ -e "$d/escalate-project" ]]; then
-      printf '%s\n' 'The migration source is on another node. Run an unfiltered deploy.' >&2
-      exit 3
-    fi
-    if [[ -e "$d/offered-key.pub" ]] && ! grep -Fq "$(cut -d' ' -f2 < "$d/offered-key.pub")" "$HOME/.ssh/known_hosts" 2>/dev/null; then
-      printf 'Host key verification failed.\n' >&2
-      exit 1
-    fi
-    if [[ -e "$d/fail" ]]; then
-      printf '%s\n' 'Deployment failed in the fixture.' >&2
-      exit 1
-    fi
-    while [[ -e "$d/hold" ]]; do sleep .05; done ;;
-  *' -- deploy --node node2 ')
-    printf '%s\n' 'An earlier node failed in the fixture.' >&2
-    exit 1 ;;
-  *' -- deploy --node node3 ')
-    printf '%s\n' 'The migration source is on another node. Run an unfiltered deploy.' >&2
-    exit 3 ;;
-  *' -- deploy --node node4 ')
-    printf '%s\n' 'unexpected node4 deployment' >> "$d/deployments" ;;
-  *' -- deploy '|*' -- deploy --signing-key-file '*)
-    if [[ -e "$d/provision-handoff" ]]; then
-      [[ " $* " != *' --cancelled-handoff main=node2 '* ]]
-      test -e "$d/source-retired"
-      test "$(jq -er .environments.preview.fixtureRevision generated/plan.json)" = after
-    fi
-    if [[ "$PWD" == */hostenv-provider-publication-*/checkout ]]; then
-      signing_key=${HOSTENV_SIGNING_KEY_FILE:-secrets/signing/secret.key}
-      test "$5" = --signing-key-file
-      if [[ -e "$d/provision-handoff" ]]; then
-        test "$6" = "$d/destination-state/nix-signing/secret.key"
-      else
-        test "$6" = "$d/managed-checkout/$signing_key"
+  'eval '*'.drvPath'|'eval '*'#deploy.nodes --apply '*) echo checked ;;
+  'run path:'*'#deploy-rs '*)
+    path=${2#path:}; store=${path%%\?*}
+    target=${!#}; target=${target##*#}
+    echo "$target" >> "$d/activated"
+    if [[ ! -e "$store/generated/provider-revision" ]]; then
+      if [[ $target == '"node1"."system"' ]]; then
+        touch "$d/retirement-started"
+        while [[ ! -e "$d/allow-retirement" ]]; do sleep .05; done
+        touch "$d/source-retired"
+      elif [[ ! -e "$d/provision-handoff" ]]; then
+        echo 'The fixture could not activate the destination.' >&2; exit 41
       fi
-      test -f "$6"
+      exit 0
     fi
-    if [[ "$PWD" == "$d/managed-checkout" || "$PWD" == */hostenv-provider-publication-*/checkout ]]; then
-      git rev-parse HEAD >> "$d/fleet-deployment-commits"
+    revision=$(cat "$store/generated/provider-revision")
+    if [[ "$target" == '"node1"."system"' || "$target" == '"node1"."main"' || "$target" == '"node1"."manual"' ]]; then
+      if [[ -e "$store/attempt" ]]; then exit 0; fi
+      touch "$store/attempt"
+      if [[ -e "$d/abandoned-copy" ]]; then echo "$revision" >> "$d/incomplete-attempts"; fi
+      if [[ -e "$d/managed-checkout" || -e "$d/imported-checkout" ]]; then
+        if [[ -e "$d/project-fleet" || $(psql -h "$d" -d hostenv_managed -X -qAt -c "SELECT count(*) FROM provider_branch_deployment WHERE attempted_commit = '$revision'") == 1 ]]; then
+        echo "$revision" >> "$d/fleet-deployment-commits"
+        if [[ -e "$d/fail-fleet" ]]; then echo 'Fleet deployment failed in the fixture.' >&2; rm "$store/attempt"; exit 1; fi
+        while [[ -e "$d/hold-fleet" ]]; do sleep .05; done
+        if [[ -e "$d/provision-handoff" ]]; then
+          test -e "$d/source-retired"
+          test "$(jq -er .environments.preview.fixtureRevision "$store/generated/plan.json")" = after
+          echo "$revision" >> "$d/handoff-deployment-commits"
+          printf 'finished\n' > "$d/destination-generation"
+        fi
+      else
+        echo attempt >>"$d/deployments"
+        echo "$revision" >>"$d/deployment-commits"
+        if [[ -e "$d/escalate-project" ]]; then rm "$store/attempt"; exit 3; fi
+        if [[ -e "$d/fail" ]]; then rm "$store/attempt"; echo 'Deployment failed in the fixture.' >&2; exit 1; fi
+        while [[ -e "$d/hold" ]]; do sleep .05; done
+      fi
+    else
+      echo attempt >> "$d/deployments"
+      if [[ -e "$d/fail" ]]; then rm "$store/attempt"; exit 1; fi
+      while [[ -e "$d/hold" ]]; do sleep .05; done
     fi
-    if [[ -e "$d/project-discovery" ]] && ! ssh -- deploy@discovery.test true; then
-      exit 1
     fi
-    printf '%s\n' 'Unfiltered deployment in the fixture.' >&2
-    if [[ -e "$d/fail-fleet" ]]; then
-      printf '%s\n' 'Fleet deployment failed in the fixture.' >&2
-      exit 1
-    fi
-    while [[ -e "$d/hold-fleet" ]]; do sleep .05; done
-    if [[ -e "$d/provision-handoff" ]]; then
-      git rev-parse HEAD >> "$d/handoff-deployment-commits"
-      printf 'finished\n' > "$d/destination-generation"
-    fi
-    ;;
-  *) exit 9 ;;
+    if [[ "$target" == '"node2"."system"' && -e "$d/node2-failure" ]]; then exit 3; fi ;;
+  *) echo "Unexpected nix command $*" >&2; exit 9 ;;
 esac
 MOCK
+for tool in nix-store nix-env ssh dig; do printf '#!%s\n' "$BASH" > "$scratch/bin/$tool"; done
+cat >> "$scratch/bin/nix-store" <<'MOCK'
+ln -s "$2" "$4"
+MOCK
+cat >> "$scratch/bin/nix-env" <<'MOCK'
+ln -sfn "$4" "$2"
+MOCK
+cat > "$scratch/complete.jq" <<'JQ'
+.hostenvHostname = "hosting.test" |
+.projectInputs = ["acme__site","manual__site","fixture__new"] |
+.nodes //= {node1:{}} |
+.nodeRemoteBuild = {node1:true,node2:true,node3:true,node4:true} |
+.environments |= with_entries(.key as $name |
+  .value.providerInput //= (.value.hostenv.organisation + "__site") |
+  .value.hostenv.userName = $name |
+  .value.hostenv.runtimeDir = ("/run/" + $name) |
+  .value.hostenv.hostname = ($name + ".hosting.test") |
+  .value.uid = (2000 + (["main","preview","manual","foreign","imported","registration","extra","move","skipped"] | index($name) // 9))) |
+reduce .environments[].node as $node (.; .nodes[$node] //= {})
+JQ
+cat >> "$scratch/bin/dig" <<'MOCK'
+d=$WEBHOOK_TEST_DIR
+echo ';; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 1'
+case " $* " in
+  *' NS '*) echo 'hosting.test. 60 IN NS ns1.hosting.test.' ;;
+  *' renamed.hosting.test CNAME '*) echo 'renamed.hosting.test. 60 IN CNAME node1.hosting.test.' ;;
+  *' hosting.test CNAME '*)
+    node=node1
+    if [[ -e $d/cutover-started && ! -e $d/dns-rolled-back ]]; then node=node2; fi
+    echo "hosting.test. 60 IN CNAME $node.hosting.test." ;;
+esac
+MOCK
+cat > "$scratch/ssh-core" <<'MOCK'
+d=$WEBHOOK_TEST_DIR
+if [[ $1 != -G && ${!#} != true && "$*" != *hostenv-provider-handoff* ]] || [[ $* == *--check-handoff-owner* || $* == *handoff-reservation.json* ]]; then
+  script=$(cat)
+  echo "$* $script" >> "$d/ssh-trace"
+  case "$* $script" in
+    *--check-handoff-owner*)
+      touch "$d/cutover-started"
+      while [[ ! -e "$d/allow-cutover" ]]; do sleep .05; done
+      echo hosting.test ;;
+    *handoff-reservation.json*) head -n1 <<< "$script" > "$d/destination-reservation.json" ;;
+    *'/etc/os-release'*) echo ID=nixos ;;
+    *"'id' '-u'"*) echo 2000 ;;
+    *"'getent' 'passwd'"*)
+      if [[ -e $d/abandoned-copy && "$*" == *node2* ]]; then echo 'main:x:2000:100::/home/main:/bin/sh'; fi ;;
+    *migration-handoffs*'sudo cat'*) exit 95 ;;
+  esac
+  exit 0
+fi
+MOCK
+echo 'source "$WEBHOOK_TEST_DIR/ssh-core"' >>"$scratch/bin/ssh"
+chmod +x "$scratch/bin/"*
 printf '%s\n' '{}' > "$scratch/tack-projects.json"
 chmod +x "$scratch/bin/nix"
 export PATH="$scratch/bin:$PATH"
@@ -208,13 +213,27 @@ printf '{}\n' > "$scratch/repository/flake.nix"
 mkdir "$scratch/repository/.tack"
 printf '{}\n' > "$scratch/repository/.tack/default.nix"
 printf '[inputs]\n' > "$scratch/repository/.tack/pins.toml"
-printf '{}\n' > "$scratch/repository/.tack/pins.lock.json"
+printf '{"imported__alias":{"rev":"initial"},"env-main":{"rev":"initial"},"env-manual":{"rev":"initial"},"env-imported":{"rev":"initial"},"env-foreign":{"rev":"initial"},"manual__site":{"rev":"initial"},"acme__site":{"rev":"initial"}}\n' > "$scratch/repository/.tack/pins.lock.json"
 printf '#!%s\n' "$BASH" > "$scratch/bin/tack"
 cat >> "$scratch/bin/tack" <<'MOCK'
 set -euo pipefail
 if [[ "$*" == 'update -- fixture__new' ]]; then
   jq '.fixture__new = {rev:"abc"}' .tack/pins.lock.json > .tack/update.json
   mv .tack/update.json .tack/pins.lock.json
+elif [[ "$*" == 'update -- acme__site' || "$*" == 'update -- manual__site' ]]; then
+  d=$WEBHOOK_TEST_DIR
+  if [[ -e "$d/plan-failure" && $3 == manual__site ]]; then
+    echo 'Could not read the manual project in the fixture.' >&2; exit 1
+  fi
+  echo "$3" > .git/project
+  jq --arg key "$3" --slurpfile change "$d/lock-content" '.[$key] = $change[0]' .tack/pins.lock.json > .git/new-lock
+  mv .git/new-lock .tack/pins.lock.json
+elif [[ "$*" == 'update -- env-'* ]]; then
+  shift 2
+  for name in "$@"; do
+    jq --arg key "$name" '.[$key] //= {rev:"initial"}' .tack/pins.lock.json > .git/new-lock
+    mv .git/new-lock .tack/pins.lock.json
+  done
 else
   printf 'tack 2.0.0\n'
 fi
@@ -227,12 +246,17 @@ git -C "$scratch/repository" -c user.name='Test' -c user.email='test@example.tes
 git clone --quiet "$scratch/repository" "$checkout"
 git -C "$scratch/repository" config receive.denyCurrentBranch updateInstead
 save_fixture_plan() {
+  jq -f "$scratch/complete.jq" "$checkout/generated/plan.json" > "$scratch/complete"
+  mv "$scratch/complete" "$checkout/generated/plan.json"
   git -C "$checkout" add -- generated
   git -C "$checkout" -c user.name=Fixture -c user.email=fixture@example.test commit -qm "$1"
   git -C "$checkout" push -q "$scratch/repository" main
 }
 mkdir "$checkout/generated"
+cp "$checkout/flake.nix" "$checkout/generated/flake.nix"
 printf '%s\n' '{"environments":{"main":{"node":"node1","canonicalHost":"hosting.test","virtualHosts":{"hosting.test":{}},"hostenv":{"organisation":"acme","project":"site","projectNameHash":"current-env"}},"manual":{"node":"node1","hostenv":{"organisation":"manual","project":"site","projectNameHash":"manual-env"}},"foreign":{"node":"node1","hostenv":{"organisation":"manual","project":"site","projectNameHash":"foreign-env"}}}}' > "$scratch/candidate-plan.json"
+jq -f "$scratch/complete.jq" "$scratch/candidate-plan.json" >"$scratch/complete"
+mv "$scratch/complete" "$scratch/candidate-plan.json"
 touch "$scratch/deployments" "$scratch/nix.log" "$scratch/service.log"
 
 initdb -D "$scratch/db" --no-locale -A trust > "$scratch/init.log"
@@ -689,7 +713,8 @@ form="pin=imported__alias&host=$gitlab_host&repository=fixture/subgroup/imported
   fail "A stale confirmation could register a different repository."
 jq '.environments.imported = {providerInput: "imported__alias", node: "node1", hostenv: {organisation: "acme", project: "imported"}}' \
   "$checkout/generated/plan.json" > "$scratch/imported-plan.json"
-cp "$scratch/imported-plan.json" "$checkout/generated/plan.json"
+jq -f "$scratch/complete.jq" "$scratch/imported-plan.json" > "$checkout/generated/plan.json"
+cp "$checkout/generated/plan.json" "$scratch/imported-plan.json"
 save_fixture_plan "Save the imported project."
 cp "$checkout/.tack/pins.toml" "$scratch/imported-manifest"
 cp "$checkout/.tack/pins.lock.json" "$scratch/imported-lock"
@@ -766,36 +791,25 @@ if ! printf 'protocol=https\nhost=gitlab.test\npath=acme/site\n\n' |
   fail "Git could not read the generated OAuth credential outside the checkout."
 fi
 
-jq '.environments += {
-      extra: (.environments.main | .node = "node2"),
-      move: (.environments.main | .node = "node3"),
-      skipped: (.environments.main | .node = "node4")
-    }' \
-  "$checkout/generated/plan.json" > "$scratch/candidate-plan.json"
-fleet_log_start=$(wc -l < "$scratch/service.log")
+# An external deployment failure (including status 3) never widens scope.
+touch "$scratch/fail"
+: > "$scratch/activated"
 token_delivery 202 "$address" db-token
+wait_for queued_for_retry
+[[ $(cat "$scratch/activated") == '"node1"."main"' ]] ||
+  fail "The failed profile request ran another deployment."
+rm "$scratch/fail"
+db -c 'UPDATE webhook_events SET available_at = now()'
 wait_for queue_empty
-tail -n "+$((fleet_log_start + 1))" "$scratch/service.log" > "$scratch/fleet.log"
-awk '
-  /acme\/site on node1 succeeded/ { success = NR }
-  /acme\/site on node2 failed/ { failure = NR }
-  /An earlier node failed in the fixture/ { error = NR }
-  /Deployment on node3 needs a deployment across all servers/ { handoff = NR }
-  /The migration source is on another node. Run an unfiltered deploy/ { guidance = NR }
-  END { exit !(success && success < failure && failure < error && error < handoff && handoff < guidance) }
-' "$scratch/fleet.log" ||
-  fail "The worker did not log earlier node results and the CLI instructions in deployment order."
-grep -Fxq 'run .#hostenv-provider -- deploy' "$scratch/nix.log" &&
-  deployments 6 || fail "The worker did not switch to the fleet deploy after finding a cross-node migration."
 
 cp "$checkout/.tack/pins.lock.json" "$scratch/accepted.lock"
 touch "$scratch/missing-input"
 : > "$scratch/nix.log"
 token_delivery 202 "$address" db-token
 wait_for queue_empty
-grep -Fq 'Provider input acme__site is missing from flake.nix' "$scratch/service.log" ||
+grep -Fq 'Project acme__site is missing from the Tack projects group' "$scratch/service.log" ||
   fail "The worker did not report the missing project input."
-[[ $(wc -l < "$scratch/nix.log") == 1 ]] ||
+! grep -Fq "#deploy-rs" "$scratch/nix.log" ||
   fail "The worker continued planning or deploying after finding that the project input was missing."
 cmp "$scratch/accepted.lock" "$checkout/.tack/pins.lock.json" || fail "The worker published a lock for a missing project input."
 # A later project must not displace a failure that occurred before publication.
@@ -817,8 +831,114 @@ rm "$scratch/plan-failure"
   fail "The administrator could not retry the earlier project failure."
 wait_for queue_empty
 
-# Exercise the approval flow against a local SSH fixture and the real queue.
 rm "$scratch/missing-input"
+# The service keeps its process and accepted plan across a failed validation.
+records="$checkout/.hostenv-provider"
+selected="$records/provider-plan"
+saved=$(readlink -f "$selected")
+: > "$scratch/activated"
+cp "$scratch/candidate-plan.json" "$scratch/valid-plan"
+jq '.environments.main.deploymentVerification.enable = "invalid"' "$scratch/valid-plan" > "$scratch/candidate-plan.json"
+token_delivery 202 "$address" db-token
+wait_for queued_for_retry
+[[ $(db -c "SELECT failure LIKE '%Validation failed%deploymentVerification%' FROM webhook_events") == t &&
+   $(readlink -f "$selected") == "$saved" && ! -s "$scratch/activated" ]] ||
+  fail "Failed validation changed the selection or did not report the health setting."
+retry_now() { db -c 'UPDATE webhook_events SET available_at = now()'; }
+before_commit=$(git -C "$scratch/repository" rev-parse main)
+touch "$scratch/truncate"
+retry_now
+wait_for queued_for_retry
+[[ $(git -C "$scratch/repository" rev-parse main) == "$before_commit" &&
+   $(readlink -f "$selected") == "$saved" && ! -s "$scratch/activated" &&
+   $(db -c "SELECT failure LIKE '%Validation failed%' FROM webhook_events") == t ]] ||
+  fail "The worker accepted a truncated plan or failed to report the validation error."
+rm "$scratch/truncate"
+# A failed verification must leave the previous confirmation available.
+real_curl=$(command -v curl)
+printf '#!%s\n' "$BASH" > "$scratch/bin/curl"
+cat >> "$scratch/bin/curl" <<'MOCK'
+if [[ "$*" == *health.test* ]]; then
+  if [[ -e "$WEBHOOK_TEST_DIR/failed-check" ]]; then echo "Health fixture unavailable" >&2; exit 7; fi
+  printf 'ready\n__HOSTENV_PROVIDER_HTTP_STATUS__:200\n'
+else
+  exec "$WEBHOOK_TEST_DIR/http-client" "$@"
+fi
+MOCK
+ln -s "$real_curl" "$scratch/http-client"
+chmod +x "$scratch/bin/curl"
+jq '.environments.main.deploymentVerification.checks = [{request:{virtualHost:"health.test"}}]' "$scratch/valid-plan" > "$scratch/candidate-plan.json"
+touch "$scratch/failed-check"
+result="$records/results/node1.main.json"
+confirmed=$(jq -r .confirmed "$result")
+retry_now
+wait_for queued_for_retry
+jq -e --arg old "$confirmed" '.activation=="succeeded" and .verification=="failed" and .confirmed==$old and .generation!=$old' "$result" &&
+  [[ $(db -c "SELECT failure LIKE '%Verification failed%Health fixture unavailable%' FROM webhook_events") == t &&
+     $(cat "$scratch/activated") == '"node1"."main"' ]] ||
+  fail "The failed health check lost the activation, the previous confirmation or the curl error."
+rm "$scratch/failed-check"
+retry_now
+wait_for queue_empty
+kill -0 "$service_pid" && jq -e '.verification=="passed" and .confirmed==.generation' "$result" ||
+  fail "The same worker did not complete the next verification."
+mv "$scratch/valid-plan" "$scratch/candidate-plan.json"
+token_delivery 202 "$address" db-token
+wait_for queue_empty
+rm "$scratch/bin/curl"
+
+# Store a later accepted revision without activating it, as another
+# publisher would do while the request was waiting for review.
+accept_fixture() {
+  git -C "$checkout" add -- .tack/pins.lock.json generated/plan.json
+  git -C "$checkout" -c user.name=Fixture -c user.email=fixture@example.test commit -qm "$1"
+  git -C "$checkout" push -q "$scratch/repository" main
+}
+hold_retry() {
+  : > "$scratch/activated"
+  retry_now
+  wait_for queued_for_retry
+  [[ ! -s "$scratch/activated" && $(db -c "SELECT failure LIKE '%$1%' FROM webhook_events") == t ]] ||
+    fail "The retry did not stop before activation and identify $1."
+}
+touch "$scratch/fail"
+token_delivery 202 "$retry_address" db-token
+wait_for queued_for_retry
+rm "$scratch/fail"
+saved_targets=$(db -c 'SELECT targets FROM provider_publication')
+[[ $(jq -r '.tag' <<<"$saved_targets") == Servers ]] || fail "The two-profile project did not request its server."
+db -c "UPDATE provider_publication SET targets = jsonb_build_object('tag', 'UnknownRequest')"
+hold_retry "saved request"
+db -c "UPDATE provider_publication SET targets = '$saved_targets'"
+cp "$checkout/.tack/pins.lock.json" "$scratch/before-neighbour"
+jq '.["env-main"].rev = "unpublished-application"' "$scratch/before-neighbour" > "$checkout/.tack/pins.lock.json"
+accept_fixture "Accept another application revision on the same server."
+hold_retry "acme__site"
+cp "$scratch/before-neighbour" "$checkout/.tack/pins.lock.json"
+accept_fixture "Restore the confirmed application revision."
+retry_now
+wait_for queue_empty
+grep -Fq '"node1"."system"' "$scratch/activated" ||
+  fail "Restoring the neighbour's application did not allow the server retry."
+
+touch "$scratch/fail"
+token_delivery 202 "$address" db-token
+wait_for queued_for_retry
+rm "$scratch/fail"
+cp "$checkout/generated/plan.json" "$scratch/before-profile-retry"
+jq '.nodes.node1.nginx = "changed"' "$scratch/before-profile-retry" > "$checkout/generated/plan.json"
+accept_fixture "Change the server settings only."
+hold_retry "system configuration"
+jq '.environments.main.requiredSecretFiles = ["app_key"]' "$scratch/before-profile-retry" > "$checkout/generated/plan.json"
+accept_fixture "Change the required secret files only."
+hold_retry "required secret files"
+cp "$scratch/before-profile-retry" "$checkout/generated/plan.json"
+accept_fixture "Restore the profile deployment requirements."
+retry_now
+wait_for queue_empty
+[[ $(cat "$scratch/activated") == '"node1"."main"' ]] || fail "The profile retry changed scope."
+
+# Exercise the approval flow against a local SSH fixture and the real queue.
 ssh-keygen -q -t ed25519 -N "" -f "$scratch/first-key"
 ssh-keygen -q -t ed25519 -N "" -f "$scratch/rotated-key"
 ssh-keygen -q -t ed25519 -N "" -f "$scratch/later-key"
@@ -871,6 +991,9 @@ if [[ ${!#} == *'hostenv-provider-handoff --receive-handoff-delivery'* ]]; then
   fi
   exit 0
 fi
+if [[ "$*" != *"@discovery.test"* && ! -e "$WEBHOOK_TEST_DIR/offered-key.pub" ]] || [[ -e "$WEBHOOK_TEST_DIR/test-worker-handoff" ]]; then
+  source "$WEBHOOK_TEST_DIR/ssh-core"
+fi
 host=backend.test
 for arg in "$@"; do
   case "$arg" in
@@ -907,6 +1030,7 @@ elif [[ -e "$WEBHOOK_TEST_DIR/ssh-auth-fails" ]]; then
   printf 'Permission denied (publickey).\n' >&2
   exit 255
 fi
+source "$WEBHOOK_TEST_DIR/ssh-core"
 MOCK
 printf '#!%s\n' "$BASH" > "$scratch/bin/ssh-keyscan"
 cat >> "$scratch/bin/ssh-keyscan" <<'MOCK'
@@ -1089,7 +1213,7 @@ start_service
 : > "$scratch/nix.log"
 touch "$scratch/hold"
 token_delivery 202 "$address" db-token
-wait_for grep -Fxq 'run .#hostenv-provider -- deploy --environment main --expected-node node1' "$scratch/nix.log"
+wait_for grep -Fq '#"node1"."main"'  "$scratch/nix.log"
 stop_service
 printf 'new\n' > "$scratch/worker-generation.next"
 mv "$scratch/worker-generation.next" "$scratch/worker-generation"
@@ -1101,8 +1225,8 @@ rm "$scratch/hold"
 wait_for queue_empty
 wait "$worker_pid" || fail "The worker could not finish the delivery before picking up its new generation."
 worker_pid=
-[[ $(grep -c -- '-- deploy --environment main --expected-node node1' "$scratch/nix.log") == 1 ]] &&
-  ! grep -Fq -- '-- deploy --node' "$scratch/nix.log" ||
+[[ $(grep -Fc '#"node1"."main"'  "$scratch/nix.log") == 1 ]] &&
+  ! grep -Fq '#"node1"."system"'  "$scratch/nix.log" ||
   fail "The service update deployed unrelated profiles or ran twice."
 
 jq '.nodes.node1.services.nginx.virtualHosts["old.example.test"].locations["/"].return = "301 https://new.example.test$request_uri"' \
@@ -1112,8 +1236,8 @@ jq '.nodes.node1.services.nginx.virtualHosts["old.example.test"].locations["/"].
 worker_pid=$!
 token_delivery 202 "$address" db-token
 wait_for queue_empty
-grep -Fxq 'run .#hostenv-provider -- deploy --node node1' "$scratch/nix.log" &&
-  ! grep -Fq -- '-- deploy --environment' "$scratch/nix.log" ||
+grep -Fq '#"node1"."system"'  "$scratch/nix.log" &&
+  grep -Fq '#"node1"."main"'  "$scratch/nix.log" ||
   fail "The service profile's redirect change did not deploy the node's nginx configuration."
 
 jq '.environments.main.node = "node2"' "$scratch/self-plan.json" > "$scratch/candidate-plan.json"
@@ -1123,23 +1247,23 @@ token_delivery 202 "$address" db-token
 wait_for queue_empty
 [[ $(http --cookie hostenv_session=admin http://localhost/ui) == 200 ]] &&
   grep -Fq "Deploy this change from another machine" "$scratch/response" &&
-  grep -Fq "moves the environment main from node1 to node2" "$scratch/response" &&
-  ! grep -Fq -- '-- deploy' "$scratch/nix.log" &&
+  grep -Fq "moves the environment from node1 to node2" "$scratch/response" &&
+  ! grep -Fq "#deploy-rs" "$scratch/nix.log" &&
   cmp "$scratch/plan-before-self-move" "$checkout/generated/plan.json" ||
   fail "The worker did not report the self-move before changing the plan or deploying."
 cp "$scratch/plan-before-self-move" "$scratch/candidate-plan.json"
 token_delivery 202 "project-$(printf '%048d' 2)" db-token
 wait_for queue_empty
 [[ $(http --cookie hostenv_session=admin http://localhost/ui) == 200 ]] &&
-  grep -Fq "moves the environment main from node1 to node2" "$scratch/response" ||
+  grep -Fq "moves the environment from node1 to node2" "$scratch/response" ||
   fail "An unrelated project delivery erased the manual deployment notice."
 IFS='|' read -r notice_event notice_generation < <(db -c 'SELECT event_id, generation FROM provider_project_manual_notice')
 jq '.environments.main.node = "node3"' "$scratch/self-plan.json" > "$scratch/candidate-plan.json"
 token_delivery 202 "$address" db-token
 wait_for queue_empty
 [[ $(http --cookie hostenv_session=admin http://localhost/ui) == 200 ]] &&
-  grep -Fq "moves the environment main from node1 to node2" "$scratch/response" &&
-  grep -Fq "moves the environment main from node1 to node3" "$scratch/response" ||
+  grep -Fq "moves the environment from node1 to node2" "$scratch/response" &&
+  grep -Fq "moves the environment from node1 to node3" "$scratch/response" ||
   fail "The newer manual deployment notice replaced an earlier notice for the same project."
 [[ $(http --cookie hostenv_session=admin --data "csrf=csrf&action=dismiss-manual-notice&event=$notice_event&generation=$notice_generation" http://localhost/ui/deployment) == 302 &&
    $(db -c 'SELECT count(*) FROM provider_project_manual_notice') == 1 &&
@@ -1250,6 +1374,7 @@ setup_url=http://localhost/ui/setup
 
 git init -q -b main "$scratch/provider-origin"
 mkdir "$scratch/provider-origin/generated"
+cp "$checkout/generated/flake.nix" "$scratch/provider-origin/generated/flake.nix"
 cp -r "$checkout/.tack" "$scratch/provider-origin/"
 cat > "$scratch/provider-origin/flake.nix" <<'NIX'
 {
@@ -1500,20 +1625,19 @@ wait_for provider_queue_empty
 [[ $(http "$callback?code=admin&state=$(new_oauth_state)") == 302 ]] ||
   fail "Could not restore the fixture's sign-in for the following tests."
 
-# The retry still needs the fleet after the first attempt finishes the
-# migration that triggered the escalation and fails on another server.
-touch "$scratch/escalate-project" "$scratch/fail-fleet"
+# Failure cannot grant permission to deploy the fleet.
+touch "$scratch/escalate-project"
 printf '{"escalated":true}\n' > "$scratch/lock-content"
 token_delivery 202 "$address" db-token
 wait_for managed_retry
-escalated_revision=$(managed_db -c "SELECT deploy_commit FROM provider_publication WHERE targets = 'null'::jsonb")
-[[ -n "$escalated_revision" && $(cat "$scratch/fleet-deployment-commits") == "$escalated_revision" ]] ||
-  fail "The scoped deployment did not save the fleet scope before it failed."
-rm "$scratch/escalate-project" "$scratch/fail-fleet"
+scoped_revision=$(managed_db -c "SELECT deploy_commit FROM provider_publication WHERE targets->>'tag' = 'OneProfile'")
+[[ -n "$scoped_revision" && ! -s "$scratch/fleet-deployment-commits" ]] ||
+  fail "The worker widened the failed request."
+rm "$scratch/escalate-project"
 resume_managed
 wait_for managed_empty
-[[ $(cat "$scratch/fleet-deployment-commits") == "$escalated_revision"$'\n'"$escalated_revision" ]] ||
-  fail "The retry did not deploy all servers after escalation."
+[[ $(tail -n 1 "$scratch/deployment-commits") == "$scoped_revision" && ! -s "$scratch/fleet-deployment-commits" ]] ||
+  fail "The retry lost the original scope."
 : > "$scratch/fleet-deployment-commits"
 : > "$scratch/deployment-commits"
 
@@ -1672,10 +1796,20 @@ touch "$scratch/reject-webhook"
   managed_empty ||
   fail "A rejected GitLab webhook queued publication or failed to explain the partial registration."
 rm "$scratch/reject-webhook"
+touch "$scratch/reject-push"
+registration_before=$(readlink -f "$scratch/managed-checkout/.hostenv-provider/provider-plan")
 [[ $(add_managed_project) == 200 ]] &&
   grep -Fq 'queued for publication' "$scratch/response" ||
   fail "Adding a project could not prepare and queue its provider update."
+wait_for managed_retry
+[[ $(git_origin rev-parse main) == "$published" &&
+   $(managed_db -c 'SELECT deploy_commit IS NULL FROM provider_publication') == t &&
+   $(readlink -f "$scratch/managed-checkout/.hostenv-provider/provider-plan") == "$registration_before" ]] ||
+  fail "An unconfirmed registration changed the accepted plan or lost its pending request."
+rm "$scratch/reject-push"
+resume_managed
 wait_for managed_empty
+jq -e '.environments.registration.providerInput=="fixture__new"' "$scratch/managed-checkout/.hostenv-provider/provider-plan/generated/plan.json"
 registered_plan=$(git_origin show main:generated/plan.json)
 git_origin show main:.tack/pins.toml | grep -Fq '?ref=refs/heads/deploy/production' ||
   fail "Project registration did not save the selected configuration branch."
@@ -1694,7 +1828,7 @@ reject_hook="$scratch/provider-origin/.git/hooks/pre-receive"
 printf '#!%s\n' "$BASH" > "$reject_hook"
 cat >> "$reject_hook" <<'HOOK'
 while read -r _ revision _; do
-  if git show "$revision:.tack/pins.lock.json" | grep -Fxq '{"rejected":true}'; then
+  if git show "$revision:.tack/pins.lock.json" | jq -e '.acme__site.rejected'; then
     printf '%s\n' 'The fixture rejects this pin update.' >&2
     exit 1
   fi
@@ -1715,7 +1849,7 @@ token_delivery 202 "$address" db-token
 resume_managed
 wait_for managed_empty
 corrected=$(git_origin rev-parse main)
-[[ $(git_origin show main:.tack/pins.lock.json) == '{"corrected":true}' &&
+[[ $(git_origin show main:.tack/pins.lock.json | jq -c '.acme__site') == '{"corrected":true}' &&
    $(git_origin rev-parse main^) == "$before_rejection" &&
    $(tail -n 1 "$scratch/deployment-commits") == "$corrected" ]] &&
   ! git -C "$scratch/managed-checkout" show-ref --verify --quiet "refs/hostenv/proposals/$rejected" ||
@@ -1737,7 +1871,7 @@ wait_for provider_queue_empty
    $(managed_db -c 'SELECT seen_commit FROM provider_branch_deployment') == "$corrected" ]] &&
   [[ $(http --cookie "hostenv_session=$admin_session" http://localhost/ui) == 200 ]] &&
   grep -Fq 'Deploy this change from another machine' "$scratch/response" &&
-  grep -Fq 'disables the provider service in main on node1' "$scratch/response" ||
+  grep -Fq 'disables the provider service in main' "$scratch/response" ||
   fail "The fleet worker did not stop and explain how to disable the service from another machine."
 for field in url branch; do
   git_origin show "$corrected:generated/plan.json" | jq --arg field "$field" '.environments.main.providerServiceRepository[$field] += "-changed"' > "$scratch/provider-origin/generated/plan.json"
@@ -1859,6 +1993,8 @@ managed_base=$(git -C "$scratch/managed-checkout" rev-parse HEAD)
 fleet_before=$(wc -l < "$scratch/fleet-deployment-commits")
 jq '.nodeConnections.node1.hostname = "pending.test"' "$scratch/provider-origin/generated/plan.json" > "$scratch/pending-plan"
 cp "$scratch/pending-plan" "$scratch/provider-origin/generated/plan.json"
+printf '%s\n' '{"main":{"uid":2000,"userName":"main","virtualHosts":[]}}' > "$scratch/provider-origin/state.json"
+cp "$scratch/provider-origin/state.json" "$scratch/provider-origin/generated/state.json"
 commit_origin 'Change the deployment address.'
 pending_commit=$(git_origin rev-parse main)
 queue_provider_deployment
@@ -1891,6 +2027,7 @@ fleet_attempts "$((fleet_before + 1))" &&
 # Project deployments must keep discovery-only connections available for approval.
 cp "$scratch/candidate-plan.json" "$scratch/plan-before-project-discovery"
 jq '.nodes.node1.fixtureRevision = "discovery" |
+    .environments.extra = {providerInput:"acme__site",node:"node2",hostenv:{organisation:"acme",project:"site"}} |
     .nodeConnections.discovery = {hostname:"discovery.test", sshOpts:["-p","2222"]}' \
   "$scratch/pending-plan" > "$scratch/candidate-plan.json"
 touch "$scratch/project-discovery"
@@ -1905,7 +2042,7 @@ token_delivery 202 "$address" db-token
   fail "A newer delivery displaced the SSH approval for an already published deployment."
 # Keep the exact targets captured by the worker for the later database copy.
 pending_connections=$(managed_db -c 'SELECT pending_ssh FROM webhook_events')
-[[ $(managed_db -c "SELECT targets = '[[\"node1\",null]]'::jsonb FROM provider_publication") == t ]] ||
+[[ $(managed_db -c "SELECT targets->>'tag' = 'Servers' FROM provider_publication") == t ]] ||
   fail "The SSH discovery fixture did not run a node-scoped deployment."
 [[ $(http --cookie "hostenv_session=$admin_session" "$keys_url") == 200 ]] &&
   grep -Fq '[discovery.test]:2222' "$scratch/response" ||
@@ -1946,7 +2083,7 @@ grep -Fxq "$deferred_commit" "$scratch/deployment-commits" ||
   fail "Retry did not deploy the saved project revision."
 managed_db -c "DELETE FROM provider_cancelled_destination WHERE node = 'node2'"
 rm "$scratch/project-discovery"
-mv "$scratch/plan-before-project-discovery" "$scratch/candidate-plan.json"
+jq '.nodes.node2 = {}' "$scratch/plan-before-project-discovery" > "$scratch/candidate-plan.json"
 
 mv "$scratch/managed-checkout/$HOSTENV_SIGNING_KEY_FILE" "$scratch/managed-checkout/secrets/signing/secret.key"
 unset HOSTENV_SIGNING_KEY_FILE
@@ -1961,7 +2098,7 @@ start_service
 "$service" --worker --config "$scratch/config.json" >> "$scratch/service.log" 2>&1 &
 worker_pid=$!
 before_renewal=$(git_origin rev-parse main)
-jq '.environments.preview = (.environments.main + {fixtureRevision: "before"})' \
+jq '.environments.preview = (.environments.main | del(.canonicalHost, .virtualHosts, .providerServiceRepository) | .fixtureRevision = "before")' \
   "$scratch/candidate-plan.json" > "$scratch/plan-with-preview"
 mv "$scratch/plan-with-preview" "$scratch/candidate-plan.json"
 printf 'sign-in-after-expiry\n' > "$scratch/provider-required-token"
@@ -1995,7 +2132,7 @@ wait_for managed_empty
   fail "The project delivery did not deploy the renamed provider service."
 
 fleet_before=$(wc -l < "$scratch/fleet-deployment-commits")
-cp "$scratch/plan-before-hostname-change" "$scratch/provider-origin/generated/plan.json"
+git_origin show main:generated/plan.json | jq '.environments.main.canonicalHost = "hosting.test" | del(.environments.main.virtualHosts["renamed.hosting.test"])' > "$scratch/provider-origin/generated/plan.json"
 commit_origin 'Restore the original canonical hostname.'
 queue_provider_deployment
 wait_for branch_seen "$(git_origin rev-parse main)"
@@ -2180,8 +2317,8 @@ jq 'del(.environments.main.providerServiceRepository)' "$scratch/previous-candid
 token_delivery 202 "$address" db-token
 wait_for managed_empty
 [[ $(git_origin rev-parse main) == "$move_base" &&
-   $(managed_db -c "SELECT count(*) FROM provider_project_manual_notice WHERE details LIKE '%disables the provider service in main on node1%'") == 1 ]] &&
-  ! grep -Fq -- '-- deploy' "$scratch/nix.log" ||
+   $(managed_db -c "SELECT count(*) FROM provider_project_manual_notice WHERE details LIKE '%disables the provider service in main%'") == 1 ]] &&
+  ! grep -Fq "#deploy-rs" "$scratch/nix.log" ||
   fail "The handoff worker did not block a project update disabling its own service before publication and deployment."
 for field in url branch; do
   jq --arg field "$field" '.environments.main.providerServiceRepository[$field] += "-changed"' "$scratch/previous-candidate-plan" > "$scratch/candidate-plan.json"
@@ -2220,7 +2357,7 @@ token_delivery 202 "$address" db-token
 [[ $(git_origin rev-parse main) == "$move_base" ]] &&
   [[ $(managed_db -c "
     SELECT state = 'buffering' AND proposed_commit = reviewed_commit AND deploy_commit IS NULL
-      AND targets = 'null'::jsonb
+      AND targets->>'tag' = 'WholeFleet'
     FROM provider_queue_state JOIN provider_handoff_source USING (singleton)
     JOIN provider_publication ON event_id = trigger_event AND generation = trigger_generation") == t ]] ||
   fail "The project worker published the move or lost its saved deployment while preparing the destination."
@@ -2334,7 +2471,8 @@ kill -0 "$worker_pid" &&
   fail "The restarted worker did not leave the queued job ready for the eventual owner."
 
 db -c 'CREATE DATABASE hostenv_destination'
-cp -a "$scratch/managed-checkout" "$scratch/destination-checkout"
+git clone -q --local "$scratch/managed-checkout" "$scratch/destination-checkout"
+git -C "$scratch/destination-checkout" remote set-url origin "$(git -C "$scratch/managed-checkout" remote get-url origin)"
 git -C "$scratch/destination-checkout" merge --ff-only "$reviewed_revision"
 jq --arg dir "$scratch" '
   .dataDir = ($dir + "/destination-checkout") |
@@ -2550,7 +2688,7 @@ rm "$scratch/abandoned-copy"
 retry_deferred
 wait_for branch_seen "$move_base"
 wait_for provider_queue_empty
-grep -Fq -- '--cancelled-handoff main=node2' "$scratch/nix.log" ||
+[[ $(cat "$scratch/incomplete-attempts") == "$move_base" ]] && ! grep -Fq '"node2"."main"' "$scratch/activated" ||
   fail "The recovery deployment did not exclude the abandoned copy on node2."
 kill "$worker_pid"
 wait "$worker_pid" || true
@@ -2563,7 +2701,7 @@ jq --arg db "host=$scratch dbname=$destination_database" --arg checkout "$scratc
   "$scratch/destination.json" > "$scratch/destination-retry.json"
 mv "$scratch/destination-retry.json" "$scratch/destination.json"
 cp "$scratch/reviewed-move/generated/plan.json" "$scratch/candidate-plan.json"
-jq '.private = {type:"gitlab", host:"gitlab.example.test", owner:"fixture", repo:"private"}' \
+jq '{type:"gitlab", host:"gitlab.example.test", owner:"fixture", repo:"private"}' \
   "$scratch/lock-content" > "$scratch/lock-with-private-pin"
 mv "$scratch/lock-with-private-pin" "$scratch/lock-content"
 managed_db -c 'UPDATE webhook_events SET waiting_for_host_key = FALSE, pending_ssh = NULL, available_at = now()'
@@ -2604,7 +2742,7 @@ cmp "$scratch/oauth" "$scratch/destination-state/gitlab-oauth" &&
   fail "The destination did not receive the private OAuth file, approved host keys and matching deployment identity."
 [[ $(git -C "$scratch/imported-checkout" rev-parse HEAD) == "$reviewed_revision" ]] &&
   [[ $(git -C "$scratch/imported-checkout" for-each-ref --format='%(upstream:remotename) %(upstream:remoteref)' refs/heads/main) == 'origin refs/heads/main' ]] &&
-  [[ $(destination_db -c "SELECT proposed_commit, deploy_commit IS NULL, targets = 'null'::jsonb FROM provider_publication") == "$reviewed_revision|t|t" ]] &&
+  [[ $(destination_db -c "SELECT proposed_commit, deploy_commit IS NULL, targets->>'tag' = 'WholeFleet' FROM provider_publication") == "$reviewed_revision|t|t" ]] &&
   [[ $(git_origin rev-parse main) == "$move_base" ]] ||
   fail "The automatic handoff did not preserve the reviewed checkout, its upstream branch or the deployment that triggered it."
 stop_peer
@@ -2795,7 +2933,7 @@ touch "$scratch/dns-rolled-back"
 rm "$scratch/interrupt-finish"
 if jq -er .token "$handoff_credentials" | "$service" --close-and-drain-handoff "$handoff_id" "$reviewed_revision" \
     node2 --config "$scratch/automatic-source.json" > "$scratch/handoff-error.log" 2>&1 ||
-    ! grep -Fq 'Webhook DNS points back' "$scratch/handoff-error.log"; then
+    ! grep -Fq 'Point hosting.test to node2.hosting.test' "$scratch/handoff-error.log"; then
   cat "$scratch/handoff-error.log" >&2
   fail "The manual drain did not verify the current DNS records before confirming final delivery."
 fi
@@ -2803,7 +2941,7 @@ managed_db -c 'UPDATE provider_handoff_source SET next_check_at = NULL'
 "$service" --worker --config "$scratch/automatic-source.json" >> "$scratch/service.log" 2>&1 &
 worker_pid=$!
 rollback_detected() {
-  [[ $(managed_db -c "SELECT NOT drain_completed AND operator_detail LIKE '%Webhook DNS points back%' FROM provider_handoff_source") == t ]]
+  [[ $(managed_db -c "SELECT NOT drain_completed AND operator_detail LIKE '%Point hosting.test to node2.hosting.test%' FROM provider_handoff_source") == t ]]
 }
 wait_for rollback_detected
 [[ $(destination_db -c 'SELECT retirement_source IS NULL FROM provider_handoff_destination') == t ]] ||

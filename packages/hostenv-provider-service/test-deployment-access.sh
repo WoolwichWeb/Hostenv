@@ -5,6 +5,7 @@ cp "$scratch/provider-origin/generated/plan.json" "$scratch/before-access"
 cp "$HOME/.ssh/known_hosts" "$scratch/before-trust"
 access_plan() {
   jq --argjson n "$1" '
+    .environments[].node = "node-1" |
     .nodes = (reduce range(1;$n+1) as $i ({}; .["node-\($i)"] = {provider:{deployPublicKeys:[]}})) |
     .nodeConnections = (.nodes | with_entries(.value = {hostname:(.key+".access.test"),sshOpts:["-p","2222"]}))' \
     "$scratch/before-access" > "$scratch/access-plan"

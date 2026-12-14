@@ -75,24 +75,18 @@ using SOPS and age on NixOS or Ubuntu with Nix installed.
 
 If you have yet to initialise the provider repository, run `git init`.
 Stage the configuration and encrypted secrets before running the plan so
-Nix can read them from the Git checkout.
+Nix can read them from the Git checkout. Use `initialise` only for a new
+fleet. For an existing provider, [import its reservations](provider-reference.md#planning-and-deployment).
 
 ```bash
 git add flake.nix nodes/ .sops.yaml secrets/secrets.yaml
+nix run .#hostenv-provider -- initialise
 nix run .#hostenv-provider -- plan
 ```
 
-This writes configuration files necessary for deployment under `generated/`.
-
-Commit `generated/state.json` to the provider repository. Hostenv uses it to
-keep persistent state between deployments, including UIDs and hostname
-reservations between deployments.
-
-`generated/plan.json` is a snapshot of the inventory's Nix configuration,
-which may be committed to git or deleted, depending on your auditing needs.
-
-`generated/flake.nix` tracks every project environment as a separate input,
-as opposed to `flake.nix` with one input per-project.
+Hostenv selects a read-only generation under
+`.hostenv-provider/provider-plan`. Commit `state.json`, `flake.lock` and
+the files under `generated/` together. Keep `.hostenv-provider/` local.
 
 ## 6. Deploy
 

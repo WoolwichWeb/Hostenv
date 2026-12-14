@@ -3,6 +3,7 @@
 Hostenv's software packages live in this directory. Each package has its own
 directory and a `package.nix` file that defines how to build it:
 
+- `hostenv-provider-core`: shared planning, publication, deployment and verification operations.
 - `hostenv-provider`: the provider's command-line tool.
 - `hostenv-provider-service`: the provider's web service and development launcher.
 - `hostenv-runtime`: system helpers for HTTPS certificates and private network

@@ -36,17 +36,18 @@ Create `.sops.yaml` and the encrypted `secrets/secrets.yaml`. Make
 add any other secrets your projects need. [Provider secrets guide](https://gitlab.com/woolwichweb/hostenv/-/blob/main/docs/provider-secrets.md)
 
 If you have yet to initialise the provider repository, run `git init`.
-Stage the configuration and generate the plan.
+Stage the configuration and generate the first plan for a new fleet.
 
 ```sh
 git add flake.nix nodes/ .tack/ .sops.yaml secrets/secrets.yaml
+nix run .#hostenv-provider -- initialise
 nix run .#hostenv-provider -- plan
 ```
 
 Install direnv, then run `direnv allow` from the provider directory.
 
 Review `generated/plan.json` and the deployment revisions in
-`.tack/pins.lock.json`. Commit the provider configuration, Tack files and
+`.tack/pins.lock.json`. Commit the provider configuration, `state.json`, Tack files and
 `generated/` together so the plan, revisions and account reservations
 stay in sync.
 

@@ -30,7 +30,7 @@ let
     initialAdmin.username = "admin";
     gitlabHosts = [ "source" ];
   };
-  serviceTools = [ pkgs.git pkgs.nix pkgs.openssh pkgs.postgresql pkgs.curl pkgs.bind provider tack ];
+  serviceTools = [ pkgs.git pkgs.nix pkgs.openssh pkgs.postgresql pkgs.curl pkgs.bind.dnsutils pkgs.diffutils pkgs.jq tack ];
   serviceCommand = pkgs.writeShellApplication {
     name = "hostenv-provider-handoff";
     runtimeInputs = serviceTools;
@@ -102,7 +102,6 @@ let
     {
       outputs = { self }: {
         lib.provider.tackProjects = {};
-        apps.${system}.hostenv-provider = { type = "app"; program = "${provider}/bin/hostenv-provider"; };
       };
     }
   '';
@@ -286,7 +285,7 @@ let
     systemd.tmpfiles.rules = lib.optional config.users.users.provider.enable "d ${runtime} 0700 provider users -";
   };
   common = { lib, ... }: {
-    environment.systemPackages = serviceTools ++ [ serviceCommand pkgs.openssl pkgs.jq pkgs.socat ];
+    environment.systemPackages = serviceTools ++ [ serviceCommand pkgs.openssl pkgs.socat ];
     networking.firewall.allowedTCPPorts = [ 22 443 8080 ];
     services.openssh.enable = true;
     users.mutableUsers = false;
@@ -460,7 +459,7 @@ pkgs.testers.runNixOSTest {
     source.succeed(as_provider(f"umask 077; hostenv-provider-handoff --begin-handoff {base} {reviewed} > {ticket}"))
     handoff = source.succeed(as_provider(f"jq -er .handoff {ticket}")).strip()
     deliver("source", 202)
-    source.succeed(as_provider(f"cd ${home}/review && hostenv-provider deploy --prepare-provider-handoff {ticket}"))
+    source.succeed(as_provider(f"cd ${home}/review && ${provider}/bin/hostenv-provider adopt && ${provider}/bin/hostenv-provider deploy --prepare-provider-handoff {ticket}"))
     destination.wait_for_unit("user@2000.service")
     source.succeed(as_provider(
         f"jq -er .token {ticket} | hostenv-provider-handoff --stage-handoff-data {handoff} {reviewed} ${destinationNode}"

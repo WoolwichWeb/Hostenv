@@ -32,8 +32,8 @@ import Hostenv.Provider.Command (commandErrorText, runProviderGit)
 import Hostenv.Provider.Util (serviceFailure)
 import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..))
 import Hostenv.Provider.DB (WebhookIntake(..), enqueueProjectPush, enqueueProviderPush, finishProjectDelivery, isOwnProviderPush, lockWebhookIntake, queueIsOpen, providerProjectId, providerPushProjectId, withDb)
-import Hostenv.Provider.HostKeys (isHostKeyFailure)
 import Hostenv.Provider.Handoff (recoverExpiredHandoff)
+import qualified Hostenv.Provider.Decision as D
 import Hostenv.Provider.Publication (FleetOutcome(..), checkProviderBranch, releaseProposal, runFleetDeployment, runHandoffCutover, runHandoffRetirement, runPublication)
 import Hostenv.Provider.Repo (tryWithCheckoutLock, writeGitCredentials)
 import Hostenv.Provider.Http (ErrorResponse(..), errorWithBody)
@@ -206,18 +206,18 @@ runFleetIteration cfg = do
           else pure seen
         checkProviderBranch cfg repo baseline
       case outcome of
-        Right (Right (tip, True)) -> deploy repo tip generation
-        Right (Right (tip, False)) ->
+        Right (Right (tip, Just targets)) -> deploy repo tip generation targets
+        Right (Right (tip, Nothing)) ->
           withDb cfg $ \conn -> void $ execute conn
             "UPDATE provider_branch_deployment SET seen_commit = ?, attempted_commit = NULL, pending_ssh = NULL, retry_at = CASE WHEN delivery_generation = ? THEN NULL ELSE retry_at END, status = CASE WHEN status IN ('Could not check the provider branch', 'Fleet deployment is waiting for SSH host key approval', 'Fleet deployment is waiting for SSH access') THEN '' ELSE status END, details = CASE WHEN status = 'Could not check the provider branch' THEN '' ELSE details END WHERE (provider_url, provider_branch) = (?, ?)"
             (tip, generation, repo.url, repo.branch)
         failure -> retry repo generation "Could not check the provider branch" (failureDetails failure)
 
-    deploy repo commit generation = do
+    deploy repo commit generation targets = do
       withDb cfg $ \conn -> void $ execute conn
         "UPDATE provider_branch_deployment SET attempted_commit = ?, status = 'Preparing or deploying the fleet', details = ? WHERE (provider_url, provider_branch) = (?, ?)"
         (commit, "Deploying changes from the provider branch " <> repo.branch <> ".", repo.url, repo.branch)
-      outcome <- trySynchronous (runExceptT (runFleetDeployment cfg repo commit))
+      outcome <- trySynchronous (runExceptT (runFleetDeployment cfg repo commit targets))
       case outcome of
         Right (Right (FleetDeployed covered)) -> do
           proposals <- withDb cfg $ \conn -> withTransaction conn $ do
@@ -315,22 +315,18 @@ runProjectIteration cfg = do
         outcome <- trySynchronous $ do
           writeGitCredentials cfg
           if not pending && onlyPublishedPushes
-            then pure (Right (Just (WebhookResult [] [] True)))
+            then pure (Right (Just (WebhookResult D.PublishOnly [] [] True)))
             else runPublication cfg cfg.appRepository eventId generation input reportScope report
         case outcome of
           Right (Right Nothing) -> do
             logOperator ("A newer push for " <> projectName <> " will replace the project update that has yet to reach the provider branch.")
             finish
           Right (Right (Just success)) | success.webhookOk -> do
-            status $ case success.webhookDeploys of
-              [] | not pending && onlyPublishedPushes -> " push already handled by Hostenv."
+            status $ case success.webhookTargets of
+              D.PublishOnly | not pending && onlyPublishedPushes -> " push already handled by Hostenv."
                  | otherwise -> " was added to the provider repository."
               _ -> " deployment succeeded."
             logOperator ("Finished handling the GitLab push for " <> projectName <> ".")
-            finish
-          Right (Left (WebhookFleetDeployRequired msg)) -> do
-            status (". " <> msg)
-            logOperator (projectName <> ". " <> msg)
             finish
           Right (Left (WebhookExternalRunnerRequired msg)) -> do
             let notice = describeProject <> ". " <> msg
@@ -367,9 +363,6 @@ runProjectIteration cfg = do
               "UPDATE webhook_events SET failure = NULL, failure_details = NULL WHERE id = ?" (Only eventId)
             status " triggered a move of the provider service. See the move notice on the Projects page."
             logOperator msg
-          Right (Right (Just failed))
-            | any (\deploy -> isHostKeyFailure (deploy.deployStdout <> deploy.deployStderr)) failed.webhookDeploys ->
-                waitForHostKeys Nothing
           _ -> do
             let message = describeProject <> " will be retried. " <> failureDetails outcome
             retry message
@@ -387,7 +380,6 @@ failureDetails = \case
   Left err -> serviceFailure err
   Right (Left (WebhookCommandError err)) -> commandErrorText err
   Right (Left (WebhookPlanError msg)) -> msg
-  Right (Left (WebhookFleetDeployRequired msg)) -> msg
   Right (Left (WebhookProjectUnavailable msg)) -> msg
   Right (Left (WebhookExternalRunnerRequired msg)) -> msg
   Right (Left (WebhookMoveConfirmation node)) -> "Confirm the move to " <> node <> " on Projects."

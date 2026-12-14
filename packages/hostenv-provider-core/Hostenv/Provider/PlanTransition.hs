@@ -16,7 +16,7 @@ module Hostenv.Provider.PlanTransition
 
 import Control.Monad (forM, forM_, unless, when)
 import Control.Monad.IO.Class (liftIO)
-import Control.Monad.Trans.Except (ExceptT, runExceptT, throwE)
+import Control.Monad.Trans.Except (ExceptT, throwE)
 import Data.Aeson qualified as A
 import Data.Aeson.Key qualified as K
 import Data.Aeson.KeyMap qualified as KM
@@ -221,8 +221,8 @@ validatePendingMigrationHandoffs ops plan inventoryNodes = do
                 <> ".\n\nKeep each source node in provider.nodeSystems until deploy removes its old account and finishes migration clean-up."
             )
 
-validatePlanTransition :: Ops -> Text -> Text -> BL.ByteString -> IO (Either Text ())
-validatePlanTransition ops planPath statePath newPlanRaw = runExceptT $ do
+validatePlanTransition :: Ops -> Text -> Text -> BL.ByteString -> ExceptT Text IO ()
+validatePlanTransition ops planPath statePath newPlanRaw = do
     newPlan <-
         case A.eitherDecode' newPlanRaw of
             Left err ->

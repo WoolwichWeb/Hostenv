@@ -72,6 +72,33 @@ Changes to defaults supplied by a service module belong in its Nix
 configuration tests. Changes to what `plan` or `deploy` does when a check
 fails belong in the [provider CLI tests](../packages/hostenv-provider/tests.nix).
 
+## Provider plans and deployment access
+
+Add shared planning, deployment and retry decisions to
+[the library tests](../packages/hostenv-provider-core/test/Spec.hs).
+Run them on their own with `cabal test hostenv-provider-core:operations`
+from the repository root in the development shell.
+
+Add publication and deployment scope tests to
+[test-generations.sh](../packages/hostenv-provider/test-generations.sh).
+Use [test-project-updates.sh](../packages/hostenv-provider/test-project-updates.sh)
+for changes to project selection and pinned revisions. Both use an isolated
+Nix store. Add service-specific tests to
+[Test.hs](../packages/hostenv-provider-service/Test.hs) and exercise the
+HTTP handlers, Git operations and queue in
+[test-webhook-queue.sh](../packages/hostenv-provider-service/test-webhook-queue.sh).
+
+Run the checks from the repository root on x86-64 Linux.
+
+```sh
+nix build --no-link -L \
+  .#checks.x86_64-linux.hostenv-provider-core \
+  .#checks.x86_64-linux.provider-cli-generations \
+  .#checks.x86_64-linux.provider-cli-project-updates \
+  .#checks.x86_64-linux.hostenv-provider-service-tests \
+  .#checks.x86_64-linux.provider-webhook-queue
+```
+
 ## VM tests
 
 Run the VM tests manually from the repository root. They check how Hostenv

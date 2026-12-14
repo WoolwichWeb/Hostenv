@@ -30,10 +30,6 @@ main = do
   testComparison
   testGitHubSig
   testGitLabToken
-  testCommandSequence
-  testNodeDeployFailureIsReported
-  testFleetDeployment
-  testProjectWithoutDeploymentTargets
   testProjectIdentityForPin
   testServiceHostInPlan
   testTemplateRender
@@ -87,52 +83,6 @@ testGitLabToken = do
   assert (not (verifyGitLabToken "token" "bad")) "gitlab token should reject invalid"
 
 
-testCommandSequence :: IO ()
-testCommandSequence = do
-  commands <- newIORef []
-  let runner = recordRunner commands (Right (CommandOutput "Prepared project updates.\n[\"node-a\",\"node-b\"]\n" ""))
-  result <- runWebhookWith runner (const (pure ())) webhookConfig "acme__site"
-  case result of
-    Right res -> assert res.webhookOk "webhook run should succeed"
-    Left err -> assert False ("webhook run failed: " <> show err)
-  cmds <- readIORef commands
-  assert (cmds == [webhookPlanCommand, deployCommand "node-a", deployCommand "node-b"])
-    "the worker should deploy only the nodes returned by the planner"
-
-testNodeDeployFailureIsReported :: IO ()
-testNodeDeployFailureIsReported = do
-  let runner spec
-        | spec == webhookPlanCommand = pure (Right (CommandOutput "[\"new-node\"]" ""))
-        | otherwise = pure (Left (CommandError spec (ExitFailure 1) "" "node-scoped deploy refused"))
-  result <- runWebhookWith runner (const (pure ())) webhookConfig "acme__site"
-  case result of
-    Left err -> assert False ("webhook run failed unexpectedly: " <> show err)
-    Right res -> do
-      assert (not res.webhookOk) "failed node-scoped deploy should make the webhook fail"
-      assert (res.webhookNodes == ["new-node"]) "the failed deployment should identify its node"
-
-testProjectWithoutDeploymentTargets :: IO ()
-testProjectWithoutDeploymentTargets = do
-  commands <- newIORef []
-  let message = "The project has no enabled environments."
-  let runner = recordRunner commands (Left (CommandError webhookPlanCommand (ExitFailure 2) "" message))
-  result <- runWebhookWith runner (const (pure ())) webhookConfig "acme__site"
-  case result of
-    Left (WebhookProjectUnavailable reason) -> assert (reason == message) "keep the planner's missing-target guidance"
-    _ -> assert False ("expected to report that the project has no deployment targets, got " <> show result)
-  cmds <- readIORef commands
-  assert (cmds == [webhookPlanCommand]) "the worker must stop when the planner reports no deployment targets"
-
-testFleetDeployment :: IO ()
-testFleetDeployment = do
-  commands <- newIORef []
-  let runner = recordRunner commands (Right (CommandOutput "Prepared project updates.\n[]\n" ""))
-  result <- runWebhookWith runner (const (pure ())) webhookConfig "acme__site"
-  assert (either (const False) (.webhookOk) result) "the planned fleet deployment should succeed"
-  actual <- readIORef commands
-  let fleet = CommandSpec "nix" ["run", ".#hostenv-provider", "--", "deploy"] webhookConfig.whWorkDir
-  assert (actual == [webhookPlanCommand, fleet]) "a project move or removal should invoke the unfiltered deployment"
-
 testProjectIdentityForPin :: IO ()
 testProjectIdentityForPin = do
   let plan = "{\"environments\":{\"first\":{\"providerInput\":\"imported__alias\",\"hostenv\":{\"organisation\":\"acme\",\"project\":\"site\"}},\"second\":{\"providerInput\":\"imported__alias\",\"hostenv\":{\"organisation\":\"acme\",\"project\":\"site\"}}}}"
@@ -150,21 +100,6 @@ testServiceHostInPlan = do
     "allow a service outside the fleet managed by the plan"
   assert (either (const True) (const False) (serviceHostInPlan "incomplete" plan))
     "reject a provider environment without a canonical hostname"
-
-webhookConfig :: WebhookConfig
-webhookConfig = WebhookConfig "/provider" "/provider/generated/plan.json"
-
-webhookPlanCommand :: CommandSpec
-webhookPlanCommand =
-  CommandSpec "nix" ["run", ".#hostenv-provider", "--", "plan", "--update-projects", "acme__site", "--webhook-project", "acme__site"] webhookConfig.whWorkDir
-
-deployCommand :: T.Text -> CommandSpec
-deployCommand node = CommandSpec "nix" ["run", ".#hostenv-provider", "--", "deploy", "--node", node] webhookConfig.whWorkDir
-
-recordRunner :: IORef [CommandSpec] -> Either CommandError CommandOutput -> CommandRunner
-recordRunner ref planResult spec = do
-  modifyIORef' ref (<> [spec])
-  pure (if spec == webhookPlanCommand then planResult else Right (CommandOutput "" ""))
 
 testTemplateRender :: IO ()
 testTemplateRender = do

@@ -1,4 +1,5 @@
 /result
 /generated/result
 .direnv
+/.hostenv-provider/
 /.hostenv-provider-service.lock

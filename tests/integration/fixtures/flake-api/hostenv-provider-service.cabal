@@ -1,0 +1,8 @@
+cabal-version: 2.4
+name: hostenv-provider-service
+version: 0.1.0.0
+build-type: Simple
+executable hostenv-provider-service
+  main-is: Main.hs
+  default-language: Haskell2010
+  build-depends: base
