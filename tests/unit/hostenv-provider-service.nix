@@ -23,9 +23,13 @@ in
     ${ghc}/bin/runghc -i${src} ${src}/Test.hs
     echo ok > $out
   '';
-  provider-webhook-queue = pkgs.runCommand "provider-webhook-queue" {
+  provider-webhook-queue = pkgs.runCommand "provider-webhook-queue" ({
     nativeBuildInputs = with pkgs; [ curl git jq nodejs openssh openssl postgresql util-linux ];
-  } ''
+  } // pkgs.lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
+    PLAYWRIGHT_CORE = pkgs.playwright-driver;
+    CHROMIUM = "${pkgs.playwright-driver.components.chromium-headless-shell}/chrome-headless-shell-linux64/chrome-headless-shell";
+    FONTCONFIG_FILE = pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; };
+  }) ''
     bash ${src}/test-webhook-queue.sh ${servicePkg}/bin/hostenv-provider-service
     touch "$out"
   '';

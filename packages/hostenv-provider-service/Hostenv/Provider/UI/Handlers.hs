@@ -10,6 +10,7 @@ module Hostenv.Provider.UI.Handlers
   , handleIndex
   , handleDeploymentAction
   , handleHostKeys
+  , AccessSetup(..)
   , handleRegisterProject
   , handleAddProjectGet
   , handleAddProjectPost
@@ -19,6 +20,7 @@ module Hostenv.Provider.UI.Handlers
 
 import qualified Data.ByteString.Char8 as BSC
 import qualified Data.ByteString.Lazy as BL
+import Data.Time.Clock.POSIX (getPOSIXTime)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -32,14 +34,16 @@ import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..), uiPath)
 import Hostenv.Provider.DB (SessionInfo(..), User(..), getSessionInfo, loadProjects, logoutCookie, providerProjectId, renderSessionCookie, withDb, withQueueSettings)
 import Hostenv.Provider.Gitlab (GitlabTokenResponse(..), consumeOauthState, createOauthState, exchangeOAuthCode, fetchGitlabUser, loadUserProjects, oauthRedirectUri, requireSecrets, selectGitlabHost, upsertUserSession)
 import Hostenv.Provider.Handoff (sourceHandoffStatus)
-import Hostenv.Provider.HostKeys (DeploymentIdentity(..), checkHostKeys, deploymentIdentity, generateDeploymentIdentity, resumeSshDeployments, sshDeploymentsWaiting, trustHostKey)
+import Hostenv.Provider.HostKeys (Connection(..), DeploymentIdentity(..), Comparison(..), Monitor, allConnected, checkAccess, observedAccess, projectAccess, deploymentIdentity, generateDeploymentIdentity, resumeSshDeployments, trustHostKey)
+import Hostenv.Provider.Fingerprint (reviewToken)
+import Hostenv.Provider.UI.Access (AccessNotice(..), hostKeysPage)
 import Hostenv.Provider.Repo (withQueueChanges)
 import Hostenv.Provider.Project (PinnedProject(..), addProjectFlow, loadPinnedProjects, registerPinnedProject, setupProviderWebhook)
 import Hostenv.Provider.Publication (publicationStatus, repositoryStatus)
-import Hostenv.Provider.Migration (Change(..), ReviewedChange, reviewedChangeState, prepareChange, publishChange)
+import Hostenv.Provider.Migration (Change(..), ReviewedChange, reviewedChangeState, prepareChange, publishChange, clearSetupError)
 import Hostenv.Provider.Service (GitlabSecrets(..))
 import Hostenv.Provider.UI.Helpers (respondHtml, respondHtmlWithHeaders, respondRedirect)
-import Hostenv.Provider.UI.Views (accessDeniedPage, addProjectPage, errorPage, hostKeysPage, indexPage, loginPage, migrationPage, registerProjectPage, repositorySetupPage, successPage)
+import Hostenv.Provider.UI.Views (accessDeniedPage, addProjectPage, errorPage, indexPage, loginPage, migrationPage, registerProjectPage, repositorySetupPage, successPage)
 import Hostenv.Provider.Util (lookupParam, parseForm, readInt64)
 import Hostenv.Provider.WebhookHost (pendingWebhookUpdates)
 
@@ -99,8 +103,8 @@ handleMigration cfg job activate req respond = do
               else reviewedChangeState job >>= respondHtml respond status409 . migrationPage cfg csrf
       | otherwise -> respond (Wai.responseLBS status404 [] BL.empty)
 
-handleIndex :: AppConfig -> Wai.Request -> (Wai.Response -> IO a) -> IO a
-handleIndex cfg req respond = do
+handleIndex :: AppConfig -> AccessSetup -> Wai.Request -> (Wai.Response -> IO a) -> IO a
+handleIndex cfg (AccessSetup monitor _ _) req respond = do
   mSession <- getSessionInfo cfg req
   case mSession of
     Nothing -> respondRedirect respond cfg "/login"
@@ -111,7 +115,7 @@ handleIndex cfg req respond = do
         else do
           projects <- withDb cfg (\conn -> loadProjects conn)
           pins <- loadPinnedProjects cfg
-          waiting <- sshDeploymentsWaiting cfg
+          waiting <- projectAccess cfg monitor
           publication <- publicationStatus cfg
           handoff <- sourceHandoffStatus cfg
           webhookUpdates <- pendingWebhookUpdates cfg
@@ -182,56 +186,77 @@ handleDeploymentAction cfg req respond = do
         Right _ -> respondHtml respond status409 (errorPage cfg "There is no deployment to retry. Check Deployment status on Projects.")
         Left msg -> respondHtml respond status409 (errorPage cfg msg)
 
-handleHostKeys :: AppConfig -> Maybe ReviewedChange -> Wai.Request -> (Wai.Response -> IO a) -> IO a
-handleHostKeys cfg deploymentKey req respond = do
+data AccessSetup = AccessSetup Monitor BSC.ByteString ReviewedChange
+
+handleHostKeys :: AppConfig -> AccessSetup -> Wai.Request -> (Wai.Response -> IO a) -> IO a
+handleHostKeys cfg (AccessSetup monitor secret job) req respond = do
   session <- getSessionInfo cfg req
   case session of
     Nothing -> respondRedirect respond cfg "/login"
     Just sess
       | sess.sessionUser.userRole /= "admin" -> respondHtml respond status403 (accessDeniedPage cfg)
-      | Wai.requestMethod req == methodGet -> showKeys sess Nothing
+      | Wai.requestMethod req == methodGet ->
+          showKeys sess (if ("status", Nothing) `elem` Wai.queryString req then observedAccess else checkAccess) status200 Nothing
       | otherwise -> do
           params <- parseForm <$> strictRequestBody req
-          if lookupParam csrfFieldName params /= Just sess.sessionCsrf
-            then respondHtml respond status403 (errorPage cfg "This form is no longer valid. Open SSH host keys and try again.")
-            else do
-              case lookupParam "action" params of
-                Just "prepare-deployment-key" -> updateKeyChange sess Nothing
-                Just "publish-deployment-key" | Just tree <- lookupParam "tree" params -> updateKeyChange sess (Just tree)
-                action -> do
-                  result <- withQueueChanges cfg (updateSsh action params)
-                  showKeys sess (Just (either id id result))
+          let field name = lookupParam name params
+              comparison = case (field "manual", field "console") of
+                (Just "confirmed", Nothing) -> Just ManualConfirmation
+                (Nothing, Just value) -> Just (ConsoleFingerprint value)
+                _ -> Nothing
+          if field csrfFieldName /= Just sess.sessionCsrf
+            then respondHtml respond status403 (errorPage cfg "This form is no longer valid. Open Set up deployment access and try again.")
+            else case field "action" of
+              Just "prepare-deployment-key" -> updateKeyChange sess Nothing
+              Just "publish-deployment-key" | Just tree <- field "tree" -> updateKeyChange sess (Just tree)
+              Just "check" -> showKeys sess checkAccess status200 (Just (Message "Deployment access checked."))
+              action -> do
+                result <- withQueueChanges cfg $ case action of
+                  Just "retry" -> do
+                    resumed <- resumeSshDeployments cfg monitor Nothing
+                    pure $ case resumed of
+                      Right [] -> Left "No waiting deployment is ready. Check the servers listed below."
+                      _ -> fmap (Message . retryMessage) resumed
+                  Just "generate-identity" ->
+                    fmap (fmap (const (Message "Deployment key ready. Authorise the public key on your servers."))) (generateDeploymentIdentity cfg)
+                  Just "approve"
+                    | Just server <- field "server", Just token <- field "review", Just fingerprint <- field "fingerprint"
+                    , Just verified <- comparison -> do
+                        approved <- trustHostKey cfg secret sess.sessionId server token fingerprint verified
+                        case approved of
+                          Left err -> pure (Left err)
+                          Right target -> do
+                            resumed <- resumeSshDeployments cfg monitor (Just target)
+                            pure (Right (KeySaved target.node (either id retryMessage resumed)))
+                  _ -> pure (Left "Compare the complete fingerprint before approving a host key.")
+                case result of
+                  Left err -> showKeys sess checkAccess status409 (Just (Message err))
+                  Right msg -> showKeys sess observedAccess status200 (Just msg)
   where
-    updateSsh action params = case action of
-      Just "retry" -> retry
-      Just "generate-identity" ->
-        fmap (fmap (const "Deployment key ready. Authorise the public key on the nodes, then check access again.")) (generateDeploymentIdentity cfg)
-      Just "approve" -> case (lookupParam "node" params, lookupParam "address" params, lookupParam "previous" params, lookupParam "fingerprint" params) of
-        (Just node, Just address, Just previous, Just fingerprint) -> do
-          approved <- trustHostKey cfg node address previous fingerprint
-          either (pure . Left) (const retry) approved
-        _ -> pure (Left "Open SSH host keys and review the key before approving it.")
-      _ -> pure (Left "Choose a host key to approve, set up a deployment key or check SSH access again.")
+    retryMessage [] = ""
+    retryMessage jobs = T.intercalate ", " jobs <> " queued for retry."
     updateKeyChange sess tree = do
       identity <- deploymentIdentity cfg
-      case (deploymentKey, identity) of
-        (Just job, Right (ManagedIdentity key)) -> do
+      case identity of
+        Right (ManagedIdentity key) -> do
           started <- case tree of
             Nothing -> prepareChange cfg (DeploymentKey key) job
             Just reviewed -> publishChange cfg (DeploymentKey key) job (pure ()) reviewed
           if started
             then respondRedirect respond cfg "/host-keys"
-            else showKeys sess (Just "The deployment key preview is no longer ready. Review its current status.")
-        _ -> showKeys sess (Just "A managed provider repository and deployment key are required to prepare this change.")
-    showKeys sess message = do
-      keys <- checkHostKeys cfg
+            else showKeys sess observedAccess status409 (Just (Message "The deployment key preview is no longer ready. Review its current status."))
+        _ -> showKeys sess observedAccess status409 (Just (Message "A managed deployment key is required to prepare this change."))
+    showKeys sess@SessionInfo{} inspect status message = do
+      access <- inspect cfg monitor
+      case access of
+        Right result | allConnected result -> clearSetupError cfg job
+        _ -> pure ()
       identity <- deploymentIdentity cfg
-      change <- traverse reviewedChangeState deploymentKey
-      respondHtml respond status200 (hostKeysPage cfg sess message keys identity change)
-    retry = fmap (fmap resumed) (resumeSshDeployments cfg)
-    resumed count
-      | count == 0 = "SSH access verified. No deliveries are waiting for host keys."
-      | otherwise = "SSH access verified. Hostenv can now retry the waiting deployments."
+      change <- reviewedChangeState job
+      now <- floor <$> getPOSIXTime
+      let sign = reviewToken secret now sess.sessionId
+      respondHtmlWithHeaders respond status [("Cache-Control","no-store")]
+        (hostKeysPage cfg sess.sessionCsrf sign message access identity change)
 
 handleRegisterProject :: AppConfig -> Wai.Request -> (Wai.Response -> IO a) -> IO a
 handleRegisterProject cfg req respond = do

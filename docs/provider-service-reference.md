@@ -699,37 +699,63 @@ page.
 
 #### Approve a deployment node’s SSH host key
 
-If Hostenv cannot verify a server's SSH host key, the deployment waits.
-Sign in as an administrator and select **Review SSH host keys** on
-the **Projects** page. **Servers waiting for SSH approval** lists the
-servers that need approval for a provider branch deployment. This can
-include servers being added in that deployment.
+Sign in as an administrator and select **Set up deployment access** on
+**Projects**. Open **Verify server identities**. Check the server name,
+address and port. The list includes servers in waiting deployments, even
+before their plans reach the service’s working copy.
 
-The page recommends the offered key that comes first in the deployment
-connection’s SSH preferences. Expand **Other host keys** to see any other
-compatible keys. Compare the fingerprint for the key you want to approve
-with a trusted copy. For an Ed25519 key, run this on the node’s console.
+A server’s SSH host key lets Hostenv check which machine it has reached.
+Trusting the wrong key could let another machine impersonate that server.
+Always use a trusted console, such as your hosting provider’s control
+panel, to obtain an independent copy of the fingerprint.
 
-```sh
-sudo ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
-```
+1. Choose **Copy command** for the server you’re checking. Run the command
+   on the server console. For Ed25519 the command is
+   `sudo ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`. For another
+   compatible type, expand **Other host keys** and use its command.
+2. Paste the full line the command prints, or just its complete
+   `SHA256:` fingerprint. Select **Verify fingerprint**. Hostenv compares
+   it with the key it received from the server. If you cannot copy from
+   the console, choose **Can’t copy? Compare manually** and check every
+   character.
+   If the values differ, check the address, port and key type. Leave
+   the key unapproved until you can explain the difference.
+3. For a match, select **Trust** followed by the server name. Hostenv
+   saves the key in the service account’s `~/.ssh/known_hosts` and checks
+   sign-in. Check which deployments Hostenv may retry before you approve
+   the key. It queues a retry only if all the required connections work.
+   If the review expires or the connection changes, reopen the page and
+   compare the fingerprints again.
 
-Select **Trust this key and retry** if the fingerprints match. When a node
-rotates a key previously approved in the UI, review the old and new
-fingerprints and select **Replace trusted key and retry**.
+The confirmation names the server whose key Hostenv saved. If there are
+more keys to check, follow the link to the next server. Use that server’s
+own console for the next comparison. The page updates automatically.
+Open **Verified identities** to check a server you’ve already approved.
 
-The service stores approved keys in its Unix account’s `~/.ssh/known_hosts`.
-Once Hostenv can sign in to all the servers it needs, deployments resume
-automatically. If key approval succeeds but Hostenv still cannot sign
-in, check the key the service uses to sign in to those servers. Hostenv
-generates a deployment key during setup if it needs one. On an existing installation without a
-key, select **Generate deployment key**. The private key is stored alongside
-the service’s Git configuration in the `deployment-ssh` directory and linked
-to the service account’s default OpenSSH Ed25519 identity path.
-[Authorise the key and verify deployment access](provider-service-quickstart.md#5-set-up-deployment-ssh)
-Configure keys manually for connections through an SSH proxy or for entries
-managed outside the account’s default host-key file, then use the same check
-to resume the queue.
+If **Projects** reports a changed key, follow **Review changed key**.
+Check the saved and new fingerprints. Confirm the reason for the change,
+such as a planned rebuild, through an independent channel. Only then
+use the server console to verify the new fingerprint and select
+**Replace trusted key** for that server. For an SSH proxy or a host key
+managed outside the service account’s default file, verify and configure
+the key there.
+
+If sign-in is refused, the approval still stands. Authorise the service
+account’s deployment key on the server. On an existing installation
+without an identity, use **Generate deployment key**. Hostenv keeps the
+private key in `deployment-ssh` beside its Git configuration and links
+it to the service account’s default Ed25519 identity path.
+[Authorise the key and deploy the configuration](provider-service-quickstart.md#5-set-up-deployment-access)
+
+For an unreachable server, check the address, SSH service and last
+successful sign-in. Hostenv repeats failed sign-in checks in the
+background after a restart and stops once access works. **Check
+deployment access** tests the connections without approving keys or
+retrying deployments. Use **Retry ready deployments** to release the
+listed work. Deployments that still need access to another server stay
+on hold. **Deployment access verified** confirms SSH sign-in. Once there
+are no more deployments waiting for access, select **View deployment
+status on Projects** to see whether deployment succeeded.
 
 #### Resume webhook processing
 
@@ -776,9 +802,9 @@ remote must have one push destination. If a private dependency uses a
    settings you still need into Tack.
 3. Select **Commit and push** to publish the reviewed changes to the
    branch shown on the page. Once the service has updated its clone,
-   select **Set up deployment SSH**. Apply the reviewed plan from the
+   select **Set up deployment access**. Apply the reviewed plan from the
    provider checkout using your existing deployment access.
-   [Verify deployment access](provider-service-quickstart.md#5-set-up-deployment-ssh)
+   [Verify deployment access](provider-service-quickstart.md#5-set-up-deployment-access)
 
 On the **Projects** page, migrated GitLab projects start as **Not registered**.
 Select **Set up automatic updates**, review the repository and confirm to

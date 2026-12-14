@@ -341,6 +341,8 @@ pkgs.testers.runNixOSTest {
   testScript = ''
     from datetime import timedelta
     import shlex
+    import re
+    from urllib.parse import urlencode
 
     start_all()
     for machine in (source, destination):
@@ -381,13 +383,7 @@ pkgs.testers.runNixOSTest {
       install -d -m 0700 ${stateDir}/deployment-ssh ~/.ssh
       ssh-keygen -q -t ed25519 -N "" -f ${stateDir}/deployment-ssh/id_ed25519
       ln -s ${stateDir}/deployment-ssh/id_ed25519 ~/.ssh/id_ed25519
-      ssh-keyscan -t ed25519 source destination > ~/.ssh/known_hosts
     """))
-    key = source.succeed("cat ${stateDir}/deployment-ssh/id_ed25519.pub")
-    for machine in (source, destination):
-        machine.succeed("install -d -m 0700 -o shipper -g users /home/shipper/.ssh")
-        machine.succeed("printf %s " + shlex.quote(key) + " > /home/shipper/.ssh/authorized_keys")
-        machine.succeed("chown shipper:users /home/shipper/.ssh/authorized_keys")
     source.succeed("systemctl --user --machine=provider@.host start provider-web.service provider-proxy.service")
     source.wait_until_succeeds("curl --fail --silent http://source:8080/ui/login")
     source.succeed(as_provider("""
@@ -404,6 +400,30 @@ pkgs.testers.runNixOSTest {
       INSERT INTO webhooks (project_id, secret, webhook_url) VALUES (1, 'fixture-webhook', 'https://${oldHostname}/webhook/${webhook}');
     SQL
     """))
+
+    # Compare both keys with the VM consoles before authorising sign-in.
+    access = "curl --silent --fail --cookie hostenv_session=review http://source:8080/ui/host-keys"
+    for machine in (source, destination):
+        output = machine.succeed("ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub").strip()
+        fingerprint = output.split()[1]
+        forms = re.findall(r'<form [^>]*class="comparison">(.*?)</form>', source.succeed(access), re.S)
+        fields = [dict(re.findall(r'type="hidden" name="(\w+)" value="([^"]*)"', form)) for form in forms]
+        [reviewed_key] = [fields_for_key for fields_for_key in fields if fields_for_key["fingerprint"] == fingerprint]
+        reviewed_key.update(action="approve", console=output)
+        result = source.succeed(access + " --data " + shlex.quote(urlencode(reviewed_key)))
+        assert "Hostenv saved the host key" in result and "Sign-in refused" in result, result
+    source.succeed("systemctl --user --machine=provider@.host restart provider-web.service")
+    source.wait_until_succeeds("curl --fail --silent http://source:8080/ui/login")
+    key = source.succeed("cat ${stateDir}/deployment-ssh/id_ed25519.pub")
+    for machine in (source, destination):
+        machine.succeed("install -d -m 0700 -o shipper -g users /home/shipper/.ssh")
+        machine.succeed("printf %s " + shlex.quote(key) + " > /home/shipper/.ssh/authorized_keys")
+        machine.succeed("chown shipper:users /home/shipper/.ssh/authorized_keys")
+        expected_count = 1 if machine == source else 2
+        source.wait_until_succeeds(as_provider(
+            f"psql -h /run/postgresql -Atc 'SELECT count(*) FROM provider_ssh_success' | grep -Fx {expected_count}"
+        ))
+    assert "Deployment access verified" in source.succeed(access + "?status")
 
     def deliver(machine, expected):
         status = source.succeed(
@@ -540,7 +560,9 @@ pkgs.testers.runNixOSTest {
     destination.succeed("systemctl --user --machine=provider@.host stop provider-worker.service")
     review = "curl --fail --silent --cookie hostenv_session=review http://destination:8080/ui/host-keys"
     page = destination.succeed(review)
-    assert "Servers waiting for SSH approval" in page and "${destinationNode} · SSH access verified" in page, page
+    assert "${destinationNode} · SSH access verified" in page, page
+    assert "Retry will queue Project fixture/site for ${destinationNode}." in page, page
+    assert 'name="action" value="retry"' in page, page
     destination.succeed(review + " --data 'csrf=fixture&action=retry'")
     destination.succeed(as_provider("psql -h /run/postgresql -Atc 'SELECT NOT waiting_for_host_key AND pending_ssh IS NULL AND generation = 4 FROM webhook_events' | grep -Fx t"))
     source.fail("getent passwd provider")

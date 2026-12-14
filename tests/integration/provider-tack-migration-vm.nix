@@ -505,7 +505,7 @@ pkgs.testers.runNixOSTest {
       curl --fail --silent --unix-socket "$socket" -b hostenv_session=admin -d csrf=fixture-csrf -d "tree=$tree" "$url"
     """)
     controller.wait_until_succeeds("curl --fail --silent --unix-socket /run/hostenv-provider.sock -b hostenv_session=admin http://localhost/ui | grep -F 'Add project from GitLab'")
-    controller.wait_until_succeeds(migration_page + " | grep -F 'Set up deployment SSH'")
+    controller.wait_until_succeeds(migration_page + " | grep -F 'Set up deployment access'")
     controller.succeed("""
       set -eu
       key=/root/provider-state/deployment-ssh/id_ed25519

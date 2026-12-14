@@ -182,6 +182,8 @@ localTables :: [String]
 localTables =
   [ "webhook_queue_checkout"
   , "provider_queue_state"
+  , "provider_ssh_success"
+  , "provider_key_advice"
   , "provider_handoff_destination"
   , "provider_handoff_source"
   , "provider_forwarded_delivery"

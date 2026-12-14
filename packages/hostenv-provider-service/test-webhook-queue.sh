@@ -73,8 +73,12 @@ case " $* " in
     ;;
   ' run .#hostenv-provider -- plan ')
     if [[ "$PWD" == */deployment-key-* ]]; then
-      grep -Fq "\"$(cut -d' ' -f1,2 "$d/managed-state/deployment-ssh/id_ed25519.pub")\"" flake.nix
-      if [[ ! -e "$d/omit-deployment-key" ]]; then
+      if [[ -e "$d/access-plan" ]]; then
+        cp "$d/access-plan" generated/plan.json
+        exit
+      fi
+      if [[ ! -e "$d/omit-deployment-key" ]] &&
+         grep -Fq "\"$(cut -d' ' -f1,2 "$d/managed-state/deployment-ssh/id_ed25519.pub")\"" flake.nix; then
         jq --arg key "$(cut -d' ' -f1,2 "$d/managed-state/deployment-ssh/id_ed25519.pub")" \
           '.nodes.node1.provider.deployPublicKeys += [$key]' generated/plan.json > generated/next.json
         mv generated/next.json generated/plan.json
@@ -301,6 +305,12 @@ const server = https.createServer({
     if (!accepted.some(value => req.headers.authorization === 'Basic ' + Buffer.from('oauth2:' + value).toString('base64'))) {
       res.writeHead(401, { 'WWW-Authenticate': 'Basic realm="provider fixture"' }).end();
       return;
+    }
+    if (provider && fs.existsSync(dir + '/preview-unavailable')) {
+      const password = req.headers.authorization.slice(6);
+      const token = Buffer.from(password,'base64').toString().slice(7);
+      fs.writeFileSync(dir+'/preview-token',token+'\n'+password+'\n');
+      return res.writeHead(503, {'Content-Type':'text/plain'}).end('Fixture unavailable '+token+' '+password);
     }
     if (provider && url.searchParams.get('service') === 'git-upload-pack')
       fs.appendFileSync(dir + '/provider-fetches', 'fetch\n');
@@ -864,13 +874,28 @@ fi
 host=backend.test
 for arg in "$@"; do
   case "$arg" in
-    *@pending.test|*@discovery.test|*@wrong.test) host=${arg#*@} ;;
+    *@*.access.test|*@pending.test|*@discovery.test|*@wrong.test) host=${arg#*@} ;;
   esac
 done
 if [[ $1 == -G ]]; then
   printf 'hostname %s\nport 2222\nuserknownhostsfile %s/.ssh/known_hosts\n' "$host" "$HOME"
   printf 'identityfile ~/.ssh/id_rsa\nidentityfile ~/.ssh/id_ed25519\n'
   printf 'hostkeyalgorithms %s\n' "$(cat "$WEBHOOK_TEST_DIR/host-key-algorithms")"
+elif [[ "$host" == *.access.test ]]; then
+  echo "$host" >> "$WEBHOOK_TEST_DIR/checks"
+  if [[ -e "$WEBHOOK_TEST_DIR/offline-$host" ]]; then
+    echo 'Connection timed out' >&2
+    exit 255
+  fi
+  if ! grep -Fq "[$host]:2222 $(cut -d' ' -f1,2 "$WEBHOOK_TEST_DIR/first-key.pub")" "$HOME/.ssh/known_hosts"; then
+    if grep -Fq "[$host]:2222 " "$HOME/.ssh/known_hosts"; then echo 'REMOTE HOST IDENTIFICATION HAS CHANGED' >&2; fi
+    echo 'Host key verification failed.' >&2
+    exit 255
+  fi
+  if [[ ! -e "$WEBHOOK_TEST_DIR/allow-$host" ]]; then
+    echo 'Permission denied (publickey).' >&2
+    exit 255
+  fi
 elif [[ "$host" != backend.test ]] && ! grep -Fq "[$host]:2222 $(cut -d' ' -f1,2 < "$WEBHOOK_TEST_DIR/pending-key.pub")" "$HOME/.ssh/known_hosts" 2>/dev/null; then
   printf 'Host key verification failed.\n' >&2
   exit 255
@@ -886,12 +911,13 @@ MOCK
 printf '#!%s\n' "$BASH" > "$scratch/bin/ssh-keyscan"
 cat >> "$scratch/bin/ssh-keyscan" <<'MOCK'
 case "$*" in
-  '-T 4 -p 2222 backend.test') offered=offered-key ;;
-  '-T 4 -p 2222 pending.test'|'-T 4 -p 2222 discovery.test'|'-T 4 -p 2222 wrong.test') offered=pending-key ;;
+  '-T 4 -p 2222 -t ed25519,ecdsa,rsa backend.test') offered=offered-key ;;
+  '-T 4 -p 2222 -t ed25519,ecdsa,rsa '*.access.test) offered=first-key ;;
+  '-T 4 -p 2222 -t ed25519,ecdsa,rsa pending.test'|'-T 4 -p 2222 -t ed25519,ecdsa,rsa discovery.test'|'-T 4 -p 2222 -t ed25519,ecdsa,rsa wrong.test') offered=pending-key ;;
   *) exit 1 ;;
 esac
 while read -r kind raw comment; do
-  printf '[%s]:2222 %s %s\n' "$5" "$kind" "$raw"
+  printf '[%s]:2222 %s %s\n' "$7" "$kind" "$raw"
 done < <(cat "$WEBHOOK_TEST_DIR/rsa-key.pub" "$WEBHOOK_TEST_DIR/$offered.pub")
 MOCK
 chmod +x "$scratch/bin/ssh" "$scratch/bin/ssh-keyscan"
@@ -903,34 +929,60 @@ token_delivery 202 "$address" db-token
 waiting_for_key() { [[ $(db -c 'SELECT waiting_for_host_key FROM webhook_events') == t ]]; }
 wait_for waiting_for_key
 [[ $(http --cookie hostenv_session=admin http://localhost/ui) == 200 ]] &&
-  grep -Fq 'Review SSH host keys' "$scratch/response" ||
+  grep -Fq 'Set up deployment access' "$scratch/response" ||
   fail "The admin dashboard did not show that deployments were waiting for SSH access."
 keys_url=http://localhost/ui/host-keys
 first=$(ssh-keygen -lf "$scratch/first-key.pub" | cut -d' ' -f2)
 rsa=$(ssh-keygen -lf "$scratch/rsa-key.pub" | cut -d' ' -f2)
 rotated=$(ssh-keygen -lf "$scratch/rotated-key.pub" | cut -d' ' -f2)
 later=$(ssh-keygen -lf "$scratch/later-key.pub" | cut -d' ' -f2)
+read_review() {
+  local pair
+  pair=$(node - "$scratch/response" "$1" <<'JS'
+const page = require('node:fs').readFileSync(process.argv[2], 'utf8');
+for (const form of page.match(/<form [^>]*class="comparison">.*?<\/form>/gs) || []) {
+  const value = name => form.match(new RegExp('name="' + name + '" value="([^"]+)"'))[1];
+  if (value('fingerprint') === process.argv[3]) {
+    console.log(value('server'), value('review'));
+    process.exit(0);
+  }
+}
+process.exit(1);
+JS
+  ) || fail "Could not find the review for $1."
+  read -r server review <<< "$pair"
+}
 approve() {
-  local session=$1 csrf=$2 old=$3 proposed=$4
+  local session=$1 csrf=$2 proposed=$3
   http --cookie "hostenv_session=$session" --data-urlencode "csrf=$csrf" \
-    --data 'action=approve&node=node1' --data-urlencode 'address=[backend.test]:2222' \
-    --data-urlencode "previous=$old" --data-urlencode "fingerprint=$proposed" "$keys_url"
+    --data "action=approve&server=$server&review=$review" \
+    --data-urlencode "fingerprint=$proposed" --data-urlencode "${4-console=$proposed}" "$keys_url"
 }
 [[ $(http --cookie hostenv_session=admin "$keys_url") == 200 ]] &&
-  grep -Fq "<strong>Recommended</strong><code>ssh-ed25519 $first</code>" "$scratch/response" &&
+  grep -Fq "Preferred key type · </strong><code>ssh-ed25519</code>" "$scratch/response" &&
+  grep -Fq '[backend.test]:2222' "$scratch/response" &&
+  grep -Fq 'If all connections work, Hostenv will retry Project acme/site.' "$scratch/response" &&
   grep -Fq "<summary>Other host keys</summary>" "$scratch/response" &&
-  grep -Fq 'Trust this key and retry' "$scratch/response" ||
+  grep -Fq 'Trust node1' "$scratch/response" ||
   fail "The page did not recommend the offered Ed25519 key ahead of the RSA key."
 printf 'rsa-sha2-512,rsa-sha2-256,ssh-ed25519\n' > "$scratch/host-key-algorithms"
 [[ $(http --cookie hostenv_session=admin "$keys_url") == 200 ]] &&
-  grep -Fq "<strong>Recommended</strong><code>ssh-rsa $rsa</code>" "$scratch/response" ||
+  grep -Fq "Preferred key type · </strong><code>ssh-rsa</code>" "$scratch/response" &&
+  grep -Fq 'sudo ssh-keygen -lf /etc/ssh/ssh_host_rsa_key.pub' "$scratch/response" ||
   fail "The page did not follow the configured RSA SHA-2 preference."
-[[ $(approve user csrf "" "$first") == 403 && $(approve admin wrong "" "$first") == 403 ]] &&
+read_review "$first"
+[[ $(approve user csrf "$first") == 403 && $(approve admin wrong "$first") == 403 ]] &&
   [[ ! -e "$HOME/.ssh/known_hosts" ]] ||
   fail "Approval accepted a regular user or a mismatched CSRF token."
 printf 'ssh-ed25519,rsa-sha2-512,rsa-sha2-256\n' > "$scratch/host-key-algorithms"
 touch "$scratch/ssh-auth-fails"
-[[ $(approve admin csrf "" "$first") == 200 ]] &&
+[[ $(approve admin csrf "$first" "console=$rotated") == 409 &&
+   $(approve admin csrf "$first" "console=${first%?}") == 409 &&
+   $(approve admin csrf "$first" "console=$first $first") == 409 &&
+   $(approve admin csrf "$first" "") == 409 && ! -e "$HOME/.ssh/known_hosts" ]] && waiting_for_key ||
+  fail "An invalid console comparison approved the server or resumed the queue."
+[[ $(approve admin csrf "$first" "console=$(ssh-keygen -lf "$scratch/first-key.pub")") == 200 ]] &&
+  grep -Fq 'Identity verified. Sign-in refused' "$scratch/response" &&
   waiting_for_key &&
   grep -Fq 'Permission denied (publickey)' "$scratch/response" &&
   [[ $(stat -c %a "$HOME/.ssh/known_hosts") == 600 ]] ||
@@ -944,8 +996,9 @@ grep -Fq 'Generate deployment key' "$scratch/response" &&
   [[ ! -e "$deployment_key" ]] ||
   fail "The identity setup was missing or allowed an unauthorised request."
 printf 'existing fixture identity\n' > "$HOME/.ssh/id_rsa"
-[[ $(generate_identity admin csrf) == 200 ]] &&
+[[ $(generate_identity admin csrf) == 409 ]] &&
   grep -Fq 'already has an SSH identity' "$scratch/response" &&
+  [[ $(cat "$HOME/.ssh/id_rsa") == 'existing fixture identity' ]] &&
   [[ ! -e "$deployment_key" && ! -e "$HOME/.ssh/id_ed25519" ]] ||
   fail "Key setup ignored an existing configured deployment identity."
 rm "$HOME/.ssh/id_rsa"
@@ -954,7 +1007,7 @@ rm "$HOME/.ssh/id_rsa"
   [[ $(readlink "$HOME/.ssh/id_ed25519") == "$deployment_key" ]] &&
   [[ $(ssh-keygen -y -f "$HOME/.ssh/id_ed25519" | cut -d' ' -f1,2) == "$(cut -d' ' -f1,2 < "$deployment_key.pub")" ]] &&
   grep -Fq "$(cat "$deployment_key.pub")" "$scratch/response" &&
-  grep -Fq 'Preview provider configuration change' "$scratch/response" &&
+  grep -Fq 'Preview deployment key change' "$scratch/response" &&
   ! grep -Fq 'PRIVATE KEY' "$scratch/response" &&
   waiting_for_key ||
   fail "The provider did not create and display a private-state deployment identity while preserving the queue."
@@ -972,14 +1025,44 @@ token_delivery 202 "$address" db-token
 wait_for waiting_for_key
 [[ $(http --cookie hostenv_session=admin "$keys_url") == 200 ]] &&
   grep -Fq "$first" "$scratch/response" && grep -Fq "$rotated" "$scratch/response" &&
-  grep -Fq 'Replace trusted key and retry' "$scratch/response" ||
+  grep -Fq 'Replace trusted key for node1' "$scratch/response" ||
   fail "The admin could not compare the existing key with the rotated key."
+read_review "$rotated"
+saved_review=$review
+cp "$HOME/.ssh/known_hosts" "$scratch/trust-before"
+reject_review() {
+  local before
+  before=$(db -c 'SELECT row_to_json(e) FROM webhook_events e')
+  [[ $(approve "$1" "$2" "$rotated") == "$3" ]] &&
+    [[ $(db -c 'SELECT row_to_json(e) FROM webhook_events e') == "$before" ]] &&
+    cmp "$HOME/.ssh/known_hosts" "$scratch/expected-trust" && waiting_for_key ||
+    fail "Rejected review changed trust or resumed waiting work ($1, HTTP $3 expected)."
+}
+cp "$scratch/trust-before" "$scratch/expected-trust"
+reject_review user csrf 403
+reject_review admin '' 403
+[[ $(http --cookie hostenv_session=admin --data "action=approve&server=$server&review=$review&manual=confirmed" \
+      --data-urlencode "fingerprint=$rotated" "$keys_url") == 403 ]] &&
+  cmp "$HOME/.ssh/known_hosts" "$scratch/expected-trust" && waiting_for_key ||
+  fail "A form without a CSRF token changed the trusted key or released the queue."
+# The old address is still in the deployed plan. It cannot authorise a
+# changed destination in the waiting request.
+db -c "UPDATE webhook_events SET pending_ssh = jsonb_set(pending_ssh, '{0,1}', to_jsonb('deploy@replacement.test'::text))"
+reject_review admin csrf 409
+db -c "UPDATE webhook_events SET pending_ssh = jsonb_set(pending_ssh, '{0,1}', to_jsonb('deploy@backend.test'::text))"
+review=1.${saved_review#*.}
+reject_review admin csrf 409
+review=$saved_review
+sed -i "s|$(cut -d' ' -f2 "$scratch/first-key.pub")|$(cut -d' ' -f2 "$scratch/later-key.pub")|g" "$HOME/.ssh/known_hosts"
+cp "$HOME/.ssh/known_hosts" "$scratch/expected-trust"
+reject_review admin csrf 409
+cp "$scratch/trust-before" "$HOME/.ssh/known_hosts"
+cp "$scratch/trust-before" "$scratch/expected-trust"
 cp "$scratch/later-key.pub" "$scratch/offered-key.pub"
-[[ $(approve admin csrf "$first" "$rotated") == 200 ]] &&
-  grep -Fq 'keys changed since you opened this page' "$scratch/response" &&
-  waiting_for_key ||
-  fail "An approval for a stale fingerprint resumed deployment."
-[[ $(approve admin csrf "$first" "$later") == 200 ]] ||
+reject_review admin csrf 409
+[[ $(http --cookie hostenv_session=admin "$keys_url") == 200 ]] || fail "Could not refresh a stale review."
+read_review "$later"
+[[ $(approve admin csrf "$later" manual=confirmed) == 200 ]] ||
   fail "The admin could not approve the current replacement key."
 wait_for queue_empty
 [[ $(ssh-keygen -F '[backend.test]:2222' -f "$HOME/.ssh/known_hosts" |
@@ -1200,7 +1283,7 @@ managed_key="$scratch/managed-state/deployment-ssh/id_ed25519"
   [[ $(readlink "$HOME/.ssh/id_ed25519") == "$managed_key" ]] &&
   [[ $(http --cookie "hostenv_session=$admin_session" "$keys_url") == 200 ]] &&
   grep -Fq "$(cut -d' ' -f1,2 "$managed_key.pub")" "$scratch/response" ||
-  fail "Repository setup did not clone the provider, generate a deployment key and open SSH host keys."
+  fail "Repository setup did not clone the provider, generate a deployment key and open Set up deployment access."
 
 deployment_url=http://localhost/ui/deployment
 setup_provider_webhook() {
@@ -1243,6 +1326,8 @@ prepare_key() { [[ $(key_action "$admin_session" "$admin_csrf" prepare-deploymen
 preview_tree() { sed -n 's/.*name="tree" value="\([a-f0-9]*\)".*/\1/p' "$scratch/response"; }
 
 cp "$scratch/provider-origin/flake.nix" "$scratch/original-key-flake"
+source "$(dirname "${BASH_SOURCE[0]}")/test-deployment-access.sh"
+touch "$scratch/ssh-auth-fails"
 sed -i '/"ssh-ed25519 existing-operator"/a\          "from=\\"restricted host\\" '"$(cut -d' ' -f1,2 "$managed_key.pub")"'"' "$scratch/provider-origin/flake.nix"
 commit_origin 'Restrict the deployment key.'
 key_checkout_base=$(git -C "$scratch/managed-checkout" rev-parse HEAD)
@@ -1252,6 +1337,7 @@ key_checkout_base=$(git -C "$scratch/managed-checkout" rev-parse HEAD)
   fail "Preparing a deployment key change did not require an authenticated administrator and form token."
 wait_for key_page_shows 'Keep its existing entry and any SSH options.'
 [[ $(git -C "$scratch/managed-checkout" rev-parse HEAD) == "$key_checkout_base" ]] &&
+  ! grep -Fq 'Add this public key to' "$scratch/response" &&
   ! grep -Fq 'Commit and push deployment key' "$scratch/response" ||
   fail "The preview ignored the restricted key on the latest provider branch."
 
@@ -1265,11 +1351,14 @@ wait_for key_page_shows 'The deployment key is missing from generated/plan.json 
 rm "$scratch/omit-deployment-key"
 prepare_key || fail "Could not prepare the deployment key after fixing the plan."
 wait_for key_preview
+grep -Fq 'diff --git a/flake.nix b/flake.nix' "$scratch/response" &&
+  grep -Fq 'diff --git a/generated/plan.json b/generated/plan.json' "$scratch/response" &&
+  grep -Fq 'refs/heads/main' "$scratch/response" || fail "The review was missing the target branch or one of the diffs."
 key_tree=$(preview_tree)
 printf '\n# Provider change made during review.\n' >> "$scratch/provider-origin/flake.nix"
 commit_origin 'Update the provider during review.'
 key_base=$(git_origin rev-parse HEAD)
-[[ -n "$key_tree" && $(key_action "$admin_session" "$admin_csrf" publish-deployment-key '&tree=wrong') == 200 &&
+[[ -n "$key_tree" && $(key_action "$admin_session" "$admin_csrf" publish-deployment-key '&tree=wrong') == 409 &&
    $(key_action "$admin_session" "$admin_csrf" publish-deployment-key "&tree=$key_tree") == 302 ]] ||
   fail "The deployment key change did not require approval of the exact preview."
 wait_for key_page_shows 'The upstream branch has moved.'
@@ -1281,15 +1370,18 @@ touch "$scratch/reject-push"
 [[ -n "$key_tree" && $(key_action "$admin_session" "$admin_csrf" publish-deployment-key "&tree=$key_tree") == 302 ]] ||
   fail "Could not submit the refreshed deployment key preview."
 wait_for key_page_shows 'Git did not confirm the push'
-grep -q '<div class="alert">Git did not confirm the push.*Commit and push deployment key' "$scratch/response" &&
+grep -Fq '<h3>Check the publication</h3><p>Git did not confirm the push' "$scratch/response" &&
+  grep -Fq 'Commit and push deployment key' "$scratch/response" &&
   [[ $(git_origin rev-parse HEAD) == "$key_base" ]] ||
   fail "The rejected push changed the branch or its error was hidden in the log."
 rm "$scratch/reject-push"
 [[ $(key_action "$admin_session" "$admin_csrf" publish-deployment-key "&tree=$key_tree") == 302 ]] ||
   fail "Could not retry publishing the reviewed deployment key."
 key_published() {
-  [[ $(http --cookie "hostenv_session=$admin_session" "$keys_url") == 200 ]] &&
-    grep -Fq 'The deployment key was published' "$scratch/response"
+  local published
+  published=$(git_origin rev-parse HEAD) &&
+    [[ $published != "$key_base" ]] &&
+    key_page_shows "Published $published."
 }
 wait_for key_published
 [[ $(git -C "$scratch/managed-checkout" rev-parse HEAD) == "$key_checkout_base" &&
@@ -1298,6 +1390,7 @@ wait_for key_published
   grep -Fq 'ssh-ed25519 existing-operator' "$scratch/provider-origin/flake.nix" ||
   fail "Publishing changed the worker baseline or failed to add the deployment key alongside the existing key."
 
+rm "$scratch/ssh-auth-fails"
 # The repository setup tests run before starting the deployment worker.
 stop_service
 jq '.workerGenerationFile = null' "$scratch/config.json" > "$scratch/embedded.json"
@@ -1781,15 +1874,14 @@ export HOSTENV_SIGNING_KEY_FILE=secrets/signing/alternate.key
 mv "$scratch/managed-checkout/secrets/signing/secret.key" "$scratch/managed-checkout/$HOSTENV_SIGNING_KEY_FILE"
 start_service
 [[ $(http --cookie "hostenv_session=$admin_session" http://localhost/ui) == 200 ]] &&
-  grep -Fq 'Review SSH host keys' "$scratch/response" &&
+  grep -Fq 'Set up deployment access' "$scratch/response" &&
   [[ $(http --cookie "hostenv_session=$admin_session" "$keys_url") == 200 ]] &&
-  grep -Fq 'Servers waiting for SSH approval' "$scratch/response" &&
+  grep -Fq 'Required servers:' "$scratch/response" &&
   grep -Fq '[pending.test]:2222' "$scratch/response" &&
   grep -Fq "$pending_fingerprint" "$scratch/response" ||
   fail "The pending destination and its fingerprint were unavailable after restart."
-[[ $(http --cookie "hostenv_session=$admin_session" --data 'action=approve&node=node1' \
-  --data-urlencode "csrf=$admin_csrf" --data-urlencode 'address=[pending.test]:2222' \
-  --data-urlencode 'previous=' --data-urlencode "fingerprint=$pending_fingerprint" "$keys_url") == 200 ]] ||
+read_review "$pending_fingerprint"
+[[ $(approve "$admin_session" "$admin_csrf" "$pending_fingerprint") == 200 ]] ||
   fail "The administrator could not approve the pending fleet host key."
 wait_for branch_seen "$pending_commit"
 fleet_attempts "$((fleet_before + 1))" &&
@@ -1820,9 +1912,8 @@ pending_connections=$(managed_db -c 'SELECT pending_ssh FROM webhook_events')
   fail "The discovery connection that blocked the project deployment is missing from SSH host key review."
 managed_db -c "INSERT INTO provider_cancelled_destination VALUES ('node2')"
 touch "$scratch/abandoned-copy"
-[[ $(http --cookie "hostenv_session=$admin_session" --data 'action=approve&node=discovery' \
-  --data-urlencode "csrf=$admin_csrf" --data-urlencode 'address=[discovery.test]:2222' \
-  --data-urlencode 'previous=' --data-urlencode "fingerprint=$pending_fingerprint" "$keys_url") == 200 ]] ||
+read_review "$pending_fingerprint"
+[[ $(approve "$admin_session" "$admin_csrf" "$pending_fingerprint") == 200 ]] ||
   fail "The administrator could not approve the discovery host key."
 project_deferred() {
   [[ $(managed_db -c 'SELECT waiting_for_cleanup FROM webhook_events') == t ]]
@@ -2381,7 +2472,7 @@ callback_handoff --stage-handoff-data
   fail "The SSH transfer did not preserve an unpublished queued commit outside the handoff revision."
 [[ $(curl -s -o "$scratch/response" -w '%{http_code}' --unix-socket "$scratch/destination.sock" \
       --cookie "hostenv_session=$admin_session" "$keys_url") == 200 ]] &&
-  grep -Fq 'Servers waiting for SSH approval' "$scratch/response" &&
+  grep -Fq 'Required servers:' "$scratch/response" &&
   grep -Fq 'discovery · SSH access verified' "$scratch/response" ||
   fail "The destination could not review the discovery connection saved by the source worker."
 managed_db -c 'DELETE FROM provider_publication'

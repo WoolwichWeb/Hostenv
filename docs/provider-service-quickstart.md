@@ -161,30 +161,39 @@ The branch needs the `generated/state.json` and `generated/plan.json`
 files from step 2. For an existing provider, use the files from the last
 deployment so Hostenv keeps the existing environment accounts.
 
-Continue to **SSH host keys**. If Hostenv asks you to move the project
-revisions from Nix flake inputs to Tack, finish the migration before
-selecting **Set up deployment SSH**.
+Continue to **Set up deployment access**. If Hostenv asks you to move the
+project revisions from Nix flake inputs to Tack, finish the migration first.
 
-## 5. Set up deployment SSH
+## 5. Set up deployment access
 
-On **SSH host keys**, compare any fingerprints shown with a trusted copy
-from each deployment node before approving them. Hostenv generates a
-deployment key if the service account needs one. An existing SSH identity
-can be used if it is authorised on the nodes.
-[Verify a deployment node's fingerprint](provider-service-reference.md#approve-a-deployment-nodes-ssh-host-key)
+You can complete the first two tasks in either order.
 
-If Hostenv generated a key, select **Preview provider configuration change**,
-review the diff and select **Commit and push deployment key**. If someone
-pushes to the provider branch during your review, select **Prepare again**
-and review the updated preview.
+- **Authorise Hostenv’s deployment key.** Each server needs the public key
+  for the service account to sign in. Hostenv uses an existing SSH identity
+  or generates a key during setup. For a generated key, select **Preview
+  deployment key change**. Check the branch and the changes to both the
+  configuration and the plan before selecting **Commit and push deployment
+  key**. If the branch changes, select **Prepare again** and review the new
+  preview.
+- **Verify server identities.** On each server’s trusted console, run the
+  command shown for the preferred host key. Paste the fingerprint or the
+  full output line and select **Verify fingerprint**. Only approve the
+  key if the complete fingerprints match. If a key has changed, establish
+  why before replacing it.
+  [Compare a server’s fingerprint](provider-service-reference.md#approve-a-deployment-nodes-ssh-host-key)
 
-If the preview reports that a node's plan is missing the key, check whether
-another provider module overrides `provider.deployPublicKeys`. Update the
-list that supplies the node's deployment keys, regenerate the plan and push
-the changes. If the keys are defined outside the template's list, add the
-displayed key to the appropriate list manually. If the deployment key
-already has an entry with OpenSSH options,
-keep that entry and check that its options allow the service to sign in.
+If Hostenv cannot edit the key list, select **Copy public key** and look
+for **Public key copied**. If your browser blocks copying, copy the
+selected text. Open **View manual setup instructions** for the repository,
+branch and exact line to add.
+
+On your workstation, update your copy of that branch. Open the file
+Hostenv names. For example, if `flake.nix` sets
+`provider.deployPublicKeys = import ./keys.nix;`, edit `keys.nix` in the
+same directory. Paste the key in double quotes on a new line between the
+square brackets. Keep the other keys. If the key is already there, leave
+its line intact. Adding a second copy could bypass SSH options that limit
+what the key can do.
 
 To let the service deploy without a Nix signing key, set
 `provider.nodeRemoteBuild.SERVER_NAME = true;` for each server that needs
@@ -192,10 +201,30 @@ to build remotely. Use the names in `provider.nodeSystems`. Regenerate the
 plan and push any changes to the provider branch.
 [Provider server and SSH settings](provider-reference.md#nodes-and-environment-placement)
 
-Pull the updated provider branch in your operator checkout and apply the
-node configurations with your existing deployment access. Back on **SSH host
-keys**, select **Check access and retry**, then open **Projects**.
-[Deploy to your server](provider-quickstart.md#6-deploy)
+If Hostenv pushed the key, pull the reviewed commit onto your workstation.
+From the directory containing the provider’s `flake.nix`, preview the
+changes with `nix run .#hostenv-provider -- plan --dry-run`. Check that
+the key appears on the intended servers. Resolve any unexpected changes,
+such as a site moving to another server. Then run this once in the same
+directory to [deploy to all servers](provider-reference.md#planning-and-deployment).
+
+```sh
+nix run .#hostenv-provider -- plan && nix run .#hostenv-provider -- deploy
+```
+
+Commit and push any manual changes with the updated plan and locks.
+If you already have a provider webhook for automatic deployments, a push
+can deploy all servers.
+
+Hostenv tries to connect over SSH to each server whose identity you’ve
+verified, even after you close the page. **Deployment access verified**
+means it can connect to every server. **Check deployment access** runs
+the check immediately. Approving a host key can retry the deployments
+shown beside it. If any are still waiting, review the listed servers
+and select **Retry ready deployments** when available.
+
+Once setup is complete, select **View deployment status on Projects**
+to see which deployments have finished and which still need attention.
 
 ## 6. Check your first automatic deployment
 

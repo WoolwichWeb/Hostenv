@@ -15,6 +15,7 @@ import Control.Concurrent.MVar (modifyMVar, newEmptyMVar, newMVar, readMVar, try
 import Control.Exception (bracket)
 import Control.Monad (unless, void)
 import qualified Data.ByteString.Lazy as BL
+import qualified Data.Text.Encoding as TE
 import Data.Text (Text)
 import qualified Data.Text.IO as TIO
 import Data.Maybe (fromMaybe, isJust)
@@ -29,11 +30,12 @@ import System.IO (stderr)
 import Hostenv.Provider.Config (AppConfig(..), ProviderRepository)
 import Hostenv.Provider.DB (WebhookIntake(..), lockWebhookIntake, withDb)
 import Database.PostgreSQL.Simple (withTransaction)
-import Hostenv.Provider.HostKeys (ensureDeploymentIdentity)
-import Hostenv.Provider.Migration (ReviewedChange, newReviewedChange)
+import Hostenv.Provider.HostKeys (ensureDeploymentIdentity, newMonitor, monitorAccess)
+import Hostenv.Provider.Migration (ReviewedChange, newKeyPreview, clearSetupError)
 import Hostenv.Provider.Repo (openUnixSocket, withCheckoutLock)
 import Hostenv.Provider.UI.Router (uiApp)
-import Hostenv.Provider.UI.Handlers (handleRepositorySetup)
+import Hostenv.Provider.UI.Handlers (handleRepositorySetup, AccessSetup(..))
+import Hostenv.Provider.Util (randomToken)
 import Hostenv.Provider.Webhook (runWebhookWorker, webhookHandler, webhookPausedForMove)
 
 
@@ -68,11 +70,14 @@ serveProvider cfg initial = do
   ready <- newEmptyMVar
   connection <- newMVar initial
   reserved <- maybe (pure False) doesFileExist cfg.appHandoffReservationFile
-  deploymentKey <- Just <$> newReviewedChange ""
+  job <- newKeyPreview cfg
+  monitor <- newMonitor
+  secret <- TE.encodeUtf8 <$> randomToken 32
+  let deploymentKey = AccessSetup monitor secret job
   let markReady = void (tryPutMVar ready ())
       prepareSsh = do
         result <- withCheckoutLock cfg (ensureDeploymentIdentity cfg)
-        either (TIO.hPutStrLn stderr . ("Could not set up the deployment SSH key. Open SSH host keys for details. " <>)) pure result
+        either (TIO.hPutStrLn stderr . ("Could not set up the deployment SSH key. Open Set up deployment access for details. " <>)) pure result
       activate = fmap (\(job, initialise) -> (job, initialise >> prepareSsh >> markReady))
       completeSetup = modifyMVar connection $ \current -> case current of
         Right _ -> do
@@ -115,14 +120,16 @@ serveProvider cfg initial = do
               Left err -> TIO.hPutStrLn stderr err >> retryImport
           else retryImport
       retryImport = threadDelay 1000000 >> waitForImport
-  case initial of
-    Left _ | reserved -> withAsync waitForImport $ \setup -> link setup >> runWithWorker
-    _ -> runWithWorker
+  withAsync (readMVar ready >> monitorAccess cfg monitor (clearSetupError cfg job)) $ \checks -> do
+    link checks
+    case initial of
+      Left _ | reserved -> withAsync waitForImport $ \setup -> link setup >> runWithWorker
+      _ -> runWithWorker
   where
     AppConfig { appListenSocket = listenSocket } = cfg
     settings = setBeforeMainLoop (putStrLn ("hostenv-provider-service: listening on " <> listenSocket)) defaultSettings
 
-app :: AppConfig -> Bool -> Bool -> Maybe (ReviewedChange, IO ()) -> Maybe ReviewedChange -> Maybe Application -> Application
+app :: AppConfig -> Bool -> Bool -> Maybe (ReviewedChange, IO ()) -> AccessSetup -> Maybe Application -> Application
 app cfg active preparingMove migration deploymentKey setup request respond =
   case pathInfo request of
     ["hostenv-handoff-ready"] | requestMethod request == methodGet -> do

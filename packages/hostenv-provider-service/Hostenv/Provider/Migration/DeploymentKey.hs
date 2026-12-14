@@ -10,18 +10,29 @@ import qualified Data.Text as T
 import Nix.Expr.Types (Antiquoted(..), Binding(..), NKeyName(..), NSourcePos, NString(..), SourcePos(..), VarName, toSourcePos, unPos)
 import qualified Nix.Expr.Types.Annotated as Nix
 import Nix.Parser (parseNixTextLoc)
+import Nix.Utils (Path(..))
+import System.FilePath (normalise, splitDirectories, takeExtension)
 
-addDeploymentKey :: Text -> Text -> Either Text Text
+-- Nothing means the literal already contains the key, possibly with
+-- restrictions. The caller can then report which servers omit it.
+addDeploymentKey :: Text -> Text -> Either (Text, Maybe FilePath) (Maybe Text)
 addDeploymentKey key source = do
-  (span', entries) <- maybe (Left manual) Right (locateList source)
+  (span', entries) <- case keySetting source of
+    Just (Nix.NListAnn span' items) | Just keys <- traverse literalKey items -> Right (span', keys)
+    -- A direct import tells the operator where to look. Never edit the
+    -- imported file or guess a path for a computed list.
+    Just (Nix.NAppAnn _ (Nix.NSymAnn _ "import") (Nix.NLiteralPathAnn _ (Path path)))
+      | take 2 path == "./", ".." `notElem` splitDirectories path, takeExtension path == ".nix" ->
+        Left (manual, Just (normalise path))
+    _ -> Left (manual, Nothing)
   let start = sourceOffset source (Nix.getSpanBegin span')
       literal = "\"" <> keyValue key <> "\""
       (before, after) = T.splitAt (start + 1) source
   if any (isDeploymentKey key) entries
-    then Left "This deployment key is already in provider.deployPublicKeys. Keep its existing entry and any SSH options. Apply the node configurations and check access again."
+    then Right Nothing
     else if T.take 1 (T.drop start source) == "["
-      then Right (before <> insertLiteral literal after)
-      else Left manual
+      then Right (Just (before <> insertLiteral literal after))
+      else Left (manual, Nothing)
   where
     manual = "Could not find a single literal provider.deployPublicKeys list in flake.nix. Add the displayed public key in the provider configuration, regenerate the plan and apply the node configurations."
 
@@ -33,17 +44,16 @@ insertLiteral literal after
   where
     separator = if " " `T.isPrefixOf` after || "\t" `T.isPrefixOf` after then "" else " "
 
-locateList :: Text -> Maybe (Nix.SrcSpan, [Text])
-locateList source = do
+keySetting :: Text -> Maybe Nix.NExprLoc
+keySetting source = do
   Nix.NSetAnn _ _ flake <- either (const Nothing) Just (parseNixTextLoc source)
   [Nix.NAbsAnn _ _ (Nix.NLetAnn _ _ (Nix.NAppAnn _ providerFunction (Nix.NSetAnn _ _ provider)))] <-
     pure (bindings ("outputs" :| []) flake)
   Nix.NSelectAnn _ Nothing (Nix.NSymAnn _ "pins") (StaticKey "hostenv" :| path) <- pure providerFunction
   guard (path == map StaticKey ["lib", "provider", "mkTackProvider"])
   [Nix.NListAnn _ modules] <- pure (bindings ("modules" :| []) provider)
-  [Nix.NListAnn span' entries] <- pure $ concatMap moduleLists modules
-  keys <- traverse literalKey entries
-  pure (span', keys)
+  [setting] <- pure $ concatMap moduleLists modules
+  pure setting
   where
     moduleLists (Nix.NAbsAnn _ _ body) = moduleLists body
     moduleLists (Nix.NLetAnn _ _ body) = moduleLists body

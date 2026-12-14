@@ -28,9 +28,11 @@ executable hostenv-provider-service
     Hostenv.Provider.Repo
     Hostenv.Provider.Server
     Hostenv.Provider.Service
+    Hostenv.Provider.Fingerprint
     Hostenv.Provider.Util
     Hostenv.Provider.Webhook
     Hostenv.Provider.WebhookHost
+    Hostenv.Provider.UI.Access
     Hostenv.Provider.UI.Helpers
     Hostenv.Provider.UI.Handlers
     Hostenv.Provider.UI.Router
@@ -76,6 +78,8 @@ test-suite hostenv-provider-service-tests
   hs-source-dirs: .
   other-modules:
     Hostenv.Provider.Service
+    Hostenv.Provider.Fingerprint
+    Hostenv.Provider.Migration.DeploymentKey
   default-language: Haskell2010
   build-depends:
     base >=4.14 && <5,
@@ -83,6 +87,8 @@ test-suite hostenv-provider-service-tests
     bytestring,
     cryptonite,
     directory,
+    filepath,
+    hnix,
     memory,
     text,
     transformers

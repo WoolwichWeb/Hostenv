@@ -9,6 +9,7 @@ module Hostenv.Provider.Migration.Checkout
   ( Change(..)
   , changeDescription
   , Preview(..)
+  , KeyAdvice(..)
   , prepareCheckout
   , publishCheckout
   ) where
@@ -28,7 +29,7 @@ import qualified Data.Text.Encoding as TE
 import qualified Data.Text.IO as TIO
 import Database.PostgreSQL.Simple (SqlError)
 import GHC.Generics (Generic)
-import System.Directory (XdgDirectory(XdgState), canonicalizePath, createDirectoryIfMissing, doesDirectoryExist, doesPathExist, getXdgDirectory, pathIsSymbolicLink, removeFile)
+import System.Directory (XdgDirectory(XdgState), canonicalizePath, createDirectoryIfMissing, doesDirectoryExist, getXdgDirectory, pathIsSymbolicLink, removeFile)
 import System.FilePath ((</>), isAbsolute, makeRelative, normalise)
 import System.IO.Error (isDoesNotExistError, tryIOError)
 import System.Posix.Files (setFileMode)
@@ -186,24 +187,48 @@ instance A.FromJSON NodeDeploymentKeys where
       provider <- node A..: "provider"
       provider A..:? "deployPublicKeys" A..!= []) nodes
 
-checkPlannedKey :: FilePath -> Text -> Bool -> Work ()
-checkPlannedKey directory key edited = do
-  let path = "generated/plan.json"
-  NodeDeploymentKeys nodes <- io (BL.readFile (directory </> path)) >>= decodeJson (T.pack path)
-  let names predicate = T.intercalate ", " (Map.keys (Map.filter predicate nodes))
+data KeyAdvice
+  = AlreadyConfigured Text
+  | Restricted Text
+  | ManualSetup Text (Maybe FilePath)
+  | Overridden Text
+
+-- Evaluate the fetched configuration before editing. A provider can
+-- supply the key from another file or override the template's list.
+prepareKey :: FilePath -> Text -> Work (Maybe KeyAdvice)
+prepareKey candidate key = do
+  let flake = candidate </> "flake.nix"
+      plan = "generated/plan.json"
+      evaluate = do
+        logStep "Generating the deployment plan."
+        logged candidate "nix" ["run", ".#hostenv-provider", "--", "plan"]
+        NodeDeploymentKeys nodes <- io (BL.readFile (candidate </> plan)) >>= decodeJson (T.pack plan)
+        when (Map.null nodes) $
+          throwE "No deployment nodes are listed in generated/plan.json. Configure a deployment node and prepare the change again."
+        pure nodes
+      names predicate nodes = T.intercalate ", " (Map.keys (Map.filter predicate nodes))
       restricted = names (any (\entry -> isDeploymentKey key entry && not (hasDeploymentKey key entry)))
       missing = names (not . any (hasDeploymentKey key))
-  unless (T.null restricted) $
-    throwE ("The deployment key already has an entry with SSH options in " <> T.pack path <> " for " <> restricted
-      <> ". Keep that entry and its options. Check SSH access or review the existing restrictions in the provider configuration.")
-  when edited $ do
-    when (Map.null nodes) $
-      throwE ("No deployment nodes are listed in " <> T.pack path <> ". Configure a deployment node and prepare the change again.")
-    unless (T.null missing) $
-      throwE ("The deployment key is missing from " <> T.pack path <> " for " <> missing
-        <> ". Check for a provider module overriding provider.deployPublicKeys. Add the key to the effective list, then regenerate the plan and check SSH access after applying the node configurations.")
+  before <- evaluate
+  if not (T.null (restricted before)) then pure (Just (Restricted (restricted before)))
+  else if T.null (missing before) then pure (Just (AlreadyConfigured (T.intercalate ", " (Map.keys before))))
+  else do
+    symbolic <- io (pathIsSymbolicLink flake)
+    update <- if symbolic then pure (Left ("flake.nix is a symbolic link.", Nothing)) else addDeploymentKey key <$> io (TIO.readFile flake)
+    case update of
+      Left (reason, file) -> pure (Just (ManualSetup reason file))
+      Right Nothing -> pure (Just (Overridden (missing before)))
+      Right (Just source) -> do
+        io (TIO.writeFile flake source)
+        gitLogged candidate ["add", "--", "flake.nix"]
+        after <- evaluate
+        let absent = T.intercalate ", " (Map.keys (Map.difference before after))
+            omitted = T.intercalate ", " (filter (not . T.null) [absent, missing after])
+        pure $ if not (T.null (restricted after)) then Just (Restricted (restricted after))
+               else if not (T.null omitted) then Just (Overridden omitted)
+               else Nothing
 
-prepareCheckout :: AppConfig -> Change -> IO (Either Text Preview, Text)
+prepareCheckout :: AppConfig -> Change -> IO (Either Text (Either KeyAdvice Preview), Text)
 prepareCheckout cfg change = runWork $ do
   directory <- io (canonicalizePath (appWorkDir cfg))
   (root, state, relative) <- migrationPaths directory
@@ -229,31 +254,26 @@ prepareCheckout cfg change = runWork $ do
   when exists (gitLogged root ["worktree", "remove", "--force", T.pack worktree])
   logStep "Preparing a separate checkout of the provider."
   gitLogged root ["worktree", "add", "--detach", T.pack worktree, base]
-  warnings <- case change of
-    TackMigration -> migrateToTack candidate
+  result <- case change of
+    TackMigration -> do
+      warnings <- migrateToTack candidate
+      logStep "Generating the deployment plan."
+      logged candidate "nix" ["run", ".#hostenv-provider", "--", "plan"]
+      pure (Right warnings)
     DeploymentKey key -> do
       worktreeRoot <- io (canonicalizePath worktree)
       directoryInWorktree <- io (canonicalizePath candidate)
       when (isAbsolute (makeRelative worktreeRoot directoryInWorktree)) $
         throwE "flakeRoot points outside the preview checkout after refreshing the provider branch. Check the service configuration and prepare the change again."
-      checkPlannedKey candidate key False
-      let flake = candidate </> "flake.nix"
-      symbolic <- io (pathIsSymbolicLink flake)
-      when symbolic $
-        throwE "flake.nix is a symbolic link. Add the displayed key to provider.deployPublicKeys in the provider configuration and regenerate the plan."
-      source <- io (TIO.readFile flake)
-      updated <- either throwE pure (addDeploymentKey key source)
-      io (TIO.writeFile flake updated)
-      gitLogged candidate ["add", "--", "flake.nix"]
-      pure []
-  logStep "Generating the deployment plan."
-  logged candidate "nix" ["run", ".#hostenv-provider", "--", "plan"]
-  forM_ (deploymentKey change) $ \key -> checkPlannedKey candidate key True
-  gitLogged candidate ["add", "-A", "--", "generated"]
-  tree <- T.strip <$> git candidate ["write-tree"]
-  diff <- git candidate ["diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color"]
-  io (BL.writeFile snapshotPath (A.encode (Snapshot base checkoutHead upstream tree)))
-  pure (Preview tree diff (upstream.remote <> " " <> upstream.ref) warnings)
+      maybe (Right []) Left <$> prepareKey candidate key
+  case result of
+    Left advice -> pure (Left advice)
+    Right warnings -> do
+      gitLogged candidate ["add", "-A", "--", "generated"]
+      tree <- T.strip <$> git candidate ["write-tree"]
+      diff <- git candidate ["diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color"]
+      io (BL.writeFile snapshotPath (A.encode (Snapshot base checkoutHead upstream tree)))
+      pure (Right (Preview tree diff (upstream.remote <> " " <> upstream.ref) warnings))
 
 migrateToTack :: FilePath -> Work [Text]
 migrateToTack candidate = do

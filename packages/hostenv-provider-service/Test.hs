@@ -16,6 +16,8 @@ import System.Exit (ExitCode (ExitFailure), exitFailure)
 import System.IO (hClose, openTempFile)
 
 import Hostenv.Provider.Service
+import Hostenv.Provider.Fingerprint
+import Hostenv.Provider.Migration.DeploymentKey (addDeploymentKey)
 
 assert :: Bool -> String -> IO ()
 assert cond msg = unless cond $ do
@@ -24,6 +26,8 @@ assert cond msg = unless cond $ do
 
 main :: IO ()
 main = do
+  testKeySource
+  testComparison
   testGitHubSig
   testGitLabToken
   testCommandSequence
@@ -37,6 +41,34 @@ main = do
   testReadGitlabSecrets
   putStrLn "ok"
 
+testKeySource :: IO ()
+testKeySource = do
+  let preview expr = addDeploymentKey "ssh-ed25519 fixture" $
+        "{ outputs = { self }: let pins = import ./.tack; in pins.hostenv.lib.provider.mkTackProvider " <>
+        "{ modules = [{ provider.deployPublicKeys = " <> expr <> "; }]; }; }"
+      manual path expr = case preview expr of
+        Left (_, actual) -> actual == path
+        Right _ -> False
+  assert (manual (Just "ssh/keys.nix") "import ./ssh/keys.nix")
+    "show the imported key list relative to the provider flake without editing it"
+  assert (all (manual Nothing)
+    ["import ../keys.nix", "import ./ssh/../keys.nix", "import /etc/keys.nix",
+     "import ./keys.nix ++ otherKeys", "keys", "import ./a.nix; provider.deployPublicKeys = import ./b.nix"])
+    "do not suggest a file for paths outside the flake or for computed or ambiguous key lists"
+
+testComparison :: IO ()
+testComparison = do
+  let fp = "SHA256:" <> T.replicate 43 "A"
+      line = "256 " <> fp <> " root@node-a (ED25519)"
+  assert (all (matchesConsole fp) [fp, line <> "\n"]) "accept the complete fingerprint or console line"
+  assert (not (any (matchesConsole fp)
+    ["", T.dropEnd 1 fp, T.take 24 fp <> "B" <> T.drop 25 fp, line <> " " <> fp, line <> "\n" <> line, "prefix " <> fp]))
+    "reject partial, changed or multiple fingerprints"
+  let token = reviewToken "secret" 100 "session" "review"
+      valid time session review = validReview "secret" time session review token
+  assert (valid 999 "session" "review" && not (valid 1000 "session" "review" ||
+    valid 99 "session" "review" || valid 105 "other" "review" || valid 105 "session" "changed"))
+    "a review expires after fifteen minutes and belongs to one session and key"
 
 testGitHubSig :: IO ()
 testGitHubSig = do

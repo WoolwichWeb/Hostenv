@@ -39,7 +39,7 @@ import Hostenv.Provider.Command (commandErrorText, runCommand, runProviderGit)
 import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..), appWorkDir, deploymentSigningKey)
 import Hostenv.Provider.DB (providerPushProjectId, recordProviderPush, withDb)
 import Hostenv.Provider.Handoff (continueHandoffCutover, continueHandoffRetirement, provisionQueuedHandoff)
-import Hostenv.Provider.HostKeys (fleetHostKeysToApprove, isHostKeyFailure)
+import Hostenv.Provider.HostKeys (fleetHostKeysToApprove, projectHostKeysToApprove, isHostKeyFailure)
 import Hostenv.Provider.Repo (writeGitCredentials)
 import Hostenv.Provider.Service
   ( CommandError(..), CommandOutput(..), CommandRunner, CommandSpec(..), DeployResult(..), DeploymentTargets
@@ -401,7 +401,7 @@ runPublication cfg repo eventId generation input reportScope report = runExceptT
                 keyFailure deployResult = not deployResult.deploySuccess
                   && isHostKeyFailure (deployResult.deployStdout <> deployResult.deployStderr)
             when (any keyFailure result.webhookDeploys) $ do
-              keys <- withExceptT WebhookPlanError (ExceptT (fleetHostKeysToApprove checkout))
+              keys <- withExceptT WebhookPlanError (ExceptT (projectHostKeysToApprove checkout result.webhookNodes))
               forM_ keys (throwE . WebhookWaitingForHostKeys)
             pure result
       lift (reportScope ("Provider revision " <> commit <> ". " <> deploymentScope targets))

@@ -209,7 +209,7 @@ runFleetIteration cfg = do
         Right (Right (tip, True)) -> deploy repo tip generation
         Right (Right (tip, False)) ->
           withDb cfg $ \conn -> void $ execute conn
-            "UPDATE provider_branch_deployment SET seen_commit = ?, attempted_commit = NULL, pending_ssh = NULL, retry_at = CASE WHEN delivery_generation = ? THEN NULL ELSE retry_at END, status = CASE WHEN status IN ('Could not check the provider branch', 'Fleet deployment is waiting for SSH host key approval') THEN '' ELSE status END, details = CASE WHEN status = 'Could not check the provider branch' THEN '' ELSE details END WHERE (provider_url, provider_branch) = (?, ?)"
+            "UPDATE provider_branch_deployment SET seen_commit = ?, attempted_commit = NULL, pending_ssh = NULL, retry_at = CASE WHEN delivery_generation = ? THEN NULL ELSE retry_at END, status = CASE WHEN status IN ('Could not check the provider branch', 'Fleet deployment is waiting for SSH host key approval', 'Fleet deployment is waiting for SSH access') THEN '' ELSE status END, details = CASE WHEN status = 'Could not check the provider branch' THEN '' ELSE details END WHERE (provider_url, provider_branch) = (?, ?)"
             (tip, generation, repo.url, repo.branch)
         failure -> retry repo generation "Could not check the provider branch" (failureDetails failure)
 
@@ -237,8 +237,8 @@ runFleetIteration cfg = do
             "UPDATE provider_branch_deployment SET waiting_for_cleanup = true, retry_at = NULL, pending_ssh = NULL, status = ?, details = ? WHERE (provider_url, provider_branch) = (?, ?)"
             (cleanupStatus, details, repo.url, repo.branch)
         Right (Right (FleetWaitingForHostKeys keys)) -> do
-          let status = "Fleet deployment is waiting for SSH host key approval" :: Text
-          logOperator (status <> ". On Projects, select Review SSH host keys to see which servers are waiting.")
+          let status = "Fleet deployment is waiting for SSH access" :: Text
+          logOperator (status <> ". On Projects, select Set up deployment access to see which servers are waiting.")
           withDb cfg $ \conn -> void $ execute conn
             "UPDATE provider_branch_deployment SET pending_ssh = ?::jsonb, status = ?, details = '', retry_at = CASE WHEN delivery_generation = ? THEN NULL ELSE retry_at END WHERE (provider_url, provider_branch) = (?, ?)"
             (keys, status, generation, repo.url, repo.branch)
@@ -307,8 +307,8 @@ runProjectIteration cfg = do
               withDb cfg $ \conn -> void $ execute conn
                 "UPDATE webhook_events SET failure = NULL, failure_details = NULL, waiting_for_host_key = true, pending_ssh = ?::jsonb WHERE id = ?"
                 (keys :: Maybe Text, eventId)
-              status " is waiting for SSH host key approval."
-              logOperator (describeProject <> " is waiting for SSH host key approval. Select Review SSH host keys on Projects.")
+              status " is waiting for SSH access."
+              logOperator (describeProject <> " is waiting for SSH access. Select Set up deployment access on Projects.")
         withDb cfg $ \conn -> void $ execute conn
           "INSERT INTO provider_project_deployment (singleton, event_id, status) VALUES (TRUE, ?, ?) ON CONFLICT (singleton) DO UPDATE SET event_id = EXCLUDED.event_id, status = EXCLUDED.status, details = ''"
           (eventId, describeProject <> " is being prepared or deployed.")

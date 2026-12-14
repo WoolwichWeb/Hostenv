@@ -31,6 +31,28 @@ package for manual runs on hosts with KVM:
 nix build .#systemd-services-vm-test -L
 ```
 
+## Deployment access
+
+Add fingerprint comparison and review expiry cases to
+[`Test.hs`](../packages/hostenv-provider-service/Test.hs). The
+[webhook queue test](../packages/hostenv-provider-service/test-webhook-queue.sh)
+uses PostgreSQL and local Git repositories with substitutes for GitLab,
+SSH and the deployment command. Add setup and restart cases to
+[`test-deployment-access.sh`](../packages/hostenv-provider-service/test-deployment-access.sh)
+and browser interactions to
+[`test-deployment-access.cjs`](../packages/hostenv-provider-service/test-deployment-access.cjs).
+
+From the repository root on x86-64 Linux, run the following checks.
+The queue test starts Chromium with a temporary browser profile.
+
+```sh
+nix build --no-link -L .#checks.x86_64-linux.hostenv-provider-service-tests .#checks.x86_64-linux.provider-webhook-queue
+```
+
+Use the [handoff VM test](#vm-tests) for OpenSSH connections to two
+servers. For a usability review, follow the
+[administrator scenarios](../docs/proposals/provider-service-setup.md#usability-acceptance-tests).
+
 ## Deployment health checks
 
 Changes to how the verifier reads check settings or decides whether a

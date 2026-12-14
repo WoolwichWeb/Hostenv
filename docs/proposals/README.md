@@ -20,7 +20,7 @@ dependencies and acceptance criteria of each stage.
 | Stage | Deliverable | Suggested branch |
 | --- | --- | --- |
 | `[ ]` 1a | [Extract the shared provider library](#1a-extract-the-shared-provider-library) | `refactor/provider-operations` |
-| `[ ]` 1b | [Improve deployment access](#1b-improve-deployment-access) | `feature/provider-service-deployment-access` |
+| `[~]` 1b | [Improve deployment access](#1b-improve-deployment-access) | `feature/provider-service-deployment-access` |
 | `[ ]` 1c | [Show provider repository status](#1c-show-provider-repository-status) | `feature/provider-service-repository-status` |
 | `[ ]` 2 | [Save deployment plans as generations](#2-save-deployment-plans-as-generations) | `feature/provider-plan-generations` |
 | `[ ]` 3 | [Deploy locally or through the hosted service](#3-deploy-locally-or-through-the-hosted-service) | `feature/provider-local-and-hosted-cli` |
@@ -100,7 +100,9 @@ Use the [deployment access page](provider-service-setup.md#stage-1b-deployment-a
 to guide an administrator through a failed preview and server identity
 checks. Show when a manual repair has restored access. The
 [stage 1b checks](provider-service-setup.md#stage-1b-acceptance-criteria)
-cover the browser, SSH and the existing retry controls.
+cover the browser, SSH and the existing retry controls. The
+[stage 1b assessment](provider-service-deployment-access-assessment.md)
+records the results and the administrator’s walkthrough.
 
 ### 1c. Show provider repository status
 

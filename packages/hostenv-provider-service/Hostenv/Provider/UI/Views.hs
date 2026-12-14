@@ -8,7 +8,7 @@ module Hostenv.Provider.UI.Views
   , migrationPage
   , accessDeniedPage
   , indexPage
-  , hostKeysPage
+  , page
   , registerProjectPage
   , addProjectPage
   , successPage
@@ -18,7 +18,6 @@ module Hostenv.Provider.UI.Views
 import Control.Monad (forM_, unless, when)
 import Data.Int (Int64)
 import Data.List (sortOn)
-import Data.List.NonEmpty (NonEmpty(..))
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -28,7 +27,7 @@ import Lucid
 import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..), uiPath)
 import Hostenv.Provider.DB (ProjectRow(..), SessionInfo(..), User(..))
 import Hostenv.Provider.Gitlab (GitlabProject(..))
-import Hostenv.Provider.HostKeys (DeploymentIdentity(..), HostKey(..), NodeTrust(..), keyFingerprints)
+import Hostenv.Provider.HostKeys (Access(..), Connection(..), Server(..), NodeTrust(..), serverId)
 import Hostenv.Provider.Migration (ChangeState(..), Preview(..))
 import Hostenv.Provider.Project (PinnedProject(..))
 import Hostenv.Provider.Service (cleanupStatus, externalRunnerStatus)
@@ -87,6 +86,7 @@ migrationPage cfg csrf migration =
         p_ "Prepare the provider in a separate checkout. Hostenv cannot migrate exact dependency versions from flake.lock. Review the new pins and deployment plan before publishing."
         showLog details
         form Nothing "Prepare migration"
+      KeySetup _ details -> showLog details
       Preparing -> p_ "Preparing the migration and checking the deployment plan."
       ReadyToPublish preview details problem -> do
         p_ $ do
@@ -103,7 +103,7 @@ migrationPage cfg csrf migration =
       Published warnings details -> do
         mapM_ alertBox warnings
         pre_ (toHtml details)
-        a_ [class_ "btn", href_ (uiPath cfg "/host-keys")] "Set up deployment SSH"
+        a_ [class_ "btn", href_ (uiPath cfg "/host-keys")] "Set up deployment access"
     a_ [class_ "btn subtle", href_ (uiPath cfg "/migration")] "Refresh status"
   where
     showLog :: Text -> Html ()
@@ -116,7 +116,7 @@ migrationPage cfg csrf migration =
       maybe mempty (\tree -> input_ [type_ "hidden", name_ "tree", value_ tree]) reviewed
       button_ [class_ "btn", type_ "submit"] (toHtml label)
 
-indexPage :: AppConfig -> SessionInfo -> [(ProjectRow, Bool)] -> Either Text [PinnedProject] -> Bool -> Maybe Text -> Maybe Text -> [(Text, Text, Maybe Text, Maybe Text)] -> Maybe (FilePath, Text, Text) -> Maybe Bool -> [(Text, Text, Text, Bool)] -> [(Text, Text, Bool)] -> [(Int64, Int64, Text)] -> [(Int64, Int64, Text, Text)] -> Html ()
+indexPage :: AppConfig -> SessionInfo -> [(ProjectRow, Bool)] -> Either Text [PinnedProject] -> Either Text Access -> Maybe Text -> Maybe Text -> [(Text, Text, Maybe Text, Maybe Text)] -> Maybe (FilePath, Text, Text) -> Maybe Bool -> [(Text, Text, Text, Bool)] -> [(Text, Text, Bool)] -> [(Int64, Int64, Text)] -> [(Int64, Int64, Text, Text)] -> Html ()
 indexPage cfg sess projects pins waiting publication handoff webhookUpdates repository providerHook fleet project notices moves =
   page cfg "Projects" $ do
     div_ [class_ "header"] $ do
@@ -124,9 +124,19 @@ indexPage cfg sess projects pins waiting publication handoff webhookUpdates repo
       div_ [class_ "actions"] $ do
         span_ [class_ "user"] (toHtml username)
         a_ [class_ "btn subtle", href_ (uiPath cfg "/logout")] "Sign out"
-    when waiting $ div_ [class_ "alert"] $ do
-      "A deployment is waiting for SSH host key approval. "
-      a_ [href_ (uiPath cfg "/host-keys")] "Review SSH host keys"
+    forM_ waiting $ \access -> do
+      let changed = [server | server <- access.servers, NeedsReview True <- [server.trust]]
+      if null changed
+        then unless (null access.waiting) $ div_ [class_ "alert"] $ do
+          strong_ "Deployment is waiting for server access. "
+          a_ [href_ (uiPath cfg "/host-keys")] "Set up deployment access"
+        else div_ [class_ "alert changed-key"] $ do
+          h2_ "Host key changed"
+          unless (null access.waiting) "Deployment is on hold. "
+          "Check why the server’s SSH key changed before trusting a replacement."
+          forM_ changed $ \server -> p_ $
+            a_ [href_ (uiPath cfg "/host-keys" <> "#" <> serverId server)] $
+              toHtml ("Review changed key for " <> server.connection.node <> " · " <> server.address)
     maybe mempty alertBox publication
     unless (null webhookUpdates) $ div_ [class_ "alert"] $ do
       h2_ "Webhooks awaiting an address update"
@@ -186,7 +196,8 @@ indexPage cfg sess projects pins waiting publication handoff webhookUpdates repo
       Right pinned -> projectListHtml cfg projects pinned
     div_ [class_ "footer"] $ do
       a_ [class_ "btn", href_ (uiPath cfg "/add-project")] "Add project from GitLab"
-      a_ [class_ "btn subtle", href_ (uiPath cfg "/host-keys")] "SSH host keys"
+      when (either (const True) (null . (.waiting)) waiting) $
+        a_ [class_ "btn subtle", href_ (uiPath cfg "/host-keys")] "Set up deployment access"
   where
     SessionInfo { sessionUser = User { userUsername = username }, sessionCsrf = csrfToken } = sess
     deploymentAction :: Text -> Text -> Html ()
@@ -216,112 +227,6 @@ indexPage cfg sess projects pins waiting publication handoff webhookUpdates repo
     deploymentDetails details = when (not (T.null details)) $ details_ $ do
       summary_ "Deployment output"
       pre_ (toHtml details)
-
-hostKeysPage :: AppConfig -> SessionInfo -> Maybe Text -> Either Text [(Bool, NodeTrust)] -> Either Text DeploymentIdentity -> Maybe ChangeState -> Html ()
-hostKeysPage cfg sess message results identity change =
-  page cfg "SSH host keys" $ do
-    div_ [class_ "header"] $ do
-      h1_ "SSH host keys"
-      a_ [class_ "btn subtle", href_ (uiPath cfg "/")] "Back to projects"
-    maybe mempty alertBox message
-    section_ $ do
-      h2_ "Deployment SSH key"
-      case identity of
-        Left reason -> alertBox reason
-        Right ExistingIdentity ->
-          p_ "The service account has an SSH identity. Authorise its public key on the deployment nodes if SSH login fails."
-        Right GenerateIdentity -> form_ [method_ "post", action_ path] $ do
-          p_ "Generate a key for the service to sign in to the deployment nodes."
-          hidden "csrf" sess.sessionCsrf
-          hidden "action" "generate-identity"
-          button_ [class_ "btn", type_ "submit"] "Generate deployment key"
-        Right (ManagedIdentity publicKey) -> do
-          pre_ (toHtml publicKey)
-          case change of
-            Nothing -> p_ $ do
-              "Add this public key to "
-              code_ "provider.deployPublicKeys"
-              " in the provider configuration, then regenerate the deployment plan."
-            Just state -> keyChange state
-          p_ "After adding the key, apply the node configurations with your existing deployment access, then select Check access and retry."
-    case results of
-      Left reason -> alertBox reason
-      Right nodes -> do
-        let pending = [node | (True, node) <- nodes]
-        unless (null pending) $ section_ [class_ "card"] $ do
-          h2_ "Servers waiting for SSH approval"
-          p_ "Compare each fingerprint with a trusted copy before approving it. The deployment resumes once Hostenv can connect to these servers."
-          mapM_ renderNode pending
-        mapM_ renderNode [node | (False, node) <- nodes]
-    form_ [method_ "post", action_ path] $ do
-      hidden "csrf" sess.sessionCsrf
-      hidden "action" "retry"
-      button_ [class_ "btn", type_ "submit"] "Check access and retry"
-  where
-    path = uiPath cfg "/host-keys"
-    hidden :: Text -> Text -> Html ()
-    hidden name value = input_ [type_ "hidden", name_ name, value_ value]
-    keyChange :: ChangeState -> Html ()
-    keyChange state = case state of
-      AwaitingPreview problem -> do
-        unless (T.null problem) (pre_ (toHtml problem))
-        keyForm "prepare-deployment-key" Nothing "Preview provider configuration change"
-      Preparing -> working "Preparing the deployment key change."
-      ReadyToPublish preview output problem -> do
-        p_ $ do
-          "Review the proposed change to "
-          code_ (toHtml preview.target)
-          "."
-        unless (T.null output) $
-          details_ (summary_ (if maybe False (const True) problem then "Publication log" else "Preparation log") >> pre_ (toHtml output))
-        pre_ (toHtml preview.diff)
-        mapM_ alertBox problem
-        keyForm "publish-deployment-key" (Just preview.tree) "Commit and push deployment key"
-        keyForm "prepare-deployment-key" Nothing "Prepare again"
-      Publishing -> working "Publishing the deployment key change."
-      Published _ output -> do
-        p_ "The deployment key was published in the provider repository."
-        details_ (summary_ "Publication log" >> pre_ (toHtml output))
-    working :: Text -> Html ()
-    working message' = do
-      p_ (toHtml message')
-      a_ [href_ path] "Refresh status"
-    keyForm :: Text -> Maybe Text -> Text -> Html ()
-    keyForm action tree label = form_ [method_ "post", action_ path] $ do
-      hidden "csrf" sess.sessionCsrf
-      hidden "action" action
-      mapM_ (hidden "tree") tree
-      button_ [class_ "btn", type_ "submit"] (toHtml label)
-    renderNode :: NodeTrust -> Html ()
-    renderNode trust = case trust of
-      Connected node -> p_ (toHtml (node <> " · SSH access verified"))
-      ConnectionProblem node reason -> section_ $ do
-        h2_ (toHtml node)
-        pre_ (toHtml reason)
-      ReviewKey node address old (preferred :| others) -> section_ $ do
-        h2_ (toHtml node)
-        p_ $ code_ (toHtml address)
-        if null old
-          then p_ "This host key is unknown."
-          else do
-            p_ "The server is presenting a different key. Verify that the key was rotated before replacing the trusted key."
-            ul_ $ mapM_ (\key -> li_ (code_ (toHtml key.fingerprint))) old
-        p_ "Compare the fingerprint with the one shown on the node’s console before approving it."
-        approve node address old True preferred
-        unless (null others) $ details_ $ do
-          summary_ "Other host keys"
-          mapM_ (approve node address old False) others
-    approve :: Text -> Text -> [HostKey] -> Bool -> HostKey -> Html ()
-    approve node address old recommended key = form_ [method_ "post", action_ path, class_ "card"] $ do
-      when recommended $ strong_ "Recommended"
-      code_ (toHtml (key.algorithm <> " " <> key.fingerprint))
-      hidden "csrf" sess.sessionCsrf
-      hidden "action" "approve"
-      hidden "node" node
-      hidden "address" address
-      hidden "previous" (keyFingerprints old)
-      hidden "fingerprint" key.fingerprint
-      button_ [class_ "btn", type_ "submit"] (if null old then "Trust this key and retry" else "Replace trusted key and retry")
 
 projectListHtml :: AppConfig -> [(ProjectRow, Bool)] -> [PinnedProject] -> Html ()
 projectListHtml cfg projects pins =
@@ -447,7 +352,8 @@ pageStyles =
     , ".btn{display:inline-block;padding:10px 16px;border-radius:999px;background:#1f2937;color:#fff;text-decoration:none;font-weight:600;border:none;cursor:pointer;}"
     , ".btn + .btn{margin-left:8px;}"
     , ".btn.subtle{background:#e8e1d6;color:#2c2a25;}"
-    , ".header{display:flex;justify-content:space-between;align-items:center;margin-bottom:20px;}"
+    , ".shell{overflow-wrap:anywhere;}"
+    , ".header{display:flex;flex-wrap:wrap;gap:8px;justify-content:space-between;align-items:center;margin-bottom:20px;}"
     , ".actions{display:flex;gap:12px;align-items:center;}"
     , ".user{padding:6px 12px;border-radius:999px;background:#f0ebe2;font-weight:600;}"
     , ".card{display:flex;flex-direction:column;gap:12px;padding:18px;border-radius:16px;background:#fff;border:1px solid #eee;}"
@@ -457,5 +363,9 @@ pageStyles =
     , "th,td{text-align:left;padding:10px;border-bottom:1px solid #eee;font-size:14px;}"
     , ".footer{margin-top:24px;}"
     , ".alert{background:#fce8e8;color:#9b1c1c;padding:10px 12px;border-radius:10px;margin-bottom:16px;}"
+    , ".changed-key{padding:12px 16px;border-left:4px solid #9b1c1c;}.changed-key h2{font-size:1.2rem;margin:.5em 0;}.changed-key a{color:#254b73;font-weight:600;}"
     , "code{background:#f4f4f0;padding:2px 6px;border-radius:6px;}"
+    , "pre{max-width:100%;overflow:auto;}"
+    , "@media(max-width:650px){main{margin:10px auto;padding:0 6px;}.shell{padding:14px;}.header h1{font-size:1.55rem;}"
+    , ".footer{display:flex;flex-wrap:wrap;gap:8px;}.footer .btn{margin:0;}th,td{padding:5px;}}"
     ]

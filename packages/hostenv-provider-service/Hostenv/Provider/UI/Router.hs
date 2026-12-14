@@ -21,6 +21,7 @@ import Hostenv.Provider.UI.Handlers
   , handleIndex
   , handleDeploymentAction
   , handleHostKeys
+  , AccessSetup
   , handleRegisterProject
   , handleLogin
   , handleLogout
@@ -30,7 +31,7 @@ import Hostenv.Provider.UI.Handlers
   )
 
 
-uiApp :: AppConfig -> Bool -> Maybe (ReviewedChange, IO ()) -> Maybe ReviewedChange -> Maybe Application -> Application
+uiApp :: AppConfig -> Bool -> Maybe (ReviewedChange, IO ()) -> AccessSetup -> Maybe Application -> Application
 uiApp cfg active migration deploymentKey setup req respond = do
   let AppConfig { appUiBasePath = basePath } = cfg
   case stripBasePath basePath (Wai.pathInfo req) of
@@ -48,13 +49,13 @@ stripBasePath base segments =
           (prefix, remainder) | prefix == baseSegs -> Just remainder
           _ -> Nothing
 
-routeUi :: AppConfig -> Bool -> Maybe (ReviewedChange, IO ()) -> Maybe ReviewedChange -> [Text] -> Application
+routeUi :: AppConfig -> Bool -> Maybe (ReviewedChange, IO ()) -> AccessSetup -> [Text] -> Application
 routeUi cfg active migration deploymentKey segments req respond =
   case segments of
     [] ->
       case Wai.requestMethod req of
         m | m == methodGet ->
-          if active then handleIndex cfg req respond else respondRedirect respond cfg "/migration"
+          if active then handleIndex cfg deploymentKey req respond else respondRedirect respond cfg "/migration"
         _ -> respond (responseLBS status404 [] "")
     ["login"] ->
       case Wai.requestMethod req of
