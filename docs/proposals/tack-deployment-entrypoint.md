@@ -6,21 +6,21 @@ site. Each environment has a Unix account, a hostname and an application
 revision. The provider repository defines which servers to use and how to
 place environments on them.
 
-A provider uses `hostenv-provider plan` to prepare a deployment. Planning
-reads each project's configuration and selects the application revision for
-each environment. The configuration for a project might come from its main
-branch while its test environment runs the application from another branch.
-Hostenv then uses deploy-rs to build and activate a system profile for each
-server and a separate application profile for each environment.
+With the [proposed CLI](provider-operation.md#deploy-from-the-command-line),
+`hostenv-provider deploy` prepares a plan and applies it. The plan
+records the application revision for each environment. A project's
+configuration might come from its main branch while its test site runs
+code from another branch. Hostenv uses deploy-rs to build and activate
+a system profile for each server and an application profile for each
+environment.
 
 Nix reads deployment outputs through a file called `flake.nix`. Tack is
 a dependency manager. Its pin declarations specify where to find the
 provider's infrastructure, project configuration and application code,
 and its lock records the exact versions selected. The small
-`generated/flake.nix` entry point presents the deployment outputs to Nix
-and deploy-rs. Under this proposal, the provider would prepare and review
-a plan, then deploy-rs would use the root flake to build and activate the
-profiles described by that plan.
+`generated/flake.nix` entry point currently presents the deployment
+outputs to Nix and deploy-rs. Under this proposal, deploy-rs would read
+those outputs from the provider's root flake in the selected generation.
 
 ## How this fits with plan generations
 
@@ -41,23 +41,29 @@ including those of retired environments.
 
 ## Preparing and accepting a plan
 
-An operator could run `tack update` in the working checkout to prepare new
-revisions. Hostenv would use a temporary copy of the repository to update
-the environment pins and prepare a plan. The operator could preview the
-plan and pin changes before publication.
+Both local and hosted deployments would use the saved Tack revisions.
+Fetching a branch would show any changes to its declarations and lock.
+Preparing a deployment would resolve newly declared inputs while keeping
+existing revisions locked. If the lock conflicts with the declarations,
+Hostenv would identify the affected inputs for review.
+
+An operator could use `hostenv-provider update` to refresh project
+revisions without deploying. Hostenv would update the requested pins
+and their environment revisions in a temporary copy of the repository.
+The `--dry-run` option would show the proposed plan and pin changes.
 
 When updating one project, Hostenv would verify that the proposed change
 leaves other projects' effective dependencies and deployment profiles
 intact. If a project update fails validation, its configuration and
 application pins would remain at their previous accepted revisions.
-Once the plan passes validation, Hostenv would
-publish the complete source as the current generation so that deployment
-sees the accepted plan and its Tack lock together.
+Hostenv would keep the plan and its complete Tack inputs together through
+preview, review and publication. A deployment of a reviewed generation
+would use that exact lock even if a different copy of the repository
+has since been updated.
 
 ## Deploying from the root flake
 
-The provider would use the same Hostenv commands and options. When
-`hostenv-provider deploy` selects a generation, it would look in that
+When `hostenv-provider deploy` selects a generation, it would look in that
 generation's root flake for the deploy-rs application and `deploy.nodes`,
 which describes the profiles to deploy. The root flake would expose these
 alongside its existing tools. Hostenv would use that same flake to check
@@ -104,6 +110,10 @@ before moving to the root deployment outputs.
 - Updating one project's pins preserves the deployment profiles of
   unrelated projects. A rejected update preserves the previous accepted
   pins for that project.
+- A local deployment, a request through the hosted service and a
+  deployment of the same reviewed generation all use the same saved
+  resolver and lock. Fetching a newer lock leaves a running deployment
+  untouched.
 - The root entry point passes the deployment VM checks for local builds
   and for remote builds from an x86-64 controller to an ARM64 server.
 - An existing provider can move to the root entry point without changing
