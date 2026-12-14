@@ -34,6 +34,8 @@ import Data.Text qualified as T
 import Hostenv.Provider.EnvironmentState qualified as EnvironmentState
 import Hostenv.Provider.MigrationHandoff qualified as MigrationHandoff
 import System.Exit (ExitCode (..))
+import Control.Monad.Trans.Class (lift)
+import Control.Monad.Trans.Except (ExceptT, throwE, runExceptT)
 import System.IO.Error (tryIOError)
 
 data Ops = Ops
@@ -151,7 +153,7 @@ prepareManagedUserCleanupOnNode ::
     S.Set Text ->
     KM.KeyMap A.Value ->
     Text ->
-    (Text -> Integer -> IO ()) ->
+    (Text -> Integer -> ExceptT Text IO ()) ->
     IO (Either Text ([(Text, Integer)], [Text]))
 prepareManagedUserCleanupOnNode ops desiredNodes observedUsers runtimeUsers state nodeName onCleaned = do
     let uidMismatches =
@@ -202,7 +204,7 @@ prepareManagedUserCleanupOnNode ops desiredNodes observedUsers runtimeUsers stat
                         <> ".\n\nRestore the expected account UIDs before deploying."
                     )
                 )
-        else do
+        else runExceptT $ do
             cleanupResults <-
                 forM retiredUsers $ \(userName, uid) -> do
                     let lingerPath = "/var/lib/systemd/linger/" <> userName
@@ -273,15 +275,15 @@ prepareManagedUserCleanupOnNode ops desiredNodes observedUsers runtimeUsers stat
                                 <> runtimeDir
                                 <> "\" >&2; exit 93; fi; "
                                 <> "fi"
-                    ops.printLine ("Preparing to retire Hostenv account " <> userName <> " from " <> nodeName)
-                    (code, cleanupOut, cleanupErr) <- ops.runRemoteOutput nodeName ["bash", "-lc", cleanupCmd]
+                    lift $ ops.printLine ("Preparing to retire Hostenv account " <> userName <> " from " <> nodeName)
+                    (code, cleanupOut, cleanupErr) <- lift $ ops.runRemoteOutput nodeName ["bash", "-lc", cleanupCmd]
                     when (code /= ExitSuccess) $ do
                         let detail =
                                 T.strip $
                                     if T.null (T.strip cleanupErr)
                                         then cleanupOut
                                         else cleanupErr
-                        ops.printErrLine
+                        lift $ ops.printErrLine
                             ( "Could not clean up "
                                 <> userName
                                 <> " on "
@@ -297,8 +299,8 @@ prepareManagedUserCleanupOnNode ops desiredNodes observedUsers runtimeUsers stat
                         filter
                             (\(userName, _) -> M.notMember userName desiredNodes)
                             (map fst cleanupResults)
-                rollbackManagedUserCleanupOnNode ops nodeName rollbackUsers
-            pure (Right (cleanedUsers, failures))
+                lift $ rollbackManagedUserCleanupOnNode ops nodeName rollbackUsers
+            pure (cleanedUsers, failures)
 
 rollbackManagedUserCleanupOnNode ::
     Ops ->
@@ -328,7 +330,7 @@ managedUserIsQuiescedOnNode ::
     Text ->
     Integer ->
     Text ->
-    IO Bool
+    ExceptT Text IO Bool
 managedUserIsQuiescedOnNode ops userName uid nodeName = do
     let unit = "user@" <> T.pack (show uid) <> ".service"
     let probeScript =
@@ -354,10 +356,10 @@ managedUserIsQuiescedOnNode ops userName uid nodeName = do
                 , "  esac"
                 , "fi"
                 ]
-    (code, out, err) <- ops.runRemoteScriptOutput nodeName probeScript
+    (code, out, err) <- lift $ ops.runRemoteScriptOutput nodeName probeScript
     case code of
         ExitFailure exitCode ->
-            error
+            throwE . T.pack $
                 ( "could not inspect Hostenv services for "
                     <> T.unpack userName
                     <> " on "
@@ -372,7 +374,7 @@ managedUserIsQuiescedOnNode ops userName uid nodeName = do
                 "quiesced" -> pure True
                 "active" -> pure False
                 other ->
-                    error
+                    throwE . T.pack $
                         ( "Unexpected Hostenv service-state result for "
                             <> T.unpack userName
                             <> " on "
@@ -458,7 +460,7 @@ writeMigrationHandoff ::
     Text ->
     Text ->
     MigrationHandoff.MigrationHandoffPhase ->
-    IO ()
+    ExceptT Text IO ()
 writeMigrationHandoff ops userName uid destinationNode sourceNode phase = do
     let handoff = MigrationHandoff.MigrationHandoff sourceNode phase
     let phaseDescription =
@@ -466,7 +468,7 @@ writeMigrationHandoff ops userName uid destinationNode sourceNode phase = do
                 MigrationHandoff.HandoffAccepted -> "destination accepted"
                 MigrationHandoff.HandoffQuiesced -> "source stopped"
     result <-
-        ops.runRemote
+        lift $ ops.runRemote
             destinationNode
             [ "bash"
             , "-lc"
@@ -474,7 +476,7 @@ writeMigrationHandoff ops userName uid destinationNode sourceNode phase = do
             ]
     case result of
         ExitSuccess ->
-            ops.printLine
+            lift $ ops.printLine
                 ( "Saved migration progress for "
                     <> userName
                     <> " from "
@@ -484,7 +486,7 @@ writeMigrationHandoff ops userName uid destinationNode sourceNode phase = do
                     <> ")"
                 )
         ExitFailure code ->
-            error
+            throwE . T.pack $
                 ( "could not save migration progress for "
                     <> T.unpack userName
                     <> " ("
@@ -510,7 +512,7 @@ writeMigrationHandoffAccepted ops userName uid destinationNode sourceNode = do
             , MigrationHandoff.handoffPhase handoff == MigrationHandoff.HandoffQuiesced ->
                 pure (Right ())
         Right _ ->
-            Right <$>
+            runExceptT $
                 writeMigrationHandoff
                     ops
                     userName
@@ -525,7 +527,7 @@ writeMigrationHandoffQuiesced ::
     Integer ->
     Text ->
     Text ->
-    IO ()
+    ExceptT Text IO ()
 writeMigrationHandoffQuiesced ops userName uid destinationNode sourceNode =
     writeMigrationHandoff
         ops
@@ -540,10 +542,10 @@ clearMigrationHandoffOnNode ::
     Text ->
     Integer ->
     Text ->
-    IO ()
+    ExceptT Text IO ()
 clearMigrationHandoffOnNode ops userName uid nodeName = do
     result <-
-        ops.runRemote
+        lift $ ops.runRemote
             nodeName
             [ "bash"
             , "-lc"
@@ -552,7 +554,7 @@ clearMigrationHandoffOnNode ops userName uid nodeName = do
     case result of
         ExitSuccess -> pure ()
         ExitFailure code ->
-            error
+            throwE . T.pack $
                 ( "could not clear migration recovery state for "
                     <> T.unpack userName
                     <> " on "

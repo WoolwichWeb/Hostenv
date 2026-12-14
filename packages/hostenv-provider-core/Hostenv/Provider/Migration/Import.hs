@@ -33,7 +33,7 @@ import qualified Toml
 data MigrationResult = MigrationResult
   { migrationWarnings :: [Text]
   , migrationDiff :: Maybe Text
-  }
+  } deriving (Eq, Show)
 
 type Work = ExceptT Text (WriterT [Text] IO)
 

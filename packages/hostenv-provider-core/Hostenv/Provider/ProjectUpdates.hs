@@ -5,13 +5,15 @@ module Hostenv.Provider.ProjectUpdates
     , UpdateError (..)
     , withPlanLock
     , readPinBackend
-    , planTack
+    , planProvider
+    , Planning, run, nix, io, readBytes, readCheckoutFiles, replaceFile, writePublishedFile
+    , pathIsLink, tackArtifacts, artifactChanges, snapshot
     , updateProjects
     ) where
 
 import Control.Concurrent (QSem, newQSem, signalQSem, waitQSem)
 import Control.Concurrent.Async (mapConcurrently)
-import Control.Exception (bracket, bracket_, finally, mask_, onException)
+import Control.Exception (bracket, bracket_, finally)
 import Control.Monad (foldM, forM, forM_, unless, void, when)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Except (ExceptT (..), runExceptT, throwE, withExceptT)
@@ -24,13 +26,14 @@ import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as BL
 import Data.List (sort)
 import Data.Map.Strict qualified as M
-import Data.Maybe (isNothing, isJust)
+import Data.Maybe (isNothing)
 import Data.Scientific (floatingOrInteger)
 import Data.Set qualified as S
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Text.Encoding.Error (lenientDecode)
+import Hostenv.Provider.Decision qualified as D
 import Hostenv.Provider.SigningTarget (deployProfilePathInstallable)
 import System.Directory qualified as Dir
 import System.Environment (getEnvironment)
@@ -45,10 +48,11 @@ import Text.Read (readMaybe)
 import Toml qualified
 
 data Ops = Ops
-    { checkHealth :: KM.KeyMap A.Object -> ([Text], [Text])
-    , validatePlan :: BL.ByteString -> IO (Either Text ())
-    , formatPlan :: BL.ByteString -> IO BL.ByteString
-    , previewFile :: Text -> BL.ByteString -> IO ()
+    { checkout :: FilePath
+    , checkHealth :: KM.KeyMap A.Object -> ([Text], [Text])
+    , startingFiles :: [(FilePath, Maybe BL.ByteString)]
+    , finish :: FilePath -> [FilePath] -> D.Targets -> Planning ()
+    , formatPlan :: BL.ByteString -> Planning BL.ByteString
     , report :: Text -> IO ()
     , reportError :: Text -> IO ()
     }
@@ -57,18 +61,18 @@ type Planning = ExceptT Text IO
 
 -- Both plan modes publish to the same checkout. The OS releases this lock
 -- when the process exits, including after an interrupted plan.
-withPlanLock :: IO a -> IO (Either Text a)
-withPlanLock action = do
-    (code, out, _) <- Proc.readProcess (Proc.proc "git" ["rev-parse", "--git-path", "hostenv-plan.lock"])
+withPlanLock :: FilePath -> IO a -> IO (Either Text a)
+withPlanLock checkout action = do
+    (code, out, err) <- Proc.readProcess (Proc.proc "git" ["-C", checkout, "rev-parse", "--path-format=absolute", "--git-common-dir"])
     case (code, T.strip (decodeOutput out)) of
         (ExitSuccess, path) | not (T.null path) -> do
-            opened <- tryIOError (Posix.openFd (T.unpack path) Posix.WriteOnly Posix.defaultFileFlags{Posix.creat = Just 0o600})
+            opened <- tryIOError (Posix.openFd (T.unpack path </> "hostenv-plan.lock") Posix.WriteOnly Posix.defaultFileFlags{Posix.creat = Just 0o600})
             case opened of
-                Left err -> pure (lockError err)
+                Left failure -> pure (lockError failure)
                 Right fd -> bracket (pure fd) Posix.closeFd $ \lock -> do
                     result <- tryIOError (Posix.setLock lock (Posix.WriteLock, AbsoluteSeek, 0, 0))
                     either (pure . lockError) (const (Right <$> action)) result
-        _ -> Right <$> action
+        _ -> pure (Left ("Could not locate the planning lock. Run this command from the provider Git checkout. " <> decodeOutput err))
   where
     lockError err = Left ("Could not lock the provider checkout for planning. Check for another plan process and retry. " <> T.pack (show err))
 
@@ -270,7 +274,8 @@ writeCandidate directory system plan = do
     io "Could not write the candidate deployment flake and plan" $ do
         BL.writeFile (directory </> "generated/flake.nix") flake
         BL.writeFile (directory </> "generated/plan.json") plan
-    _ <- run directory "git" ["add", "--force", "--", "generated/flake.nix", "generated/plan.json"]
+    _ <- withExceptT ("Git could not stage the candidate plan. Check the temporary directory and Git permissions before retrying.\n" <>) $
+        run directory "git" ["add", "--force", "--", "generated/flake.nix", "generated/plan.json"]
     pure ()
 
 environmentPin :: Text -> Text
@@ -332,7 +337,7 @@ tackPlanBytes directory ops candidate = do
     manifestHash <- T.strip <$> nix directory ["hash", "file", "--type", "sha256", "--base16", tackManifest]
     let plan = KM.insert "_tackLock" (A.String lockHash) $
             KM.insert "_tackManifest" (A.String manifestHash) candidate.plan
-    lift (ops.formatPlan (A.encode plan))
+    ops.formatPlan (A.encode plan)
 
 
 tackManifest, tackLock :: FilePath
@@ -368,20 +373,35 @@ updatePin TackPins directory project = do
     unless (declarations == currentDeclarations) $
         throwE "Tack changed pins.toml during the update. Review the proposed pin changes and run Tack manually before planning."
 
-snapshot :: [FilePath] -> FilePath -> Planning ()
-snapshot planFiles directory = do
-    paths <- run "." "git" ["ls-files", "-z", "--cached", "--deduplicate"]
+checkParents :: FilePath -> Planning ()
+checkParents file = do
+    let parent = takeDirectory file
+    when (parent /= "." && parent /= file) $ do
+        link <- io ("Could not inspect " <> T.pack parent) (pathIsLink parent)
+        when link (throwE ("Replace the symlink at " <> T.pack parent <> " with a directory before planning."))
+        checkParents parent
+
+snapshot :: FilePath -> [FilePath] -> FilePath -> Planning ()
+snapshot checkout planFiles directory = do
+    paths <- run checkout "git" ["ls-files", "-z", "--cached", "--recurse-submodules"]
     let tracked = filter (\path -> not (null path) && path `notElem` planFiles) (map T.unpack (T.splitOn "\0" paths))
     forM_ tracked $ \path -> do
+        when (".hostenv-provider/" `T.isPrefixOf` T.pack path || path == ".hostenv-provider") $
+            throwE "Remove .hostenv-provider from the Git index. It contains local installation records."
+        let source = checkout </> path
+        checkParents source
         let destination = directory </> path
         io ("Could not copy " <> T.pack path <> " into the planning directory") $ do
-            link <- pathIsLink path
-            regular <- Dir.doesFileExist path
+            link <- pathIsLink source
+            regular <- Dir.doesFileExist source
+            folder <- Dir.doesDirectoryExist source
+            when (folder && not link) $
+                ioError (userError ("Initialise the provider submodule at " <> path <> " before planning."))
             when (link || regular) $ do
                 Dir.createDirectoryIfMissing True (takeDirectory destination)
                 if link
-                    then Dir.getSymbolicLinkTarget path >>= flip Dir.createFileLink destination
-                    else Dir.copyFile path destination
+                    then Dir.getSymbolicLinkTarget source >>= flip Dir.createFileLink destination
+                    else Dir.copyFile source destination
 
 pathIsLink :: FilePath -> IO Bool
 pathIsLink path = do
@@ -394,6 +414,7 @@ pathIsLink path = do
 readCheckoutFiles :: [FilePath] -> [FilePath] -> Planning [(FilePath, Maybe BL.ByteString)]
 readCheckoutFiles directories paths = do
     forM_ (directories <> paths) $ \path -> do
+        checkParents path
         symlink <- io ("Could not inspect " <> T.pack path) (pathIsLink path)
         when symlink $ throwE ("Use a regular file or directory for " <> T.pack path <> " before planning.")
     forM paths $ \path -> do
@@ -403,10 +424,12 @@ readCheckoutFiles directories paths = do
 
 tackArtifacts :: FilePath -> Planning [(FilePath, Maybe BL.ByteString)]
 tackArtifacts directory = do
-    paths <- run directory "git" ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", ".tack/patches", ".tack/diffs"]
+    let untracked = if directory == "." then [] else ["--others", "--exclude-standard"]
+    paths <- run directory "git" (["ls-files", "-z", "--cached"] <> untracked <> ["--", ".tack/patches", ".tack/diffs"])
     forM (filter (not . T.null) (T.splitOn "\0" paths)) $ \name -> do
         let path = T.unpack name
             file = directory </> path
+        checkParents file
         link <- io ("Could not inspect " <> name) (pathIsLink file)
         when link $ throwE ("Use a regular file for the Tack artifact " <> name <> ".")
         exists <- io ("Could not inspect " <> name) (Dir.doesFileExist file)
@@ -428,9 +451,9 @@ writePublishedFile path content = case content of
         replaceFile path bytes
 
 
-initCandidate :: FilePath -> [(FilePath, Maybe BL.ByteString)] -> Planning ()
-initCandidate directory original = do
-    snapshot (map fst original) directory
+initCandidate :: FilePath -> FilePath -> [(FilePath, Maybe BL.ByteString)] -> Planning ()
+initCandidate checkout directory original = do
+    snapshot checkout (map fst original) directory
     io "Could not copy the current plan into the planning directory" $ do
         Dir.createDirectoryIfMissing True (directory </> "generated")
         forM_ original $ \(name, content) ->
@@ -441,51 +464,54 @@ initCandidate directory original = do
     _ <- run directory "git" ["add", "--force", "--", "."]
     pure ()
 
-planTack :: Bool -> Ops -> IO (Either UpdateError [Text])
-planTack dryRun ops = fmap (either (Left . UpdateFailed) Right) $
-    withSystemTempDirectory "hostenv-tack-plan" $ \directory -> runExceptT $ do
-        let oldLock = "generated/flake.lock"
-            files = [tackManifest, tackLock, "generated/flake.nix", "generated/state.json", "generated/plan.json"]
-        original <- readCheckoutFiles ["generated", ".tack"] (files <> [oldLock])
-        when (isJust (lookup "generated/plan.json" original >>= id) && isNothing (lookup "generated/state.json" original >>= id)) $
-            throwE "Restore generated/state.json from version control before planning."
-        artifacts <- tackArtifacts "."
-        initCandidate directory (original <> artifacts)
+planProvider :: PinBackend -> Ops -> IO (Either UpdateError D.Targets)
+planProvider backend ops = fmap (either (Left . UpdateFailed) Right) $
+    withSystemTempDirectory "hostenv-plan" $ \directory -> runExceptT $ do
+        initCandidate ops.checkout directory ops.startingFiles
         system <- T.unpack . T.strip <$> nix directory ["eval", "--impure", "--raw", "--expr", "builtins.currentSystem"]
-        candidate <- buildCandidate directory system
-        let (warnings, errors) = ops.checkHealth candidate.environments
-        lift (mapM_ ops.reportError warnings)
-        unless (null errors) $ throwE (T.unlines errors)
-        syncTackDeployment directory system (map K.toText (KM.keys candidate.environments))
-        plan <- tackPlanBytes directory ops candidate
-        ExceptT (ops.validatePlan plan)
-        if dryRun
-            then do
-                forM_ [tackManifest, tackLock] $ \path ->
-                    readBytes (directory </> path) >>= lift . ops.previewFile (T.pack path)
-                lift (ops.previewFile "generated/plan.json" plan)
-            else do
-                writeCandidate directory system plan
-                state <- buildOutput directory system "state"
-                io "Could not write the candidate environment reservations" $
-                    BL.writeFile (directory </> "generated/state.json") state
-                candidateFiles <- traverse (readBytes . (directory </>)) files
-                io "Could not prepare the deployment directory" (Dir.createDirectoryIfMissing True "generated")
-                candidateArtifacts <- tackArtifacts directory
-                publish (original <> artifacts) (zip files (map Just candidateFiles) <>
-                    [(oldLock, Nothing) | isJust (lookup oldLock original >>= id)] <>
-                    artifactChanges artifacts candidateArtifacts)
-        pure []
+        let generated = ["generated/flake.nix", "generated/state.json", "generated/plan.json"]
+            applicationLock = "generated/flake.lock"
+        case backend of
+            NativePins -> do
+                _ <- nix directory ["flake", "lock"]
+                _ <- run directory "git" ["add", "--force", "flake.lock"]
+                pure ()
+            TackPins -> pure ()
+        raw <- buildOutput directory system "plan"
+        plan <- case backend of
+            NativePins -> ops.formatPlan raw
+            TackPins -> do
+                candidate <- buildCandidate directory system
+                locked <- readBytes (directory </> tackLock) >>= either throwE pure . tackSources
+                let new = filter (\name -> M.notMember (environmentPin name) locked) (map K.toText (KM.keys candidate.environments))
+                syncTackDeployment directory system new
+                tackPlanBytes directory ops candidate
+        writeCandidate directory system plan
+        state <- buildOutput directory system "state"
+        io "Could not save the candidate environment reservations" $
+            BL.writeFile (directory </> "generated/state.json") state
+        locks <- case backend of
+            NativePins -> do
+                _ <- withExceptT ("Nix could not update generated/flake.lock in the candidate checkout. Check the flake inputs before retrying.\n" <>) $
+                    nix directory ["flake", "lock", "./generated"]
+                pure ["flake.lock", applicationLock]
+            TackPins -> do
+                let path = directory </> applicationLock
+                exists <- lift (Dir.doesFileExist path)
+                when exists (lift (Dir.removeFile path))
+                pure ([tackManifest, tackLock] <> [applicationLock | exists])
+        ops.finish directory (locks <> generated) D.PublishOnly
+        pure D.PublishOnly
 
 data UpdateRequest = ManualUpdate Bool [Text] | WebhookUpdate Text
 
 data PinBackend = NativePins | TackPins
 
-readPinBackend :: IO (Either UpdateError PinBackend)
-readPinBackend = runExceptT $ withExceptT UpdateFailed $ do
+readPinBackend :: FilePath -> IO (Either UpdateError PinBackend)
+readPinBackend checkout = runExceptT $ withExceptT UpdateFailed $ do
     backend <- T.strip <$> withExceptT
         ("Could not read lib.provider.pinBackend. Check that flake.nix uses the Hostenv provider module or mkTackProvider. See 'Planning and deployment' in docs/provider-reference.md.\n" <>)
-        (nix "." ["eval", "--raw", "--no-write-lock-file", ".#lib.provider.pinBackend"])
+        (nix checkout ["eval", "--raw", "--no-write-lock-file", ".#lib.provider.pinBackend"])
     case backend of
         "native" -> pure NativePins
         "tack" -> pure TackPins
@@ -495,17 +521,14 @@ data UpdateError
     = UpdateFailed Text
     | WebhookProjectUnavailable Text
 
-updateProjects :: PinBackend -> Ops -> UpdateRequest -> IO (Either UpdateError [Text])
+updateProjects :: PinBackend -> Ops -> UpdateRequest -> IO (Either UpdateError D.Targets)
 updateProjects backend ops request =
     withSystemTempDirectory "hostenv-project-updates" $ \directory -> runExceptT $ do
-        original <- checked (readCheckoutFiles (["generated"] ++ tackDirectories) planFiles)
-        artifacts <- checked $ case backend of
-            NativePins -> pure []
-            TackPins -> tackArtifacts "."
+        let original = ops.startingFiles
         checked $ do
             when (any (\path -> isNothing (lookup path original >>= id)) trialFiles) $
                 throwE "Prepare a plan with the current project revisions before running plan --update-projects. The project pins and generated state and lock files are needed to retain previous revisions."
-            initCandidate directory (original <> artifacts)
+            initCandidate ops.checkout directory original
 
         forM_ webhookProject $ \input -> case backend of
             TackPins -> do
@@ -543,7 +566,7 @@ updateProjects backend ops request =
         slots <- lift (activationEvaluationLimit ops directory >>= newQSem)
         (accepted, rejected) <- checked (foldM (tryProject slots directory system) (baseline, []) (S.toList selected))
         let saved = selected S.\\ S.fromList rejected
-        targets <- if S.null saved then pure [] else do
+        targets <- if S.null saved then pure D.PublishOnly else do
             (final, pretty) <- checked $ do
                 final <- buildCandidate directory system
                 finalFlake <- buildOutput directory system "flake"
@@ -555,40 +578,22 @@ updateProjects backend ops request =
                 unless (null errors) $
                     throwE (T.unlines errors <> "The combined plan was rejected before saving updates. See 'Fix a rejected health check' in docs/provider-reference.md.")
                 pretty <- case backend of
-                    NativePins -> lift (ops.formatPlan final.rawPlan)
+                    NativePins -> ops.formatPlan final.rawPlan
                     TackPins -> tackPlanBytes directory ops final
                 pure (final, pretty)
             targets <- case webhookProject of
                 Just input -> either throwE pure (webhookTargets input (lookup "generated/plan.json" original >>= id) final)
-                Nothing -> pure []
-            checked (ExceptT (ops.validatePlan pretty))
-            checked $ if dryRun
-                then do
-                    forM_ (rootLocks ++ nativeAppLock) $ \path -> do
-                        bytes <- readBytes (directory </> path)
-                        lift (ops.previewFile (T.pack path) bytes)
-                    lift $ do
-                        ops.previewFile "generated/plan.json" pretty
-                        ops.report ("Dry run: project updates ready for " <> T.intercalate ", " (S.toList saved) <> ". No files changed.")
-                else do
-                    files <- case backend of
-                        NativePins -> pure publishFiles
-                        TackPins -> do
-                            manifest <- readBytes (directory </> tackManifest)
-                            if lookup tackManifest original == Just (Just manifest)
-                                then pure publishFiles
-                                else do
-                                    staged <- run "." "git" ["show", ":" <> tackManifest]
-                                    unless (lookup tackManifest original == Just (Just (BL.fromStrict (TE.encodeUtf8 staged)))) $
-                                        throwE "Stage or revert your changes to .tack/pins.toml before accepting updated environment declarations."
-                                    pure (tackManifest : publishFiles)
-                    trial <- traverse (readBytes . (directory </>)) files
-                    changedArtifacts <- case backend of
-                        NativePins -> pure []
-                        TackPins -> artifactChanges artifacts <$> tackArtifacts directory
-                    publish (original <> artifacts) $
-                        zip files (map Just trial) <> changedArtifacts <> [("generated/plan.json", Just pretty)]
-                    lift (ops.report ("Prepared project updates for " <> T.intercalate ", " (S.toList saved) <> "."))
+                Nothing -> pure D.PublishOnly
+            checked $ do
+                io "Could not write the combined plan" (BL.writeFile (directory </> "generated/plan.json") pretty)
+                let files = case backend of
+                        NativePins -> publishFiles
+                        TackPins -> tackManifest : publishFiles
+                ops.finish directory (files <> ["generated/plan.json"]) targets
+                let summary = T.intercalate ", " (S.toList saved)
+                lift $ ops.report $ if dryRun
+                    then "Dry run: project updates ready for " <> summary <> ". No files changed."
+                    else "Prepared project updates for " <> summary <> "."
             pure targets
         unless (null rejected) $
             throwE (UpdateFailed ("Kept the previous revisions for " <> T.intercalate ", " (reverse rejected)
@@ -598,9 +603,6 @@ updateProjects backend ops request =
     checked :: Planning a -> ExceptT UpdateError IO a
     checked = withExceptT UpdateFailed
 
-    tackDirectories = case backend of
-        NativePins -> []
-        TackPins -> [".tack"]
     rootLocks = case backend of
         NativePins -> ["flake.lock"]
         TackPins -> [tackLock]
@@ -637,54 +639,17 @@ updateProjects backend ops request =
                                 writePublishedFile (directory </> path) content
                         _ <- run directory "git" ["add", "--all", "--", ".tack"]
                         pure ()
+                forM_ webhookProject $ \_ -> throwE ("Kept the previous revisions for " <> project <> ". " <> reason)
                 lift (ops.reportError ("Could not prepare update for " <> project <> ". " <> reason))
                 pure (previous, project : rejected)
 
-webhookTargets :: Text -> Maybe BL.ByteString -> Candidate -> Either UpdateError [Text]
+webhookTargets :: Text -> Maybe BL.ByteString -> Candidate -> Either UpdateError D.Targets
 webhookTargets input previous candidate = do
-    previousBytes <- maybe (Left (UpdateFailed "Restore generated/plan.json or run plan before processing a webhook.")) Right previous
-    previousEnvironments <- either (Left . UpdateFailed . ("Could not read the saved provider plan. " <>) . T.pack) Right $
-        A.eitherDecode' previousBytes >>= parseEither (A.withObject "provider plan" (\plan -> plan .: "environments"))
-    let project = KM.filter ((== Just input) . owner)
-    let otherProjects = KM.filter ((/= Just input) . owner)
-    unless (otherProjects previousEnvironments == otherProjects candidate.environments) $
-        Left (UpdateFailed ("The update for " <> input <> " changes another project's environments. Review the provider plan before deploying."))
-    let placements = parseEither (traverse (.: "node") . project)
-    before <- either (Left . UpdateFailed . T.pack) Right (placements previousEnvironments)
-    after <- either (Left . UpdateFailed . T.pack) Right (placements candidate.environments)
-    let movedOrRemoved = any (\(name, node) -> KM.lookup name after /= Just node) (KM.toList before)
-    -- An empty node list tells the service to deploy the fleet.
-    if movedOrRemoved
-        then Right []
-        else if KM.null after
-            then Left (WebhookProjectUnavailable ("Provider input " <> input <> " has no enabled environments to deploy. Check the project configuration before sending another webhook."))
-            else Right (S.toList (S.fromList (KM.elems after)))
-
-publish :: [(FilePath, Maybe BL.ByteString)] -> [(FilePath, Maybe BL.ByteString)] -> Planning ()
-publish original files = do
-    let recorded = original <> [(path, Nothing) | (path, _) <- files, lookup path original == Nothing]
-    forM_ recorded $ \(path, before) -> do
-        exists <- io ("Could not inspect " <> T.pack path) (Dir.doesFileExist path)
-        current <- if exists then Just <$> readBytes path else pure Nothing
-        unless (current == before) $
-            throwE (T.pack path <> " changed while trying project updates. Review the changes and retry.")
-    let changed = filter (\(path, bytes) -> lookup path original /= Just bytes) files
-    ExceptT $ mask_ $ do
-        let restore = forM_ changed $ \(path, _) ->
-                writePublishedFile path (lookup path original >>= id)
-        result <- runExceptT (do
-            forM_ changed $ \(path, bytes) ->
-                io ("Could not publish " <> T.pack path) (writePublishedFile path bytes)
-            -- The validated plan may use lock changes that were already in the checkout.
-            _ <- run "." "git" (["add", "--"] <> map fst files)
-            pure ()) `onException` restore
-        case result of
-            Right () -> pure (Right ())
-            Left reason -> do
-                rollback <- tryIOError restore
-                pure $ Left $ reason <> case rollback of
-                    Right () -> "\nRestored the previous plan and lock files."
-                    Left err -> "\nCould not restore every plan and lock file. Check git status before retrying. " <> T.pack (show err)
+    saved <- maybe (Left (UpdateFailed "Restore generated/plan.json or run plan before processing a webhook.")) Right previous
+    before <- either (Left . UpdateFailed) Right (D.readPlan saved)
+    after <- either (Left . UpdateFailed) Right (D.readPlan candidate.rawPlan)
+    let unavailable = KM.null (D.project input after) && KM.null (D.project input before)
+    either (Left . if unavailable then WebhookProjectUnavailable else UpdateFailed) Right (D.projectTargets input before after)
 
 replaceFile :: FilePath -> BL.ByteString -> IO ()
 replaceFile path bytes = do

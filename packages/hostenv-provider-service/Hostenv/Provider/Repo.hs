@@ -18,6 +18,7 @@ module Hostenv.Provider.Repo
   , withCheckoutLock
   , withQueueChanges
   , tryWithCheckoutLock
+  , providerContext
   , checkoutIdentity
   , connectRepository
   ) where
@@ -47,6 +48,8 @@ import System.Posix.Files (setFileMode)
 import Network.Socket (Family (AF_UNIX), Socket, SocketType (Stream), SockAddr (SockAddrUnix), bind, defaultProtocol, listen, socket)
 import Network.HTTP.Types.URI (urlEncode)
 
+import qualified Hostenv.Provider.Decision as D
+import qualified Hostenv.Provider.Operation as Core
 import Hostenv.Provider.Command (commandErrorText, runCommand, runProviderGit)
 import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..), appWorkDir)
 import Hostenv.Provider.DB (queueIsOpen, queuePausedMessage, withDb)
@@ -196,8 +199,7 @@ checkProviderPlan cfg = runExceptT $ do
   hasPlan <- lift (doesFileExist planPath)
   unless hasPlan $
     throwE ("The provider plan is missing at " <> T.pack planPath
-      <> ". Restore it or run `nix run .#hostenv-provider -- plan` from "
-      <> T.pack (appWorkDir cfg) <> " as the provider account before starting the service.")
+      <> ". Restore it with the matching reservations and locks from the last deployed provider commit before starting the service.")
   hasState <- lift (doesFileExist statePath)
   unless hasState $
     throwE ("The provider state is missing at " <> T.pack statePath
@@ -318,3 +320,9 @@ openUnixSocket path = do
   listen sock 1024
   setFileMode path 0o660
   pure sock
+
+providerContext :: AppConfig -> IO Core.Provider
+providerContext cfg = do
+  identity <- checkoutIdentity cfg
+  let service = (\name -> D.Service name cfg.appRepository.url cfg.appRepository.branch) <$> cfg.appServiceProfile
+  pure (Core.hosted identity service)

@@ -239,32 +239,52 @@ stop the service before editing the clone or deploying by hand.
 
 ### Planning and deployment
 
-Generate the plan, then review `generated/plan.json` to check which
-environments will be deployed and where they will run.
+Run the following commands in the provider Git checkout. Choose the
+installation that will publish and deploy for this provider. A clone
+without the local installation records can preview changes.
+
+- For a **new fleet**, run `nix run .#hostenv-provider -- initialise`.
+  This creates an empty `state.json`. Stage new configuration files and
+  encrypted secrets with Git so Nix can read them.
+- To **upgrade an existing provider**, check the latest
+  `generated/state.json`, plan and locks against your last deployment.
+  Run `nix run .#hostenv-provider -- adopt` on the publishing machine.
+  The first publication imports the reservations and retains the locked
+  application revisions. If a machine or records were lost, follow
+  [Recover a provider](#recover-a-provider) first.
+
+Run these commands as the Unix user that owns the publishing checkout.
+Hostenv keeps the local installation ID under
+`$XDG_STATE_HOME/hostenv-provider/checkouts` (by default,
+`~/.local/state/hostenv-provider/checkouts`). A hosted worker uses the
+service account's installation ID. Copying the Git repository alone
+does not transfer deployment control.
+
+Choose one of the following commands to preview a plan, publish it
+without deploying, or prepare and deploy in a single operation.
 
 ```sh
+nix run .#hostenv-provider -- plan --dry-run
 nix run .#hostenv-provider -- plan
-```
-
-Once planning succeeds and the plan matches the changes you want, deploy it.
-
-```sh
 nix run .#hostenv-provider -- deploy
 ```
 
-Use `--dry-run` with either command to preview what Hostenv intends to do without changing generated files or remote systems:
+Each publication prints the generation and Nix store path. Review
+`.hostenv-provider/provider-plan/generated/plan.json` to see the selected
+plan. A normal deployment prepares a fresh plan from the tracked files,
+including local edits and initialised submodules. Keep private keys and
+decrypted secrets outside these files. Anyone on the machine can read
+the Nix store.
 
-```bash
-nix run .#hostenv-provider -- plan --dry-run
-nix run .#hostenv-provider -- deploy --dry-run
-```
+Use `deploy --dry-run` to preview deployment without publishing a plan.
 
 These files help you check what Hostenv will deploy and keep the same
 environment accounts across deployments.
 
 | File | What it records |
 | --- | --- |
-| `generated/state.json` | Environment account and hostname reservations. Commit this file to keep those reservations across deployments. |
+| `state.json` | Latest account names, UIDs and hostname reservations, including retired accounts. Commit this file and back it up with the locks. |
+| `generated/state.json` | Reservations used by the generated deployment entry point. |
 | `generated/plan.json` | The servers and environments to deploy. Keeping the last valid plan also lets Hostenv check which environments were assigned to a server you remove. |
 | `generated/flake.nix` | The deployment configuration Hostenv generates. |
 | `flake.lock` and `generated/flake.lock` | For ordinary Nix flake inputs, the provider's locked inputs and the application revisions used for deployment, respectively. |
@@ -274,6 +294,32 @@ A deployment can also change DNS, verify applications, move environments
 and remove accounts for environments you have retired. If the command
 reports a failure, check which stages completed before retrying.
 [Troubleshoot a failed deployment](#a-plan-or-deployment-failed)
+
+Keep `.hostenv-provider/` out of Git. The files under its `results/`
+directory record activation, verification and the last confirmed generation
+for each target. Publishing a plan alone leaves those results unchanged.
+
+#### Recover a provider
+
+If publication stops, read `.hostenv-provider/publication.json` for the
+previous and proposed paths, completed writes and next step. Run
+`git status` and compare the working files with the selected generation.
+For example, on a native provider use the following commands.
+
+```sh
+selected=.hostenv-provider/provider-plan
+readlink "$selected"
+diff -u "$selected/generated/state.json" state.json
+diff -u "$selected/flake.lock" flake.lock
+diff -u "$selected/generated/flake.lock" generated/flake.lock
+```
+
+For Tack, compare `.tack/pins.toml` and `.tack/pins.lock.json` instead of
+the two flake locks. Also compare with the candidate named in the journal.
+On first publication use the initial records or backup for comparison.
+A `diff` exit status of 1 means the files differ. A higher status means the
+comparison failed. Preserve newly allocated reservations, review any
+changed revisions and run `plan --dry-run` before repeating `plan`.
 
 #### Deploy one existing environment
 
@@ -323,7 +369,7 @@ revisions before deploying. With ordinary flake inputs, Hostenv stages
 any unstaged changes to `flake.lock` that the plan used.
 
 ```sh
-git diff --cached -- flake.lock .tack/ generated/
+git diff --cached -- state.json flake.lock .tack/ generated/
 ```
 
 You can deploy the saved plan after reviewing it, or fix the rejected

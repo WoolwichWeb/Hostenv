@@ -37,6 +37,10 @@ import System.Posix.Files (setFileMode)
 import Hostenv.Provider.Command (commandErrorText, runCommandSpec, runProviderGit)
 import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..), appWorkDir)
 import Hostenv.Provider.DB (recordProviderPush, withDb)
+import Hostenv.Provider.Repo (providerContext)
+import qualified Hostenv.Provider.Operation as Core
+import qualified Hostenv.Provider.Decision as D
+import qualified Hostenv.Provider.Migration.Import as Migration
 import Hostenv.Provider.Migration.DeploymentKey (addDeploymentKey, hasDeploymentKey, isDeploymentKey)
 import Hostenv.Provider.Service (CommandError, CommandOutput(..), CommandSpec(..))
 
@@ -193,15 +197,21 @@ data KeyAdvice
   | ManualSetup Text (Maybe FilePath)
   | Overridden Text
 
+generatePlan :: AppConfig -> FilePath -> Work ()
+generatePlan cfg candidate = do
+  logStep "Generating the deployment plan."
+  provider <- io (providerContext cfg)
+  result <- io (Core.proposal provider candidate Core.Configuration)
+  either throwE (const (pure ())) (Core.describe result)
+
 -- Evaluate the fetched configuration before editing. A provider can
 -- supply the key from another file or override the template's list.
-prepareKey :: FilePath -> Text -> Work (Maybe KeyAdvice)
-prepareKey candidate key = do
+prepareKey :: AppConfig -> FilePath -> Text -> Work (Maybe KeyAdvice)
+prepareKey cfg candidate key = do
   let flake = candidate </> "flake.nix"
       plan = "generated/plan.json"
       evaluate = do
-        logStep "Generating the deployment plan."
-        logged candidate "nix" ["run", ".#hostenv-provider", "--", "plan"]
+        generatePlan cfg candidate
         NodeDeploymentKeys nodes <- io (BL.readFile (candidate </> plan)) >>= decodeJson (T.pack plan)
         when (Map.null nodes) $
           throwE "No deployment nodes are listed in generated/plan.json. Configure a deployment node and prepare the change again."
@@ -257,15 +267,14 @@ prepareCheckout cfg change = runWork $ do
   result <- case change of
     TackMigration -> do
       warnings <- migrateToTack candidate
-      logStep "Generating the deployment plan."
-      logged candidate "nix" ["run", ".#hostenv-provider", "--", "plan"]
+      generatePlan cfg candidate
       pure (Right warnings)
     DeploymentKey key -> do
       worktreeRoot <- io (canonicalizePath worktree)
       directoryInWorktree <- io (canonicalizePath candidate)
       when (isAbsolute (makeRelative worktreeRoot directoryInWorktree)) $
         throwE "flakeRoot points outside the preview checkout after refreshing the provider branch. Check the service configuration and prepare the change again."
-      maybe (Right []) Left <$> prepareKey candidate key
+      maybe (Right []) Left <$> prepareKey cfg candidate key
   case result of
     Left advice -> pure (Left advice)
     Right warnings -> do
@@ -277,8 +286,10 @@ prepareCheckout cfg change = runWork $ do
 
 migrateToTack :: FilePath -> Work [Text]
 migrateToTack candidate = do
-  imported <- command candidate "hostenv-provider" ["migrate-tack", "--json"]
-  warnings <- decodeJson @[Text] "the Tack migration warnings" (BL.fromStrict (TE.encodeUtf8 imported))
+  (result, messages) <- io (Migration.migrate False False candidate)
+  mapM_ logStep messages
+  imported <- either throwE pure result
+  let warnings = imported.migrationWarnings
   mapM_ (logStep . ("Warning. " <>)) warnings
   logStep "Locking the Tack pins."
   logged candidate "tack" ["update"]
@@ -288,6 +299,8 @@ migrateToTack candidate = do
 
 publishCheckout :: AppConfig -> Change -> Text -> IO (Either Text (), Text)
 publishCheckout cfg change reviewedTree = runWork $ do
+  provider <- io (providerContext cfg)
+  io (Core.checkAuthority provider) >>= either throwE pure
   directory <- io (canonicalizePath (appWorkDir cfg))
   (root, state, relative) <- migrationPaths directory
   let worktree = state </> changeDirectory change
@@ -316,18 +329,20 @@ publishCheckout cfg change reviewedTree = runWork $ do
   lookupDestination <- atPushDestination ["ls-remote", "--get-url", "--", pushDestination]
   unless (T.strip lookupDestination == pushDestination) $
     throwE "Git rewrites the push destination when reading it. Review the remote URL configuration before preparing the change."
-  remoteHead <- atPushDestination ["ls-remote", "--refs", "--", pushDestination, upstream.ref]
-  verifiedTip <- case T.words remoteHead of
-    [commit, ref] | ref == upstream.ref && (commit == base || commit == headCommit) -> pure commit
-    [] -> throwE "The branch is missing from the push destination. Restore or configure the upstream branch before publishing."
-    _ -> throwE $ case change of
-      TackMigration -> "The upstream branch has moved. Review it and update the checkout before preparing a new preview."
-      DeploymentKey _ -> "The upstream branch has moved. Select Prepare again to fetch the branch and review a new preview."
+  let readTip = do
+        remoteHead <- atPushDestination ["ls-remote", "--refs", "--", pushDestination, upstream.ref]
+        case T.words remoteHead of
+          [commit, ref] | ref == upstream.ref -> pure commit
+          [] -> throwE "The branch is missing from the push destination. Restore or configure the upstream branch before publishing."
+          _ -> throwE ("Git returned an unexpected reference. Check " <> upstream.ref <> " on the push destination.")
+  verifiedTip <- readTip
+  decision <- either throwE pure $
+    D.reviewedPublication base headCommit verifiedTip
   (currentUpstream, _) <- readUpstream cfg root
   unless (currentUpstream == upstream) $
     throwE "The provider's push destination changed. Prepare a new preview."
   logStep "Pushing the commit to the configured upstream."
-  when (verifiedTip /= headCommit) $ do
+  when (decision == D.Push) $ do
     pushed <- remoteGit cfg root ["push", "--no-follow-tags", "--force-with-lease=" <> upstream.ref <> ":" <> verifiedTip,
                                   "--", upstream.remote, headCommit <> ":" <> upstream.ref]
       `catchE` \err -> do
@@ -335,6 +350,8 @@ publishCheckout cfg change reviewedTree = runWork $ do
         throwE ("Git did not confirm the push of " <> headCommit <> " to " <> upstream.ref
           <> ". Check the branch and publication log before retrying. The service checkout has not been updated.")
     unless (T.null pushed) (logStep pushed)
+    confirmed <- readTip
+    either throwE pure (D.confirmPush headCommit (confirmed == headCommit))
   forM_ (deploymentKey change) $ \_ -> do
     let repo = cfg.appRepository
     saved <- io $ try @SqlError $ withDb cfg $ \conn ->

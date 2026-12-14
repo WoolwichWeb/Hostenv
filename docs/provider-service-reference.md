@@ -496,14 +496,18 @@ restore the setting and push the correction to the same branch.
 1. Wait for any running deployment to finish. Review queued updates on
    **Projects** and arrange to deploy them manually if still needed.
    [Stop the service for manual work](#stop-the-service-for-manual-work)
-2. On another machine, open a separate provider checkout in the directory
-   containing `flake.nix`. If the change came from a project webhook,
+2. On the machine taking over deployments, open the provider checkout
+   in the directory containing `flake.nix`. Check the plan, reservations
+   and locks against the last deployment. If this is a new checkout,
+   [adopt the existing provider](provider-reference.md#planning-and-deployment)
+   before publishing or deploying.
+3. If the change came from a project webhook,
    Hostenv stopped before publishing the project update. Run
    `nix run .#hostenv-provider -- plan --update-projects INPUT`, replacing
    `INPUT` with the service environment's `providerInput` in
    `generated/plan.json`. If the change is already on the provider branch,
    check out that revision.
-3. Review `generated/plan.json`. The service environment should still be
+4. Review `generated/plan.json`. The service environment should still be
    on its original server and should no longer have a
    `providerServiceRepository` entry. Check for other changes before
    running `nix run .#hostenv-provider -- deploy`. Confirm that deployment
@@ -518,8 +522,10 @@ account that runs the service.
 1. Wait for any deployment to finish, then stop the provider service and
    its worker on the server that runs them.
    [Stop the service for manual work](#stop-the-service-for-manual-work)
-2. In a separate checkout of the provider repository, prepare the change
-   that removes the service environment. If the service is the only
+2. Use the checkout authorised to deploy after the worker stops.
+   For a new checkout, [check the records and adopt the existing
+   provider](provider-reference.md#planning-and-deployment) first.
+   Prepare the change that removes the service environment. If this is the only
    environment in its project, remove the project's entry under
    `inputs.projects` in `.tack/pins.toml`. Generate the plan and check
    `generated/plan.json` to confirm that it now omits that environment.

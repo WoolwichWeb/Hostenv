@@ -38,18 +38,18 @@
   ],
 }:
 let
-  ghc =
-    ((import ../../lib/haskell-packages.nix pkgs).ghcWithPackages.override {
-      installDocumentation = dependencyDocumentationEnabled;
-    }) (p: map (name: p.${name}) haskellDeps);
-  service = pkgs.writeShellScriptBin "hostenv-provider-service" ''
-    exec ${ghc}/bin/runghc -i${sourceRoot} ${sourceRoot}/Main.hs "$@"
-  '';
+  haskell = (import ../../lib/haskell-packages.nix pkgs).override {
+    overrides = _: _: {
+      hostenv-provider-core = pkgs.callPackage ../hostenv-provider-core/package.nix { };
+    };
+  };
+  raw = haskell.callCabal2nix "hostenv-provider-service" sourceRoot { };
+  service = pkgs.haskell.lib.justStaticExecutables raw;
 in
 service.overrideAttrs (old: {
   passthru = (old.passthru or { }) // {
     src = sourceRoot;
-    inherit haskellDeps ghc;
+    inherit haskellDeps;
     dev = pkgs.callPackage ./dev.nix { inherit service; };
   };
 })

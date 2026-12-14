@@ -1,1 +1,3 @@
-packages: ./packages/hostenv-provider-service ./packages/hostenv-provider
+packages: ./packages/hostenv-provider-core
+          ./packages/hostenv-provider
+          ./packages/hostenv-provider-service

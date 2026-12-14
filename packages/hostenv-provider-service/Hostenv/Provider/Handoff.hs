@@ -61,11 +61,13 @@ import Hostenv.Provider.DB
   , recordProviderPush, withDb
   )
 import Hostenv.Provider.Gitlab (readGitlabConnections, restoreGitlabConnections)
-import Hostenv.Provider.Repo (checkGitlabPinAccess, checkoutIdentity, connectRepository, ensureGitConfig, withCheckoutLock, writeGitCredentials, writePrivateFile)
+import qualified Hostenv.Provider.Operation as Core
+import Hostenv.Provider.Repo (providerContext, checkGitlabPinAccess, checkoutIdentity, connectRepository, ensureGitConfig, withCheckoutLock, writeGitCredentials, writePrivateFile)
 import Hostenv.Provider.HandoffSnapshot (writeHandoffSnapshotTo)
 import Hostenv.Provider.HandoffCredentials (readHandoffCredentials)
 import qualified Hostenv.Provider.HostKeys as SSH
-import Hostenv.Provider.Service (CommandError(..), CommandOutput(..), CommandSpec(..), handoffNodes, serviceHostInPlan, serviceNodeInPlan, serviceRepositoryInPlan, serviceServingHostsInPlan)
+import qualified Hostenv.Provider.Decision as D
+import Hostenv.Provider.Service (CommandError(..), CommandOutput(..), CommandSpec(..), serviceHostInPlan, serviceNodeInPlan, serviceServingHostsInPlan)
 import Hostenv.Provider.Util (randomToken, validNodeName, validProfileName)
 import Hostenv.Provider.WebhookHost (normaliseHost, registeredWebhookHosts)
 
@@ -130,7 +132,7 @@ beginHandoffLocked cfg base reviewed seconds trigger allowDropped = do
   _ <- git cfg ["merge-base", "--is-ancestor", base, reviewed]
   before <- readPlanAt cfg base
   after <- readPlanAt cfg reviewed
-  (source, destination) <- either throwE pure (handoffNodes profile before after)
+  (source, destination) <- either throwE pure (D.handoffNodes profile before after)
   unless (validProfileName profile && all validNodeName [source, destination]) $
     throwE "Check the service account and both server names in generated/plan.json. Use letters, numbers, hyphens or underscores, with dots allowed between parts of server names."
   checkMoveRepository cfg profile after
@@ -251,7 +253,7 @@ publishHandoff cfg handoff reviewed destination token = withSourceCheckout cfg $
     "transferred" -> pure ()
     "preparing" | withinDeadline -> do
       live <- liveRevision cfg
-      unless (live == base) $ do
+      unless (D.reviewedPublication base reviewed live == Right D.Push) $ do
         let detail = "The provider branch changed after Hostenv prepared the move. Compare the latest commit with the one shown on the Projects page before trying again."
         lift (saveDetail cfg handoff detail)
         throwE detail
@@ -268,7 +270,10 @@ publishHandoff cfg handoff reviewed destination token = withSourceCheckout cfg $
         ["push", "--porcelain", "--no-follow-tags", "--force-with-lease=" <> target <> ":" <> base, "--",
          cfg.appRepository.url, refspec]
       case result of
-        Right _ -> lift (recordPublication cfg handoff base reviewed)
+        Right _ -> do
+          confirmed <- liveRevision cfg
+          either throwE pure (D.confirmPush reviewed (confirmed == reviewed))
+          lift (recordPublication cfg handoff base reviewed)
         Left err -> do
           let detail = "Git could not push the commit for the move to the provider branch. " <> commandErrorText err
               rejected line = case T.splitOn "\t" line of
@@ -356,14 +361,8 @@ confirmHandoffDestination cfg handoff reviewed receipt = withSourceCheckout cfg 
 -- and branch when it pauses, and checks them again on each callback.
 checkMoveRepository :: AppConfig -> Text -> BL.ByteString -> Handoff ()
 checkMoveRepository cfg profile plan = do
-  (url, branch) <- either throwE pure (serviceRepositoryInPlan profile plan)
   let repo = cfg.appRepository
-      check field configured planned = unless (configured == planned) $
-        throwE ("Cannot move " <> profile <> " because services.hostenv-provider.repository." <> field <>
-          " differs between this server and the plan. Keep the old server's repository URL and branch " <>
-          "in the service project's .hostenv/hostenv.nix and regenerate the plan. See docs/provider-service-reference.md#move-between-servers.")
-  check "url" repo.url url
-  check "branch" repo.branch branch
+  either throwE pure (D.checkMoveRepository (D.Service profile repo.url repo.branch) plan)
 
 checkHandoffDestination :: AppConfig -> Text -> Text -> IO (Either Text ())
 checkHandoffDestination cfg handoff reviewed = withSourceCheckout cfg $ do
@@ -466,6 +465,8 @@ importHandoffCheckout cfg handoff reviewed = runExceptT $ do
         lift (renameDirectory candidate root)
   (installation, path) <- lift (checkoutIdentity cfg)
   ExceptT (bindWebhookQueue cfg installation path)
+  provider <- lift (providerContext cfg)
+  ExceptT (Core.bindProvider provider)
   lift (ensureGitConfig cfg >> writeGitCredentials cfg)
   ExceptT (checkHandoffDestination cfg handoff reviewed)
 
@@ -790,6 +791,8 @@ withSourceCheckout cfg action = withCheckoutLock cfg $ runExceptT $ do
     query_ conn "SELECT installation_id, checkout_path FROM webhook_queue_checkout"
   unless (owners == [binding]) $
     throwE "Run the command as the provider service account on the old server. Check that the service is using its usual copy of the provider repository."
+  provider <- lift (providerContext cfg)
+  ExceptT (Core.checkAuthority provider)
   action
 
 authenticate :: AppConfig -> Text -> Text -> Text -> Text -> Handoff (Text, Text, Bool)

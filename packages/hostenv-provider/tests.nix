@@ -21,33 +21,50 @@ let
         p.text
         p.turtle
       ]);
+  operations = pkgs.runCommand "provider-operation-fixture" {
+    nativeBuildInputs = [
+      ((import ../../lib/haskell-packages.nix pkgs).ghcWithPackages (p: [
+        (pkgs.callPackage ../hostenv-provider-core/package.nix { })
+        p.aeson
+        p.text
+      ]))
+    ];
+  } ''
+    ghc -outputdir "$TMPDIR" -o "$out" ${../hostenv-provider-core/test/Spec.hs}
+  '';
   providerCliDnsObservationCache = pkgs.runCommand "provider-cli-dns-observation-cache" { } ''
     set -euo pipefail
-    ${ghc}/bin/runghc -i${src} ${src}/TestDnsObservationCache.hs
+    ${ghc}/bin/runghc -i${../hostenv-provider-core} ${src}/TestDnsObservationCache.hs
     echo ok > "$out"
   '';
   providerCliTlsReadiness = pkgs.runCommand "provider-cli-tls-readiness" { } ''
     set -euo pipefail
-    ${ghc}/bin/runghc -i${src} ${src}/TestTlsReadiness.hs
+    ${ghc}/bin/runghc -i${../hostenv-provider-core} ${src}/TestTlsReadiness.hs
     echo ok > "$out"
   '';
   providerCliDnsTransition = pkgs.runCommand "provider-cli-dns-transition" { } ''
     set -euo pipefail
-    ${ghc}/bin/runghc -i${src} ${src}/TestDnsTransition.hs
+    ${ghc}/bin/runghc -i${../hostenv-provider-core} ${src}/TestDnsTransition.hs
     echo ok > "$out"
   '';
 in
 {
   provider-cli-typecheck = cliPkg;
+  provider-cli-generations = pkgs.runCommand "provider-cli-generations" {
+    nativeBuildInputs = providerCliPackage.runtimeInputs ++ [ pkgs.git pkgs.nix ];
+  } ''
+    bash ${src}/test-generations.sh ${cliPkg}/bin/hostenv-provider ${operations}
+    echo ok > "$out"
+  '';
   provider-cli-project-updates = pkgs.runCommand "provider-cli-project-updates" {
     nativeBuildInputs = providerCliPackage.runtimeInputs ++ [ pkgs.git pkgs.nix ];
   } ''
-    bash ${src}/test-project-updates.sh ${cliPkg}/bin/hostenv-provider
+    bash ${src}/test-project-updates.sh ${cliPkg}/bin/hostenv-provider ${operations}
     echo ok > "$out"
   '';
   provider-cli-signing-targets = pkgs.runCommand "provider-cli-signing-targets" { } ''
     set -euo pipefail
-    ${ghc}/bin/runghc -i${src} ${src}/TestSigningTargets.hs
+    ${ghc}/bin/runghc -i${../hostenv-provider-core} ${src}/TestSigningTargets.hs
     echo ok > "$out"
   '';
   provider-cli-dns-observation-cache = providerCliDnsObservationCache;
@@ -2275,7 +2292,7 @@ in
   '';
 
 
-  provider-cli-node-retirement-plan = pkgs.runCommand "provider-cli-node-retirement-plan" { nativeBuildInputs = providerCliPackage.runtimeInputs; } ''
+  provider-cli-node-retirement-plan = pkgs.runCommand "provider-cli-node-retirement-plan" { nativeBuildInputs = providerCliPackage.runtimeInputs ++ [ pkgs.git pkgs.nix ]; } ''
     set -euo pipefail
 
     work="$TMPDIR/provider"
@@ -2383,6 +2400,9 @@ in
     { }
     EOF
 
+    export NIX_REMOTE="local?store=$TMPDIR/store&state=$TMPDIR/nix-state&log=$TMPDIR/nix-log"
+    export NIX_CONFIG="experimental-features = nix-command flakes"
+    export XDG_CACHE_HOME="$TMPDIR/cache" XDG_STATE_HOME="$TMPDIR/state"
     cat > "$fakeBin/nix" <<'EOF'
     #!${pkgs.runtimeShell}
     set -euo pipefail
@@ -2390,6 +2410,9 @@ in
     case "$args" in
       *" eval "*" .#lib.provider.pinBackend "*)
         printf 'native\n'
+        ;;
+      *" eval "*"#deploy.nodes "*)
+        printf '["node-a","node-b"]\n'
         ;;
       *" eval "*)
         printf 'x86_64-linux\n'
@@ -2403,11 +2426,13 @@ in
       *" build "*"planPaths.x86_64-linux.flake"*)
         printf '%s\n' "$NEW_FLAKE"
         ;;
-      *" flake update "*)
-        if [[ -n "''${FAIL_STAGE:-}" ]]; then
-          echo update >> stages
+      *" store add-path "*) exec ${pkgs.nix}/bin/nix "$@" ;;
+      *" flake lock "*)
+        if [[ $args == *" flake lock ./generated "* && -n "''${FAIL_STAGE:-}" ]]; then
+          echo update >> "$STAGES"
           if [[ "$FAIL_STAGE" == update ]]; then echo 'Fixture Nix failure' >&2; exit 42; fi
         fi
+        touch flake.lock generated/flake.lock
         exit 0
         ;;
       *)
@@ -2421,12 +2446,18 @@ in
     cat > "$fakeBin/git" <<'EOF'
     #!${pkgs.runtimeShell}
     if [[ $1 == add && -n "''${FAIL_STAGE:-}" ]]; then
-      stage=first
-      if [[ -e stages ]]; then stage=last; fi
-      echo "$stage" >> stages
-      if [[ "$FAIL_STAGE" == "$stage" ]]; then echo 'Fixture Git failure' >&2; exit 42; fi
+      stage=
+      if [[ $PWD == "$PUBLISHER" ]]; then
+        stage=last
+      elif [[ $* == *"generated/flake.nix generated/plan.json" ]]; then
+        stage=first
+      fi
+      if [[ -n $stage ]]; then
+        echo "$stage" >> "$STAGES"
+        if [[ "$FAIL_STAGE" == "$stage" ]]; then echo 'Fixture Git failure' >&2; exit 42; fi
+      fi
     fi
-    exit 0
+    exec ${pkgs.git}/bin/git "$@"
     EOF
     chmod +x "$fakeBin/git"
 
@@ -2485,6 +2516,10 @@ in
 
     (
       cd "$work"
+      git init -q
+      touch flake.nix
+      git add flake.nix generated
+      ${cliPkg}/bin/hostenv-provider adopt
 
       # Check the candidate before publishing any files, even for a check
       # configured to warn after deployment.
@@ -2536,6 +2571,10 @@ in
       mkdir "$TMPDIR/fresh-provider"
       (
         cd "$TMPDIR/fresh-provider"
+        git init -q
+        touch flake.nix
+        git add flake.nix
+        ${cliPkg}/bin/hostenv-provider initialise
         if PATH="$fakeBin:$PATH" NEW_PLAN="$invalidPlan" NEW_STATE="$newState" NEW_FLAKE="$newFlake" \
           ${cliPkg}/bin/hostenv-provider plan > "$TMPDIR/fresh-invalid-health-plan.out" 2>&1; then
           echo "first plan accepted invalid health check settings"
@@ -2552,24 +2591,36 @@ in
         (
           mkdir "$TMPDIR/$stage"
           cd "$TMPDIR/$stage"
+          git init -q
+          touch flake.nix
+          git add flake.nix
+          ${cliPkg}/bin/hostenv-provider initialise
+          export PUBLISHER="$PWD" STAGES="$PWD/stages"
           status=0
           PATH="$fakeBin:$PATH" NEW_PLAN="$newPlan" NEW_STATE="$newState" NEW_FLAKE="$newFlake" NODE_EMPTY=1 FAIL_STAGE="$stage" \
             ${cliPkg}/bin/hostenv-provider plan > result 2>&1 || status=$?
           case "$stage" in
-            first) expected="first"; message="did not run the lock file update" ;;
+            first) expected="first"; message="could not stage the candidate plan" ;;
             update) expected="first update"; message="could not update generated/flake.lock" ;;
-            last) expected="first update last"; message="after Nix updated generated/flake.lock" ;;
+            last) expected="first update last"; message="git diff --cached" ;;
           esac
           if [[ $status != 1 || $(paste -sd ' ' stages) != "$expected" ]] ||
               ! grep -Fq "$message" result || ! grep -Eq 'Fixture (Git|Nix) failure' result ||
-              ! grep -Fq 'status 42' result || ! grep -Fq 'git diff --cached' result; then
+              ! grep -Fq 'status 42' result; then
             cat result >&2
-            echo "Expected plan to stop at $stage and explain how to review staged files. Exit status was $status." >&2
+            echo "Expected plan to stop at $stage with the command error and recovery advice. Exit status was $status." >&2
             exit 1
           fi
-          cmp "$newState" generated/state.json
-          cmp "$newFlake" generated/flake.nix
-          jq -S . "$newPlan" | cmp - generated/plan.json
+          test ! -e .hostenv-provider/provider-plan
+          if [[ $stage == last ]]; then
+            cmp "$newState" generated/state.json
+            cmp "$newFlake" generated/flake.nix
+            jq -S . "$newPlan" | cmp - generated/plan.json
+            jq -e '.next == "staging provider records"' .hostenv-provider/publication.json
+          else
+            test ! -e generated
+            test ! -e .hostenv-provider/publication.json
+          fi
         )
       done
 
@@ -2685,17 +2736,17 @@ in
 
   provider-cli-dns-backoff = pkgs.runCommand "provider-cli-dns-backoff" { } ''
     set -euo pipefail
-    ${ghc}/bin/runghc -i${src} ${src}/TestDnsBackoff.hs
+    ${ghc}/bin/runghc -i${../hostenv-provider-core} ${src}/TestDnsBackoff.hs
     echo ok > "$out"
   '';
   provider-cli-environment-state = pkgs.runCommand "provider-cli-environment-state" { } ''
     set -euo pipefail
-    ${ghc}/bin/runghc -i${src} ${src}/TestEnvironmentState.hs
+    ${ghc}/bin/runghc -i${../hostenv-provider-core} ${src}/TestEnvironmentState.hs
     echo ok > "$out"
   '';
   provider-cli-migration-handoff = pkgs.runCommand "provider-cli-migration-handoff" { } ''
     set -euo pipefail
-    ${ghc}/bin/runghc -i${src} ${src}/TestMigrationHandoff.hs
+    ${ghc}/bin/runghc -i${../hostenv-provider-core} ${src}/TestMigrationHandoff.hs
     echo ok > "$out"
   '';
   provider-cli-deploy-verification = pkgs.runCommand "provider-cli-deploy-verification" {
@@ -2703,10 +2754,10 @@ in
     __darwinAllowLocalNetworking = pkgs.stdenv.hostPlatform.isDarwin;
   } ''
     set -euo pipefail
-    ${ghc}/bin/runghc -i${src} ${src}/TestDeployVerification.hs
+    ${ghc}/bin/runghc -i${../hostenv-provider-core} ${src}/TestDeployVerification.hs
     export CURL_HOME="$TMPDIR"
     printf '%s\n' location > "$CURL_HOME/.curlrc"
-    ${ghc}/bin/runghc -i${src} ${src}/TestDeployVerification.hs loopback
+    ${ghc}/bin/runghc -i${../hostenv-provider-core} ${src}/TestDeployVerification.hs loopback
     echo ok > "$out"
   '';
 }

@@ -2,11 +2,12 @@
 set -euo pipefail
 
 cli="$1"
+operations="$2"
 fixture="$(mktemp -d)"
 trap 'chmod -R u+w "$fixture"; rm -rf -- "$fixture"' EXIT
 export NIX_REMOTE="local?store=$fixture/store&state=$fixture/nix-state&log=$fixture/nix-log"
 export NIX_CONFIG="experimental-features = nix-command flakes"
-export XDG_CACHE_HOME="$fixture/cache"
+export XDG_CACHE_HOME="$fixture/cache" XDG_STATE_HOME="$fixture/xdg"
 export GIT_AUTHOR_NAME=Hostenv GIT_AUTHOR_EMAIL=test@example.test
 export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
 
@@ -105,6 +106,8 @@ cat >> flake.nix <<'EOF'
       path = {
         plan = builtins.toFile "plan.json" (builtins.toJSON {
           projectInputs = projects;
+          nodes = {node-x86 = {}; node-arm = {};};
+          hostenvHostname = "hosting.test";
           environments = byEnvironment (name: input: {
             release = if name == "alpha" && inputs.org__beta.release == "change-alpha" then "unexpected" else input.release;
             providerInput = "org__${projectFor name}";
@@ -147,6 +150,7 @@ git add generated
 nix flake lock ./generated
 git add generated/flake.lock
 git commit -qm 'Prepare the initial provider plan'
+"$cli" adopt
 
 latest[alpha]="$(set_revision alpha new)"
 latest[beta]="$(set_revision beta invalid-check)"
@@ -248,7 +252,7 @@ git commit -qm 'Accept the reviewed project updates'
 manual_beta="$(set_revision beta manually-refreshed)"
 nix flake update org__beta
 git diff --cached --quiet -- flake.lock
-"$cli" plan --update-projects org__alpha
+"$operations" update org__alpha
 git show :flake.lock | assert_revision /dev/stdin org__beta "$manual_beta"
 git show :generated/plan.json | jq -e '.environments.beta.release == "manually-refreshed"'
 git show :generated/flake.lock | assert_revision /dev/stdin beta "${latest[beta]}"

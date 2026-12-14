@@ -21,13 +21,13 @@ in
         pkgs.coreutils
         pkgs.curl
         pkgs.git
-        pkgs.bind
+        pkgs.bind.dnsutils
+        pkgs.diffutils
         pkgs.nix
         pkgs.openssh
         config.services.postgresql.package
-        (packagesFor pkgs).hostenv-provider
+        pkgs.jq
         (tackPackage pkgs.stdenv.hostPlatform.system)
-        providerService.ghc
       ];
       environment = config.environments.${config.hostenv.environmentName};
       webhookHost = environment.canonicalHost;

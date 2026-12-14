@@ -68,6 +68,9 @@ let
   proxySocket = "http://unix:${env.config.services.hostenv-provider.listenSocket}:";
   service = env.config.systemd.services.hostenv-provider;
   servicePath = service.path;
+  executable = "${env.config.services.hostenv-provider.package}/bin/hostenv-provider-service";
+  handoff = lib.findFirst (pkg: lib.getName pkg == "hostenv-provider-handoff")
+    (throw "The provider service profile must include the handoff command.") env.config.profile;
   tackOnPath = lib.any (pkg: (pkg.pname or "") == "tack") servicePath;
   providerOnPath = lib.any (pkg: lib.getName pkg == "hostenv-provider") servicePath;
   worker = env.config.systemd.services.hostenv-provider-worker;
@@ -129,7 +132,8 @@ let
     && env.config.systemd.services.hostenv-provider.serviceConfig.WorkingDirectory == "/"
     && env.config.systemd.services.hostenv-provider-worker.serviceConfig.WorkingDirectory == "/"
     && tackOnPath
-    && providerOnPath
+    && lib.all (unit: lib.hasPrefix executable unit.serviceConfig.ExecStart) [ service worker ]
+    && !providerOnPath && !lib.any (pkg: lib.hasPrefix "ghc" (lib.getName pkg)) (servicePath ++ worker.path)
     && !worker.restartIfChanged
     && !worker.stopIfChanged
     && worker.unitConfig."X-SwitchMethod" == "keep-old"
@@ -140,6 +144,12 @@ assert lib.assertMsg (tackCredentialsMatch env "1" && tackCredentialsMatch witho
   "The provider web service and worker should both use Nix credentials for Tack unless the operator disables them.";
 assert lib.assertMsg ok "Check the provider service's nginx routes, OAuth file, PostgreSQL defaults and systemd units.";
 pkgs.runCommand "provider-service-module-eval" { } ''
+  if ${pkgs.strace}/bin/strace -f -e execve -o trace ${handoff}/bin/hostenv-provider-handoff --invalid >output 2>&1; then
+    echo "The handoff command accepted an unknown option." >&2
+    exit 1
+  fi
+  grep -F 'execve("${executable}"' trace
+  grep -F 'Usage: hostenv-provider-service' output
   ${lib.getExe pkgs.jq} -e '
     .uiBaseUrl == "https://console.example.test" and .uiBasePath == "/ui"
   ' ${lib.escapeShellArg canonicalServiceConfig} > "$out"

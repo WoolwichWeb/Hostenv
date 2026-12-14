@@ -15,6 +15,7 @@ import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy.Char8 as BL
 import Data.Maybe (isJust)
 import qualified Data.Text as T
+import qualified Hostenv.Provider.Operation as Core
 import Hostenv.Provider.Migration (ReviewedChange, newReviewedChange)
 import Hostenv.Provider.Config (AppConfig(..), deploymentSigningKey, handoffSigningKey)
 import qualified Hostenv.Provider.Config as Config
@@ -25,7 +26,7 @@ import Hostenv.Provider.HandoffCredentials (installHandoffCredentials)
 import Hostenv.Provider.HandoffReservation (checkDestinationReservation, destinationWaitingForOwnership, installRenewedTicket, prepareQueue, reserveFromTicket, restorePrivateTicket, takeOverFromTicket)
 import Hostenv.Provider.HandoffSnapshot (restoreHandoffSnapshot, writeHandoffSnapshot)
 import Hostenv.Provider.Publication (checkHandoffCutover)
-import Hostenv.Provider.Repo (checkGitCredentialsPath, checkProviderCheckout, checkProviderPlan, checkTackCheckout, checkoutIdentity, connectRepository, ensureGitConfig, hasTackCheckout, withCheckoutLock, writeGitCredentials)
+import Hostenv.Provider.Repo (checkGitCredentialsPath, checkProviderCheckout, checkProviderPlan, checkTackCheckout, providerContext, checkoutIdentity, connectRepository, ensureGitConfig, hasTackCheckout, withCheckoutLock, writeGitCredentials)
 import Hostenv.Provider.Server (runServer, runSetupServer)
 import Hostenv.Provider.Util (serviceFailure)
 import Hostenv.Provider.Webhook (runWebhookWorkerWhile)
@@ -260,9 +261,11 @@ initialiseProvider cfg = runExceptT $ do
     ExceptT (checkQueueOwnership cfg)
 
 checkQueueOwnership :: AppConfig -> IO (Either Text ())
-checkQueueOwnership cfg = do
-    (installation, checkout) <- checkoutIdentity cfg
-    bindWebhookQueue cfg installation checkout
+checkQueueOwnership cfg = runExceptT $ do
+    (installation, checkout) <- liftIO (checkoutIdentity cfg)
+    ExceptT (bindWebhookQueue cfg installation checkout)
+    provider <- liftIO (providerContext cfg)
+    ExceptT (Core.bindProvider provider)
 
 startupError :: Text -> IO a
 startupError reason = TIO.hPutStrLn stderr ("hostenv-provider-service: " <> reason) >> exitFailure
