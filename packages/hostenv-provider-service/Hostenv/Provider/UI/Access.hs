@@ -498,12 +498,12 @@ accessStyles = """
   .server[open] > summary::before { content:"▾" }
   .server[open] > summary > strong, .server[open] > summary .row-action { display:none }
   #access .btn { max-width:100%; margin:4px 0; font-family:inherit; font-size:1rem; white-space:normal; overflow-wrap:anywhere }
-  #access code, .comparison textarea { font:1rem/1.5 ui-monospace,monospace; color:#1e1d1a }
+  #access code, .comparison textarea { font:400 1rem/1.5 ui-monospace,monospace; color:#1e1d1a }
+  #access code { font-size:.9375rem }
   .copy code, #public-key, .fingerprint { display:block; white-space:pre-wrap; padding:10px; user-select:all }
   .copy { display:flex; gap:8px; flex-wrap:wrap; align-items:center }
   .copy code { flex:1 1 34rem; min-width:0 }
   .copy span:empty { display:none }
-  #access .fingerprint, .comparison textarea { font-size:1.0625rem; font-weight:600 }
   #access .manual-setup { padding:8px 18px; background:#fcf7e9; border-left:4px solid #b47a25; border-radius:8px }
   #access .manual-setup p { line-height:1.5 }
   .key-actions { display:flex; align-items:center; gap:0 12px; flex-wrap:wrap }
@@ -525,6 +525,7 @@ accessStyles = """
   #access .match:not(:empty) { padding:10px; background:#f4f4f0; border-left:4px solid }
   .comparison:has(.approval:not([hidden])) .match { color:#16593f }
   .comparison textarea { display:block; width:100%; resize:vertical; padding:10px; margin:8px 0 }
+  .comparison textarea::placeholder { color:#666; opacity:1 }
   .comparison [role=status] { font-weight:bold }
   .comparison .confirm { display:block; padding:12px 0 }
   #access ol { padding-left:1.4em; line-height:1.65 }

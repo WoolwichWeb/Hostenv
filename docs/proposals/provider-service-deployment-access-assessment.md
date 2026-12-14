@@ -5,10 +5,10 @@
 passed. The [roadmap](README.md#progress) keeps stage 1b in progress until
 the changes have merged.
 
-The review used the working tree based on
-`abfd8cf7be11212822d5222d89c8d572b013ef6c`.
-The SHA-256 of the implementation and test patch is
-`ca650cf27936d21a28e695f27cdc519b74655aae12bf45f70aaffe0082ab7ab2`.
+The full review covered commit `44bca67`. After the typography changes,
+we repeated the browser checks for initial setup and changed keys.
+The SHA-256 of the implementation and test patch including those changes is
+`f82d0869016b7b93974b39f9db65f47e42266b75fec47887d0b46376ef6a9630`.
 To compare a working tree with this review, run the following from its root.
 
 ```sh
@@ -109,9 +109,11 @@ GitLab accounts were involved.
   examples, Chromium and Firefox at 320 and 1100 CSS pixels showed no
   horizontal overflow on the initial warning, manual instructions, comparison,
   Projects or replacement review. With forced colours at 320 CSS pixels,
-  the warning, match and changed key remained clear in text. The pasted,
-  received, saved and new fingerprints used the same typeface, weight and
-  size of 17 CSS pixels. The button label used 16. Both browsers moved
+  the warning, match and changed key remained clear in text. In the
+  follow-up, code and fingerprints used regular type at 15 CSS pixels.
+  The console input used regular type at 16 CSS pixels with a muted
+  placeholder. Both browsers showed the complete fingerprints above the
+  approval button with their labels still in bold. Both browsers moved
   focus to the match result and reached approval with one more Tab.
   The revised examples used 20 distinct test keys with output from
   `ssh-keygen -lf`. For each of the five unverified servers and the one

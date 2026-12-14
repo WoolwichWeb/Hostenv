@@ -92,16 +92,28 @@ async function run() {
     const input = form.locator('textarea');
     const approve = form.locator('[type=submit]');
     const verify = () => form.getByText('Verify fingerprint').press('Enter');
-    const checkTypography = async () => {
-      const type = el => el.evaluate(node => {
-        const style = getComputedStyle(node);
-        return [style.fontFamily,style.fontSize,style.fontWeight,style.lineHeight];
-      });
-      const consoleText = await type(input);
+    const checkComparison = async () => {
+      const type = (el,pseudo) => el.evaluate((node,pseudo) => {
+        const {fontFamily,fontSize,fontWeight,color} = getComputedStyle(node,pseudo);
+        return {fontFamily,fontSize,fontWeight,color};
+      },pseudo);
+      const entry = await type(input);
+      const hint = await type(input,'::placeholder');
+      assert.equal(entry.fontSize,'16px');
+      assert.equal(entry.fontWeight,'400');
+      assert.equal(hint.fontWeight,'400');
+      assert.notEqual(hint.color,entry.color);
+      const command = await type(form.locator('.copy code'));
+      assert.equal(command.fontSize,'15px');
+      assert.equal(command.fontWeight,'400');
+      assert.equal(command.fontFamily,entry.fontFamily);
+      const button = await approve.boundingBox();
       for (const value of await row.locator('.fingerprint:visible').all()) {
-        assert.deepEqual(await type(value),consoleText);
+        assert.deepEqual(await type(value),command);
+        const box = await value.boundingBox();
+        assert.ok(box.y + box.height <= button.y,'Show the fingerprints before approval');
+        assert.ok(await value.evaluate(el => el.scrollHeight <= el.clientHeight + 1),'Show the entire fingerprint');
       }
-      assert.ok(parseFloat(consoleText[1]) > parseFloat((await type(approve))[1]));
     };
     for (const value of [fingerprint.slice(0,-1),fingerprint+' '+fingerprint,
       fingerprint.slice(0,20)+(fingerprint[20]==='X'?'Y':'X')+fingerprint.slice(21)]) {
@@ -116,7 +128,7 @@ async function run() {
       assert.ok(await approve.isVisible());
       assert.equal(await form.locator('.fingerprint:visible').innerText(),fingerprint);
       assert.equal(await approve.innerText(),'Trust node-1');
-      await checkTypography();
+      await checkComparison();
       assert.ok(await form.locator('.verify').isHidden());
       assert.ok(await form.locator('.match').evaluate(el => el === document.activeElement));
       await page.keyboard.press('Tab');
@@ -209,7 +221,7 @@ async function run() {
     assert.equal(await approve.innerText(),'Replace trusted key for node-17');
     assert.ok(await approve.isVisible());
     assert.equal(await row.locator('.fingerprint:visible').count(),2);
-    await checkTypography();
+    await checkComparison();
     await noOverflow();
     assert.ok(fs.readFileSync(trust,'utf8').includes(server(17)+key('rotated')));
     await approve.press('Enter');
