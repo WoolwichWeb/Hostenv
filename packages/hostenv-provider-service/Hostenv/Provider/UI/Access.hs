@@ -17,6 +17,8 @@ import System.FilePath ((</>), normalise)
 import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..), uiPath)
 import Hostenv.Provider.HostKeys
 import Hostenv.Provider.Migration (ChangeState(..), KeyAdvice(..), Preview(..))
+import Hostenv.Provider.RepositoryCheck (RepositoryStatus(..), KeyState(..), currentKeys)
+import Hostenv.Provider.UI.Repository (repositoryPanel)
 import Hostenv.Provider.UI.Views (page)
 
 priority :: Server -> Int
@@ -34,8 +36,8 @@ count = T.pack . show
 data AccessNotice = Message Text | KeySaved Text Text
 
 hostKeysPage :: AppConfig -> Text -> (Text -> Text) -> Maybe AccessNotice -> Either Text Access
-  -> Either Text DeploymentIdentity -> ChangeState -> Html ()
-hostKeysPage cfg csrf sign message result identity change =
+  -> Either Text DeploymentIdentity -> ChangeState -> RepositoryStatus -> Html ()
+hostKeysPage cfg csrf sign message result identity change repository =
   page cfg "Set up deployment access" $ do
     style_ accessStyles
     div_ [class_ "header"] $ do
@@ -57,6 +59,10 @@ hostKeysPage cfg csrf sign message result identity change =
           unless (T.null outcome) (p_ (toHtml outcome))
       div_ [id_ "progress", role_ "status"] $ do
         forM_ problem $ \title -> h2_ (toHtml title)
+        case change of
+          Published warnings _ _ -> forM_ warnings $ \messageText ->
+            warning "GitLab accepted the deployment key change" (p_ (toHtml messageText))
+          _ -> pure ()
         when complete $ do
           h2_ "Deployment access verified"
           p_ "Hostenv can connect to every server."
@@ -100,8 +106,11 @@ hostKeysPage cfg csrf sign message result identity change =
           unless (null refused) $ do
             p_ $ do
               strong_ "Identity verified. Sign-in refused. "
-              a_ [href_ "#authorise"] "Authorise Hostenv’s deployment key"
-              " on the affected servers."
+              if publishedKey
+                then a_ [href_ "#authorise"] "View deployment instructions in step 1."
+                else if null checked
+                  then a_ [href_ "#authorise"] "Authorise Hostenv’s deployment key" >> " on the affected servers."
+                  else a_ [href_ "#repository"] "Check which servers have the key on GitLab."
             let accounts = ul_ $ forM_ refused $ \server -> li_ $ do
                   a_ [href_ ("#" <> serverId server)] $ toHtml server.connection.node
                   " · "
@@ -125,6 +134,7 @@ hostKeysPage cfg csrf sign message result identity change =
           when (any ready jobs) $ action "retry" Nothing "Retry ready deployments"
           p_ "Hostenv checks each connection automatically. You can check again now without starting a deployment."
           action "check" Nothing "Check deployment access"
+      repositoryPanel cfg csrf "access" result repository
     script_ accessScript
   where
     path = uiPath cfg "/host-keys"
@@ -151,11 +161,39 @@ hostKeysPage cfg csrf sign message result identity change =
       | otherwise = "Hostenv can connect to " <> count (length connected)
           <> " of " <> count (length nodes) <> " servers."
           <> if null refused || outstanding > 0 then "" else " Sign-in refused. Check the deployment key in step 1."
-    -- After a manual repair, keep the advice available until every server
-    -- works. If only host keys remain, continue with the next comparison.
+    -- Publication recovery and the current key list are independent.
+    publicationFailed = case change of
+      ReadyToPublish _ _ (Just _) -> True
+      SupersededPublication {} -> True
+      _ -> False
+    checked = currentKeys repository
+    missing = [conn.node | (conn, Missing) <- checked]
+    duplicates = [conn.node | (conn, UnrestrictedDuplicate _) <- checked]
+    resolved = complete || any ((/= Missing) . snd) checked
+    useComparison = not (null checked) && case change of
+      _ | publicationFailed -> True
+      Published {} -> True
+      AwaitingPreview "" -> True
+      AwaitingPreview _ -> resolved
+      KeySetup {} -> resolved
+      _ -> False
+    -- A failed refresh cannot bring back instructions contradicted by
+    -- the last successful comparison.
+    needsRefresh = null checked && case (repository.lastCheckForInputs, change) of
+      (Just observed, ReadyToPublish review _ (Just _)) -> observed > review.prepared
+      (Just _, SupersededPublication {}) -> True
+      (Just _, AwaitingPreview "") -> True
+      (Just observed, Published _ _ published) -> observed > published
+      _ -> False
+    publishedKey = case change of
+      Published {} -> not needsRefresh && null missing && null duplicates
+      _ -> False
     onlyIdentitiesLeft = not (null known) && null refused && not (null pending) && all ((< 2) . priority) pending
     keyDone = case change of
+      _ | publicationFailed -> False
       ReadyToPublish {} -> False
+      _ | useComparison -> null missing && null duplicates
+      _ | needsRefresh -> False
       Publishing -> False
       Preparing -> False
       _ | complete -> True
@@ -169,6 +207,11 @@ hostKeysPage cfg csrf sign message result identity change =
       Refused _ -> False
       _ -> server.lastSuccess /= Nothing
     keyStatus
+      | publishedKey && not complete = "Key published · see deployment instructions"
+      | useComparison && not (null duplicates) = "Review the unrestricted copy of the key."
+      | useComparison && not (null missing) = "Add the key for " <> T.intercalate ", " missing <> "."
+      | useComparison = "Key configured on GitLab"
+      | needsRefresh = "Check for updates on GitLab."
       | complete && keyDone = "Access verified"
       | keyDone && onlyIdentitiesLeft = "Hostenv can connect to every server you’ve verified."
       | keyDone = "Configured · check sign-in"
@@ -179,10 +222,11 @@ hostKeysPage cfg csrf sign message result identity change =
           _ -> "Check authorisation"
     problem :: Maybe Text
     problem = case change of
+      _ | publicationFailed -> Just "Check whether the deployment key was published."
+      _ | useComparison -> Nothing
       KeySetup (Restricted _) _ -> Just "Review the existing SSH restrictions."
       KeySetup (Overridden _) _ -> Just "The plan still omits the deployment key."
       AwaitingPreview err | not (T.null err) -> Just "Hostenv couldn’t prepare the deployment key change."
-      ReadyToPublish _ _ (Just _) -> Just "Check whether the deployment key was published."
       _ -> Nothing
     task :: Text -> Text -> Text -> Bool -> Html () -> Html ()
     task anchor title status done body = details_ ([id_ anchor, class_ "task", name_ "setup", data_ "done" (if done then "yes" else "no")] <> [open_ "" | not done && anchor == firstTask]) $ do
@@ -216,6 +260,46 @@ hostKeysPage cfg csrf sign message result identity change =
             body
             manual
       case change of
+        SupersededPublication reason output -> do
+          warning "Check the publication" $ do
+            p_ "The previous preview is no longer available. Check the branch on GitLab before preparing another change."
+            details_ $ do
+              summary_ "Previous publication error and log"
+              pre_ (toHtml (reason <> "\n" <> output))
+          preview "Prepare again"
+        ReadyToPublish review output failure -> do
+          forM_ failure $ \err -> warning "Check the publication" (p_ (toHtml err))
+          let proposal = do
+                p_ $ do
+                  "Review the configuration and plan changes for "
+                  code_ (toHtml review.target)
+                  "."
+                pre_ (toHtml review.diff)
+                technical output
+          if useComparison || needsRefresh
+            then details_ (summary_ "Review the previous publication attempt" >> proposal)
+            else proposal
+          unless (maybe False (T.isPrefixOf "The upstream branch has moved.") failure) $
+            action "publish-deployment-key" (Just review.tree) $
+              if useComparison || needsRefresh then "Retry reviewed publication" else "Commit and push deployment key"
+          preview "Prepare again"
+        _ -> pure ()
+      case change of
+        _ | useComparison && not publishedKey -> do
+          unless (null duplicates) $ p_ $ toHtml $
+            "An unrestricted copy of this key can bypass the SSH options on " <> T.intercalate ", " duplicates <> ". Review both entries on GitLab."
+          when (null missing && null duplicates) $
+            p_ "GitLab already has the key for every server. If sign-in fails, check that you deployed this configuration and that SSH permits the deployment account."
+          unless (null missing) $ do
+            p_ $ do
+              "On your workstation, add the public key to "
+              code_ "provider.deployPublicKeys"
+              " for "
+              strong_ (toHtml (T.intercalate ", " missing))
+              " only. Keep existing keys and their restrictions."
+            manual
+          when (not publicationFailed && length missing == length checked) $ preview "Preview deployment key change"
+          p_ $ a_ [href_ "#repository"] "See the key and connection status for each server"
         KeySetup (ManualSetup reason file) output -> do
           section_ [class_ "manual-setup"] $ do
             h3_ "Add the key from your workstation"
@@ -241,6 +325,10 @@ hostKeysPage cfg csrf sign message result identity change =
               "After deploying, "
               a_ [href_ "#identities"] "open step 2"
               " to verify the servers. "
+            "After pushing your changes, "
+            a_ [href_ "#repository"] "check for updates"
+            " to see which servers have the key on GitLab."
+          p_ $ do
             "This page updates automatically. When Hostenv can connect to every server, you’ll see "
             strong_ "Deployment access verified"
             "."
@@ -260,6 +348,10 @@ hostKeysPage cfg csrf sign message result identity change =
           manual
           technical output
           preview "Prepare again"
+        _ | needsRefresh -> p_ $ do
+          "Hostenv couldn’t confirm the current deployment keys. "
+          a_ [href_ "#repository"] "Check for updates"
+          " before changing any keys."
         AwaitingPreview err -> do
           unless (T.null err) $ warning "Couldn’t prepare the deployment key change" $ do
             p_ "Check the command output below. If GitLab was unavailable, try the preview again."
@@ -268,29 +360,25 @@ hostKeysPage cfg csrf sign message result identity change =
           unless complete $ preview (if T.null err then "Preview deployment key change" else "Retry preview")
           manual
         Preparing -> working "Fetching the provider branch and checking the plan. The changes will appear here for review." >> manual
-        ReadyToPublish review output failure -> do
-          p_ $ do
-            "Review the configuration and plan changes for "
-            code_ (toHtml review.target)
-            "."
-          pre_ (toHtml review.diff)
-          forM_ failure $ \err -> warning "Check the publication" (p_ (toHtml err))
-          technical output
-          unless (maybe False (T.isPrefixOf "The upstream branch has moved.") failure) $
-            action "publish-deployment-key" (Just review.tree) "Commit and push deployment key"
-          preview "Prepare again"
-          manual
+        ReadyToPublish {} -> manual
+        SupersededPublication {} -> pure ()
         Publishing -> working "Publishing the reviewed change. Wait for confirmation before deploying." >> manual
-        Published _ output -> do
-          p_ "Hostenv published the key. Pull the change on your workstation and deploy it to your servers."
-          details_ (summary_ "Publication log" >> pre_ (toHtml output))
-          manual
+        Published {} -> do
+          if useComparison
+            then p_ "GitLab already has the key for every server."
+            else p_ "Hostenv published the key."
+          unless complete $ do
+            p_ "Pull the change on your workstation and deploy it to your servers. If you’ve already deployed it, check that SSH permits the deployment account."
+            instructions Nothing
+      case change of
+        Published _ output _ -> details_ (summary_ "Publication log" >> pre_ (toHtml output))
+        _ -> pure ()
     working :: Text -> Html ()
     working msg = p_ [role_ "status"] (toHtml msg)
     configFile file = normalise (cfg.appFlakeRoot </> file)
     instructions :: Maybe Text -> Html ()
     instructions key = details_ [id_ "manual"] $ do
-      summary_ "View manual setup instructions"
+      if publishedKey then summary_ "View deployment instructions" else summary_ "View manual setup instructions"
       p_ $ do
         "On your workstation, update your copy of "
         code_ (toHtml repo.url)
@@ -299,6 +387,9 @@ hostKeysPage cfg csrf sign message result identity change =
         "."
       ol_ $ do
         li_ $ case change of
+          _ | useComparison && not (null missing) -> do
+            "Find the key list for " >> toHtml (T.intercalate ", " missing) >> " in your provider configuration. Add this line between the square brackets."
+            forM_ key $ \value -> code_ [class_ "key-line"] (toHtml ("\"" <> value <> "\""))
           Published {} -> "Pull the commit that Hostenv published and check that it includes the key."
           KeySetup (AlreadyConfigured _) _ -> "Pull the latest changes. The key is already in the configuration."
           KeySetup (Restricted _) _ -> "Keep the existing key. Check whether the options before it allow Hostenv to connect."
@@ -333,10 +424,10 @@ hostKeysPage cfg csrf sign message result identity change =
           strong_ "all servers"
           "."
           code_ [class_ "command"] "nix run .#hostenv-provider -- plan && nix run .#hostenv-provider -- deploy"
-          "If you edited the configuration, commit and push it with the updated plan so the next deployment keeps the key."
-      details_ $ do
+          unless publishedKey "If you edited the configuration, commit and push it with the updated plan so the next deployment keeps the key."
+      unless publishedKey $ details_ $ do
         summary_ "Which servers need the key?"
-        p_ (toHtml (T.intercalate ", " (map (.connection.node) nodes)))
+        p_ (toHtml (T.intercalate ", " (if useComparison then missing else map (.connection.node) nodes)))
       a_ [href_ "https://gitlab.com/woolwichweb/hostenv/-/blob/main/docs/provider-reference.md#a-plan-or-deployment-failed"] "What to check if deployment fails"
     renderServer :: Bool -> Server -> Html ()
     renderServer expanded server = do
@@ -355,7 +446,12 @@ hostKeysPage cfg csrf sign message result identity change =
             0 -> "Review changed key"
             1 -> "Verify identity"
             _ -> "View details"
+          state = lookup conn checked
+          changed = state == Nothing && any ((== name) . (.node) . fst) checked
+          configured = maybe False (/= Missing) state
           version = case server.trust of
+            Refused _ | changed -> label <> " · different connection"
+            Refused _ | configured -> label <> " · configured"
             ReviewKey _ _ (preferred :| others) -> T.concat (map (reviewId jobs server) (preferred:others))
             _ -> label
       details_ ([id_ (serverId server), class_ "server", name_ "server", data_ "version" version] <> [open_ "" | expanded]) $ do
@@ -371,8 +467,10 @@ hostKeysPage cfg csrf sign message result identity change =
               "Hostenv verified the server but could not sign in as "
               code_ (toHtml (T.takeWhile (/= '@') conn.destination))
               ". "
-              a_ [href_ "#authorise"] "Authorise Hostenv’s deployment key"
-              " in step 1."
+              case state of
+                Nothing | changed -> "GitLab lists a different SSH connection for this server. Check the address, account and SSH options before changing the key."
+                Just value | value /= Missing -> "Check that the configuration on GitLab has been deployed and that SSH permits this account."
+                _ -> a_ [href_ "#authorise"] "Authorise Hostenv’s deployment key" >> " in step 1."
             technical reason
           ConnectionProblem reason -> do
             p_ (toHtml ("Check the address and SSH service on " <> server.address <> "."))
@@ -625,10 +723,16 @@ accessScript = """
     function replace(old, fresh) {
       if (old.outerHTML !== fresh.outerHTML) old.replaceWith(fresh);
     }
-    for (const id of ['progress', 'key-setup', 'retries']) {
+    for (const id of ['progress', 'key-setup', 'retries', 'repository']) {
       const old = document.getElementById(id);
       const fresh = next.getElementById(id);
       if (!fresh) continue;
+      if (id === 'repository') {
+        const previous = old.querySelectorAll('details');
+        fresh.querySelectorAll('details').forEach((item, i) => {
+          if (previous[i]?.querySelector('summary').textContent === item.querySelector('summary').textContent) item.open = previous[i].open;
+        });
+      }
       if (id === 'key-setup') {
         if (lastSetup === fresh.innerHTML) continue;
         lastSetup = fresh.innerHTML;
@@ -694,17 +798,19 @@ accessScript = """
   let timer;
   let request = 0;
   root.addEventListener('submit', event => {
-    if (event.target.elements.namedItem('action')?.value !== 'check') return;
+    const action = event.target.elements.namedItem('action')?.value;
+    if (action !== 'check' && action !== 'check-repository') return;
     event.preventDefault();
     clearTimeout(timer);
-    refresh(new URLSearchParams(new FormData(event.target)));
+    refresh(new URLSearchParams(new FormData(event.target)), action === 'check-repository' ? event.target.getAttribute('action') : null);
   });
-  async function refresh(body) {
+  async function refresh(body, repository) {
     const current = ++request;
     const notice = document.getElementById('notice');
-    if (body) notice.textContent = 'Checking deployment access…';
+    if (repository) document.querySelector('#repository button').textContent = 'Checking GitLab…';
+    else if (body) notice.textContent = 'Checking deployment access…';
     try {
-      const response = await fetch(root.dataset.path + (body ? '' : '?status'), {
+      const response = await fetch(repository || root.dataset.path + (body ? '' : '?status'), {
         cache:'no-store', method:body ? 'POST' : 'GET', body
       });
       if (current !== request) return;
@@ -712,12 +818,13 @@ accessScript = """
       if (!response.ok || !next.getElementById('access')) throw Error();
       if (current !== request) return;
       update(next);
-      if (body) notice.textContent = next.getElementById('notice').textContent;
+      if (body && !repository) notice.textContent = next.getElementById('notice').textContent;
       else if (notice.dataset.offline) notice.textContent = '';
       delete notice.dataset.offline;
     } catch {
       if (current !== request) return;
       notice.dataset.offline = 'yes';
+      if (repository) document.querySelector('#repository button').textContent = 'Check for updates';
       notice.textContent = 'Could not refresh access. Reload the page to check your session and try again.';
     }
     timer = setTimeout(refresh, 3000);

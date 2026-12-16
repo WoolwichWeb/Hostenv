@@ -6,6 +6,7 @@
 module Hostenv.Provider.Command
   ( runCommand
   , runProviderGit
+  , exactRemoteRef
   , initialiseSubmodules
   , runCommandSpec
   , renderCommand
@@ -14,6 +15,7 @@ module Hostenv.Provider.Command
 
 import qualified "memory" Data.ByteArray.Encoding as BAE
 import qualified Data.ByteString.Lazy as BL
+import Data.Char (isHexDigit)
 import Data.List (isPrefixOf)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -37,6 +39,20 @@ runCommand _ = runCommandSpec
 
 runCommandSpec :: CommandRunner
 runCommandSpec = runWithEnvironment Nothing
+
+-- ls-remote patterns also match suffixes such as test/refs/heads/main.
+exactRemoteRef :: T.Text -> T.Text -> Either T.Text (Maybe T.Text)
+exactRemoteRef ref output = do
+  records <- traverse parse (T.lines output)
+  case [sha | (sha, name) <- records, name == ref] of
+    [] -> Right Nothing
+    [sha] -> Right (Just sha)
+    _ -> Left ("Git returned several revisions for " <> ref <> ". Check the remote repository.")
+  where
+    parse line = case T.splitOn "\t" line of
+      [sha, name] | T.length sha `elem` [40,64], T.all isHexDigit sha, "refs/" `T.isPrefixOf` name ->
+        Right (sha, name)
+      _ -> Left ("Git returned an unexpected reference. Check " <> ref <> " on the remote repository.")
 
 -- A provider Git operation uses the current credential for its connection.
 runProviderGit :: AppConfig -> FilePath -> [T.Text] -> IO (Either CommandError CommandOutput)

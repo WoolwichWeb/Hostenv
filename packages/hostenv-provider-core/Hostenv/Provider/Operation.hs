@@ -76,7 +76,7 @@ import Turtle (FilePath, (<|>))
 import Turtle qualified as Sh
 import Prelude hiding (FilePath)
 
-data Outcome = Previewed | Published | Deployed D.Targets | Held Problem | Migrated TackMigration.MigrationResult | Completed deriving (Eq, Show)
+data Outcome = Previewed | Proposed D.Plan | Published | Deployed D.Targets | Held Problem | Migrated TackMigration.MigrationResult | Completed deriving (Eq, Show)
 data Progress = Progress
     { generation :: Maybe FilePath
     , targets :: D.Targets
@@ -3421,7 +3421,7 @@ proposal provider checkout change = hostedOperation provider $ locked checkout $
             stop Validation ("The proposed plan has no enabled environment for " <> input <> ". Check the project configuration.")
         _ -> pure ()
     updateProgress $ \p -> p{targets = targets}
-    pure Previewed
+    pure (Proposed plan)
 
 readPlanAt :: FilePath -> Action D.Plan
 readPlanAt directory = do

@@ -1,7 +1,7 @@
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE PatternSynonyms #-}
 
-module Hostenv.Provider.Migration.DeploymentKey (addDeploymentKey, hasDeploymentKey, isDeploymentKey) where
+module Hostenv.Provider.Migration.DeploymentKey (addDeploymentKey, hasDeploymentKey, isDeploymentKey, deploymentKeyOptions) where
 
 import Control.Monad (guard)
 import Data.List.NonEmpty (NonEmpty(..))
@@ -77,6 +77,22 @@ isDeploymentKey key entry =
   let fields = T.words entry
       expected = take 2 (T.words key)
   in any (== expected) (zipWith (\a b -> [a, b]) fields (drop 1 fields))
+
+-- Only the first field may contain options. Preserve quoted arguments
+-- exactly and ignore a matching key found in another entry’s comment.
+deploymentKeyOptions :: Text -> Text -> Maybe Text
+deploymentKeyOptions key entry = do
+  let line = T.stripStart entry
+      (options, rest) = T.splitAt (fieldLength False (T.unpack line)) line
+  guard (not (T.isPrefixOf "#" line) && not (T.null options) && hasDeploymentKey key rest)
+  pure options
+  where
+    fieldLength _ [] = 0
+    fieldLength True ('\\':'"':xs) = 2 + fieldLength True xs
+    fieldLength quoted ('"':xs) = 1 + fieldLength (not quoted) xs
+    fieldLength False (' ':_) = 0
+    fieldLength False ('\t':_) = 0
+    fieldLength quoted (_:xs) = 1 + fieldLength quoted xs
 
 hasDeploymentKey :: Text -> Text -> Bool
 hasDeploymentKey key entry = keyValue key == keyValue entry

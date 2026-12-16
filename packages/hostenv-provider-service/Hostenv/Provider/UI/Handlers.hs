@@ -24,14 +24,14 @@ import Data.Time.Clock.POSIX (getPOSIXTime)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
-import Database.PostgreSQL.Simple (Only(..), execute, execute_, query, query_)
+import Database.PostgreSQL.Simple (execute, execute_, query, query_)
 import Network.HTTP.Types (Status, hLocation, methodGet, methodPost, status200, status302, status400, status403, status404, status409, status500)
 import Network.HTTP.Types.URI (renderSimpleQuery)
 import qualified Network.Wai as Wai
 import Network.Wai (strictRequestBody)
 
 import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..), uiPath)
-import Hostenv.Provider.DB (SessionInfo(..), User(..), getSessionInfo, loadProjects, logoutCookie, providerProjectId, renderSessionCookie, withDb, withQueueSettings)
+import Hostenv.Provider.DB (SessionInfo(..), User(..), getSessionInfo, loadProjects, logoutCookie, renderSessionCookie, withDb, withQueueSettings)
 import Hostenv.Provider.Gitlab (GitlabTokenResponse(..), consumeOauthState, createOauthState, exchangeOAuthCode, fetchGitlabUser, loadUserProjects, oauthRedirectUri, requireSecrets, selectGitlabHost, upsertUserSession)
 import Hostenv.Provider.Handoff (sourceHandoffStatus)
 import Hostenv.Provider.HostKeys (Connection(..), DeploymentIdentity(..), Comparison(..), Monitor, allConnected, checkAccess, observedAccess, projectAccess, deploymentIdentity, generateDeploymentIdentity, resumeSshDeployments, trustHostKey)
@@ -39,8 +39,9 @@ import Hostenv.Provider.Fingerprint (reviewToken)
 import Hostenv.Provider.UI.Access (AccessNotice(..), hostKeysPage)
 import Hostenv.Provider.Repo (withQueueChanges)
 import Hostenv.Provider.Project (PinnedProject(..), addProjectFlow, loadPinnedProjects, registerPinnedProject, setupProviderWebhook)
-import Hostenv.Provider.Publication (recentProgress, publicationStatus, repositoryStatus)
-import Hostenv.Provider.Migration (Change(..), ReviewedChange, reviewedChangeState, prepareChange, publishChange, clearSetupError)
+import Hostenv.Provider.Publication (recentProgress, publicationStatus)
+import Hostenv.Provider.RepositoryCheck (CheckMode(Manual), checkForUpdates)
+import Hostenv.Provider.Migration (Change(..), ReviewedChange, reviewedChangeState, reviewedKeyState, prepareChange, publishChange, clearSetupError)
 import Hostenv.Provider.Service (GitlabSecrets(..))
 import Hostenv.Provider.UI.Helpers (respondHtml, respondHtmlWithHeaders, respondRedirect)
 import Hostenv.Provider.UI.Views (accessDeniedPage, addProjectPage, errorPage, indexPage, loginPage, migrationPage, registerProjectPage, repositorySetupPage, successPage)
@@ -104,7 +105,7 @@ handleMigration cfg job activate req respond = do
       | otherwise -> respond (Wai.responseLBS status404 [] BL.empty)
 
 handleIndex :: AppConfig -> AccessSetup -> Wai.Request -> (Wai.Response -> IO a) -> IO a
-handleIndex cfg (AccessSetup monitor _ _) req respond = do
+handleIndex cfg (AccessSetup monitor _ job) req respond = do
   mSession <- getSessionInfo cfg req
   case mSession of
     Nothing -> respondRedirect respond cfg "/login"
@@ -120,13 +121,10 @@ handleIndex cfg (AccessSetup monitor _ _) req respond = do
           publication <- publicationStatus cfg
           handoff <- sourceHandoffStatus cfg
           webhookUpdates <- pendingWebhookUpdates cfg
-          repository <- repositoryStatus cfg
-          (fleet, project, notices, moves, providerHook) <- withDb cfg $ \conn -> do
+          (_, repository) <- deploymentIdentity cfg >>= reviewedKeyState cfg job
+          (fleet, project, notices, moves) <- withDb cfg $ \conn -> do
             let repo = cfg.appRepository
             fleet <- query conn "SELECT status, COALESCE(attempted_commit, deployed_commit, seen_commit), details, (waiting_for_cleanup OR (retry_at IS NOT NULL AND status IN ('Fleet deployment failed', 'Could not check the provider branch'))) FROM provider_branch_deployment WHERE (provider_url, provider_branch) = (?, ?) AND status <> ''" (repo.url, repo.branch)
-            providerProject <- providerProjectId conn repo
-            hook <- query conn "SELECT EXISTS (SELECT FROM webhooks WHERE (provider_host, provider_repo_id) = (?, ?) AND webhook_id IS NOT NULL)"
-              (repo.identityHost, snd <$> providerProject)
             project <- query_ conn
               "SELECT status, details, false FROM provider_project_deployment AS deployment \
               \WHERE NOT EXISTS (SELECT FROM webhook_events WHERE id = deployment.event_id AND failure IS NOT NULL) \
@@ -136,11 +134,11 @@ handleIndex cfg (AccessSetup monitor _ _) req respond = do
             moves <- query_ conn
               "SELECT e.id, e.generation, p.org || '/' || p.project, e.cancelled_destination FROM webhook_events e \
               \JOIN projects p ON p.id = e.project_id WHERE e.generation = e.move_review_generation AND e.cancelled_destination IS NOT NULL"
-            pure (fleet, project, notices, moves, Just (hook == [Only True]))
-          respondHtml respond status200 (indexPage cfg sess projects pins waiting progress publication handoff webhookUpdates repository providerHook fleet project notices moves)
+            pure (fleet, project, notices, moves)
+          respondHtml respond status200 (indexPage cfg sess projects pins waiting progress publication handoff webhookUpdates repository fleet project notices moves)
 
-handleDeploymentAction :: AppConfig -> Wai.Request -> (Wai.Response -> IO a) -> IO a
-handleDeploymentAction cfg req respond = do
+handleDeploymentAction :: AppConfig -> AccessSetup -> Wai.Request -> (Wai.Response -> IO a) -> IO a
+handleDeploymentAction cfg (AccessSetup _ _ job) req respond = do
   session <- getSessionInfo cfg req
   case session of
     Nothing -> respondRedirect respond cfg "/login"
@@ -151,6 +149,11 @@ handleDeploymentAction cfg req respond = do
           if lookupParam csrfFieldName params /= Just sess.sessionCsrf
             then respondHtml respond status403 (errorPage cfg "Hostenv could not verify this form. Open Projects and try again.")
             else case lookupParam "action" params of
+              Just "check-repository" -> do
+                _ <- checkForUpdates cfg Manual
+                _ <- deploymentIdentity cfg >>= reviewedKeyState cfg job
+                let target = if lookupParam "return" params == Just "access" then "/host-keys?status#repository" else "/"
+                respondRedirect respond cfg target
               Just "retry" -> retry
               Just "retry-move"
                 | Just eventId <- lookupParam "event" params >>= readInt64
@@ -242,7 +245,9 @@ handleHostKeys cfg (AccessSetup monitor secret job) req respond = do
         Right (ManagedIdentity key) -> do
           started <- case tree of
             Nothing -> prepareChange cfg (DeploymentKey key) job
-            Just reviewed -> publishChange cfg (DeploymentKey key) job (pure ()) reviewed
+            Just reviewed -> do
+              _ <- reviewedKeyState cfg job identity
+              publishChange cfg (DeploymentKey key) job (pure ()) reviewed
           if started
             then respondRedirect respond cfg "/host-keys"
             else showKeys sess observedAccess status409 (Just (Message "The deployment key preview is no longer ready. Review its current status."))
@@ -253,11 +258,11 @@ handleHostKeys cfg (AccessSetup monitor secret job) req respond = do
         Right result | allConnected result -> clearSetupError cfg job
         _ -> pure ()
       identity <- deploymentIdentity cfg
-      change <- reviewedChangeState job
+      (change, repository) <- reviewedKeyState cfg job identity
       now <- floor <$> getPOSIXTime
       let sign = reviewToken secret now sess.sessionId
       respondHtmlWithHeaders respond status [("Cache-Control","no-store")]
-        (hostKeysPage cfg sess.sessionCsrf sign message access identity change)
+        (hostKeysPage cfg sess.sessionCsrf sign message access identity change repository)
 
 handleRegisterProject :: AppConfig -> Wai.Request -> (Wai.Response -> IO a) -> IO a
 handleRegisterProject cfg req respond = do

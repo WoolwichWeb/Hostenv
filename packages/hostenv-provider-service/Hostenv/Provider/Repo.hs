@@ -10,6 +10,7 @@ module Hostenv.Provider.Repo
   , hasTackCheckout
   , checkGitCredentialsPath
   , ensureGitConfig
+  , writeGitConfig
   , projectGitCredentials
   , writeCredentials
   , writeGitCredentials
@@ -296,13 +297,19 @@ startError message = do
 
 ensureGitConfig :: AppConfig -> IO ()
 ensureGitConfig cfg = do
+  runExceptT (writeGitConfig cfg) >>= either startError pure
+  setEnv "GIT_CONFIG_GLOBAL" cfg.appGitConfigPath
+  setEnv "GIT_TERMINAL_PROMPT" "0"
+
+writeGitConfig :: AppConfig -> ExceptT T.Text IO ()
+writeGitConfig cfg = do
   let AppConfig { appGitConfigPath = gitConfigPath, appGitCredentialsPath = credsPath } = cfg
-  createDirectoryIfMissing True (takeDirectory gitConfigPath)
+  lift $ createDirectoryIfMissing True (takeDirectory gitConfigPath)
   let helper = "store --file '" <> T.replace "'" "'\"'\"'" (T.pack credsPath) <> "'"
   let configure args = do
-        result <- runCommand cfg (CommandSpec "git" (["config", "--file", T.pack gitConfigPath] <> args) (appWorkDir cfg))
+        result <- lift $ runCommand cfg (CommandSpec "git" (["config", "--file", T.pack gitConfigPath] <> args) (appWorkDir cfg))
         case result of
-          Left err -> startError (commandErrorText err)
+          Left err -> throwE (commandErrorText err)
           Right _ -> pure ()
   configure ["--replace-all", "credential.helper", helper]
   configure ["--replace-all", "credential.useHttpPath", "true"]
@@ -310,8 +317,6 @@ ensureGitConfig cfg = do
   -- credentials in Git arguments or embedding them in the pin URLs.
   let includePath = T.pack (credsPath <> ".config")
   configure ["--fixed-value", "--replace-all", "include.path", includePath, includePath]
-  setEnv "GIT_CONFIG_GLOBAL" gitConfigPath
-  setEnv "GIT_TERMINAL_PROMPT" "0"
 
 openUnixSocket :: FilePath -> IO Socket
 openUnixSocket path = do

@@ -14,7 +14,6 @@ module Hostenv.Provider.Publication
   , queueRegistration
   , recentProgress
   , publicationStatus
-  , repositoryStatus
   , releaseProposal
   ) where
 
@@ -48,6 +47,7 @@ import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..), appWorkDi
 import Hostenv.Provider.DB (providerPushProjectId, recordProviderPush, withDb)
 import Hostenv.Provider.Handoff (continueHandoffCutover, continueHandoffRetirement, provisionQueuedHandoff)
 import Hostenv.Provider.HostKeys (fleetHostKeysToApprove, projectHostKeysToApprove)
+import Hostenv.Provider.RepositoryCheck (CheckMode(Worker), CheckedBranch(..), checkForUpdates)
 import Hostenv.Provider.Repo (writeGitCredentials, providerContext)
 import Hostenv.Provider.Service
   ( CommandError(..), CommandOutput(..), DeployResult(..)
@@ -280,12 +280,12 @@ isAncestor cfg older newer = do
     Left err | err.errExit == ExitFailure 1 -> pure False
     Left err -> throwE (WebhookCommandError err)
 
-checkProviderBranch :: AppConfig -> ProviderRepository -> Text -> Publication (Text, Maybe D.Targets)
+checkProviderBranch :: AppConfig -> ProviderRepository -> Text -> Publication (CheckedBranch, Maybe D.Targets)
 checkProviderBranch cfg repo seen = do
   checkCheckout cfg repo
-  commit <- fetchTarget cfg repo
+  checked@(CheckedBranch commit _) <- withExceptT WebhookPlanError (ExceptT (checkForUpdates cfg Worker))
   external <- providerTargets cfg repo seen commit
-  pure (commit, external)
+  pure (checked, external)
 
 providerTargets :: AppConfig -> ProviderRepository -> Text -> Text -> Publication (Maybe D.Targets)
 providerTargets cfg repo seen commit = do
@@ -449,12 +449,6 @@ publicationStatus cfg = withDb cfg $ \conn -> do
     [(proposal, Nothing)] ->
       Just ("Project update " <> proposal <> " is waiting for confirmation on the provider branch.")
     _ -> Nothing
-
-repositoryStatus :: AppConfig -> IO (Maybe (FilePath, Text, Text))
-repositoryStatus cfg = do
-  let repo = cfg.appRepository
-  revision <- runExceptT (git cfg cfg.appDataDir ["rev-parse", "HEAD"])
-  pure (either (const Nothing) (\commit -> Just (cfg.appDataDir, repo.branch, commit)) revision)
 
 -- Returning Nothing retires an unpublished proposal and leaves the newer delivery queued.
 runPublication :: AppConfig -> ProviderRepository -> Int64 -> Int64 -> Text -> (Text -> IO ()) -> (DeployResult -> IO ()) -> IO (Either WebhookError (Maybe WebhookResult))

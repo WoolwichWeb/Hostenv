@@ -32,6 +32,10 @@ in
         exit 1
       fi
     done
+    # The process library closes each possible descriptor before starting
+    # the evaluator. Under strace a million close calls can stall the fixture.
+    limit=$(ulimit -Sn)
+    if [ "$limit" = unlimited ] || [ "$limit" -gt 4096 ]; then ulimit -Sn 4096; fi
     ${pkgs.strace}/bin/strace -f --seccomp-bpf -e execve -s 512 -o trace bash ${src}/test-webhook-queue.sh ${service}/bin/hostenv-provider-service ${operations}
     grep -E 'execve\("${service}/bin/hostenv-provider-service".*"--worker"' trace
     if grep -E 'execve\("[^"]*/(ghc|runghc|hostenv-provider)"|#hostenv-provider"' trace; then

@@ -53,7 +53,9 @@ Add fingerprint comparison and review expiry cases to
 [webhook queue test](../packages/hostenv-provider-service/test-webhook-queue.sh)
 uses PostgreSQL and local Git repositories with substitutes for GitLab,
 SSH and the deployment command. Add setup and restart cases to
-[`test-deployment-access.sh`](../packages/hostenv-provider-service/test-deployment-access.sh)
+[`test-deployment-access.sh`](../packages/hostenv-provider-service/test-deployment-access.sh),
+provider branch comparisons and concurrent checks to
+[`test-repository-status.sh`](../packages/hostenv-provider-service/test-repository-status.sh)
 and browser interactions to
 [`test-deployment-access.cjs`](../packages/hostenv-provider-service/test-deployment-access.cjs).
 

@@ -3,7 +3,8 @@
 {-# LANGUAGE PackageImports #-}
 
 module Hostenv.Provider.Util
-  ( serviceFailure
+  ( trySynchronous
+  , serviceFailure
   , databaseConnectionFailure
   , randomToken
   , parseForm
@@ -16,7 +17,7 @@ module Hostenv.Provider.Util
   , validNodeName
   ) where
 
-import Control.Exception (SomeException, fromException)
+import Control.Exception (SomeAsyncException, SomeException, fromException, tryJust)
 import "cryptonite" Crypto.Random (getRandomBytes)
 import qualified "memory" Data.ByteArray.Encoding as BAE
 import qualified Data.ByteString as BS
@@ -29,6 +30,11 @@ import qualified Data.Text.Encoding as TE
 import Database.PostgreSQL.Simple (SqlError(..))
 import Network.HTTP.Types.URI (parseQuery)
 import System.IO.Error (ioeGetErrorString, ioeGetFileName, ioeGetLocation)
+
+trySynchronous :: IO a -> IO (Either SomeException a)
+trySynchronous = tryJust $ \err -> case fromException err :: Maybe SomeAsyncException of
+  Just _ -> Nothing
+  Nothing -> Just err
 
 databaseConnectionFailure :: Text
 databaseConnectionFailure =
