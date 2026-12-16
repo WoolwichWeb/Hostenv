@@ -201,7 +201,7 @@ pkgs.testers.runNixOSTest {
     controller.succeed("mkdir -p /root/provider/generated")
     controller.succeed("cp ${flake} /root/provider/generated/flake.nix")
     controller.succeed("cp ${plan} /root/provider/generated/plan.json")
-    controller.succeed("cp ${state} /root/provider/generated/state.json")
+    controller.succeed("cp ${state} /root/provider/state.json")
 
     deploy = "cd /root/provider && hostenv-provider deploy --skip-verification"
 
@@ -234,7 +234,7 @@ pkgs.testers.runNixOSTest {
     deploy_command = 'nix run generated/.#deploy-rs -- --skip-checks --checksigs generated/.#"${node}".'
     broken_command = deploy_command + '"a-broken"'
     healthy_command = deploy_command + '"z-healthy"'
-    assert "Command failed: " + broken_command in output, output
+    assert any(line.startswith("Command failed") and line.endswith(broken_command) for line in output.splitlines()), output
     activation = "Environment activation succeeded for z-healthy"
     completion = "Environment deployment succeeded for z-healthy"
     assert activation in output and completion in output, output

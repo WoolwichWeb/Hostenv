@@ -62,6 +62,27 @@ access to it. In the service project's `.hostenv/hostenv.nix`, set
 The [automatic move between servers](#move-between-servers) requires a
 local PostgreSQL connection on both servers.
 
+### How the worker resumes a deployment
+
+The service keeps the accepted project revision and permitted targets in
+`provider_publication`. For a provider branch deployment,
+`provider_branch_deployment` identifies the revision to deploy to the fleet.
+An outstanding request prevents removal of the affected servers, even
+before the first attempt.
+
+Each run has a separate row in `provider_attempt` identifying the delivery
+and revision it tried. Its `provider_progress` events record the intended
+generation and individual targets before selection, then activation,
+verification and completion. A retry can run more than once for the same
+request.
+
+After an interruption, the worker compares the intended store path with
+the Nix profile. If they match, the targets remain pending until deployment
+completes. Otherwise the request still needs its selection. Check the
+installed profiles and the last reported step before retrying. A successful
+application check alone cannot finish a server deployment that still needs
+DNS or migration work.
+
 ### Change the service hostname
 
 When you change the service's public hostname, GitLab may still send
@@ -568,7 +589,7 @@ webhooks. Add the repository again under its existing Hostenv name.
 
 On the server that runs the service, open a shell as the Linux account
 Hostenv created for that environment. You can find the account in
-`generated/state.json` by looking for the service hostname. Check the
+`state.json` by looking for the service hostname. Check the
 service status and its recent log messages.
 
 ```sh
@@ -587,7 +608,7 @@ Use the error in the log to decide what to check next.
   With a configured repository, sign in as an administrator and use
   **Connect provider repository** to retry a failed connection.
 - **Missing plan or state.** Look for `generated/plan.json` and
-  `generated/state.json` beside the provider's `flake.nix`. Restore
+  `state.json` beside the provider's `flake.nix`. Restore
   missing state from the last deployment to keep the existing environment
   accounts and hostname reservations. If the plan is missing, run
   `nix run .#hostenv-provider -- plan` from that directory as the service
@@ -843,7 +864,7 @@ commit.
 ### Migrate manually
 
 Use a separate clone or branch of the provider repository. Keep
-`generated/plan.json` and `generated/state.json` so Hostenv can compare the
+`generated/plan.json` and `state.json` so Hostenv can compare the
 plan and keep existing accounts. Keep a copy of `flake.lock` and
 `generated/flake.lock` for comparing revisions.
 

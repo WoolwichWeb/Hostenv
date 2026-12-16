@@ -1,0 +1,71 @@
+--- a/packages/hostenv-provider-core/Hostenv/Provider/Generation.hs
++++ b/packages/hostenv-provider-core/Hostenv/Provider/Generation.hs
+@@ -29,4 +29,5 @@
+ import System.Directory qualified as Dir
+ import System.Environment (lookupEnv)
++import System.Posix.Process (exitImmediately)
+ import System.Exit (ExitCode(..))
+ import System.Process.Typed qualified as Proc
+@@ -697,9 +698,10 @@
+     let journal = ctx.root </> "publication.json"
+         exporting = ctx.mode == Export
++        interrupt name = lift $ do
++            boundary <- lookupEnv "PUBLICATION_TEST_STOP"
++            when (boundary == Just (T.unpack name)) (exitImmediately (ExitFailure 71))
+         step done next action = do
+-            unless exporting $ write journal $ A.encode $ A.object
+-                ["inputs" .= inputs, "previous" .= ctx.selected, "candidate" .= store, "completed" .= done, "next" .= (next :: Text)]
+-            when (not exporting && next == T.pack state) (protect (ctx.root </> "publishing") store)
+-            action `catchE` \reason -> do
++            interrupt ("before-" <> next)
++            (action >> interrupt ("after-" <> next)) `catchE` \reason -> do
+                 selected <- current ctx.root
+                 throwE ("Publication stopped at " <> next <> ". Completed writes " <> T.pack (show done)
+@@ -731,4 +733,17 @@
+     -- Hosted deployments consume a commit already published by the
+     -- worker. Only the disposable proposal checkout may stage changes.
++    unless exporting $ do
++        backup <- lift (lookupEnv "HOSTENV_PROVIDER_BACKUP")
++        forM_ backup $ \destination -> step ([] :: [FilePath]) "backing up state.json and dependency locks" $ do
++            let archive = destination </> takeFileName store
++            forM_ ordered $ \path -> do
++                exists <- lift (Dir.doesFileExist (store </> path))
++                when exists (readBytes (store </> path) >>= write (archive </> path))
++            write (archive </> "generation.json") (A.encode (ctx.owner, store))
++        unchanged ctx
++        unless (ctx.selected == Just store) $
++            step ([] :: [FilePath]) "switching the profile" $ void (run "." "nix-env" ["--profile", profile ctx.root, "--set", store])
++        actual <- current ctx.root
++        unless (actual == Just store) (throwE "Lost selection.")
+     done <- if ctx.hosted && not exporting then pure [state]
+       else do
+@@ -739,11 +754,4 @@
+         pure saved
+     unless exporting $ do
+-        backup <- lift (lookupEnv "HOSTENV_PROVIDER_BACKUP")
+-        forM_ backup $ \destination -> step done "backing up state.json and dependency locks" $ do
+-            let archive = destination </> takeFileName store
+-            forM_ ordered $ \path -> do
+-                exists <- lift (Dir.doesFileExist (store </> path))
+-                when exists (readBytes (store </> path) >>= write (archive </> path))
+-            write (archive </> "generation.json") (A.encode (ctx.owner, store))
+         step done "checking the saved records" $ do
+             now <- readInputs ctx.checkout
+@@ -757,12 +765,10 @@
+             selected <- current ctx.root
+             revision <- headRevision ctx.checkout
+-            unless (ctx.selected == selected && ctx.revision == revision) $
++            unless (Just store == selected && ctx.revision == revision) $
+                 throwE "The selection or provider branch changed. Check the journal and prepare a fresh plan."
+-        unless (ctx.selected == Just store) $
+-            step done "switching the profile" $ void (run "." "nix-env" ["--profile", profile ctx.root, "--set", store])
+-        step done "checking the selected generation" $ do
+-            actual <- current ctx.root
+-            unless (actual == Just store) $ throwE "Check the profile and the proposed generation before retrying the switch."
+-            finishSwitch ctx.root store
++        io "Release temporary root" $ do
++            let link = ctx.root </> "publishing"
++            exists <- pathIsLink link
++            when exists (Dir.removeFile link)
+         name <- lift (Dir.getSymbolicLinkTarget (profile ctx.root))
+         lift $ say output ("Published " <> name <> " at " <> store)

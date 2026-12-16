@@ -1,0 +1,23 @@
+--- a/packages/hostenv-provider-core/Hostenv/Provider/Generation.hs
++++ b/packages/hostenv-provider-core/Hostenv/Provider/Generation.hs
+@@ -29,4 +29,5 @@
+ import System.Directory qualified as Dir
+ import System.Environment (lookupEnv)
++import System.Posix.Process (exitImmediately)
+ import System.Exit (ExitCode(..))
+ import System.Process.Typed qualified as Proc
+@@ -697,9 +698,13 @@
+     let journal = ctx.root </> "publication.json"
+         exporting = ctx.mode == Export
++        interrupt name = lift $ do
++            boundary <- lookupEnv "PUBLICATION_TEST_STOP"
++            when (boundary == Just (T.unpack name)) (exitImmediately (ExitFailure 71))
+         step done next action = do
+             unless exporting $ write journal $ A.encode $ A.object
+                 ["inputs" .= inputs, "previous" .= ctx.selected, "candidate" .= store, "completed" .= done, "next" .= (next :: Text)]
+             when (not exporting && next == T.pack state) (protect (ctx.root </> "publishing") store)
+-            action `catchE` \reason -> do
++            interrupt ("before-" <> next)
++            (action >> interrupt ("after-" <> next)) `catchE` \reason -> do
+                 selected <- current ctx.root
+                 throwE ("Publication stopped at " <> next <> ". Completed writes " <> T.pack (show done)

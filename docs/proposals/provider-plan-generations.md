@@ -76,15 +76,11 @@ starts from this file, including any changes waiting to be committed.
 Each generation keeps a snapshot of the reservations used to prepare it.
 
 Before making a new allocation, Hostenv compares the root file with
-the retained snapshots. If a reservation is missing or belongs to
+the selected and newest snapshots. If a reservation is missing or belongs to
 someone else, Hostenv shows both records and stops for recovery.
 [Restoring an earlier configuration](#restoring-a-previous-generation)
 carries all current reservations into a new generation, including
 those for retired accounts.
-
-When a provider [first adopts generations](#an-existing-provider-moving-to-generations),
-Hostenv imports the old `generated/state.json`. For tools that still
-read the old path, Hostenv supplies a copy of the root `state.json`.
 
 ## Preparing and publishing a plan
 
@@ -110,8 +106,8 @@ A dry run discards the temporary copy. An operator who wants to
 [review a generation before deploying](provider-operation.md#review-an-exact-generation)
 can save it in the Nix store. Hostenv protects the generation from
 garbage collection and records the starting inputs it needs to check
-before publication. New UIDs and hostnames become reserved when Hostenv
-writes `state.json` in the publishing checkout.
+before publication. Selecting the generation protects new allocations
+even if copying them to the checkout fails.
 
 ### Updating projects without deploying
 
@@ -150,12 +146,22 @@ records pointing to the server. It uses the latest `state.json` to
 identify reserved accounts, including those added since the plan being
 inspected. The hosted service also supplies accepted requests for that
 server, even if the worker has yet to start them. Missing evidence or
-unfinished work blocks removal. Moving the running provider service
-requires a [handoff](provider-service-handoff.md#publish-the-plan-and-hand-over-deployments).
+unfinished work blocks removal.
+
+Before removing a server and during recovery, Hostenv checks the DNS
+records for active environments and the provider hostnames still
+reserved for retired environments. If an active environment points to
+a server outside the proposed inventory, Hostenv stops. For a retired
+environment, it warns the operator and names the record and its
+destination. Removal can proceed and the UID and hostname stay
+reserved. A failed lookup stops the check in either case.
+
+Moving the running provider service requires a
+[handoff](provider-service-handoff.md#publish-the-plan-and-hand-over-deployments).
 
 Until the first profile switch succeeds, each attempt checks DNS for
 the proposed hostnames, even if a previous attempt wrote the plan to
-the checkout. A lookup failure or a Hostenv record pointing outside
+the checkout. A lookup failure or an active environment pointing outside
 the proposed inventory stops publication. If an existing profile or
 its plan cannot be read, Hostenv reports the error and directs the
 operator to [recovery](#an-existing-provider-recovering-after-loss-of-the-local-store).
@@ -172,22 +178,23 @@ compares the selected generation, provider branch and revision, locks
 and root `state.json` with the inputs used for the preview. Someone
 could have reset the checkout to those exact files after a later
 publication reserved a UID. Hostenv therefore also checks the
-reservations in published generations and any writes completed during
-an interrupted publication. If an input has changed or a reservation
-would be lost, Hostenv shows the difference and stops.
+reservations in the selected and newest generations. If an input has
+changed or a reservation would be lost, Hostenv shows the difference
+and stops.
 
-For a hosted deployment the service saves the request and its permitted
-targets in PostgreSQL before acknowledging it. Both callers use the
-same steps to publish a plan in stage 2.
+1. Hostenv completes any configured backup and rechecks the inputs.
+2. It selects the prepared generation and reads back the profile to
+   check that it points to the intended store path.
+3. The CLI copies the selected generation's `state.json` into the root
+   of the publishing checkout. It writes the locks and generated files,
+   checking for intervening edits before replacing each file atomically.
+4. The CLI stages the files and verifies the result. Deployment can
+   start once the checks have passed.
 
-1. Hostenv writes the prepared generation's reservations to the
-   checkout's `state.json`.
-2. It saves each changed dependency lock. For both reservations and
-   locks, Hostenv checks for intervening edits before replacing each
-   file atomically.
-3. It completes any configured backup and confirms any required Git push.
-4. It switches the Nix profile to the prepared generation and confirms
-   the selection before releasing the lock.
+The hosted worker prepares provider commits in separate Git worktrees.
+It confirms the push before selecting a generation. The accepted revision
+already contains the reservations and locks. Before a deployment switch,
+the worker records the intended store path and targets in PostgreSQL.
 
 Suppose generation 11 is selected and an operator prepares a plan
 that adds `shop-test` with UID 10042. The prepared generation already
@@ -197,7 +204,8 @@ becomes visible in the checkout and through the profile.
 | Step | UID 10042 in the checkout | Selected generation | UID 10042 in that generation |
 | --- | --- | --- | --- |
 | Prepare the new plan | Absent | 11 | Absent |
-| Write `state.json`, then stop during a lock update | Present | 11 | Absent |
+| Select generation 12, then stop before copying `state.json` | Absent | 12 | Present |
+| Write `state.json`, then stop during a lock update | Present | 12 | Present |
 | Retry and finish publication | Present | 12 | Present |
 | Restore the configuration from generation 11 | Present | 13 | Present |
 
@@ -212,30 +220,19 @@ error, completed writes and current selection. On first publication
 the profile remains absent until the switch succeeds. Any requested
 deployment waits for publication to finish.
 
-On retry, Hostenv compares the files already written with the prepared
-generation, reports any changed locks and repeats the publication checks.
-If the reply to a Git push was lost, Hostenv checks the remote branch
+After a lost switch reply, Hostenv reads the profile to see which
+generation is selected. In the example above, if generation 12 is
+selected but the checkout lacks UID 10042, further planning stops for
+[recovery](#an-existing-provider-recovering-after-loss-of-the-local-store).
+Resetting the checkout in Git cannot make this UID available again.
+
+An operator compares the checkout, the index and the selected generation
+before retrying. A difference in a lock may be deliberate, particularly
+after a restore. Hostenv does not copy the old locks back simply because
+the files differ. The operator can check the next plan with `plan --dry-run`.
+
+If the reply to a Git push was lost, the worker checks the remote branch
 before repeating the push. A competing revision requires review.
-
-A profile switch can succeed even if the caller loses the reply.
-Hostenv reads the profile to see which generation is selected. If the
-intended generation is already selected, a retry uses it directly.
-If the previous generation is still selected, Hostenv repeats the
-checks before switching. An unexpected selection requires review.
-The same checks apply when restoring a retained or archived generation.
-
-In the example above, a lock update failed after Hostenv wrote
-UID 10042 to `state.json`. Suppose someone now resets the checkout
-in Git while the operator retries. Hostenv must remember that the
-write succeeded until a later publication accounts for that UID.
-Otherwise a third attempt could assign it to another project. Hostenv
-identifies the missing reservation and stops for [recovery](#an-existing-provider-recovering-after-loss-of-the-local-store).
-
-[Stage 2a](provider-core-api.md#when-to-switch-the-profile) compares
-this order with switching the profile first. In that order the
-selected generation would already contain UID 10042 when the lock
-update failed. The comparison tests whether Hostenv could then
-recover from the generation and the checkout alone.
 
 ### Publishing a revision already in Git
 
@@ -337,7 +334,8 @@ to keep the following history.
 | Step | What the service saves |
 | --- | --- |
 | Pending | The requested change, generation when known and permitted targets, including targets awaiting a first attempt. |
-| Activating | The attempted generation and the outcome of the profile's activation script. |
+| Before selection | The intended generation and the system and application profiles to deploy on each server. |
+| Activating | The outcome of each profile's activation script. |
 | Verifying | Which required checks ran and their results. |
 | Finishing the deployment | Any outstanding DNS changes, migration acknowledgements or required clean-up. |
 | Confirmed | The generation that completed all required steps for this target. |
@@ -345,6 +343,9 @@ to keep the following history.
 If a health check passes and a DNS update fails, the service retains
 both results and the previous confirmation. The target stays pending
 until the work succeeds or the operator explicitly supersedes it.
+Deploying the application alone can verify its health again. Only a
+deployment that completes the outstanding server work advances the
+confirmation.
 Registering a project or deploying another target leaves that request
 intact. Backups and [hosted moves](provider-service-handoff.md#records-required-at-the-destination)
 preserve the requests, results and generations they depend on.
@@ -388,13 +389,17 @@ in both generations. If an account has lost its UID or hostname, or
 another account now claims it, Hostenv reports the conflict and stops
 for [recovery](#records-kept-for-recovery).
 
-Hostenv prepares the candidate in a temporary directory. Any copy of
-`generated/state.json` required by the earlier entry point must match
-the new reservation snapshot. Hostenv evaluates the candidate from
-its own store path and checks the plan, including account ownership,
+Hostenv prepares the candidate with the current root `state.json` in a
+temporary directory. It evaluates the candidate from its own store path
+and checks the plan, including account ownership,
 retirement and any move of the running provider service. It shows the
 source, placement and revision changes from generation 12 and identifies
 the reservations carried forward since generation 11.
+
+At a terminal, `restore 11` displays the changes and asks whether to select
+them. Pressing Enter cancels. With `--dry-run`, or with redirected input
+or output and no `--confirm`, the command only displays the changes.
+For unattended use, `--confirm` accepts the changes computed in that run.
 
 On confirmation Hostenv rechecks the selection and reservations under
 the checkout lock. A change requires a fresh comparison. Hostenv selects
@@ -425,19 +430,14 @@ A missing `state.json` beside an existing profile requires recovery.
 
 ### An existing provider moving to generations
 
-Hostenv imports `generated/state.json` into the root `state.json` once,
-before making any new allocation. If both files exist, it keeps all
-compatible reservations from both, even if one contains only `{}`.
-This includes retired accounts and their hostnames. If two accounts
-claim the same UID or hostname, or one account has conflicting UIDs,
-Hostenv identifies both claims and stops before replacing either file.
-Hostenv checks for intervening edits immediately before saving the
-import. If the import stops part-way through, Hostenv repeats the
-comparison on retry.
+An existing provider needs the root `state.json` with all current and
+retired reservations. The library checks the names and UIDs of accounts
+in the plan against those reservations before selecting it. Missing
+reservations require recovery. Conflicting claims require review.
 
 When the publishing checkout contains an existing plan, Hostenv imports
 it as the first generation. The generation includes the tracked source,
-the combined reservations and the application revisions from the native
+the root reservations and the application revisions from the native
 deployment lock or the Tack lock. The hosted worker completes this import
 before it advances the publishing checkout or applies an incoming
 revision. Selecting the imported plan leaves deployment results and
@@ -527,20 +527,18 @@ cover retries across a transfer of responsibility.
   of a new fleet creates empty reservations. Remove the root `state.json`
   after publishing a generation. Planning stops for recovery without
   writing an empty file, even if an old snapshot is available.
-- **2.02** Upgrade with only the legacy reservation file, then with
-  only the root file. Include active and retired accounts. The tracked
-  root file and the first generation preserve their UIDs and hostnames.
-  The upgrade keeps the locked application revisions. Trace the next
-  allocation and check that the root file is the sole writable source
-  of reservations.
-- **2.03** Supply both files with different, compatible reservations.
-  The first allocation honours their union. Repeat with an empty root
-  file and a retired UID in the legacy file. The UID stays reserved.
-  Introduce conflicting UID and hostname ownership separately. Each
-  conflict names both claims and prevents publication or replacement
-  of either file. Change the root file during import, interrupt
-  adoption and retry. The first generation must include both the new
-  reservation and all compatible legacy claims.
+- **2.02** Start from an existing provider with the root `state.json`
+  and a plan. Include active and retired accounts. Adoption and the first
+  hosted deployment preserve their UIDs and hostnames and the locked
+  application revisions. Trace the next allocation and check that the
+  root file is the only writable source of reservations. Neither the
+  checkout nor the generation needs another copy under `generated/`.
+- **2.03** Leave an account out of the reservations or omit its name or
+  UID from the plan. Adoption must stop before selecting a generation.
+  Test conflicting claims to a UID and hostname separately. Each error
+  identifies the affected accounts and leaves the reservations intact.
+  Change the root file during adoption. Retry and check that the first
+  generation includes the new reservation and all retained claims.
 - **2.04** On the first hosted publication, give the worker a candidate
   that omits a server with an assigned environment in the publishing
   checkout's previous plan. Publication fails even when the candidate
@@ -548,12 +546,21 @@ cover retries across a transfer of responsibility.
   and a newer checkout. The selected plan remains the basis for comparison.
 - **2.05** Attempt removal with a missing retirement declaration, a
   remaining account or runtime file, a pending move, an unfinished
-  deployment or a DNS record pointing at the server. Each blocks removal.
-  Repeat with no previous plan during recovery. An unexpected DNS
-  destination or failed lookup stops publication. A clean, verified
-  retirement can proceed. Interrupt a new provider's first publication
-  after writing its locks, then fail a DNS lookup. The retry must still
-  perform the first publication checks and leave the profile unselected.
+  deployment or an active environment's DNS record pointing at the
+  server. Each blocks removal. A clean, verified retirement can proceed.
+
+  Retire an environment and keep its provider hostname in `state.json`.
+  Once the environment has disappeared from both plans, leave its DNS
+  record pointing at the departing server. Hostenv must warn the operator,
+  show the hostname and destination and allow removal. The UID and
+  hostname stay reserved. Remove the record and check that the warning
+  disappears. Repeat the DNS checks during recovery without a previous
+  plan. An active environment pointing outside the inventory or a failed
+  lookup stops publication.
+
+  Interrupt a new provider's first publication before Hostenv selects
+  the generation. Make a DNS lookup fail on retry. Hostenv must repeat
+  the first publication checks and leave the profile unselected.
 
 ### Preparing and accepting a plan
 
@@ -600,15 +607,13 @@ cover retries across a transfer of responsibility.
   the same free UID. Only one can allocate and publish at a time.
   The second reads the latest reservations or stops for a fresh
   comparison. An intervening edit to a lock or reservation file survives.
-- **2.13** Interrupt publication after writing the checkout's `state.json`
-  and after each lock write. The new UID is in that file and in the
-  prepared generation. The profile still selects the previous generation
-  or, on first publication, remains absent. Retry before committing the
-  file to Git. The retry keeps the UID reserved, reports which locks
-  changed and rechecks the plan. Reset the checkout during a second
-  attempt, then plan for a different account. Hostenv identifies the
-  missing reservation before allocating its UID or hostname. Repeat
-  with interruption immediately after file replacement. No failed
+- **2.13** Stop before selection, immediately after it, after copying
+  `state.json` and after each lock write. Before the switch, the previous
+  selection and checkout remain intact. After the switch, the selected
+  generation protects the new UID even if the checkout lacks it. In that
+  case planning stops for recovery. Reset the checkout during a retry,
+  then plan for another account. Hostenv identifies the missing
+  reservation before allocating its UID or hostname. No failed
   publication starts a deployment.
 - **2.14** Lose the reply to a Git push. Check the remote revision
   before retrying. A confirmed push is recorded once, an unknown result
@@ -650,9 +655,13 @@ cover retries across a transfer of responsibility.
   supplies the same generation and permitted scope.
 - **2.19** After generation 12 reserves UID 10042 and a hostname, add
   an uncommitted reservation for a retired account. Preview a restore
-  of generation 11. Check the differences and confirm. The profile
+  of generation 11 with `restore 11 --dry-run`. Check that previewing
+  or pressing Enter at the `restore 11` prompt leaves 12 selected.
+  Run `restore 11` again and accept the changes shown in that command.
+  Repeat separately with `--confirm` and check that it uses the current
+  reservations even when they have changed since a preview. The profile
   selects generation 13 with generation 11's source, plan, entry point
-  and locked revisions. Its reservation files match the current root
+  and locked revisions. Its reservation snapshot matches the current root
   `state.json`. Check that both earlier generations, the checkout, Git
   index, servers and hosted requests and results are unchanged. Lose
   the switch reply and retry. The profile still selects 13.
@@ -670,9 +679,14 @@ cover retries across a transfer of responsibility.
   tracked edits and locked revisions. Repeat with only a backup of the
   root `state.json` and a missing plan. Retired reservations must survive.
   If server observations correct a UID, check that the preview, saved
-  plan and `state.json` all show the corrected value. Show placements
-  and any newly resolved revisions before confirmation. The next
-  publication uses the recovered plan. A reset that loses a known
+  plan and `state.json` all show the corrected value. Show each proposed
+  placement alongside the observed DNS destination and list any newly
+  resolved revisions before confirmation. Point a hostname at another
+  server in the inventory. The preview must show the new destination
+  and the unchanged placement. Remove the CNAME record and check that
+  the preview reports its absence.
+
+  The next publication uses the recovered plan. A reset that loses a known
   allocation stops planning before another UID is allocated.
 
   In separate runs omit a server or hostname, declare a required account

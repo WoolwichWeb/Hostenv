@@ -65,7 +65,7 @@ async function run() {
     ]);
     await page.locator('#manual details > summary').press('Enter');
     const manual = await page.locator('#manual').innerText();
-    for (const part of [JSON.parse(read('config.json')).repository.url,'main','keys.nix','node-20']) assert.ok(manual.includes(part),part);
+    for (const part of [JSON.parse(read('config.json')).repository.url,'main','keys.nix','node-20','root state.json']) assert.ok(manual.includes(part),part);
     await noOverflow();
     await page.getByRole('link',{name:'open step 2'}).press('Enter');
     await page.locator('#identities[open]').waitFor();

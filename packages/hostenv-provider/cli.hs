@@ -6,13 +6,60 @@ import Data.List.NonEmpty qualified as NE
 import Data.Text.IO qualified as TIO
 import Hostenv.Provider.Decision qualified as D
 import Hostenv.Provider.Migration.Import (MigrationResult(..))
-import System.IO (stderr, stdout, hSetEncoding, utf8)
+import System.IO (stdin, stderr, stdout, hIsTerminalDevice, hIsEOF, hFlush, hSetEncoding, utf8)
 import Control.Applicative ((<|>))
 import Data.Text (Text)
+import Data.Map.Strict qualified as M
+import Hostenv.Provider.Generation qualified as Gen
+import Hostenv.Provider.Request qualified as R
+import Control.Monad (foldM, when)
 import Data.Text qualified as T
+import Hostenv.Provider.Events
 import Hostenv.Provider.Operation
 import Options.Applicative qualified as OA
 import System.Exit (ExitCode(..), exitWith)
+
+data Command
+    = CmdPlan {planPreview :: Bool, projectUpdates :: Maybe [Text], webhookProject :: Maybe Text}
+    | CmdInitialise Bool
+    | CmdRecover (Maybe FilePath) Bool [Text]
+    | CmdPrepare
+    | CmdRequest (Maybe String) DeploymentCommand
+    | CmdRestore String RestoreMode
+    | CmdRepair (Maybe Integer) Bool
+    | CmdMigrateTack Bool TackMigrationMode
+    | CmdCutoverProviderHandoff Text (Maybe Text) (Maybe Text) Bool
+    | CmdRetireProviderSource Text Text Text Text Bool [Text]
+
+data RestoreMode = Ask | Compare | Confirm
+
+data DeploymentCommand
+    = CmdDeploy
+        { node :: Maybe Text
+        , token :: Maybe Text
+        , zone :: Maybe Text
+        , remoteBuild :: Bool
+        , skipVerification :: Bool
+        , skipMigrations :: [Text]
+        , migrationSources :: [Text]
+        , cancelledCopies :: [(Text, Text)]
+        , ignoreMigrationErrors :: Bool
+        , prepareProviderHandoff :: Maybe Text
+        , signingKeyFile :: Maybe Text
+        , dryRun :: Bool
+        }
+    | CmdDeployProfile Text (Maybe Text) (Maybe Text) Bool
+
+data TackMigrationMode = PreviewTack | ApplyTack | ApplyTackJson
+    deriving (Eq)
+
+parseMigrationSource :: Text -> Maybe (Text, Text)
+parseMigrationSource raw =
+    let (envName, rest) = T.breakOn "=" raw
+        nodeName = T.drop 1 rest
+     in if T.null envName || T.null rest || T.null nodeName
+            then Nothing
+            else Just (envName, nodeName)
 
 data CLI = CLI {cliCmd :: Command}
 
@@ -116,7 +163,9 @@ cliParser =
     restoreParser =
         CmdRestore
             <$> OA.strArgument (OA.metavar "NUMBER" <> OA.help "Number from a retained provider-plan-N-link")
-            <*> OA.switch (OA.long "confirm" <> OA.help "Publish the earlier configuration with current reservations")
+            <*> (OA.flag' Compare (OA.long "dry-run" <> OA.help "Show the differences without changing the selection")
+                 <|> OA.flag' Confirm (OA.long "confirm" <> OA.help "Select the earlier configuration with the current reservations without prompting")
+                 <|> pure Ask)
     cutoverParser =
         CmdCutoverProviderHandoff
             <$> (T.pack <$> OA.strOption (OA.long "ticket" <> OA.metavar "FILE"))
@@ -182,6 +231,63 @@ cliOpts =
         )
 
 
+requestFor :: Command -> Either Text R.Operation
+requestFor command = case command of
+    CmdPlan preview updates webhook -> do
+        change <- case (updates, webhook) of
+            (Just [input], Just project) | input == project && not preview -> Right (R.ProjectDelivery project)
+            (_, Just _) -> Left "Use --webhook-project with a single matching --update-projects input and without --dry-run."
+            (Just inputs, Nothing) -> Right (R.UpdateProjects inputs)
+            (Nothing, Nothing) -> Right R.CurrentInputs
+        pure (R.Plan (R.PlanRequest (intent preview) change))
+    CmdInitialise adopt -> pure (if adopt then R.Adopt else R.Initialise)
+    CmdPrepare -> pure R.PrepareGeneration
+    CmdRecover path confirm unmanaged -> pure (R.Recover path confirm unmanaged)
+    CmdRestore number mode -> pure (R.CompareOrRestore number (approveRestore number mode))
+    CmdRepair number confirm -> pure (R.Repair number confirm)
+    CmdMigrateTack only mode -> pure (R.ImportTack only (intent (mode == PreviewTack)))
+    CmdCutoverProviderHandoff ticket token zone check ->
+        pure (R.Cutover ticket (R.DeploymentAccess token zone Nothing) check)
+    CmdRetireProviderSource revision profile source destination remote hosts ->
+        pure (R.RetireSource revision profile source destination (build remote) hosts)
+    CmdRequest saved deployment -> do
+        let execute preview access request = case (saved,preview) of
+                (Just _,True) -> Left "Deploy a saved generation without --dry-run."
+                (_,True) -> pure (R.PreviewDeployment access request)
+                (_,False) -> pure (R.Deploy (maybe R.WorkingTree R.SavedGeneration saved) access request)
+        case deployment of
+            CmdDeployProfile name server key preview ->
+                execute preview (R.defaultAccess{R.signingKey = key}) (R.deployment (Gen.Profile name server))
+            CmdDeploy server token zone remote skip excluded overrides copies ignore ticket key preview -> do
+                sources <- traverse sourceFor overrides
+                choices <- foldM addChoice M.empty (sources <> [(name,R.SkipMigration) | name <- excluded])
+                let access = R.DeploymentAccess token zone key
+                    scope = maybe Gen.Fleet (Gen.Nodes . NE.singleton) server
+                    request = (R.deployment scope)
+                        { R.buildMode = build remote
+                        , R.verification = if skip then R.SkipChecks else R.RunChecks
+                        , R.migrationChoices = choices
+                        , R.onMigrationFailure = if ignore then R.ContinueOnFailure else R.StopOnFailure
+                        , R.cancelledMoves = map (uncurry R.CancelledMove) copies
+                        }
+                case ticket of
+                    Nothing -> execute preview access request
+                    Just path -> do
+                        when skip (Left "Omit --skip-verification when preparing a provider service move.")
+                        when (saved /= Nothing || not (M.null choices && null copies) || ignore) $
+                            Left "Prepare a provider service move without --generation or migration options."
+                        pure (R.PrepareMove path server access (build remote) (intent preview))
+  where
+    intent preview = if preview then R.Preview else R.Execute
+    build remote = if remote then R.ForceRemoteBuild else R.ConfiguredBuild
+    sourceFor raw = case parseMigrationSource raw of
+        Just (name,node) | validProfileName name && validNodeName node -> pure (name,R.FromServer node)
+        _ -> Left ("Invalid --migration-source value '" <> raw <> "'. Expected ENV=NODE.")
+    addChoice choices (name,choice)
+        | not (validProfileName name) = Left ("Check the environment name in the migration options for " <> name <> ".")
+        | M.member name choices = Left ("Choose just one migration option for " <> name <> ". Use --migration-source once or --skip-migrations.")
+        | otherwise = pure (M.insert name choice choices)
+
 main :: IO ()
 main = runCommand `E.catches`
     [ E.Handler (E.throwIO :: ExitCode -> IO ())
@@ -191,11 +297,54 @@ main = runCommand `E.catches`
         exitWith (ExitFailure 1)
     ]
 
+approveRestore :: String -> RestoreMode -> IO Bool
+approveRestore _ Compare = pure False
+approveRestore _ Confirm = pure True
+approveRestore number Ask = do
+    interactive <- (&&) <$> hIsTerminalDevice stdin <*> hIsTerminalDevice stdout
+    if not interactive then do
+        TIO.hPutStrLn stderr "Preview only. Use --confirm to select the earlier configuration with the reservations current when that command runs."
+        pure False
+    else do
+        putStr ("Select generation " <> number <> "’s configuration with the reservations shown above? This will not deploy it. [y/N] ")
+        hFlush stdout
+        end <- hIsEOF stdin
+        answer <- if end then pure "" else T.toLower . T.strip <$> TIO.getLine
+        let yes = answer `elem` ["y","yes"]
+        when (not yes) (putStrLn "Restore cancelled.")
+        pure yes
+
+terminal :: Output
+terminal = Output line (TIO.hPutStrLn stderr) display
+  where
+    line text = TIO.putStrLn text >> hFlush stdout
+    name (Target server profile) = server <> "." <> profile
+    display event = do
+        case event of
+            RetiredDnsRecord host destination -> TIO.hPutStrLn stderr (retiredDnsWarning host destination)
+            DeploymentPlanned store _ _ -> line ("Deploying generation " <> T.takeWhileEnd (/= '/') (T.pack store) <> " at " <> T.pack store)
+            ProfileInspected (Target server profile) path ->
+                line ("Checked the installed profile " <> profile <> " on " <> server <> maybe ". No profile is installed." ((". Found " <>) . T.pack) path)
+            Activated target -> line ("Activated " <> name target <> ".")
+            VerificationFinished target result -> line $ case result of
+                ChecksPassed -> "Verification passed for " <> name target <> "."
+                ChecksFailed reason -> "Verification failed for " <> name target <> ". " <> reason
+                ChecksSkipped -> "Skipped verification for " <> name target <> "."
+                NoChecksRequired -> "No checks configured for " <> name target <> "."
+            TargetFailed target problem -> TIO.hPutStrLn stderr (name target <> ". " <> problemText problem)
+            TargetConfirmed target -> line ("Confirmed " <> name target <> ".")
+            _ -> pure ()
+        pure (Right ())
+
 runCommand :: IO ()
 runCommand = do
     mapM_ (flip hSetEncoding utf8) [stdout, stderr]
     CLI command <- OA.execParser cliOpts
-    Report result progress <- runLocal command
+    Report result progress <- case requestFor command of
+        Left reason -> do
+            TIO.hPutStrLn stderr reason
+            exitWith (ExitFailure 1)
+        Right request -> runLocalWith terminal request
     case (command, result) of
         (_, Held problem) -> do
             TIO.hPutStrLn stderr (problemText problem)

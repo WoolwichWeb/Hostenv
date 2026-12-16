@@ -18,7 +18,7 @@ let
         default = null;
       },
       nodeModules ? [ ],
-      statePath ? (if inputs ? self then inputs.self + /generated/state.json else null),
+      statePath ? (if inputs ? self then inputs.self + /state.json else null),
       nodeSystems ? { },
       nodeStatus ? { },
       # Server address overrides, particularly for SSH bastions, private IPs, or management hosts.

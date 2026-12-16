@@ -1,37 +1,27 @@
 # Simplify the shared provider API
 
-The CLI and the hosted worker use the [same Haskell library](provider-operation.md#stage-1a-extract-the-shared-provider-library)
-to deploy applications. Both callers need to specify where to build
-the application and which checks to run. Today those choices depend
-on the order of the arguments to `runDeploy`. For example, this is how
-the library's [`activate` function](../../packages/hostenv-provider-core/Hostenv/Provider/Operation.hs)
-requests a deployment to one server.
+A deployment can pass its health checks and still fail to update DNS.
+The operator needs to see both outcomes. If the hosted worker restarts,
+it also needs to know which request it was handling and where it stopped.
 
-```haskell
-runDeploy deployment node Nothing Nothing key False False [] [] copies False False Nothing Nothing
-```
+In [stage 2](provider-plan-generations.md), the shared library printed
+progress and saved results in the checkout. The worker received a tuple
+of four `Text` values per target when the operation ended. To report
+which profiles had finished, it looked for `"succeeded"` in the third
+position and excluded `"pending"` in the fourth.
 
-Changing the first `False` to `True` forces a remote build. Changing
-the second skips verification. A developer who wants a remote build
-could easily change the wrong argument. GHC would accept either call.
+Argument order mattered when requesting a deployment too. In a call to
+`runDeploy`, two consecutive Boolean arguments controlled remote builds
+and skipping verification. Swapping them could disable verification
+when the caller meant to request a remote build. GHC accepted either order.
 
-The worker has to interpret the results too. Each entry in
-`Progress.results` is a tuple of four `Text` values for the server,
-profile, activation and verification. To [report a deployment](../../packages/hostenv-provider-service/Hostenv/Provider/Publication.hs),
-the worker looks for `"succeeded"` in the third position and excludes
-`"pending"` in the fourth.
-
-The worker receives that list when the operation ends. While deployment
-is in progress, the library prints messages and writes results to files
-in the checkout. An operator at a terminal can follow those messages.
-The service needs each result as it happens so that it can save it
-against the accepted request, even if the worker stops partway through.
-
-[Stage 2a](README.md#2a-simplify-the-shared-provider-api) gives both
-callers a typed request and a way to receive progress as each step
-finishes. In [stage 3](provider-operation.md#deploy-from-the-command-line)
-an operator can then choose where a deployment runs and expect the
-same checks in either case.
+[Stage 2a](README.md#2a-simplify-the-shared-provider-api) gives the
+[CLI](../../packages/hostenv-provider/cli.hs) and
+[worker](../../packages/hostenv-provider-service/Hostenv/Provider/Publication.hs)
+distinct types for those settings. Both callers receive the result of
+each step as it finishes. In [stage 3](provider-operation.md#deploy-from-the-command-line)
+the operator can choose where to run a deployment. The library applies
+the same checks in either case.
 
 ## Responsibilities
 
@@ -47,24 +37,23 @@ same checks in either case.
 
 ## Requesting an operation
 
-The CLI already has [parsers for the command-line options](../../packages/hostenv-provider/cli.hs).
-Moving `Command` and `DeploymentCommand` out of the library and
-alongside those parsers lets the CLI change its syntax independently.
-The service handles its own HTTP requests, GitLab notifications and
-database records. Both callers identify missing or conflicting options
-before any provider files or servers change.
+The CLI owns `Command`, `DeploymentCommand` and their option parsers.
+It translates a command into a
+[provider operation](../../packages/hostenv-provider-core/Hostenv/Provider/Request.hs).
+The service authenticates each request and translates it into an
+operation with the scope the user authorised. Both callers check for
+missing or conflicting options before making changes.
 
-Both callers can build on the library's existing request types.
-`Change` describes a registration, a project push or a configuration
-change.
-[`ProjectUpdates.UpdateRequest`](../../packages/hostenv-provider-core/Hostenv/Provider/ProjectUpdates.hs)
-distinguishes a manual update from a GitLab notification.
+Each deployment request names the targets, the build and verification
+policies and any exceptions to the usual migration rules. For example,
+`--migration-source shop=node-a` adds `FromServer "node-a"` to the
+`migrationChoices` map for `shop`. If the operator also asks to skip
+that migration, the CLI reports the conflict. Each environment can
+have at most one override.
 
-For deployment, a record can replace the positional arguments to
-`runDeploy`. The example below uses `Gen` for
-[`Hostenv.Provider.Generation`](../../packages/hostenv-provider-core/Hostenv/Provider/Generation.hs).
-`Gen.Deployment` identifies the generation protected for the duration
-of the operation. `Gen.Scope` expresses what the caller has requested.
+A cancelled move can leave an account on the destination server.
+The worker lists such accounts in `cancelledMoves` so the library can
+check whether it is safe to retire them.
 
 ```haskell
 data BuildMode = ConfiguredBuild | ForceRemoteBuild
@@ -74,8 +63,7 @@ data MigrationFailurePolicy = StopOnFailure | ContinueOnFailure
 data CancelledMove = CancelledMove { account :: Text, destination :: Text }
 
 data DeploymentRequest = DeploymentRequest
-    { requestedGeneration :: Gen.Deployment
-    , scope :: Gen.Scope
+    { scope :: Gen.Scope
     , buildMode :: BuildMode
     , verification :: VerificationPolicy
     , migrationChoices :: Map Text MigrationChoice
@@ -84,57 +72,54 @@ data DeploymentRequest = DeploymentRequest
     }
 ```
 
-The CLI translates `--migration-source shop=node-a` into
-`FromServer "node-a"` for `shop`. If the same command also asks to
-skip that migration, the CLI reports the conflict before constructing
-the map. Each environment then has at most one override. The library
-applies the usual migration rules to the rest.
-
-Both callers can use `serverDeployment saved "node-a"` to build a
-request with the usual settings. Here `:|` constructs the non-empty
-list of servers that `Gen.Nodes` requires.
+[`Gen.Scope`](../../packages/hostenv-provider-core/Hostenv/Provider/Generation.hs)
+can cover one application, a non-empty list of servers or the whole
+fleet. Both callers can start with the usual settings for one server
+and change just the build mode.
 
 ```haskell
-serverDeployment :: Gen.Deployment -> Text -> DeploymentRequest
-serverDeployment saved server = DeploymentRequest
-    { requestedGeneration = saved
-    , scope = Gen.Nodes (server :| [])
-    , buildMode = ConfiguredBuild
-    , verification = RunChecks
-    , migrationChoices = Map.empty
-    , onMigrationFailure = StopOnFailure
-    , cancelledMoves = []
-    }
+remoteBuild :: Text -> DeploymentRequest
+remoteBuild server = (serverDeployment server) { buildMode = ForceRemoteBuild }
 ```
 
-To force a remote build, the caller uses
-`request { buildMode = ForceRemoteBuild }`. GHC now rejects
-`ForceRemoteBuild` in the `verification` field.
+Verification still runs. Putting `ForceRemoteBuild` in the
+`verification` field fails at compile time.
 
-The service saves the generation identifier and the settings the user
-authorised. For each attempt the library opens the generation and
-protects its store path from garbage collection. The worker can then
-use that `Gen.Deployment` to construct the request. It supplies the
-current DNS credentials and signing key in a separate `DeploymentAccess`
-value, so a retry can use a renewed key.
+The library opens the requested generation and protects its store path
+from garbage collection for the duration of the deployment. The caller
+supplies the current DNS credentials and signing key in a separate
+`DeploymentAccess` value, so a retry can use a renewed key. The shared
+deployment function takes four arguments.
 
-If a cancelled move left an account on the destination, the worker
-includes it in `cancelledMoves` so the library can check whether it
-is safe to retire.
+```haskell
+runDeploy ::
+    Gen.Deployment ->
+    DeploymentAccess ->
+    DeploymentRequest ->
+    Intent ->
+    Action Outcome
+```
 
-Previews and publication without activation have their own operations.
-The existing `Handoff` type describes preparation, cutover and retirement
-during a service move. Keeping those operations separate removes the
-dry-run switch and both optional handoff arguments from `runDeploy`.
+`Gen.Deployment` identifies the saved inputs. The request specifies
+what the caller wants to deploy. `Intent` distinguishes a preview from
+an instruction to proceed.
+
+The CLI uses a `PlanRequest` to preview or publish a plan. The service
+uses `Change` to preview a registration, a project push or a configuration
+change in a temporary checkout. Once the worker confirms the Git
+revision, `PublishPlan` selects the generation and `PublishAndDeploy`
+also deploys the requested targets.
+Both callers use [`UpdateRequest`](../../packages/hostenv-provider-core/Hostenv/Provider/ProjectUpdates.hs)
+to distinguish a manual update from a GitLab notification.
 
 ### From a request to a decision
 
 Suppose an operator asks to deploy the `shop` profile. The request
 expresses that scope as `Gen.Profile "shop" Nothing`. The library
 looks up `shop` in the saved plan, checks the current reservations
-and inspects the installed profiles. It also considers any outstanding
-hosted work. If the operator named an expected server, the library
-checks that placement too.
+and inspects the installed profiles. If the operator named an expected
+server, the library checks that placement too. For a hosted deployment,
+the worker supplies the progress of any outstanding requests.
 
 The result uses [`Decision.Targets`](../../packages/hostenv-provider-core/Hostenv/Provider/Decision.hs)
 to identify the profiles to activate. For this request it might be
@@ -144,16 +129,14 @@ permission. The worker keeps the original scope on retry.
 
 ## Reporting progress
 
-The library already returns a `Report`. Its `Outcome` says how the
-operation ended and its `Progress` records the work completed. For
-example, `Held (Failure step reason)` identifies the failed step and
-the underlying error. `Review`, `Unavailable` and `Cancelled` are other
-ways to describe a `Problem`.
-
-Adding `Dns` to `Step` distinguishes a DNS failure from a failed health
-check. The proposed API replaces the tuples in `Progress.results`
-with typed events. As each event occurs, the library adds it to
-the report and passes it to a handler supplied by the caller.
+The library returns a
+[`Report`](../../packages/hostenv-provider-core/Hostenv/Provider/Operation.hs).
+Its `Outcome` says how the operation ended. For example,
+`Held (Failure Dns reason)` identifies the failed step and the
+underlying error. `Progress` includes the generation, targets and
+[events](../../packages/hostenv-provider-core/Hostenv/Provider/Events.hs)
+in the order they occurred. The caller receives each event through a
+handler as the operation runs.
 
 ```haskell
 data Target = Target { serverName :: Text, profileName :: Text }
@@ -164,17 +147,7 @@ data CheckResult
     | ChecksSkipped
     | NoChecksRequired
 
-data ProgressEvent
-    = StepCompleted Step
-    | ActivationStarted Target
-    | Activated Target
-    | VerificationFinished Target CheckResult
-    | TargetFailed Target Problem
-    | TargetConfirmed Target
-
 type ProgressHandler = ProgressEvent -> IO (Either Problem ())
-
-runDeploy :: DeploymentAccess -> DeploymentRequest -> ProgressHandler -> IO Report
 ```
 
 Once `shop` starts on `node-a`, the caller receives `Activated`.
@@ -192,16 +165,18 @@ events =
 ```
 
 The library sends `TargetConfirmed` once all required work has succeeded,
-including any migration acknowledgement.
+including any migration acknowledgement. A later application deployment
+can verify the application independently. If the service still has work
+pending from a server deployment, it records `ApplicationVerified` and
+keeps the earlier confirmation until the wider deployment completes.
 
-The CLI calls `runDeploy access request printProgress` to display each
-event. It uses the final report to explain the failure and set the exit
-status. The service saves the request before acknowledging it, then
-calls `runDeploy access request (saveProgress requestId)`. Its handler
-records each event against the request and generation. In the example,
-the operator can see that `shop` passed its checks on `node-a`, the DNS
-update timed out and the previous generation is still the last one
-confirmed for that profile.
+The CLI supplies its terminal output functions to `runLocalWith`.
+The service saves the request before acknowledging it. For each
+attempt it supplies `saveProgress` to `apply` or `applyGeneration`.
+The handler records each event against the attempt in PostgreSQL.
+In the example, the operator can see that `shop` passed its checks
+on `node-a` and the DNS update timed out. The previous generation
+remains the last one confirmed for that profile.
 
 If the handler cannot save a result, it returns `Left problem`.
 The library reports the recording failure alongside any work already
@@ -216,7 +191,7 @@ whose outcome is uncertain.
 | Configuration, reservations and dependency locks | Provider repository, including root `state.json` | Prepare the next plan with the latest allocations. |
 | Saved inputs, plan and reservation snapshot | Immutable Nix generation | Deploy the same inputs again or compare them with another generation. |
 | Retained generations and current selection | Nix profile | Read the actual selection, including after a lost reply. |
-| A generation prepared for review | Protected store path and the inputs used for the preview | Check for changes before publication. Release the temporary protection when the operator publishes or discards the plan. |
+| A generation prepared for review | Protected store path and the inputs used for the preview | Check for changes before publication. Release the temporary protection once the profile selects the generation. |
 | Installed profiles, accounts and service health | Servers inspected through the library | Establish what is running and which checks need repeating. |
 | Migration source, destination and restored snapshot | Existing migration and application records on the servers | Establish whether the destination consumed the required backup before retiring the source. |
 | Accepted requests, approvals, attempts and confirmed results | Hosted service database | Resume work and answer questions about previous deployments. |
@@ -228,19 +203,20 @@ reports the error and explains how to check it. Operators can retain
 the output in their usual logs. Only the hosted service needs a queue
 and a history of deployment attempts.
 
-Stage 2a removes local request and result files from the CLI and
-temporary browser sessions. The Nix profile replaces `selected.json`.
-The first imported, recovered or published generation supplies the
-comparison plan previously kept in `initial-plan.json`.
+The CLI no longer saves requests or results in the checkout. It reads
+the selection from the Nix profile, replacing `selected.json`. The first
+imported, recovered or published generation supplies the comparison
+plan previously kept in `initial-plan.json`.
 
-A lock protects concurrent writes in one checkout. Operators coordinate
-work across independent checkouts themselves. Stage 2a therefore removes
-the workstation's `identity.json` and the checkout's
-`.hostenv-provider/installation.json`.
+A lock serialises writes within each checkout. Operators coordinate
+deployments across independent checkouts themselves. A fresh clone can
+use the current reservations and locks without a workstation
+`identity.json` or a checkout-specific `.hostenv-provider/installation.json`.
 
-The root `state.json` is the only writable record of reservations.
-Before allocating accounts, the library compares it with the snapshots
-in retained generations. A missing claim requires [recovery](provider-plan-generations.md#records-kept-for-recovery).
+The library allocates accounts from the checkout's root `state.json`.
+It checks that this file still contains the reservations from the
+selected and newest generations. A missing claim requires
+[recovery](provider-plan-generations.md#records-kept-for-recovery).
 A [restore](provider-plan-generations.md#restoring-a-previous-generation)
 creates a new generation with the earlier configuration and the
 current reservations. A [service move](provider-service-handoff.md#records-required-at-the-destination)
@@ -248,41 +224,25 @@ copies the existing profile with its original numbering and selection.
 
 ## When to switch the profile
 
-In [stage 2](provider-plan-generations.md#saving-the-plan-and-handling-an-interruption)
-Hostenv writes reservations and locks before selecting the generation.
-If a lock update fails, the checkout may already contain a new UID
-while the profile still selects the previous generation. Hostenv uses
-a temporary journal, `.hostenv-provider/publication.json`, to record
-the proposed generation and the writes it has completed. A retry needs
-that evidence if someone has since reset the checkout in Git.
+During [publication](provider-plan-generations.md#saving-the-plan-and-handling-an-interruption)
+Hostenv completes the backup, selects the prepared generation and checks
+the resulting profile. The CLI then copies the reservations from that
+generation to the checkout, saves the locks and generated files and
+stages the changes. The service selects only a revision already confirmed
+in Git.
 
-Stage 2a investigates whether switching the profile first would let
-Hostenv recover without a journal. Hostenv would validate the candidate,
-complete any required backup and confirm any required Git push. It would then
-select the generation, read back the profile and copy the reviewed
-reservations and locks into the checkout. Activation would wait for
-the required writes and Git staging to succeed.
+Suppose generation 12 adds UID 10042. After selection the profile protects
+the UID, even if the command stops before updating the checkout. Hostenv
+reports the missing reservation before allocating another account. The
+operator can recover it from the selected generation. This order needs no
+separate publication record. Its cost is that a failed file update can
+leave generation 12 selected with deployment still to do.
 
-Suppose the profile selects generation 12 but the checkout still has
-generation 11's locks. The new UID is safe in generation 12. The
-difficulty is deciding whether to update the locks. Hostenv may have
-stopped just after switching, or the operator may have restored the
-files in Git after a successful publication. The profile, checkout and
-Git index can look identical in both cases. A deliberate restore also
-leaves the checkout's locks in place.
-
-Compare both orders using the same interruption tests. Check whether
-Hostenv can protect all reservations and show the exact changes still
-needed using the generations, checkout and Git history alone. Where
-intent is uncertain, preserve the operator's files and show the
-differences for review. A retry must also preserve unrelated staged
-changes. For a hosted request, check the confirmed revision separately
-from the managed checkout awaiting an update.
-
-Use the results to decide whether to change the publication order and
-remove the journal. If a temporary record is necessary, identify the
-specific fact it supplies, test interruption while recovering it and
-remove it once the outcome is known.
+The [interruption tests](provider-core-api-assessment.md#publication-order)
+compared both orders. After an interruption the operator should check
+local edits before retrying. Different locks alone cannot establish
+whether a previous copy was interrupted or an operator restored an earlier
+configuration.
 
 ## Stage 2a acceptance criteria
 
@@ -319,8 +279,12 @@ remove it once the outcome is known.
   the completed checks and the failure and exits with an error. The
   hosted history records both outcomes. The service keeps the previous
   confirmation and the request stays pending until the failed step
-  succeeds.
-- **2a.04** Interrupt each caller immediately before activation and
+  succeeds. Deploy just the application in between and verify that its
+  health checks cannot clear the outstanding server work.
+- **2a.04** Interrupt the worker before and after the profile switch.
+  On restart compare the intended generation with the actual selection.
+  A request still awaiting its first attempt also prevents removal of
+  its servers. Interrupt each caller immediately before activation and
   again after activation but before the result reaches the caller.
   Repeat with a database write failure in the worker. On retry inspect
   the installed profile before changing services. A failed inspection

@@ -6,6 +6,7 @@
 module Hostenv.Provider.Command
   ( runCommand
   , runProviderGit
+  , initialiseSubmodules
   , runCommandSpec
   , renderCommand
   , commandErrorText
@@ -73,6 +74,17 @@ runProviderGit cfg directory args
       auth <> [("GIT_TERMINAL_PROMPT", "0")]
       <> [("GIT_CONFIG_GLOBAL", path) | Just path <- [cfg.appProviderGitConfig]]
       <> filter (\(key, _) -> key `notElem` ["GIT_CONFIG_GLOBAL", "GIT_TERMINAL_PROMPT", authVariable]) env
+
+-- Use Git's configured access to each submodule, without passing on the
+-- provider repository's credentials. Always check out the recorded commits.
+initialiseSubmodules :: AppConfig -> FilePath -> IO (Either CommandError ())
+initialiseSubmodules cfg directory = do
+  let git = runProviderGit cfg directory
+  files <- git ["ls-files", "--", ".gitmodules"]
+  case files of
+    Left err -> pure (Left err)
+    Right output | T.null output.outStdout -> pure (Right ())
+    Right _ -> fmap (const ()) <$> git ["submodule", "update", "--init", "--recursive", "--checkout"]
 
 runWithEnvironment :: Maybe ([(String, String)] -> [(String, String)]) -> CommandRunner
 runWithEnvironment overrideEnvironment spec = do

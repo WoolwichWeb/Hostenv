@@ -14,6 +14,10 @@ let
     (pkgs.writeShellScriptBin "ssh" ''
       script=$(cat)
       case "$* $script" in
+        *hostenv-check-profile*system*)
+          selected=$(readlink -f .hostenv-provider/provider-plan)
+          nix eval --raw "path:$selected?dir=generated#deploy.nodes.node-a.profiles.system.path.outPath" ;;
+        *hostenv-check-profile*) echo absent ;;
         *"/etc/os-release"*) echo ID=nixos ;;
         *"'id' '-u'"*) jq -er --arg name "$PROFILE" '.environments[$name].uid' generated/plan.json ;;
         *) echo "Unexpected server check $* $script" >&2; exit 1 ;;
@@ -124,6 +128,9 @@ let
         {
           imports = [ inputs.parent.trialNodeModule ];
           boot.isContainer = true;
+          users.users.root.openssh.authorizedKeys.keys = [
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILxq4a16OKIMvNlm1mI08pppCeTpQawfLeR0ZoDpKYXc admin@fixture.test"
+          ];
           system.stateVersion = "25.11";
         }
       '';
@@ -300,6 +307,9 @@ pkgs.testers.runNixOSTest {
         fixtureFiles
         pkgs.jq
         pkgs.bash
+        # The offline planner reads the fixture's secret names from YAML.
+        pkgs.stdenvNoCC
+        pkgs.remarshal
       ]
       ++ map (n: n.input.outPath) sourceRoots;
     };
@@ -428,6 +438,9 @@ pkgs.testers.runNixOSTest {
       cp ${fixtureFiles}/native-flake.nix flake.nix
       cp ${fixtureFiles}/provider.nix provider.nix
       cp ${fixtureFiles}/node.nix nodes/node-a/configuration.nix
+      mkdir secrets
+      printf '%s\n' 'access_tokens: fixture' 'fixture:' \
+        '  backups_env: fixture' '  backups_secret: fixture' > secrets/secrets.yaml
       git init -qb main
       git commit --allow-empty -qm 'Create the provider repository.'
       git add .
@@ -609,11 +622,11 @@ pkgs.testers.runNixOSTest {
       cmp generated/flake.nix /root/deployment-flake.nix
       export PROFILE="''${app#env-}"
       export PATH="${lib.makeBinPath deploymentTools}:$PATH"
-      hostenv-provider deploy --environment "$PROFILE" --expected-node node-a
+      hostenv-provider deploy --environment "$PROFILE" --expected-node node-a | tee /root/deployment
       selected=$(readlink -f .hostenv-provider/provider-plan)
       grep -Fx "path:$selected?dir=generated#\\"node-a\\".\\"$PROFILE\\"" /root/activated
-      jq -e --arg plan "$selected" '.confirmed == $plan and .verification == "passed"' \
-        ".hostenv-provider/results/node-a.$PROFILE.json"
+      grep -Fx "Confirmed node-a.$PROFILE." /root/deployment
+      test ! -e .hostenv-provider/results
     """)
   '';
 }

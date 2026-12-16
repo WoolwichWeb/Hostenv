@@ -1,0 +1,122 @@
+Publication order comparison on x86_64-linux
+Base revision a7d5a367e0c4e4e9af9d629ab80188d230d9025e
+bash docs/proposals/evidence/publication-order/run.sh
+Exit status 0
+
+SHA-256 checksums
+68eaadcb57516d58ece2637e68a4de0001955ad58289461a37da6601716388f4  run.sh
+12c4ab79a5c257d597aadc87aa4e5e75f0d91d6f018adbe3a72dcd5ae2cc72db  cases.sh
+7700070cbe130b853d2a0e3a05561c70311b2c0d234b6da92a88b598f96d00c3  files.patch
+45c301ec8d08eaa733c1d6ea105b6bcf025914b2e03aff79045ca29fdea19a2d  profile.patch
+
+Files first
+/nix/store/shjxbiaj698q5dja8k7fr71lm7siqxii-provider-cli-generations
+/nix/store/f31i6dsicsmc04nzx48c2k95b91lsd3l-provider-webhook-queue
+
+PASS files first before switching the profile
+PASS files first after switching the profile
+PASS files first before state.json
+PASS files first after state.json
+PASS files first before flake.lock
+PASS files first after flake.lock
+PASS files first before generated/flake.lock
+PASS files first after generated/flake.lock
+PASS files first before generated/flake.nix
+PASS files first after generated/flake.nix
+PASS files first before generated/state.json
+PASS files first after generated/state.json
+PASS files first before generated/plan.json
+PASS files first after generated/plan.json
+PASS files first before staging provider records
+PASS files first after staging provider records
+PASS files first before backing up state.json and dependency locks
+PASS files first after backing up state.json and dependency locks
+PASS files update before switching the profile
+PASS files update after switching the profile
+PASS files update before state.json
+PASS files update after state.json
+PASS files update before flake.lock
+PASS files update after flake.lock
+PASS files update before generated/flake.lock
+PASS files update after generated/flake.lock
+PASS files update before generated/flake.nix
+PASS files update after generated/flake.nix
+PASS files update before generated/state.json
+PASS files update after generated/state.json
+PASS files update before generated/plan.json
+PASS files update after generated/plan.json
+PASS files update before staging provider records
+PASS files update after staging provider records
+PASS files update before backing up state.json and dependency locks
+PASS files update after backing up state.json and dependency locks
+PASS files first reset
+PASS files first edit
+PASS files first retry
+PASS files first lost
+PASS files first backup
+PASS files first restore
+PASS files update reset
+PASS files update edit
+PASS files update retry
+PASS files update lost
+PASS files update backup
+PASS files update restore
+
+Deployment access browser scenarios passed.
+Provider webhook queue, repository setup and publication tests passed.
+
+Profile first
+/nix/store/k6r2gkyppxh1jv4092v3y4hvnjgwgfqd-provider-cli-generations
+/nix/store/c9xsnsm8k552j0j5kkfy2ccai52bndb2-provider-webhook-queue
+
+PASS profile first before switching the profile
+PASS profile first after switching the profile
+PASS profile first before state.json
+PASS profile first after state.json
+PASS profile first before flake.lock
+PASS profile first after flake.lock
+PASS profile first before generated/flake.lock
+PASS profile first after generated/flake.lock
+PASS profile first before generated/flake.nix
+PASS profile first after generated/flake.nix
+PASS profile first before generated/state.json
+PASS profile first after generated/state.json
+PASS profile first before generated/plan.json
+PASS profile first after generated/plan.json
+PASS profile first before staging provider records
+PASS profile first after staging provider records
+PASS profile first before backing up state.json and dependency locks
+PASS profile first after backing up state.json and dependency locks
+PASS profile update before switching the profile
+PASS profile update after switching the profile
+PASS profile update before state.json
+PASS profile update after state.json
+PASS profile update before flake.lock
+PASS profile update after flake.lock
+PASS profile update before generated/flake.lock
+PASS profile update after generated/flake.lock
+PASS profile update before generated/flake.nix
+PASS profile update after generated/flake.nix
+PASS profile update before generated/state.json
+PASS profile update after generated/state.json
+PASS profile update before generated/plan.json
+PASS profile update after generated/plan.json
+PASS profile update before staging provider records
+PASS profile update after staging provider records
+PASS profile update before backing up state.json and dependency locks
+PASS profile update after backing up state.json and dependency locks
+PASS profile first reset
+PASS profile first edit
+PASS profile first retry
+PASS profile first lost
+PASS profile first backup
+PASS profile first restore
+PASS profile update reset
+PASS profile update edit
+PASS profile update retry
+PASS profile update lost
+PASS profile update backup
+PASS profile update restore
+
+Deployment access browser scenarios passed.
+Provider webhook queue, repository setup and publication tests passed.

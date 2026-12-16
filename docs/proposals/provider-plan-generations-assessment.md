@@ -1,12 +1,105 @@
 # Provider plan generations assessment
 
-[Stage 2](provider-plan-generations.md#acceptance-criteria) at
-`63da618088ce5c4cbde37e61186253f816347f87` on
-`feature/provider-plan-generations` is **verified and awaiting merge**.
-The [earlier assessment](#earlier-assessment) records the failures
-that prompted the changes to publication, deployment and recovery.
+[Stage 2](provider-plan-generations.md#acceptance-criteria) was verified
+at `7fcad015cb7b3b1e1cf069467a8ee358310688c7` on
+`refactor/provider-core-api`. All 22 criteria passed. This revision uses
+one writable reservation file. The CLI selects the generation before
+copying its reservations and locks into the checkout. The service
+confirms the provider commit before selecting the generation.
 
-## Scope of the checks
+## Verification at 7fcad01
+
+The [generation tests](../../packages/hostenv-provider/test-generations.sh)
+started with `first` on server `a` (UID 2000) and `second` on `b` (UID 2001).
+They ran the CLI and the [library tests](../../packages/hostenv-provider-core/test/Spec.hs)
+in disposable Git repositories with isolated Nix stores. SSH, DNS,
+deploy-rs and application responses were simulated. The
+[project tests](../../packages/hostenv-provider/test-project-updates.sh)
+checked both the root and generated locks, including a project with
+applications on two processor architectures.
+
+The [queue tests](../../packages/hostenv-provider-service/test-webhook-queue.sh)
+ran the packaged service and worker with PostgreSQL, Git over HTTPS
+and a simulated GitLab server. Chromium exercised the deployment access
+screens. The [shared API assessment](provider-core-api-assessment.md)
+covers the requests, progress events and interruption tests.
+
+Both Cabal test suites and all 219 checks in
+`nix flake check --keep-going -L` passed on x86-64 Linux. The
+[12 VM tests](../../tests/README.md#vm-tests) also passed, including the
+deployment to an emulated ARM64 server. Nix reused available results.
+The checks used test providers and local substitutes for external
+services.
+
+| Criterion | Result | Observed behaviour |
+| --- | --- | --- |
+| 2.01 | Implemented and verified | Only explicit initialisation created an empty `state.json`. Removing it after publication stopped planning without changing the selection or replacing the file. |
+| 2.02 | Implemented and verified | Adoption and the first hosted publication kept active and retired reservations and the locked revisions. The project test retained UID 10042 and its hostname and allocated 10043 next. No second reservation file under `generated/` was needed. |
+| 2.03 | Implemented and verified | Missing names, UIDs or reservations and separate UID and hostname conflicts stopped adoption. An edit during adoption survived and the retry retained both claims. |
+| 2.04 | Implemented and verified | The incoming plan could not conceal the removal of a server with an assigned environment. The worker compared it with the existing checkout on import and the selected plan thereafter. |
+| 2.05 | Implemented and verified | Missing retirement declarations, accounts, runtime files, incomplete moves and outstanding requests blocked removal. The [DNS checks](#dns-during-retirement-and-recovery) distinguished active and retired environments. A retry after a failed first switch repeated the lookups and left the profile unselected when DNS failed. |
+| 2.06 | Implemented and verified | Both native flakes evaluated the updated provider input while the unrelated application kept its revision. |
+| 2.07 | Implemented and verified | The incoming Tack revision kept the obsolete native deployment lock absent. The preceding native generation still evaluated. |
+| 2.08 | Implemented and verified | A missing ARM activation package left both rejected pins unchanged. Hostenv published the valid update, reported both outcomes, returned an error and did not deploy. Failure of the combined plan left both changes unpublished. |
+| 2.09 | Implemented and verified | A refused registration push left the accepted plan unchanged. After Git confirmed the push, the worker selected the registration without activation. The next update retained it. |
+| 2.10 | Implemented and verified | After restoration, preview and preparation showed changed placements and revisions even when no file needed rewriting. Changes to a server module and a submodule appeared separately. A dry run preserved the provider records. |
+| 2.11 | Implemented and verified | Two deployments used the same prepared store path and selected it once. Changes to the branch, selection, locks or reservations stopped acceptance. Neither a reset nor deployment of a saved generation could bypass newer UID reservations. |
+| 2.12 | Implemented and verified | A competing planner could not obtain the checkout lock. The retry saw UID 2142 already reserved. Intervening edits to locks and reservations survived. |
+| 2.13 | Implemented and verified | A failed backup or switch left the checkout intact. After selection the new generation protected the allocation across interrupted file writes and a Git reset. Losing a reservation stopped planning until recovery. No failed publication started deployment. |
+| 2.14 | Implemented and verified | After a lost push reply the worker checked the remote revision, recorded a confirmed push once, held uncertain work and preserved competing changes. Its own notification did not trigger a deployment. |
+| 2.15 | Implemented and verified | The running deployment kept its original tracked edit, module contents and locks while a newer plan was published. A service worktree used the pinned submodule revision after the branch advanced. An incomplete source tree was rejected. |
+| 2.16 | Implemented and verified | Pruning the generation link did not release a path protected by an active deployment. Losing the path before protection stopped deployment before the first server change. |
+| 2.17 | Implemented and verified | Local retries inspected installed profiles. Failed inspection left services running. Failed verification, DNS or migration acknowledgement kept the hosted work pending. The successful retry consumed the fresh backup before source clean-up. |
+| 2.18 | Implemented and verified | A retry respected the original scope against a newer plan and preserved later pushes. A request for a specific generation supplied through PostgreSQL stayed pending on a different path and deployed only the authorised profile on the correct path. |
+| 2.19 | Implemented and verified | Preview and the default reply left generation 12 selected. Approval restored 11's inputs with current reservations as 13. Unattended confirmation included a reservation added since preview. A lost reply did not create another generation. Conflicting ownership, lost reservations and a move of the running service stopped the operation. |
+| 2.20 | Implemented and verified | Recovery retained retired UID 2050, corrected a provisional UID to 2081 and showed resolved revisions, placements and DNS destinations. Missing inventory, conflicting observations or interrupted inspections stopped recovery. Concurrent edits survived. Archive recovery repaired a broken link and protected the path from collection. |
+| 2.21 | Implemented and verified | The two callers agreed on deployment targets, remote actions and results for the same inputs. A local restart inspected the fleet. The worker recovered the accepted revision and UID 2444 before the checkout advanced, then detected a later reset that lost the allocation. |
+| 2.22 | Implemented and verified | The worker recovered the intended generation and targets after interruption. Publishing a plan and deploying on `b` left `a.system` outstanding. The server could be removed only after the request completed. A new local command needed no saved request. |
+
+## DNS during retirement and recovery
+
+The [transition checks](../../packages/hostenv-provider-core/Hostenv/Provider/PlanTransition.hs)
+used the current reservations to find `first.hosting.test` after `first`
+had disappeared from both plans. The record still pointed to
+`a.hosting.test`. The CLI warned and allowed removal. The service's
+library entry point returned a `RetiredDnsRecord` event with the same
+hostname and destination. The selected snapshot and root `state.json`
+both retained UID 2000 and the hostname. No lookup was made for either
+customer domain in the reservation.
+
+[Recovery](../../packages/hostenv-provider-core/Hostenv/Provider/Recovery.hs)
+in a fresh clone without a saved plan produced the same warning. Removing
+the record cleared it. A failed lookup stopped recovery before it wrote
+any files. For an active environment assigned to `a`, the preview showed
+`a.hosting.test`, then `b.hosting.test`, then the absence of a CNAME
+record. The proposed placement stayed on `a`. A destination outside
+the inventory stopped recovery.
+
+The retirement test selected these temporary store paths in order.
+Generation 1 placed `first` on `a`. Generation 2 retired `first` and
+marked `a` as retiring. Generation 3 removed `a` and kept `second` on
+`b`.
+
+```text
+/build/tmp.g08MwudIFG/store/10v3li0am4k9hi65lrff330p63fqyxz0-hostenv-provider
+/build/tmp.g08MwudIFG/store/wimz60311hlhldrdk323da3x6hdrbw79-hostenv-provider
+/build/tmp.g08MwudIFG/store/h8z54xhvs9rz3v2g9pvpcv2xjslwy1hl-hostenv-provider
+```
+
+A separate check used the warning captured from the library and inserted
+it into the progress history in a disposable PostgreSQL database. The
+packaged service returned the hostname and destination on the Projects
+page before and after restarting the database and service.
+
+## Previous results at 63da618
+
+The following results describe `63da618088ce5c4cbde37e61186253f816347f87`
+on `feature/provider-plan-generations`. That version still used a second
+reservation file and switched the profile after writing the checkout.
+The [earlier assessment](#earlier-assessment) records the failures that
+prompted the changes to publication, deployment and recovery.
+
+### Scope of the checks
 
 The [generation tests](../../packages/hostenv-provider/test-generations.sh)
 started with `first` on server `a` (UID 2000) and `second` on `b`
@@ -26,7 +119,7 @@ had no service database. The local run confirmed `store.Spcy4d` on
 `node1`. After verification failed at `store.1wfnGm`, reopening each
 checkout returned the same previous plan and the same outstanding work.
 
-## Importing and preparing plans
+### Importing and preparing plans
 
 | Criterion | Result | Observed behaviour |
 | --- | --- | --- |
@@ -42,7 +135,7 @@ checkout returned the same previous plan and the same outstanding work.
 | 2.10 | Implemented and verified | After restoring the earlier placement, dry run and preparation showed `first` moving from `a` to `b` and the revision change, with no checkout rewrite. Separate edits to `node.nix` and a submodule appeared in the comparisons. The dry run preserved provider records. |
 | 2.11 | Implemented and verified | Only the prepared generation `hbd7crxr` held UID 2112 initially. Two processes deployed it to `a` and `b` with one selection. Changes to the branch, lock, selection or reservations stopped acceptance. Resetting Git after a later write could not release UID 2143. |
 
-## Publishing and deploying
+### Publishing and deploying
 
 | Criterion | Result | Observed behaviour |
 | --- | --- | --- |
@@ -54,7 +147,7 @@ checkout returned the same previous plan and the same outstanding work.
 | 2.17 | Implemented and verified | Plan-only publication created no attempts. After deployment of `a`, failed and interrupted verification preserved the last confirmation. Failed system and application inspections left services running. The [finalisation tests](#after-activation) covered DNS, fresh backups and migration acknowledgements. |
 | 2.18 | Implemented and verified | On restart the worker held a server request when a neighbouring pin changed. A safe retry preserved a later push. For an explicitly requested generation, a mismatched path blocked activation. Retrying the saved request deployed only `node1.main`. |
 
-## Restoring and reopening a provider
+### Restoring and reopening a provider
 
 | Criterion | Result | Observed behaviour |
 | --- | --- | --- |
@@ -63,7 +156,7 @@ checkout returned the same previous plan and the same outstanding work.
 | 2.21 | Implemented and verified | Local and hosted deployments agreed on the plan, reservations, five target outcomes and previous confirmations. Only `node1.main` was outstanding. After failed verification at provider commit `3e45188b` the library reopened `7sky9w8c` with UID 2444 while the managed checkout was still behind. After fast-forward, resetting `state.json` to the old revision exposed the missing UID and stopped the operation. |
 | 2.22 | Implemented and verified | A lost switch reply left `a.system` outstanding at `xbcir7nr` without an attempt. A hosted publication and deployment of `b.second` preserved the request. Removal of `a` failed until its system deployment succeeded. A local command interrupted at the same point could be repeated. |
 
-### After activation
+#### After activation
 
 Both callers reported that the health checks passed before the next
 step failed. A DNS failure at `vw25np7h` left the hosted request for
@@ -79,7 +172,7 @@ Both attempts left the source running. The third activation consumed
 the fresh snapshot before source clean-up, even though the installed
 output still matched.
 
-### Restoring an earlier plan
+#### Restoring an earlier plan
 
 Two additional checks used the compiled CLI and library fixture.
 Losing UID 2143 stopped `restore 1 --confirm` with `05mznccw` still
@@ -96,7 +189,7 @@ restoration preserved the root file byte for byte. A missing generation
 stopped the command before it displayed any differences. A proposed
 move of the running provider service required a handoff.
 
-### Recovering a provider
+#### Recovering a provider
 
 An unavailable backup destination stopped deployment. Once the
 destination was available, a replacement checkout recovered the
@@ -120,7 +213,7 @@ the archive and registered a garbage collection root. Without the
 archive the CLI listed surviving generations and the worker held the
 affected request.
 
-## How the callers use the library
+### How the callers use the library
 
 The [CLI](../../packages/hostenv-provider/cli.hs) enters
 [provider-core](../../packages/hostenv-provider-core/Hostenv/Provider/Operation.hs)
@@ -141,7 +234,7 @@ worker also uses `repairProfile` before processing queued work.
 uses the planner to resolve missing locks and to check the plan again
 after correcting UIDs.
 
-## Verification environment
+### Verification environment
 
 The checks ran on x86-64 Linux. Both Cabal suites, the
 [focused Nix checks](../../tests/README.md#provider-plans-and-deployment-access),
@@ -157,7 +250,7 @@ used NixOS guests, SSH and deploy-rs. One repeated the move after
 renewing the ticket. These tests used synthetic providers and local
 substitutes for GitLab and public DNS.
 
-## Store paths for this assessment
+### Store paths for this assessment
 
 <details>
 <summary>Temporary generations used in the comparisons</summary>

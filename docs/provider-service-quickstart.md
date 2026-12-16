@@ -96,9 +96,9 @@ Find the service hostname in the `environments` section of
 that will run the service. Deploy from the provider repository.
 [Deploy to your server](provider-quickstart.md#6-deploy)
 
-Commit and push the provider configuration, dependency locks and
-`generated/` files to the branch the service will clone. In
-`generated/state.json`, find your service hostname in `virtualHosts` and
+Commit and push the provider configuration, dependency locks, root `state.json`
+and `generated/` files to the branch the service will clone. In
+`state.json`, find your service hostname in `virtualHosts` and
 note the corresponding `userName`. This is the Linux account Hostenv
 created to run the service.
 
@@ -157,7 +157,7 @@ the provider branch so Hostenv can save changes there.
 
 Select **Connect repository**. Hostenv clones the configured branch into
 the service account's home directory at `.local/share/hostenv-provider`.
-The branch needs the `generated/state.json` and `generated/plan.json`
+The branch needs the `state.json` and `generated/plan.json`
 files from step 2. For an existing provider, use the files from the last
 deployment so Hostenv keeps the existing environment accounts.
 
@@ -202,8 +202,14 @@ plan and push any changes to the provider branch.
 [Provider server and SSH settings](provider-reference.md#nodes-and-environment-placement)
 
 If Hostenv pushed the key, pull the reviewed commit onto your workstation.
-From the directory containing the provider’s `flake.nix`, preview the
-changes with `nix run .#hostenv-provider -- plan --dry-run`. Check that
+Run the following commands from the directory containing the provider’s
+`flake.nix`. If the root `state.json` is missing,
+[recover the latest reservations](provider-reference.md#recover-a-provider)
+before continuing. Compare the plan, locks and reservations with the last
+deployment. To select that plan as the first generation in a fresh checkout,
+run `nix run .#hostenv-provider -- adopt`.
+
+Preview the changes with `nix run .#hostenv-provider -- plan --dry-run`. Check that
 the key appears on the intended servers. Resolve any unexpected changes,
 such as a site moving to another server. Then run this once in the same
 directory to [deploy to all servers](provider-reference.md#planning-and-deployment).

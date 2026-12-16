@@ -39,7 +39,7 @@ import Hostenv.Provider.Fingerprint (reviewToken)
 import Hostenv.Provider.UI.Access (AccessNotice(..), hostKeysPage)
 import Hostenv.Provider.Repo (withQueueChanges)
 import Hostenv.Provider.Project (PinnedProject(..), addProjectFlow, loadPinnedProjects, registerPinnedProject, setupProviderWebhook)
-import Hostenv.Provider.Publication (publicationStatus, repositoryStatus)
+import Hostenv.Provider.Publication (recentProgress, publicationStatus, repositoryStatus)
 import Hostenv.Provider.Migration (Change(..), ReviewedChange, reviewedChangeState, prepareChange, publishChange, clearSetupError)
 import Hostenv.Provider.Service (GitlabSecrets(..))
 import Hostenv.Provider.UI.Helpers (respondHtml, respondHtmlWithHeaders, respondRedirect)
@@ -116,6 +116,7 @@ handleIndex cfg (AccessSetup monitor _ _) req respond = do
           projects <- withDb cfg (\conn -> loadProjects conn)
           pins <- loadPinnedProjects cfg
           waiting <- projectAccess cfg monitor
+          progress <- recentProgress cfg
           publication <- publicationStatus cfg
           handoff <- sourceHandoffStatus cfg
           webhookUpdates <- pendingWebhookUpdates cfg
@@ -136,7 +137,7 @@ handleIndex cfg (AccessSetup monitor _ _) req respond = do
               "SELECT e.id, e.generation, p.org || '/' || p.project, e.cancelled_destination FROM webhook_events e \
               \JOIN projects p ON p.id = e.project_id WHERE e.generation = e.move_review_generation AND e.cancelled_destination IS NOT NULL"
             pure (fleet, project, notices, moves, Just (hook == [Only True]))
-          respondHtml respond status200 (indexPage cfg sess projects pins waiting publication handoff webhookUpdates repository providerHook fleet project notices moves)
+          respondHtml respond status200 (indexPage cfg sess projects pins waiting progress publication handoff webhookUpdates repository providerHook fleet project notices moves)
 
 handleDeploymentAction :: AppConfig -> Wai.Request -> (Wai.Response -> IO a) -> IO a
 handleDeploymentAction cfg req respond = do

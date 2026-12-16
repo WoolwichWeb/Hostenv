@@ -75,6 +75,8 @@ import System.Posix.Files (getSymbolicLinkStatus, setFileMode)
 import System.Timeout (timeout)
 import Text.Read (readMaybe)
 
+import qualified Hostenv.Provider.Decision as D
+import qualified Hostenv.Provider.DeployVerification as Verify
 import Hostenv.Provider.Command (commandErrorText, runCommand)
 import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..), appWorkDir)
 import Hostenv.Provider.DB (withDb, queueIsOpen)
@@ -135,41 +137,36 @@ deploymentReady access job = access.queueOpen && not (null job.required) &&
     connected target (Server conn _ Connected _) = target == conn
     connected _ _ = False
 
-instance A.FromJSON Connection where
-  parseJSON = A.withObject "node connection" $ \o ->
-    Connection "" <$> o A..: "hostname" <*> o A..:? "sshOpts" A..!= []
-
-readConnections :: Bool -> AppConfig -> IO (Either Text [Connection])
-readConnections includeDiscovery cfg = do
+readConnections :: Maybe D.Targets -> AppConfig -> IO (Either Text [Connection])
+readConnections targets cfg = do
   result <- A.eitherDecodeFileStrict' cfg.appWebhookConfig.whPlanPath
   pure $ either (Left . ("Could not read deployment connections from generated/plan.json. " <>) . T.pack) Right $
-    result >>= parseEither (planConnections includeDiscovery)
+    result >>= parseEither (planConnections targets)
 
-planConnections :: Bool -> A.Value -> Parser [Connection]
-planConnections includeDiscovery = A.withObject "deployment plan" $ \o -> do
+-- Without a pending request the page lists the configured servers.
+planConnections :: Maybe D.Targets -> A.Value -> Parser [Connection]
+planConnections targets = A.withObject "deployment plan" $ \o -> do
   hostname <- o A..: "hostenvHostname"
   user <- o A..:? "deployUser" A..!= "deploy"
   nodes <- o A..: "nodes" :: Parser A.Object
   connections <- o A..:? "nodeConnections" A..!= KM.empty
-  let discovery = if includeDiscovery then KM.keys connections else []
-  forM (sort (nub (KM.keys nodes <> discovery))) $ \key -> do
-    let name = K.toText key
-    conn <- traverse A.parseJSON (KM.lookup key connections)
-    let connection = fromMaybe (Connection name (name <> "." <> hostname) []) conn
-    pure connection { node = name, destination = user <> "@" <> connection.destination }
+  let inventory = sort (map K.toText (KM.keys nodes))
+      required request = D.inspectionNodes request inventory (map K.toText (KM.keys connections))
+  forM (maybe inventory required targets) $ \name -> do
+    conn <- maybe (pure (Verify.defaultNodeConnection hostname name)) (Verify.parseNodeConnection hostname name)
+      (KM.lookup (K.fromText name) connections)
+    pure (Connection name (user <> "@" <> conn.hostname) conn.sshOpts)
 
 -- Save the exact connections that need approval while the proposed worktree
 -- is available. The SSH page can review them without checking out the plan.
 fleetHostKeysToApprove :: AppConfig -> IO (Either Text (Maybe Text))
-fleetHostKeysToApprove cfg = projectHostKeysToApprove cfg []
+fleetHostKeysToApprove cfg = projectHostKeysToApprove cfg D.WholeFleet
 
--- An empty target list denotes a fleet deployment. Save all the required
--- connections, including ones that worked on the first attempt.
-projectHostKeysToApprove :: AppConfig -> [Text] -> IO (Either Text (Maybe Text))
+-- Save every required connection so a retry also checks the ones that
+-- worked on the first attempt.
+projectHostKeysToApprove :: AppConfig -> D.Targets -> IO (Either Text (Maybe Text))
 projectHostKeysToApprove cfg targets = runExceptT $ do
-  connections <- ExceptT (readConnections True cfg)
-  nodes <- if null targets then pure [] else ExceptT (readConnections False cfg)
-  let required = [conn | conn <- connections, null targets || conn.node `elem` targets || conn `notElem` nodes]
+  required <- ExceptT (readConnections (Just targets) cfg)
   pending <- lift $ mapConcurrently (\conn -> do
     result <- ssh cfg conn []
     pure $ case result of
@@ -187,7 +184,7 @@ decodePendingConnections raw =
 
 reviewConnections :: AppConfig -> IO (Either Text ([Connection], [Waiting]))
 reviewConnections cfg = withDb cfg $ \conn -> do
-  current <- readConnections False cfg
+  current <- readConnections Nothing cfg
   let repo = cfg.appRepository
   fleet <- query conn "SELECT pending_ssh::text FROM provider_branch_deployment WHERE (provider_url, provider_branch) = (?, ?) AND pending_ssh IS NOT NULL" (repo.url, repo.branch)
   projects <- query_ conn "SELECT e.id, p.org || '/' || p.project, e.pending_ssh::text FROM webhook_events e JOIN projects p ON p.id = e.project_id WHERE e.waiting_for_host_key ORDER BY e.id"
@@ -417,7 +414,7 @@ deploymentIdentity cfg = identityIO $ runExceptT $ do
   if linked
     then ManagedIdentity <$> ExceptT (readPublicIdentity key)
     else do
-      nodes <- ExceptT (readConnections False cfg)
+      nodes <- ExceptT (readConnections Nothing cfg)
       when (null nodes) $
         throwE "Generate the provider plan with at least one deployment node before setting up a deployment key."
       settings <- ExceptT $

@@ -239,30 +239,33 @@ stop the service before editing the clone or deploying by hand.
 
 ### Planning and deployment
 
-Run the following commands in the provider Git checkout. Choose the
-installation that will publish and deploy for this provider. A clone
-without the local installation records can preview changes.
+Work in the provider Git checkout as its owner. Before deploying from
+another machine, make sure you have the latest reservations and locks.
+Coordinate with anyone else who might deploy, including the operator
+of the hosted worker. Hostenv locks each checkout separately.
+
+If the provider uses Git submodules, run
+`git submodule update --init --recursive` from the repository root.
+Check any local edits before updating. The service checks out the pinned
+commits in its managed worktrees. Its account needs read access to each
+submodule.
 
 - For a **new fleet**, run `nix run .#hostenv-provider -- initialise`.
   This creates an empty `state.json`. Stage new configuration files and
   encrypted secrets with Git so Nix can read them.
-- To **upgrade an existing provider**, compare the plan, locks and
-  reservations with your last deployment. Run
-  `nix run .#hostenv-provider -- adopt` on the publishing machine. This
-  imports accounts from `generated/state.json` once, combines them with
-  any existing reservations in `state.json` and stages the root file.
-  If the checkout contains a plan, Hostenv selects it as the first
-  generation with the existing locks. Adoption leaves the servers
-  untouched. Resolve any conflicting claims before retrying. If you lost
-  a machine or its records, follow [Recover a provider](#recover-a-provider)
+- To **adopt an existing provider**, compare the plan, locks and root
+  `state.json` with your last deployment. Run
+  `nix run .#hostenv-provider -- adopt` on the publishing machine.
+  Hostenv checks that accounts in the plan have the reserved names and
+  UIDs. It stages the reservations and selects the existing plan with
+  its locks as the first generation. Adoption leaves the servers untouched.
+  If the reservations are missing, [recover the provider](#recover-a-provider)
   first.
-
-Run these commands as the Unix user that owns the publishing checkout.
-Hostenv keeps the local installation ID under
-`$XDG_STATE_HOME/hostenv-provider/checkouts` (by default,
-`~/.local/state/hostenv-provider/checkouts`). A hosted worker uses the
-service account's installation ID. Copying the Git repository alone
-does not transfer deployment control.
+- For a **fresh clone** of an up-to-date provider, check that the root
+  `state.json` and dependency locks match the last publication. If
+  `generated/plan.json` is present, the first publication imports it
+  as the starting generation. You can then deploy from this checkout
+  with your usual SSH and signing keys.
 
 Choose one of the following commands to preview a plan, publish it
 without deploying, or prepare and deploy in a single operation.
@@ -281,9 +284,11 @@ decrypted secrets outside these files. Anyone on the machine can read
 the Nix store.
 
 To inspect the exact source before deploying, prepare a generation.
-Hostenv prints its identifier and read-only store path, then shows
-which files and placements would change. The checkout and selected
-generation keep their current reservations until publication.
+Hostenv shows which files and placements would change and prints the
+generation identifier and read-only store path. The checkout and selected
+generation keep their current reservations until publication. In a fresh
+clone with an existing plan, Hostenv first selects that plan for comparison.
+The generation you prepare remains unselected until you deploy it.
 
 ```sh
 nix run .#hostenv-provider -- deploy --prepare-only
@@ -302,6 +307,12 @@ you can use the same identifier to deploy to another server. Each command
 checks that the changes can be made within its requested scope. For a
 single application, replace `--node node-a` with `--environment PROFILE`.
 
+An application deployment checks the installed system, activates the
+application and runs its health checks. If an earlier server deployment
+failed during DNS configuration or migration, repeat that wider deployment
+to finish it. The service keeps its previous confirmation until that work
+succeeds. The CLI reports only the checks it ran.
+
 Before publication, a change to the provider branch, revision, selection,
 reservations or locks requires a fresh comparison. Check the reported
 differences and prepare the generation again. After an interruption,
@@ -313,7 +324,6 @@ environment accounts across deployments.
 | File | What it records |
 | --- | --- |
 | `state.json` | Latest account names, UIDs and hostname reservations, including retired accounts. Commit this file and back it up with the locks. |
-| `generated/state.json` | Copy for the generated deployment flake. Hostenv refreshes it from the root file when planning. |
 | `generated/plan.json` | The servers and environments to deploy. Keeping the last valid plan also lets Hostenv check which environments were assigned to a server you remove. |
 | `generated/flake.nix` | The deployment configuration Hostenv generates. |
 | `flake.lock` and `generated/flake.lock` | For ordinary Nix flake inputs, the provider's locked inputs and the application revisions used for deployment, respectively. |
@@ -324,24 +334,26 @@ and remove accounts for environments you have retired. If the command
 reports a failure, check which stages completed before retrying.
 [Troubleshoot a failed deployment](#a-plan-or-deployment-failed)
 
-Keep `.hostenv-provider/` out of Git. The files under its `results/`
-directory record activation, verification and the last confirmed generation
-for each target. Publishing a plan alone leaves those results unchanged.
-If verification fails, compare the attempted `generation` with `confirmed`.
-A check can fail even when its settings allow deployment to continue.
-After an interruption, retry the same deployment scope. Hostenv checks the
-installed profile over SSH before repeating work. If activation succeeded
-and the expected path is installed, it resumes verification. If the retry
-takes a fresh migration backup, it runs the destination's activation
-script again to restore that backup before retiring the source.
-When a successful system deployment removes an account, its previous
-result moves to `.hostenv-provider/retired/`.
+Keep `.hostenv-provider/` out of Git. It holds the Nix profile and any
+generations prepared for review. Save the CLI output if you need a
+record of past deployments. The hosted worker saves each attempt in
+PostgreSQL. **Projects** shows recent events under **Deployment status**.
+
+If a command stops during deployment, check its output for the last
+completed step. Repeat the command with the same targets. Hostenv
+inspects the installed profiles over SSH before it stops services.
+A local command can repeat activation. The worker can resume verification
+when it recorded a successful activation and the expected profile is
+still installed. A fresh migration backup always requires activation
+to restore the new snapshot.
 
 #### Recover a provider
 
-If publication stops, read `.hostenv-provider/publication.json` for the
-previous and proposed paths, completed writes and next step. Run
-`git status` and compare the working files with the selected generation.
+Hostenv completes any configured backup, selects the generation, checks
+the profile and copies its reservations into the checkout's `state.json`.
+It then saves the locks and generated files and stages the changes.
+A failure can leave the new plan selected before all files are saved.
+Run `git status --short` and compare the working files with the selection.
 For example, on a native provider use the following commands.
 
 ```sh
@@ -353,14 +365,14 @@ diff -u "$selected/generated/flake.lock" generated/flake.lock
 ```
 
 For Tack, compare `.tack/pins.toml` and `.tack/pins.lock.json` instead of
-the two flake locks. Also compare with the candidate named in the journal.
+the two flake locks. Check `git diff` and `git diff --cached` for local edits.
 On first publication use the initial records or backup for comparison.
 A `diff` exit status of 1 means the files differ. A higher status means the
 comparison failed.
 
-Keep new reservations in the checkout's `state.json` even if publication
-stopped before the profile switched. If a checkout reset removed a known
-allocation, Hostenv names the missing UID or hostname and the generation
+Keep all reservations in the checkout's `state.json`. If a switch succeeded
+before the copy or a checkout reset removed a known allocation, Hostenv
+names the missing UID or hostname and the generation
 that recorded it. Compare that generation's `state.json` with your backup
 and use `recover` below to review and restore the missing reservations.
 Once the reservations and locks are in order, check `plan --dry-run`
@@ -378,19 +390,18 @@ printf '%s\n' "$generation"
 nix copy --to file:///mnt/backup/cache "$generation"
 ```
 
-If a link in `.hostenv-provider/` breaks, run the following command in
-the publishing checkout. It verifies the recorded store path before
-recreating a missing link. To let Hostenv fetch a missing path from the
-cache above, set `HOSTENV_PROVIDER_ARCHIVE` to the cache URL.
+If a profile link breaks, run `hostenv-provider repair` in the provider
+checkout. If only the `provider-plan` link is missing, Hostenv verifies
+the newest numbered generation before selecting it again. To fetch a
+missing store path from your backup, supply the cache URL.
 
 ```sh
 HOSTENV_PROVIDER_ARCHIVE=file:///mnt/backup/cache hostenv-provider repair
 ```
 
-You can also run `hostenv-provider repair` without a cache. Planning and
-deployment make the same repairs automatically. A dry run reports a
-missing selection without changing it. If a switch was interrupted,
-check the paths in `publication.json` before restoring the link.
+Planning and deployment make the same repairs automatically. A dry run
+reports a missing selection without changing it. After an interrupted
+switch, check which store path the profile selects before repairing it.
 
 The newest generation may contain reservations made after the selected
 plan. If it is missing, Hostenv stops allocation and lists the generations
@@ -398,7 +409,7 @@ it can still read. Restore the exact path from the cache. If the selected
 generation itself was lost, you can also recover from its reservation
 backup. Set `HOSTENV_PROVIDER_BACKUP` to the original backup directory and
 run `hostenv-provider recover`. Hostenv checks that the backup belongs to
-this installation and generation, then combines its reservations with
+this checkout and generation, then combines its reservations with
 those in the surviving generations. Review the placements, accounts and
 locks before repeating the command with `--confirm`. This selects a new
 generation with the reviewed plan.
@@ -412,9 +423,10 @@ hostenv-provider repair --remove 2 --confirm
 ```
 
 The second command checks the link again and removes it only if it is
-still broken and unused. If an outstanding request or a confirmed
-deployment needs a missing generation, restore the exact path from
-the archive. The reservation backup alone cannot supply the source
+still broken and the profile can be read without it. Before doing this in
+a managed checkout, check the hosted deployment history. If an outstanding
+request or a confirmed deployment needs that generation, restore the exact
+path from the archive. The reservation backup alone cannot supply the source
 used for that deployment.
 
 On a replacement machine, restore the latest `state.json` from backup.
@@ -431,9 +443,13 @@ Without an archive, run `hostenv-provider recover` in the provider checkout.
 If the plan is missing, Hostenv evaluates the tracked configuration using
 the restored reservations. If a lock is missing, the preview shows the
 revisions Hostenv resolved in a temporary checkout. Compare those revisions
-and the proposed placements, UIDs and hostnames with your records. Include
-retiring servers and restore any missing reservations for retired accounts
-from backup. Those accounts may have disappeared from the servers.
+and the proposed placements, UIDs and hostnames with your records. The
+preview shows where each environment's CNAME record points or whether
+the record is missing. If the destination differs from the proposed
+server, check whether a move is still in progress before confirming.
+
+Include retiring servers and restore any missing reservations for retired
+accounts from backup. Those accounts may have disappeared from the servers.
 
 Resolve unreachable servers and conflicting assignments before confirming.
 Check the source and destination of each outstanding migration. Use
@@ -442,8 +458,8 @@ name in the plan. The name and UID must match the reservation. For an
 unrelated account, supply `--unmanaged node-a=account` with its actual
 server and account names. Repeat the command with `--confirm`, review the
 restored files and run `plan`. If the profile was lost, Hostenv selects
-a generation containing the plan you reviewed. Deployment results and
-pending requests come from the installation's deployment history.
+a generation containing the plan you reviewed. The hosted service keeps
+its deployment history and pending requests in PostgreSQL.
 
 To compare a retained generation with the current plan, run
 `nix run .#hostenv-provider -- restore 1`, replacing `1` with the number in
@@ -452,17 +468,23 @@ placements and locks. If the earlier plan would remove a server, Hostenv
 checks its accounts against the current reservations. Keep the server in
 the plan until its [retirement](#retiring-or-removing-a-node) is complete.
 
-Repeat with `--confirm` to create and select a new generation with the
-earlier configuration and the current reservations from `state.json`.
-Hostenv reports the new generation and leaves the checkout, servers and
-deployment results unchanged. To deploy that configuration, use the
+At the terminal, answer `yes` to select the earlier configuration with
+the current reservations. Press Enter to cancel. If the selection or
+reservations change while you review them, run the command again.
+
+Use `restore 1 --dry-run` to compare without a prompt. With redirected
+input or output, `restore 1` also only shows the comparison. For unattended
+use, `restore 1 --confirm` accepts the comparison made during that run.
+A previous preview does not fix the inputs for this command.
+
+Hostenv reports the selected generation and leaves the checkout, servers
+and deployment results unchanged. To deploy that configuration, use the
 `deploy --generation` command printed by `restore`. A plain `deploy`
 prepares a new plan from the checkout.
 
-If the switch was interrupted, compare the output of
-`readlink -f .hostenv-provider/provider-plan` with the paths in
-`.hostenv-provider/publication.json`. Repeating the restore checks which
-generation was selected before trying to switch again.
+After an interrupted switch, run `readlink -f .hostenv-provider/provider-plan`
+and repeat the comparison. Selecting the same configuration and reservations
+again keeps the same generation.
 
 A service move requires a [handoff](provider-service-reference.md#move-or-remove-the-provider-service).
 
@@ -617,6 +639,10 @@ nix run .#hostenv-provider -- deploy --migration-source ENVIRONMENT=NODE
 If verification fails while the source is still running, a retry can take
 a new backup. Hostenv runs the destination environment's activation script
 again to process that backup, even if the package has not changed.
+Before retiring the source, Hostenv checks that the destination consumed
+the restore plan and recorded the requested snapshot. For example, a
+backup named `drupal-migrate` has its receipt in
+`~/.local/state/hostenv/restored/drupal` in the destination account.
 
 The Drupal, Laravel and PHP application scripts keep an existing database.
 If the destination already has data and the script cannot confirm that it
@@ -650,7 +676,14 @@ moved and the old accounts have been removed.
 
 A retiring node remains managed and reachable for migration and clean-up, but Hostenv will not schedule new environments onto it.
 
-Hostenv performs additional checks before allowing a node to disappear from the inventory. If it refuses the change, restore the node to `provider.nodeSystems`, complete the required migration or clean-up, and try again.
+If an active environment's CNAME record still points to the node, Hostenv
+blocks removal. Restore the node to `provider.nodeSystems`, complete the
+move and try again. If a DNS lookup fails, restore DNS access and retry.
+
+For a retired environment, Hostenv warns you if a hostname reserved
+under the provider's domain still points to the departing node. You can
+remove the node. Check the CNAME record and delete it if it is no longer
+needed. Keep the UID and hostname in `state.json`.
 
 ### DNS and HTTPS during deployment
 
@@ -844,7 +877,11 @@ Use these options when a deployment needs an explicit operator decision.
 - `--skip-migrations ENV` deliberately skips migration for an environment for that run. Hostenv preserves the source rather than finalising its removal.
 - `--skip-verification` bypasses post-deployment verification checks.
 - `--ignore-migration-errors` continues after migration errors and may deploy with stale data. Use it only when you have deliberately accepted that risk.
-- `--node NODE` restricts deployment to one node. It is useful for ordinary node-scoped work, but not for migrations that need another node to participate.
+- `--node NODE` restricts activation to one server. Hostenv still needs SSH
+  access to the other servers to check for accounts, runtime files and
+  unfinished moves. If a move or removal is outstanding, review the full
+  plan and run `nix run .#hostenv-provider -- deploy` without `--node`.
+  This also applies if you have already published the plan.
 
 During recovery, keep both nodes in `provider.nodeSystems` and retain
 the saved state and environment accounts. Rerun `deploy` across all

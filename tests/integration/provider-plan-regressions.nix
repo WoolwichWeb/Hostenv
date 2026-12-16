@@ -66,7 +66,7 @@ let
   });
   providerRoot = pkgs.runCommand "provider-plan-regression-root" { } ''
     mkdir -p "$out/generated"
-    cp ${stateFile} "$out/generated/state.json"
+    cp ${stateFile} "$out/state.json"
     cp ${lockFile} "$out/flake.lock"
     # A stale or malformed plan must never be an input to planning.
     printf 'deliberately not JSON\n' > "$out/generated/plan.json"

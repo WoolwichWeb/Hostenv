@@ -52,8 +52,8 @@ pkgs.runCommand "provider-acme-cli" { nativeBuildInputs = cli.runtimeInputs; } '
   }
   JSON
   printf '{}\n' > generated/flake.nix
-  printf '{"fresh-prod":{"userName":"fresh-prod","uid":3000,"virtualHosts":[]}}\n' > generated/state.json
-  cp generated/state.json "$TMPDIR/state.json"
+  printf '{"fresh-prod":{"userName":"fresh-prod","uid":3000,"virtualHosts":[]}}\n' > state.json
+  cp state.json "$TMPDIR/state.json"
 
   cat > "$TMPDIR/bin/nix" <<'SH'
   #!${pkgs.runtimeShell}
@@ -159,7 +159,7 @@ pkgs.runCommand "provider-acme-cli" { nativeBuildInputs = cli.runtimeInputs; } '
   }
   assert_unchanged() {
     cmp "$TMPDIR/plan.json" generated/plan.json
-    cmp "$TMPDIR/state.json" generated/state.json
+    cmp "$TMPDIR/state.json" state.json
   }
 
   # The command being tested is the real provider CLI. Its external commands
@@ -269,7 +269,7 @@ pkgs.runCommand "provider-acme-cli" { nativeBuildInputs = cli.runtimeInputs; } '
   run_deploy
   ! grep -qx CERTIFICATE "$EVENT_LOG"
   cmp "$TMPDIR/plain-plan.json" generated/plan.json
-  cmp "$TMPDIR/state.json" generated/state.json
+  cmp "$TMPDIR/state.json" state.json
 
   touch "$out"
 ''

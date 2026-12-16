@@ -51,7 +51,7 @@ cat >flake.nix <<'NIX'
       });
       module = import ./module/value.nix;
     };
-    state = if builtins.pathExists ./generated/state.json then builtins.fromJSON (builtins.readFile ./generated/state.json) else {};
+    state = if builtins.pathExists ./state.json then builtins.fromJSON (builtins.readFile ./state.json) else {};
     output = {
       plan = builtins.toFile "plan.json" (builtins.toJSON plan);
       state = builtins.toFile "state.json" (builtins.toJSON (state // {
@@ -62,7 +62,7 @@ cat >flake.nix <<'NIX'
         {
           inputs.parent.url = "path:..";
           outputs = {self,parent}: {
-            deploy.nodes = if import (parent + /value.nix) == "invalid" then throw "Invalid saved deployment" else {a.profiles.system.path={outPath="/nix/store/system";}; a.profiles.first.path={drvPath="checked";outPath="/nix/store/first";}; b.profiles.second.path={drvPath="checked";outPath="/nix/store/second";}; b.profiles.first.path={drvPath="checked";outPath="/nix/store/first";};};
+            deploy.nodes = if import (parent + /value.nix) == "invalid" then throw "Invalid saved deployment" else {a.profiles.system.path={outPath=if import (parent + /value.nix) == "system" then "/nix/store/new-system" else "/nix/store/system";}; b.profiles.system.path={outPath="/nix/store/system";}; a.profiles.first.path={drvPath="checked";outPath="/nix/store/first";}; b.profiles.second.path={drvPath="checked";outPath="/nix/store/second";}; b.profiles.first.path={drvPath="checked";outPath="/nix/store/first";};};
             saved = import (parent + /value.nix);
           };
         }
@@ -98,7 +98,13 @@ exit 7
 SH
 cat >> "$fixture/bin/nix" <<'SH'
 if [[ $1 == run && $2 == *'#deploy-rs' ]]; then
+  if [[ ${INTERRUPT_AT:-} == before ]]; then kill -KILL "$PPID"; exit 1; fi
   echo "$*" >>"$TEST_DIR/calls"
+  if [[ ${INTERRUPT_AT:-} == after ]]; then
+    touch "$TEST_DIR/installed"
+    kill -KILL "$PPID"
+    exit 1
+  fi
   path=${2#path:}
   path=${path%%\?*}
   while [[ -e "$TEST_DIR/hold" ]]; do sleep .1; done
@@ -128,21 +134,22 @@ if [[ "${4:-}" == */deployment && -e "$TEST_DIR/prune" ]]; then
   "$REAL_STORE" --delete "$2"
   exit 1
 fi
-if [[ "${4:-}" == */publishing && -e "$TEST_DIR/stop-before" ]]; then
+exec "$REAL_STORE" "$@"
+SH
+cat >> "$fixture/bin/nix-env" <<'SH'
+if [[ -n ${FAIL_SWITCH:-} ]]; then echo 'Fixture prevented profile selection' >&2; exit 1; fi
+"$REAL_ENV" "$@"
+if [[ -e "$TEST_DIR/stop-before" ]]; then
   next=$(cat "$TEST_DIR/stop-before")
   mkdir -p "$(dirname "$next")"
   printf '\n' >> "$next"
 fi
-if [[ "${4:-}" == */publishing && -e "$TEST_DIR/reset-on-retry" ]]; then
+if [[ -e "$TEST_DIR/reset-on-retry" ]]; then
   git restore --source=HEAD --staged --worktree .
 fi
-if [[ "${4:-}" == */publishing && -e "$TEST_DIR/interrupt" ]]; then
+if [[ -e "$TEST_DIR/interrupt" ]]; then
   printf '\n' >>flake.lock
 fi
-exec "$REAL_STORE" "$@"
-SH
-cat >> "$fixture/bin/nix-env" <<'SH'
-"$REAL_ENV" "$@"
 if [[ -e "$TEST_DIR/after-switch" ]]; then
   echo "Fixture lost the profile switch reply" >&2
   exit 1
@@ -150,10 +157,15 @@ fi
 SH
 cat >> "$fixture/bin/dig" <<'SH'
 echo "$*" >> "$TEST_DIR/dns"
-if [[ -e "$TEST_DIR/dns-fail" ]]; then
+if [[ -e "$TEST_DIR/dns-fail" || ( -n ${FAIL_FIRST_DNS:-} && $* == *first.hosting.test* ) ]]; then
   echo ';; ->>HEADER<<- opcode: QUERY, status: SERVFAIL, id: 1'
 else
   echo ';; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 1'
+  if [[ -e "$TEST_DIR/dns-ready" && " $* " == *' NS '* ]]; then
+    echo 'hosting.test. 60 IN NS ns1.hosting.test.'
+  elif [[ -e "$TEST_DIR/dns-ready" && $* == *first.hosting.test* ]]; then
+    echo "first.hosting.test. 60 IN CNAME ${DNS_NODE:-a}.hosting.test."
+  fi
   if [[ -e "$TEST_DIR/dns-old" && $* == *first.hosting.test* ]]; then
     echo 'first.hosting.test. 60 IN CNAME lost.hosting.test.'
   fi
@@ -164,17 +176,29 @@ script=$(cat)
 echo "$*" >>"$TEST_DIR/ssh"
 case "$* $script" in
   *HOSTENV_RUNTIME_PROBE*) exit 0 ;;
+  *hostenv-check-restore*)
+    if [[ ${BAD_RECEIPT:-} == missing ]]; then echo 'No snapshot receipt' >&2; exit 1; fi
+    if [[ ${BAD_RECEIPT:-} == stale ]]; then echo 0000000000000000; exit 0; fi
+    test ! -e "$TEST_DIR/restore-plan"
+    cat "$TEST_DIR/consumed" ;;
   *hostenv-check-profile*)
-    if [[ -n ${RETIRING_ACCOUNT:-} ]]; then echo inspect >>"$TEST_DIR/retry-events"; fi
+    if [[ -n ${RETIRING_ACCOUNT:-} ]]; then
+      case "$* $script" in
+        *hostenv-check-profile*system*) echo system ;;
+        *hostenv-check-profile*first*) echo first ;;
+        *hostenv-check-profile*retiring*) echo retiring ;;
+      esac >>"$TEST_DIR/retry-events"
+    fi
     if [[ -n ${FAIL_APPLICATION_INSPECTION:-} && "$* $script" == *hostenv-check-profile*first* ]]; then
       echo "Application inspection failed" >&2
       exit 255
     fi
-    if [[ -n ${FAIL_SYSTEM:-} ]]; then
+    if [[ -n ${FAIL_INSPECTION:-} ]]; then
       echo "System inspection failed" >&2
       exit 255
     fi
     echo "$script" >> "$TEST_DIR/inspected"
+    if [[ $script == *hostenv-check-profile*system* ]]; then echo "${SYSTEM_OUTPUT:-/nix/store/system}"; exit 0; fi
     if [[ -f $TEST_DIR/installed ]]; then echo /nix/store/first; else echo absent; fi ;;
   *"loginctl enable-linger"*) echo rollback >>"$TEST_DIR/retry-events" ;;
   *"loginctl disable-linger"*)
@@ -235,6 +259,74 @@ reject() {
   cat "$fixture/log"
 }
 selected=.hostenv-provider/provider-plan
+
+# A reservation can outlive both plans. Only query names in the provider's
+# domain, and keep the reservation when a retired name still points to a.
+(
+  git clone -q . "$fixture/retired-dns"
+  cd "$fixture/retired-dns"
+  git -c protocol.file.allow=always submodule update --init
+  "$cli" initialise
+  "$cli" plan
+  echo '"retiring"' >value.nix
+  "$cli" plan
+  jq -e '.environments | keys == ["second"]' "$selected/generated/plan.json"
+  jq '.first.virtualHosts += ["First.Hosting.Test.", "first.otherhosting.test"]' state.json >tmp
+  mv tmp state.json
+  echo '"omit"' >value.nix
+  touch "$fixture/fleet"
+  : >"$fixture/dns"
+  "$cli" plan --dry-run 2>"$fixture/warnings"
+  test "$(grep -Fc 'first.hosting.test CNAME' "$fixture/dns")" -eq 1
+  if grep -E 'first\.(example|otherhosting)\.test' "$fixture/dns"; then fail 'Queried an unrelated domain'; fi
+  if grep -F first.hosting.test "$fixture/warnings"; then fail 'Warned about an absent record'; fi
+  FAIL_FIRST_DNS=1 reject plan
+  grep -F first.hosting.test "$fixture/log" | grep -F SERVFAIL
+  jq -e '.nodes | has("a")' "$selected/generated/plan.json"
+  touch "$fixture/dns-ready"
+  "$cli" plan 2>"$fixture/warnings"
+  grep -F first.hosting.test "$fixture/warnings" | grep -F a.hosting.test
+  jq -e '.nodes | keys == ["b"]' "$selected/generated/plan.json"
+  jq -e '.first.uid == 2000 and (.first.virtualHosts | index("First.Hosting.Test."))' state.json
+  cmp state.json "$selected/state.json"
+  rm "$fixture/fleet"
+  git commit -qam 'Remove server a.'
+  git clone -q . "$fixture/retired-recovery"
+  cd "$fixture/retired-recovery"
+  git -c protocol.file.allow=always submodule update --init
+  rm generated/plan.json
+  cp state.json "$fixture/claims"
+  EMPTY_DESTINATION=1 "$cli" recover 2>"$fixture/warnings"
+  grep -F first.hosting.test "$fixture/warnings" | grep -F a.hosting.test
+  rm "$fixture/dns-ready"
+  EMPTY_DESTINATION=1 "$cli" recover 2>"$fixture/warnings"
+  if grep -F first.hosting.test "$fixture/warnings"; then fail 'Warned after removing the record'; fi
+  FAIL_FIRST_DNS=1 reject recover --confirm
+  grep -F first.hosting.test "$fixture/log" | grep -F SERVFAIL
+  cmp "$fixture/claims" state.json
+  test ! -e "$selected"
+)
+
+# Show where DNS actually points, even when both servers are in the fleet.
+(
+  git clone -q . "$fixture/active-dns"
+  cd "$fixture/active-dns"
+  git -c protocol.file.allow=always submodule update --init
+  "$cli" initialise
+  "$cli" plan
+  touch "$fixture/dns-ready"
+  for destination in a b; do
+    : >"$fixture/dns"
+    DNS_NODE=$destination "$cli" recover >"$fixture/dns-preview"
+    grep -F 'first on a' "$fixture/dns-preview" | grep -F first.hosting.test | grep -F "$destination.hosting.test"
+    grep -F 'second on b' "$fixture/dns-preview" | grep -F second.hosting.test | grep -Fi 'no CNAME'
+    test "$(grep -Fc 'first.hosting.test CNAME' "$fixture/dns")" -eq 1
+  done
+  rm "$fixture/dns-ready"
+  "$cli" recover >"$fixture/dns-preview"
+  grep -F 'first on a' "$fixture/dns-preview" | grep -F first.hosting.test | grep -Fi 'no CNAME'
+)
+
 # Interrupt a first publication and a replacement after each individual
 # write. Changing the next file forces the comparison to fail before it
 # can be replaced.
@@ -255,32 +347,22 @@ for prior in first replacement; do
       reject deploy --environment first
       grep -F "concurrent edit to $next" "$fixture/log"
       test ! -e "$fixture/calls"
-      if [[ $prior == first ]]; then test ! -e "$selected"; else test "$(readlink -f "$selected")" = "$before"; fi
+      if [[ $prior == replacement ]]; then test "$(readlink -f "$selected")" != "$before"; fi
       jq -e '.reserved.uid==10042' state.json
-      cmp state.json .hostenv-provider/publishing/state.json
-      test ! -e .hostenv-provider/reservations.json
-      jq -e --arg next "$next" '.next==$next and (.completed | index("state.json")!=null)' .hostenv-provider/publication.json
+      cmp state.json "$selected/state.json"
+      test ! -e .hostenv-provider/publishing
+      test ! -e .hostenv-provider/publication.json
       rm "$fixture/stop-before"
       if [[ $prior == first ]]; then rm "$next"; fi
       echo '{}' >extra.nix
-      if [[ $prior == first ]]; then
-        touch "$fixture/dns-fail"
-        reject plan
-        grep -F 'DNS could not be checked' "$fixture/log"
-        test ! -e "$selected"
-        rm "$fixture/dns-fail"
-      fi
-      "$cli" plan >"$fixture/retry" 2>&1
-      grep -F "Interrupted publication at $next" "$fixture/retry"
-      if [[ $prior == first && $next != flake.lock ]]; then grep -F 'flake.lock differs from the starting checkout' "$fixture/retry"; fi
+      "$cli" plan
       jq -e '.reserved.virtualHosts==["taken.test"]' "$selected/state.json"
       test ! -e .hostenv-provider/publication.json
     )
   done
 done
 
-# A failure after every file was staged leaves a proposed plan in the
-# checkout. It still needs the first publication checks on retry.
+# Failure to save the backup must precede selection and all checkout writes.
 (
   git clone -q . "$fixture/first-backup"
   cd "$fixture/first-backup"
@@ -288,10 +370,18 @@ done
   "$cli" initialise
   HOSTENV_PROVIDER_BACKUP="$PWD/flake.nix" reject plan
   grep -F 'backing up' "$fixture/log"
-  test -f generated/plan.json
+  test ! -e generated/plan.json
+  FAIL_SWITCH=1 reject deploy --environment first
+  grep -F 'Fixture prevented profile selection' "$fixture/log"
+  test ! -e "$selected"
+  test ! -e flake.lock
+  test ! -e generated/flake.lock
+  test ! -e "$fixture/calls"
+  : >"$fixture/dns"
   touch "$fixture/dns-fail"
   reject plan
   grep -F 'DNS could not be checked' "$fixture/log"
+  grep -F 'first.hosting.test CNAME' "$fixture/dns"
   test ! -e "$selected"
   rm "$fixture/dns-fail"
   "$cli" plan
@@ -311,31 +401,30 @@ done
   grep -F 'Fixture lost the profile switch reply' "$fixture/log"
   rm "$fixture/after-switch"
   switched=$(readlink -f "$selected")
-  cmp state.json "$switched/state.json"
-  current_link=$(readlink "$selected")
-  rm "$selected"
-  reject repair
-  test ! -L "$selected"
-  test -f .hostenv-provider/publication.json
-  ln -s "$current_link" "$selected"
+  jq -e '.first.uid==2000' "$switched/state.json"
+  jq -e 'has("first")|not' state.json
+  reject plan
+  grep -F 'lost UID' "$fixture/log"
+  "$cli" recover --confirm
+  jq -e '.first.uid==2000' state.json
   test ! -e "$fixture/calls"
   test ! -e .hostenv-provider/results
   "$operations" status >"$fixture/reopened"
-  grep -F "Recovered the selection at $switched" "$fixture/reopened"
+  jq -e --arg store "$switched" '.selected==$store' "$fixture/reopened"
   test ! -e .hostenv-provider/publication.json
   "$operations" status | jq -e --arg store "$switched" '
-    .selected==$store and .outstanding==[["a","first"]] and .attempts==[] and .reservations.first.uid==2000'
+    .selected==$store and .outstanding==[] and .attempts==[] and .reservations.first.uid==2000'
   "$cli" plan
-  "$operations" status | jq -e '.outstanding==[["a","first"]] and .attempts==[]'
+  "$operations" status | jq -e '.outstanding==[] and .attempts==[]'
   "$cli" deploy --environment second
-  "$operations" status | jq -e '.outstanding==[["a","first"]] and [.attempts[].target]==["second"]'
+  "$operations" status | jq -e '.outstanding==[] and .attempts==[]'
   "$cli" deploy --environment first
   test "$(readlink -f "$selected")" = "$switched"
   test ! -e .hostenv-provider/provider-plan-2-link
   test "$(wc -l < "$fixture/calls")" = 2
   rm "$fixture/calls"
   rm "$fixture/ssh"
-  "$operations" status | jq -e '.outstanding==[] and .attempts[0].confirmed==.selected'
+  "$operations" status | jq -e '.outstanding==[] and .attempts==[]'
 )
 reject plan
 test ! -e state.json
@@ -343,9 +432,7 @@ test ! -e state.json
 "$cli" deploy --dry-run --environment first
 test ! -e "$selected"
 test ! -e generated
-XDG_STATE_HOME="$fixture/another-machine" reject deploy --environment first
-grep -F 'managed by' "$fixture/log"
-test ! -e "$selected"
+
 reject deploy --node missing
 grep -F 'Server missing' "$fixture/log"
 reject deploy --environment first --expected-node b
@@ -358,10 +445,13 @@ old=$(readlink -f "$selected")
 test ! -e "$old/untracked"
 test ! -e "$old/.git"
 test ! -e "$old/module/.git"
+test ! -e generated/state.json
+test ! -e "$old/generated/state.json"
+git show :state.json | cmp - "$old/state.json"
 grep module-value "$old/module/value.nix"
 grep -F "path:$old?dir=generated#\"a\".\"first\"" "$fixture/calls"
-jq -e --arg old "$old" '.confirmed == $old and .verification=="passed"' .hostenv-provider/results/a.first.json
-cp .hostenv-provider/results/a.first.json "$fixture/first-result"
+test ! -e .hostenv-provider/results
+cp "$fixture/calls" "$fixture/first-call"
 echo '"invalid"' >value.nix
 reject deploy --environment first
 grep -F 'Invalid saved deployment' "$fixture/log"
@@ -381,7 +471,7 @@ cp flake.lock "$fixture/saved-lock"
 printf '\n' >>flake.lock
 reject deploy --generation "$generation" --environment second
 grep -F 'flake.lock' "$fixture/log"
-cmp "$fixture/first-result" .hostenv-provider/results/a.first.json
+cmp "$fixture/first-call" "$fixture/calls"
 cp "$fixture/saved-lock" flake.lock
 echo '"new edit"' >value.nix
 "$cli" deploy --generation "$generation" --environment second
@@ -390,24 +480,63 @@ jq -e '.provisional.uid==2091' state.json
 echo '{}' >extra.nix
 test "$(nix eval --raw "path:$reviewed?dir=generated#saved")" = reviewed
 grep -F "path:$reviewed?dir=generated#\"b\".\"second\"" "$fixture/calls"
-cmp "$fixture/first-result" .hostenv-provider/results/a.first.json
+test "$(grep -Fc '#"a"."first"' "$fixture/calls")" = 1
 reject deploy --generation unknown-hostenv-provider --environment second
-reject restore 1
+"$cli" restore 1 --dry-run >"$fixture/log"
 test "$(readlink -f "$selected")" = "$reviewed"
-"$cli" restore 1 --confirm
+# A terminal can approve this comparison in one command. Default to no
+# and refuse to switch if a reservation changed during review.
+python3 - "$cli" <<'PY'
+from pathlib import Path
+import os, pty, select, subprocess, sys
+
+profile = Path(".hostenv-provider/provider-plan")
+state = Path("state.json")
+before, original = profile.resolve(), state.read_bytes()
+for answer, edit in [(b"\n", False), (b"yes\n", True), (b"y\n", False)]:
+    master, slave = pty.openpty()
+    child = subprocess.Popen([sys.argv[1], "restore", "1"], stdin=slave, stdout=slave, stderr=slave)
+    os.close(slave)
+    output = b""
+    try:
+        while b"[y/N]" not in output:
+            if not select.select([master], [], [], 30)[0]:
+                raise RuntimeError("Timed out waiting for restore to ask for approval")
+            output += os.read(master, 8192)
+        assert b"Changes from the selected generation" in output
+        assert profile.resolve() == before
+        if edit:
+            state.write_bytes(original + b"\n")
+        os.write(master, answer)
+        status = child.wait(timeout=30)
+        assert (status != 0) == edit
+        assert (profile.resolve() == before) == (edit or answer == b"\n")
+        if edit:
+            assert state.read_bytes() == original + b"\n"
+            state.write_bytes(original)
+    except Exception:
+        print(output.decode(errors="replace"), file=sys.stderr)
+        raise
+    finally:
+        os.close(master)
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+PY
 restored=$(readlink -f "$selected")
 cmp "$old/value.nix" "$selected/value.nix"
 cmp state.json "$selected/state.json"
-jq -e '.provisional.uid==2091' "$selected/generated/state.json"
+jq -e '.provisional.uid==2091' "$selected/state.json"
 
 # Inject failures between atomic writes without a production fault switch.
 echo '{retired = {uid=2050;userName="retired";virtualHosts=["retired.example.test"];};}' >extra.nix
 touch "$fixture/interrupt"
 reject plan
 grep -F 'concurrent edit to flake.lock' "$fixture/log"
-test "$(readlink -f "$selected")" = "$restored"
+test "$(readlink -f "$selected")" != "$restored"
+partial=$(readlink -f "$selected")
 jq -e '.retired.uid == 2050' state.json
-jq -e '.completed == ["state.json"]' .hostenv-provider/publication.json
+test ! -e .hostenv-provider/publication.json
 rm "$fixture/interrupt"
 echo '{}' >extra.nix
 mkdir "$fixture/backup"
@@ -417,12 +546,12 @@ cp "$fixture/calls" "$fixture/before-backup"
 reject deploy --environment first
 cmp "$fixture/calls" "$fixture/before-backup"
 grep -F 'backing up' "$fixture/log"
-test "$(readlink -f "$selected")" = "$restored"
+test "$(readlink -f "$selected")" = "$partial"
 jq -e '.retired.uid == 2050' state.json
 echo '{}' >extra.nix
 export HOSTENV_PROVIDER_BACKUP="$fixture/backup"
 "$cli" plan
-jq -e '.retired.uid == 2050' "$selected/generated/state.json"
+jq -e '.retired.uid == 2050' "$selected/state.json"
 # The worker consumes an accepted commit without dirtying its checkout.
 git add value.nix extra.nix
 git commit -qm 'Accept the reservations and application locks.'
@@ -438,15 +567,14 @@ git clone -q . "$fixture/managed"
   test ! -e "$fixture/preview/.hostenv-provider"
   jq -e 'has("preview") | not' state.json
   test ! -e .hostenv-provider/reservations.json
+  test ! -e "$selected/generated/state.json"
   test "$(cat "$selected/generated/provider-revision")" = "$(git rev-parse HEAD)"
   test -z "$(git status --porcelain)"
   accepted=$(readlink -f "$selected")
   grep -F "path:$accepted?dir=generated#\"a\".\"first\"" "$fixture/calls"
   grep -F "path:$accepted?dir=generated#\"b\".\"second\"" "$fixture/calls"
   test "$(wc -l < "$fixture/calls")" = 4
-  export HOSTENV_PROVIDER_INSTALLATION=service HOSTENV_PROVIDER_PUBLISHER="$PWD"
-  reject deploy --environment first
-  grep -F 'managed by hosted service' "$fixture/log"
+  test ! -e .hostenv-provider/installation.json
 )
 git clone -q . "$fixture/local"
 (
@@ -461,9 +589,9 @@ git clone -q . "$fixture/local"
   "$cli" adopt
   test ! -e .hostenv-provider/provider-plan-2-link
   "$operations" local
-  result=.hostenv-provider/results/a.first.json
+  test ! -e .hostenv-provider/results
   confirmed=$(readlink -f "$selected")
-  jq -e --arg before "$confirmed" '.confirmed == $before and .verification == "passed"' "$result"
+  test ! -e .hostenv-provider/selected.json
   for setting in system secret; do
     printf '"%s"\n' "$setting" >value.nix
     reject deploy --environment first
@@ -478,20 +606,19 @@ git clone -q . "$fixture/local"
   "$operations" failure verification
   reject deploy --environment first
   grep -F 'fixture failure' "$fixture/log"
-  jq -e --arg old "$confirmed" '.confirmed == $old and .activation=="succeeded" and .verification=="failed"' "$result"
+  grep -F "Verification failed for a.first" "$fixture/log"
   test "$(wc -l < "$fixture/calls")" = 7
 
-  # An interrupted verification must not deploy an already installed
-  # profile a second time. A failed check in warning mode stays visible.
+  # The local command inspects the profile, then repeats an unconfirmed activation.
   touch "$fixture/installed" "$fixture/healthy"
   "$cli" deploy --environment first
-  test "$(wc -l < "$fixture/calls")" = 7
+  test "$(wc -l < "$fixture/calls")" = 8
   grep -F 'profiles/per-user' "$fixture/inspected"
   rm "$fixture/healthy"
   confirmed=$(readlink -f "$selected")
   echo '"warn"' >value.nix
-  "$cli" deploy --environment first
-  jq -e --arg old "$confirmed" '.confirmed==$old and .verification=="failed"' "$result"
+  "$cli" deploy --environment first >"$fixture/warning"
+  grep -F "Verification failed for a.first" "$fixture/warning"
   rm "$fixture/installed"
 
   # A verified application still needs its DNS record before confirmation.
@@ -500,9 +627,7 @@ git clone -q . "$fixture/local"
   reject deploy --node a
   grep -F 'passed for first (HTTP 200)' "$fixture/log"
   grep -F 'domain setup could not finish' "$fixture/log"
-  "$operations" status | jq -e --arg old "$confirmed" '
-    any(.outstanding[]; .==["a","first"]) and
-    any(.attempts[]; .node=="a" and .target=="first" and .verification=="passed" and .confirmed==$old)'
+  grep -F "Dns failed" "$fixture/log"
   rm "$fixture/healthy"
   # The external installation controls the checkout after the worker stops.
   touch "$fixture/fleet"
@@ -558,6 +683,7 @@ unset HOSTENV_PROVIDER_BACKUP
       -e 's/lib.provider.pinBackend = "native";/lib.provider.pinBackend = "tack"; lib.provider.tackPinDeclarations = builtins.mapAttrs (_: _: {}) self.lib.provider.planPaths;/' \
       -e '/inputs.parent.url/d' -e 's/{self,parent}/{self}/' \
       -e 's/if import (parent + \/value.nix) == "invalid" then throw "Invalid saved deployment" else //' \
+      -e 's@if import (parent + /value.nix) == "system" then "/nix/store/new-system" else @@' \
       -e 's/saved = import (parent + \/value.nix);/saved = (import ..\/.tack\/default.nix).env-first.rev;/' flake.nix
     git add flake.nix .tack
     git commit -qm 'Migrate the deployment to Tack.'
@@ -578,43 +704,93 @@ unset HOSTENV_PROVIDER_BACKUP
       cd "$first"
       git -c protocol.file.allow=always submodule update --init
       "$cli" adopt
-      imported=$(readlink -f "$selected")
       echo "$next" >"$fixture/stop-before"
       reject deploy --environment first
       grep -F "concurrent edit to $next" "$fixture/log"
-      test "$(readlink -f "$selected")" = "$imported"
+      cmp state.json "$selected/state.json"
+      cp "$next" "$fixture/edited"
       rm "$fixture/stop-before"
       "$cli" plan >"$fixture/retry" 2>&1
-      grep -F "Interrupted publication at $next" "$fixture/retry"
+      if [[ $next == .tack/pins.lock.json ]]; then cmp "$fixture/edited" "$next"; fi
       jq -e '.retired.uid==2050' "$selected/state.json"
     )
+    echo "# $next" >>value.nix
     echo "$next" >"$fixture/stop-before"
     reject deploy --environment first
     grep -F "concurrent edit to $next" "$fixture/log"
-    test "$(readlink -f "$selected")" = "$migrated"
+    cmp state.json "$selected/state.json"
+    cp "$next" "$fixture/edited"
     rm "$fixture/stop-before"
     "$cli" plan >"$fixture/retry" 2>&1
-    grep -F "Interrupted publication at $next" "$fixture/retry"
+    if [[ $next == .tack/pins.lock.json ]]; then cmp "$fixture/edited" "$next"; fi
     migrated=$(readlink -f "$selected")
   done
 )
 rm -rf "$fixture/backend"
 
+# An uninitialised Git link must never disappear from a generation.
+(
+  git worktree add --detach "$fixture/uninitialised" HEAD
+  cd "$fixture/uninitialised"
+  if "$operations" bind >"$fixture/log" 2>&1; then fail 'Imported a generation without its submodule.'; fi
+  grep -F 'submodule update' "$fixture/log"
+  test ! -e "$selected"
+  git -c protocol.file.allow=always submodule update --init --recursive
+  pinned=$(git -C module rev-parse HEAD)
+  git -C module -c user.name=Fixture -c user.email=fixture@example.test commit --allow-empty -qm 'Move off the pinned revision.'
+  if "$operations" bind >"$fixture/log" 2>&1; then fail 'Imported a generation at the wrong submodule revision.'; fi
+  test ! -e "$selected"
+  git -C module checkout -q "$pinned"
+  "$operations" bind
+  cmp module/value.nix "$selected/module/value.nix"
+)
+# Validate the existing plan before importing or staging any reservations.
+(
+  git clone -q . "$fixture/adopt-accounts"
+  cd "$fixture/adopt-accounts"
+  git -c protocol.file.allow=always submodule update --init
+  cp state.json "$fixture/original-claims"
+  for change in 'del(.uid)' 'del(.hostenv)' '.hostenv.userName="other"' '.uid=2055' '.uid=0'; do
+    git show HEAD:generated/plan.json | jq ".environments.first |= ($change)" >generated/plan.json
+    reject adopt
+    grep -F 'first' "$fixture/log"
+    cmp "$fixture/original-claims" state.json
+    test ! -e "$selected"
+    git diff --cached --exit-code
+  done
+  git restore generated/plan.json
+  jq 'del(.first)' state.json >tmp
+  mv tmp state.json
+  reject adopt
+  grep -F first "$fixture/log"
+  git restore state.json
+  "$cli" plan --dry-run
+  cmp "$fixture/original-claims" state.json
+  "$cli" adopt
+  "$cli" plan
+  jq -e '.first.uid==2000' "$selected/state.json"
+)
+
 # An intervening edit during registration must survive, and retrying
-# adoption must still import the legacy reservations before selection.
+# adoption must include both the old and new reservations on retry.
 (
   git clone -q . "$fixture/import-retry"
   cd "$fixture/import-retry"
   git -c protocol.file.allow=always submodule update --init
-  echo '{}' >state.json
-  jq '.retired = {uid:2050,virtualHosts:["retired.test"]}' generated/state.json >old
-  mv old generated/state.json
+  jq '.retired = {uid:2050,virtualHosts:["retired.test"]}' state.json >old
+  mv old state.json
   mkdir intercept
   export REAL_GIT
   REAL_GIT=$(command -v git)
   printf '#!%s\n' "$BASH" >intercept/git
   cat >>intercept/git <<'SH'
-if [[ $* == *"--git-path info/exclude" ]]; then echo '{"other":{"uid":2112}}' >state.json; fi
+if [[ $* == *"--git-path info/exclude" ]]; then
+  if [[ -e state.json ]]; then
+    jq '.other={uid:2112}' state.json >tmp && mv tmp state.json
+  else
+    echo '{"other":{"uid":2112}}' >state.json
+  fi
+fi
 exec "$REAL_GIT" "$@"
 SH
   chmod +x intercept/git
@@ -644,15 +820,15 @@ SH
 
   touch "$fixture/fleet"
   "$cli" deploy --node a
-  cp .hostenv-provider/results/a.system.json "$fixture/initial-system"
+  cp "$fixture/calls" "$fixture/initial-system"
   echo '"system"' >value.nix
   "$cli" plan
   jq -e '.nodes.a.nginx' "$selected/generated/plan.json"
   reject deploy --environment first
   grep -F 'system configuration' "$fixture/log"
-  cmp "$fixture/initial-system" .hostenv-provider/results/a.system.json
+  cmp "$fixture/initial-system" "$fixture/calls"
   "$cli" deploy --node a
-  "$cli" deploy --environment first
+  SYSTEM_OUTPUT=/nix/store/new-system "$cli" deploy --environment first
   rm "$fixture/fleet"
 )
 
@@ -683,17 +859,16 @@ SH
   test "$(readlink "$selected")" = provider-plan-2-link
   test ! -d ".hostenv-provider/prepared/$id"
   test ! -e .hostenv-provider/results/b.system.json
-  cp .hostenv-provider/results/a.first.json "$fixture/applied"
+  test ! -e .hostenv-provider/results
   echo '"invalid"' >value.nix
   "$cli" deploy --node b --generation "$id"
   test "$(readlink -f "$selected")" = "$path"
   test "$(readlink "$selected")" = provider-plan-2-link
-  cmp "$fixture/applied" .hostenv-provider/results/a.first.json
+
   for target in '"a"."system"' '"a"."first"' '"b"."system"' '"b"."second"'; do
     test "$(grep -Fc "path:$path?dir=generated#$target" "$fixture/calls")" = 1
   done
-  "$operations" status | jq -e --arg path "$path" '
-    (.attempts|length)==4 and all(.attempts[]; .confirmed==$path) and .outstanding==[]'
+  "$operations" status | jq -e --arg path "$path" '.selected==$path and .attempts==[] and .outstanding==[]'
   rm "$fixture/fleet"
 )
 # A checkout reset can undo an allocation after its first write. Keep
@@ -713,6 +888,7 @@ SH
   reject plan
   rm "$fixture/interrupt"
   jq -e '.two.uid==2143' state.json
+  echo '"retry"' >value.nix
   touch "$fixture/reset-on-retry"
   reject plan
   rm "$fixture/reset-on-retry"
@@ -724,10 +900,7 @@ SH
   jq -e 'has("two")|not' state.json
   "$cli" recover --confirm
   jq -e '.two.uid==2143' state.json
-  # Recreate the journal at the instant just after replacing state.json.
   cp state.json "$fixture/written"
-  jq '.completed=[] | .next="state.json"' .hostenv-provider/publication.json >tmp
-  mv tmp .hostenv-provider/publication.json
   git restore --source=HEAD --staged --worktree .
   echo '{three = {uid=2143;userName="three";virtualHosts=["two.test"];};}' >extra.nix
   reject plan
@@ -753,6 +926,10 @@ SH
   "$cli" repair
   test "$(readlink -f "$selected")" = "$original"
   rm "$selected-1-link"
+  reject repair
+  grep -F "provider-plan-1-link" "$fixture/log"
+  # The missing numbered link was the only record of the store path.
+  nix-store --add-root "$PWD/$selected-1-link" --indirect -r "$original"
   "$cli" repair
   test "$(readlink -f "$selected")" = "$original"
   echo '{one = {uid=2112;userName="one";virtualHosts=["reserved.example.test"];};}' >extra.nix
@@ -763,8 +940,7 @@ SH
   latest=$(readlink -f "$selected")
   # Simulate an existing profile rolled back before restores created new generations.
   "$REAL_ENV" --profile "$PWD/$selected" --switch-generation 1
-  jq --arg path "$original" '.generation=$path' .hostenv-provider/selected.json >tmp
-  mv tmp .hostenv-provider/selected.json
+
   cp "$fixture/start" state.json
   echo '{two = {uid=2112;userName="two";virtualHosts=["reserved.example.test"];};}' >extra.nix
   mkdir "$fixture/incomplete"
@@ -807,10 +983,9 @@ SH
   rm "$selected-2-link"
   nix-store --delete "$pending"
   ln -s "$pending" "$selected-2-link"
-  reject repair --remove 2 --confirm
-  grep -F "$pending" "$fixture/log"
-  test -L "$selected-2-link"
-  "$operations" status | jq -e '.outstanding==[["a","first"]] and .attempts==[]'
+  "$cli" repair --remove 2 --confirm
+  test ! -L "$selected-2-link"
+  "$operations" status | jq -e '.outstanding==[] and .attempts==[]'
 )
 # Review a replacement selection using the matching reservation backup.
 (
@@ -873,7 +1048,7 @@ SH
   grep -F 'module/setting.nix' "$fixture/source-prepare"
   "$cli" plan
   cmp "$second/generated/plan.json" "$selected/generated/plan.json"
-  reject restore 1
+  "$cli" restore 1 --dry-run >"$fixture/log"
   grep -F 'node.nix' "$fixture/log"
   grep -F 'module/setting.nix' "$fixture/log"
   reject restore 42 --confirm
@@ -895,6 +1070,7 @@ SH
   git clone -q . "$fixture/pending-checkout"
   cd "$fixture/pending-checkout"
   git -c protocol.file.allow=always submodule update --init
+  export HOSTENV_TEST_EVENTS="$fixture/$(basename "$PWD").events"
   "$operations" bind
   base=$(git rev-parse HEAD)
   git worktree add -q --detach "$fixture/incoming" HEAD
@@ -916,7 +1092,7 @@ SH
   jq -e 'has("incoming")|not' state.json
   "$operations" status | jq -e --arg commit "$incoming" '.providerCommit==$commit and
     .reservations.incoming.uid==2444 and .outstanding==[["a","first"]] and
-    any(.attempts[]; .target=="first" and .verification=="failed")'
+    any(.attempts[]; .target=="first" and .verification.tag=="ChecksFailed")'
   git merge -q --ff-only "$incoming"
   git restore --source="$base" -- state.json
   if "$operations" status >"$fixture/lost" 2>&1; then fail 'A reservation reset was accepted'; fi
@@ -957,17 +1133,16 @@ done
   echo '"revision 11"' >value.nix
   "$cli" deploy --environment first
   test "$(readlink "$selected")" = provider-plan-11-link
-  cp -R .hostenv-provider/results "$fixture/confirmed"
+  cp "$fixture/calls" "$fixture/confirmed"
   echo '{reserved = {uid=10042;userName="reserved";virtualHosts=["taken.test"];};}' >extra.nix
   echo '"moved"' >value.nix
   "$cli" plan
   test "$(readlink "$selected")" = provider-plan-12-link
   jq -cSj '.retiredLater={userName:"retiredLater",uid:2112,virtualHosts:["later.test"]}' state.json >tmp
   mv tmp state.json
-  cp state.json generated/state.json
   cp state.json "$fixture/latest"
   git diff --cached >"$fixture/index"
-  reject restore 11
+  "$cli" restore 11 </dev/null >"$fixture/log"
   grep -F 'later.test' "$fixture/log"
   test "$(readlink "$selected")" = provider-plan-12-link
   touch "$fixture/edit-reservations"
@@ -976,7 +1151,9 @@ done
   grep -F 'changed during planning' "$fixture/log"
   test "$(readlink "$selected")" = provider-plan-12-link
   { cat "$fixture/latest"; echo; } | cmp - state.json
-  cp "$fixture/latest" state.json
+  # Unattended restoration uses reservations added since the preview.
+  jq -cSj '.retiredLater.virtualHosts+=["since-preview.test"]' "$fixture/latest" >state.json
+  cp state.json "$fixture/latest"
   touch "$fixture/after-switch"
   reject restore 11 --confirm
   rm "$fixture/after-switch"
@@ -987,7 +1164,7 @@ done
   git diff --cached | cmp - "$fixture/index"
   cmp state.json "$fixture/latest"
   cmp state.json "$selected/state.json"
-  cmp state.json "$selected/generated/state.json"
+  jq -e '.retiredLater.virtualHosts | index("since-preview.test") != null' "$selected/state.json"
   diff -r --exclude=state.json "$selected-11-link/" "$selected/"
   jq -e 'has("reserved")|not' "$selected-11-link/state.json"
   jq -e '.reserved.uid==10042 and (has("retiredLater")|not)' "$selected-12-link/state.json"
@@ -997,13 +1174,13 @@ done
   grep -F recover "$fixture/log"
   cmp "$selected-11-link/state.json" state.json
   cp "$fixture/latest" state.json
-  diff -r "$fixture/confirmed" .hostenv-provider/results
+  cmp "$fixture/confirmed" "$fixture/calls"
   restored=$(basename "$(readlink -f "$selected")")
   for uid in 10042 2112; do
     RETIRING_ACCOUNT=other:x:$uid:x reject deploy --generation "$restored" --node a
     grep -F "UID $uid" "$fixture/log"
   done
-  diff -r "$fixture/confirmed" .hostenv-provider/results
+  cmp "$fixture/confirmed" "$fixture/calls"
   git diff HEAD > "$fixture/before-review"
   cp -a .hostenv-provider "$fixture/records"
   "$cli" deploy --dry-run >"$fixture/dry"
@@ -1025,9 +1202,15 @@ done
   grep 'state.json' "$fixture/log"
   jq -e '.unrelated.uid==2143 and .unrelated.virtualHosts==["unrelated.test"]' state.json
   cp "$fixture/latest" state.json
-  "$cli" restore 12 --confirm
+  # Revision 10 differs from both the selection and the saved proposal.
+  "$cli" restore 10 --confirm
   reject deploy --generation "$generation"
   grep 'selected generation' "$fixture/log"
+  # Restoring 12 with the latest reservations publishes the very same
+  # inputs as the proposal. The profile now protects that store path.
+  "$cli" restore 12 --confirm
+  test "$(basename "$(readlink -f "$selected")")" = "$generation"
+  test ! -e ".hostenv-provider/prepared/$generation"
   "$cli" restore 11 --confirm
   echo '{newcomer = {uid=10042;userName="newcomer";virtualHosts=[];};}' >extra.nix
   reject plan
@@ -1038,7 +1221,7 @@ done
   echo '{newcomer = {uid=10043;userName="newcomer";virtualHosts=["free.test"];};}' >extra.nix
   "$cli" plan
   jq -e '.reserved.uid==10042 and .newcomer.uid==10043 and .newcomer.virtualHosts==["free.test"]' state.json
-  diff -r "$fixture/confirmed" .hostenv-provider/results
+  cmp "$fixture/confirmed" "$fixture/calls"
 )
 
 # The service may not restore itself to a different server.
@@ -1072,9 +1255,8 @@ done
   touch "$fixture/fleet"
   "$cli" deploy --node a
   confirmed=$(readlink -f "$selected")
-  "$operations" status | jq -e --arg old "$confirmed" '
-    (.attempts | length)==2 and all(.attempts[]; .node=="a" and .confirmed==$old) and .outstanding==[]'
-  cp .hostenv-provider/results/a.system.json "$fixture/system"
+  "$operations" status | jq -e '.outstanding==[] and .attempts==[]'
+
   echo '"verify"' >value.nix
   touch "$fixture/suspend"
   "$cli" deploy --environment first >"$fixture/check" 2>&1 &
@@ -1087,46 +1269,42 @@ done
   kill -KILL "$process"
   wait "$process" || test "$?" -eq 137
   rm "$fixture/suspend"
-  "$operations" status | jq -e --arg old "$confirmed" '. as $s |
-    (.attempts[] | select(.target=="first")) as $r | .outstanding==[["a","first"]] and
-    $r.generation==$s.selected and $r.confirmed==$old and $r.activation=="succeeded" and $r.verification=="pending"'
+  "$operations" status | jq -e '.outstanding==[] and .attempts==[]'
   touch "$fixture/installed" "$fixture/healthy"
   cp "$fixture/calls" "$fixture/no-reactivation"
   "$cli" deploy --environment first
-  cmp "$fixture/no-reactivation" "$fixture/calls"
-  cmp "$fixture/system" .hostenv-provider/results/a.system.json
+  test "$(wc -l <"$fixture/calls")" -eq "$(($(wc -l <"$fixture/no-reactivation")+1))"
   "$operations" status | jq -e '.outstanding==[]'
   rm "$fixture/installed" "$fixture/healthy"
   reject deploy --environment first
   echo '"retiring"' >value.nix
   "$cli" plan
   echo '"omit"' >value.nix
-  reject plan
-  grep -F 'outstanding deployment' "$fixture/log"
+  RETIRING_ACCOUNT=first:x:2000:x reject plan
+  grep -F first "$fixture/log"
   echo '"retiring"' >value.nix
   "$cli" deploy
   test ! -e .hostenv-provider/results/a.first.json
-  find .hostenv-provider/retired -name a.first.json | grep -F a.first.json
+  test ! -e .hostenv-provider/retired
   echo '"omit"' >value.nix
   "$cli" plan
   jq -e '.nodes | keys==["b"]' "$selected/generated/plan.json"
   rm "$fixture/fleet"
-  cp -R .hostenv-provider/results "$fixture/before-recovery"
+
   saved=$(readlink -f "$selected")
   rm "$selected"
   "$cli" plan
   test "$(readlink -f "$selected")" = "$saved"
-  rm "$selected" .hostenv-provider/selected.json
-  reject plan
+  rm "$selected"
   "$cli" recover --confirm
   "$operations" status | jq -e --arg selected "$(readlink -f "$selected")" '.selected==$selected and .outstanding==[]'
   cmp generated/plan.json "$selected/generated/plan.json"
   "$cli" plan
   jq -e '.nodes | keys==["b"]' "$selected/generated/plan.json"
-  diff -r "$fixture/before-recovery" .hostenv-provider/results
+  test ! -e .hostenv-provider/results
 )
 
-# A lost switch reply can leave an empty retiring node with no result at all.
+# After a lost switch reply, the operator can repeat the local command.
 (
   git clone -q . "$fixture/unstarted"
   cd "$fixture/unstarted"
@@ -1140,18 +1318,8 @@ done
   grep -F 'Fixture lost the profile switch reply' "$fixture/log"
   rm "$fixture/after-switch"
   before=$(readlink -f "$selected")
-  echo '"omit"' >value.nix
-  reject plan
-  grep -F 'outstanding deployment of system' "$fixture/log"
+  "$operations" status | jq -e '.outstanding==[] and .attempts==[]'
   test "$(readlink -f "$selected")" = "$before"
-  "$operations" status | jq -e '.outstanding==[["a","system"]] and .attempts==[]'
-  echo '"retiring"' >value.nix
-  echo '{extra = {uid=2200;userName="extra";virtualHosts=[];};}' >extra.nix
-  "$cli" plan
-  test "$(readlink -f "$selected")" != "$before"
-  echo '"omit"' >value.nix
-  reject plan
-  grep -F 'outstanding deployment of system' "$fixture/log"
   echo '"retiring"' >value.nix
   "$cli" deploy --node a
   echo '"omit"' >value.nix
@@ -1169,6 +1337,7 @@ done
   jq 'del(.environments.first) | .nodeStatus.a="retiring"' generated/plan.json >tmp
   mv tmp generated/plan.json
   git commit -qam 'Retire the empty server.'
+  export HOSTENV_TEST_EVENTS="$fixture/$(basename "$PWD").events"
   "$operations" bind
   touch "$fixture/fleet" "$fixture/after-switch"
   if "$operations" hosted-server a >"$fixture/interrupted" 2>&1; then fail 'Expected an interrupted hosted deployment'; fi
@@ -1176,27 +1345,32 @@ done
   rm "$fixture/after-switch"
   before=$(readlink -f "$selected")
   "$operations" status >"$fixture/reopened"
-  "$operations" status | jq -e --arg path "$before" '.selected==$path and .attempts==[] and .outstanding==[["a","system"]]'
+  "$operations" status | jq -e --arg path "$before" '.selected==$path and .attempts[0].pending and .outstanding==[["a","system"]]'
   echo '# updated module' >node.nix
   git add node.nix
   git commit -qm 'Update a server module.'
   "$operations" publish
   test "$(readlink -f "$selected")" != "$before"
   "$operations" hosted-profile second b
-  "$operations" status | jq -e '.outstanding==[["a","system"]] and [.attempts[].target]==["second"]'
+  "$operations" status | jq -e '.outstanding==[["a","system"]] and [.attempts[]|select(.pending==false).target]==["second"]'
   echo '"omit"' >value.nix
   jq 'del(.nodes.a) | .nodeStatus.a="active"' generated/plan.json >tmp
   mv tmp generated/plan.json
+  jq '.first.virtualHosts += ["first.hosting.test"]' state.json >tmp
+  mv tmp state.json
   git commit -qam 'Remove the retired server.'
+  HOSTENV_TEST_EVENTS="$fixture/no-history" "$operations" hold-outstanding a
   if "$operations" publish >"$fixture/refused" 2>&1; then fail 'Removed a server awaiting deployment'; fi
   grep -F 'outstanding deployment of system' "$fixture/refused" || { cat "$fixture/refused"; exit 1; }
   git revert --no-edit HEAD
   "$operations" hosted-server a
   "$operations" status | jq -e '.outstanding==[]'
   git revert --no-edit HEAD
+  touch "$fixture/dns-ready"
   "$operations" publish
+  jq -se 'any(.[]; .tag=="RetiredDnsRecord" and .contents==["first.hosting.test","a.hosting.test"])' "$HOSTENV_TEST_EVENTS"
   jq -e '.nodes | keys==["b"]' "$selected/generated/plan.json"
-  rm "$fixture/fleet"
+  rm "$fixture/fleet" "$fixture/dns-ready"
 )
 
 # The hosted caller receives both the health result and the later failure.
@@ -1205,9 +1379,10 @@ for change in dns migration; do
     git clone -q . "$fixture/hosted-$change"
     cd "$fixture/hosted-$change"
     git -c protocol.file.allow=always submodule update --init
+    export HOSTENV_TEST_EVENTS="$fixture/$(basename "$PWD").events"
     "$operations" bind
     touch "$fixture/fleet" "$fixture/healthy"
-    "$operations" hosted-server a
+    if [[ $change == dns ]]; then "$operations" hosted-server a; fi
     previous=$(readlink -f "$selected")
     printf '"%s"\n' "$change" >value.nix
     jq --arg mode "$change" '.environments.first |= (
@@ -1220,15 +1395,45 @@ for change in dns migration; do
       "$operations" finalisation-failure a 'domain setup could not finish'
       "$operations" status | jq -e --arg old "$previous" '
         any(.outstanding[]; .==["a","first"]) and
-        any(.attempts[]; .node=="a" and .target=="first" and .verification=="passed" and .confirmed==$old)'
+        any(.attempts[]; .node=="a" and .target=="first" and .verification.tag=="ChecksPassed" and .confirmed==$old)'
+      jq -se 'any(.[]; .tag=="TargetFailed" and .contents[1].contents[0]=="Dns")' "$HOSTENV_TEST_EVENTS"
+      "$operations" hosted-profile first a
+      "$operations" status | jq -e --arg old "$previous" '
+        any(.attempts[]; .target=="first" and .pending and .confirmed==$old)'
+      jq -se 'last.tag=="ApplicationVerified"' "$HOSTENV_TEST_EVENTS"
+      touch "$fixture/dns-ready"
+      "$operations" hosted-fleet
+      rm "$fixture/dns-ready"
+      "$operations" status | jq -e '.outstanding==[]'
     else
       touch "$fixture/migrating"
+      rm "$fixture/healthy"
+      echo 1111111111111111 >"$fixture/snapshot"
+      "$operations" hosted-migration-failure 'fixture failure'
+      cmp "$fixture/snapshot" "$fixture/consumed"
+      test ! -e "$fixture/cleaned"
+      touch "$fixture/healthy"
+      for receipt in missing stale; do
+        BAD_RECEIPT=$receipt "$operations" hosted-migration-failure 'Could not confirm demo-migrate'
+        test ! -e "$fixture/cleaned"
+      done
       echo 4444444444444444 >"$fixture/snapshot"
       FAIL_ACCEPTANCE=1 "$operations" finalisation-failure b 'Cannot acknowledge migration'
       "$operations" status | jq -e 'any(.outstanding[]; .==["b","first"]) and
-        any(.attempts[]; .node=="b" and .target=="first" and .verification=="passed" and .confirmed==null)'
+        any(.attempts[]; .node=="b" and .target=="first" and .verification.tag=="ChecksPassed" and .confirmed==null)'
       cmp "$fixture/snapshot" "$fixture/consumed"
-      rm "$fixture/migrating" "$fixture/installed"
+      jq -se 'any(.[]; .tag=="TargetFailed" and .contents[1].contents[0]=="Migration")' "$HOSTENV_TEST_EVENTS"
+      test ! -e "$fixture/cleaned"
+      "$operations" hosted-profile first b
+      "$operations" status | jq -e 'any(.attempts[]; .node=="b" and .target=="first" and .pending and .confirmed==null)'
+      jq -se 'last.tag=="ApplicationVerified"' "$HOSTENV_TEST_EVENTS"
+      echo 5555555555555555 >"$fixture/snapshot"
+      "$operations" hosted-fleet
+      cmp "$fixture/snapshot" "$fixture/consumed"
+      test -e "$fixture/cleaned"
+      jq -se 'any(.[]; .tag=="MigrationCompleted")' "$HOSTENV_TEST_EVENTS"
+      "$operations" status | jq -e '.outstanding==[]'
+      rm "$fixture/migrating" "$fixture/installed" "$fixture/cleaned"
     fi
     rm "$fixture/fleet" "$fixture/healthy"
   )
@@ -1268,6 +1473,204 @@ done
   rm "$fixture/fleet"
 )
 
+# Both workstations start from the same commit with no local records.
+# Trace the quiet library runner separately from the CLI.
+(
+  touch "$fixture/fleet" "$fixture/healthy"
+  for client in one two memory hosted; do
+    git clone -q . "$fixture/$client"
+    (
+      cd "$fixture/$client"
+      export XDG_STATE_HOME="$fixture/xdg-$client"
+      git -c protocol.file.allow=always submodule update --init
+      trace=()
+      if command -v strace >/dev/null; then
+        trace=(strace -f -qq -A -e trace=%file,connect -o "$fixture/$client.trace")
+      fi
+      : >"$fixture/calls"
+      if [[ $client == hosted ]]; then
+        "$operations" bind
+        "$operations" hosted-profile first a
+        "$operations" hosted-server a
+        "$operations" hosted-fleet
+      elif [[ $client == memory ]]; then
+        echo '"verify"' >value.nix
+        "${trace[@]}" "$operations" in-memory >"$fixture/quiet" 2>&1
+        test ! -s "$fixture/quiet"
+      else
+        "${trace[@]}" "$cli" deploy --environment first
+        "${trace[@]}" "$cli" deploy --node a
+        "${trace[@]}" "$cli" deploy
+        "${trace[@]}" "$operations" status | jq -e '.attempts==[] and .outstanding==[]'
+      fi
+      if [[ -s $fixture/$client.trace ]]; then
+        if grep -E '(identity|installation|reservations|selected|initial-plan)\.json|/\.hostenv-provider/(results|retired)/|\.s\.PGSQL' "$fixture/$client.trace"; then
+          fail "$client consulted local deployment records or PostgreSQL"
+        fi
+      fi
+      if [[ $client != memory ]]; then
+        sed 's/.*#//' "$fixture/calls" >"$fixture/$client.targets"
+        cmp "$fixture/one.targets" "$fixture/$client.targets"
+        echo '"moved"' >value.nix
+        if [[ $client == hosted ]]; then
+          jq '.environments.first |= (.node="b"|.release="moved")' generated/plan.json >tmp
+          mv tmp generated/plan.json
+          git commit -qam 'Move first to b.'
+          if "$operations" hosted-server b >"$fixture/log" 2>&1; then fail 'Hosted move only deployed b'; fi
+        else
+          reject deploy --node b
+        fi
+        grep -o 'Moving or removing an environment needs a fleet deployment[^"]*' "$fixture/log" | cut -d. -f1 >"$fixture/$client.reason"
+        cmp "$fixture/one.reason" "$fixture/$client.reason"
+        sed 's/.*#//' "$fixture/calls" | cmp - "$fixture/one.targets"
+      fi
+    )
+  done
+  rm "$fixture/fleet" "$fixture/healthy"
+)
+
+# A published plan can omit an account that is still running. Check the
+# whole request before stopping services or deploying even the first server.
+(
+  git clone -q . "$fixture/published-removal"
+  cd "$fixture/published-removal"
+  git -c protocol.file.allow=always submodule update --init
+  "$cli" adopt
+  touch "$fixture/fleet"
+  export RETIRING_ACCOUNT=first:x:2000:x
+  : >"$fixture/calls"
+  : >"$fixture/retry-events"
+  echo '"removed"' >value.nix
+  reject deploy --node a
+  grep -F 'fleet deployment' "$fixture/log"
+  "$cli" plan
+  reject deploy --node a
+  grep -F 'first on a' "$fixture/log"
+  grep -F 'fleet deployment' "$fixture/log"
+  reject deploy --generation "$(basename "$(readlink -f "$selected")")" --node b
+  grep -F 'fleet deployment' "$fixture/log"
+  FAIL_APPLICATION_INSPECTION=1 reject deploy
+  grep -F 'Application inspection failed' "$fixture/log"
+  test ! -s "$fixture/calls"
+  if grep -Fxq stop "$fixture/retry-events"; then fail 'Stopped first before checking its installed profile'; fi
+  "$cli" deploy
+  grep -Fx stop "$fixture/retry-events"
+  grep -F '#"a"."system"' "$fixture/calls"
+  unset RETIRING_ACCOUNT
+  "$cli" deploy --node a
+  rm "$fixture/fleet" "$fixture/retry-events"
+)
+(
+  git clone -q . "$fixture/published-move"
+  cd "$fixture/published-move"
+  git -c protocol.file.allow=always submodule update --init
+  touch "$fixture/fleet"
+  "$cli" adopt
+  echo '"moved"' >value.nix
+  "$cli" plan
+  : >"$fixture/calls"
+  RETIRING_ACCOUNT=first:x:2000:x reject deploy --node b --skip-migrations first
+  grep -F 'fleet deployment' "$fixture/log"
+  MARKER_UID=2000 MARKER_SOURCE=a reject deploy --node a
+  grep -F 'fleet deployment' "$fixture/log"
+  test ! -s "$fixture/calls"
+  rm "$fixture/fleet"
+)
+(
+  git clone -q . "$fixture/service-removal"
+  cd "$fixture/service-removal"
+  git -c protocol.file.allow=always submodule update --init
+  touch "$fixture/fleet"
+  export HOSTENV_TEST_EVENTS="$fixture/service-removal.events"
+  "$operations" bind
+  echo '"removed"' >value.nix
+  jq 'del(.environments.first)' generated/plan.json >tmp
+  mv tmp generated/plan.json
+  git commit -qam 'Remove first from the provider.'
+  "$operations" publish
+  : >"$fixture/calls"
+  : >"$fixture/retry-events"
+  RETIRING_ACCOUNT=first:x:2000:x "$operations" held-servers b a
+  test ! -s "$fixture/calls"
+  test ! -s "$fixture/retry-events"
+  "$operations" hosted-server b
+  grep -F '#"b"."system"' "$fixture/calls"
+  rm "$fixture/fleet" "$fixture/retry-events"
+)
+
+# Check allocations made during preparation and ones added to the
+# checkout after the generation was selected.
+(
+  git clone -q . "$fixture/current-reservations"
+  cd "$fixture/current-reservations"
+  git -c protocol.file.allow=always submodule update --init
+  touch "$fixture/fleet"
+  test ! -e "$selected"
+  echo '{candidate = {uid=2349; userName="candidate"; virtualHosts=[];};}' >extra.nix
+  "$cli" deploy --prepare-only >"$fixture/prepared-plan"
+  cmp generated/plan.json "$selected/generated/plan.json"
+  cmp state.json "$selected/state.json"
+  git diff --cached --exit-code
+  generation=$(awk '/^Prepared / {print $2}' "$fixture/prepared-plan")
+  : >"$fixture/calls"
+  : >"$fixture/retry-events"
+  RETIRING_ACCOUNT=other:x:2349:x reject deploy --generation "$generation" --node a
+  grep -F 'candidate expects UID 2349, which is owned by other' "$fixture/log"
+  test ! -s "$fixture/calls"
+  "$cli" deploy --generation "$generation" --node b
+  saved=$(readlink -f "$selected")
+  jq '.later={userName:"later",uid:2350,virtualHosts:[]}' state.json >tmp
+  mv tmp state.json
+  cp state.json "$fixture/current-state"
+  : >"$fixture/calls"
+  RETIRING_ACCOUNT=other:x:2350:x reject deploy --generation "$generation" --node a
+  grep -F 'later expects UID 2350, which is owned by other' "$fixture/log"
+  RETIRING_ACCOUNT=later:x:2351:x reject deploy --generation "$generation" --node a
+  grep -F 'later observed=2351 expected=2350' "$fixture/log"
+  test ! -s "$fixture/calls"
+  RETIRING_ACCOUNT=later:x:2350:x reject deploy --generation "$generation" --node a
+  grep -F 'later on a' "$fixture/log"
+  test ! -s "$fixture/calls"
+  RETIRING_ACCOUNT=later:x:2350:x "$cli" deploy --generation "$generation"
+  if grep -Fxq stop "$fixture/retry-events"; then fail 'Stopped an account absent from the saved generation'; fi
+  grep -F "path:$saved?dir=generated#\"a\".\"first\"" "$fixture/calls"
+  test "$(readlink -f "$selected")" = "$saved"
+  cmp state.json "$fixture/current-state"
+  jq -es 'all(.[]; .candidate.uid==2349 and (has("later") | not))' "$saved/state.json"
+  rm "$fixture/fleet" "$fixture/retry-events"
+)
+
+# Interrupt deploy-rs either side of the simulated remote effect. The new
+# process must inspect the server even when the old process received no reply.
+(
+  git clone -q . "$fixture/interrupted-activation"
+  cd "$fixture/interrupted-activation"
+  git -c protocol.file.allow=always submodule update --init
+  "$cli" plan
+  for point in before after; do
+    : >"$fixture/calls"
+    status=0
+    INTERRUPT_AT=$point "$cli" deploy --environment first || status=$?
+    test "$status" = 137
+    if [[ $point == before ]]; then test ! -s "$fixture/calls"; else test -s "$fixture/calls"; fi
+    cp "$fixture/calls" "$fixture/at-interruption"
+    FAIL_APPLICATION_INSPECTION=1 reject deploy --environment first
+    grep -F 'Application inspection failed' "$fixture/log"
+    cmp "$fixture/at-interruption" "$fixture/calls"
+    "$cli" deploy --environment first
+    test ! -e .hostenv-provider/results
+    rm -f "$fixture/installed"
+  done
+  touch "$fixture/fleet" "$fixture/healthy"
+  echo '"verify"' >value.nix
+  "$cli" deploy --node a --remote-build >"$fixture/remote"
+  grep -F 'Verification passed for a.first' "$fixture/remote"
+  "$cli" deploy --node a --skip-verification >"$fixture/skipped"
+  grep -F 'Skipped verification for a.first' "$fixture/skipped"
+  grep -F 'No checks configured for a.system' "$fixture/skipped"
+  rm "$fixture/fleet" "$fixture/healthy"
+)
+
 # A failed retry inspection must leave services running after rollback.
 (
   git clone -q . "$fixture/system-retry"
@@ -1277,16 +1680,19 @@ done
   mv tmp generated/plan.json
   "$cli" adopt
   echo '"retiring"' >value.nix
+  touch "$fixture/fleet"
   export FAIL_SYSTEM=1 RETIRING_ACCOUNT=first:x:2000:x
-  reject deploy --node a
-  printf 'stop\nrollback\n' | cmp - "$fixture/retry-events"
+  reject deploy
+  grep -Fx first "$fixture/retry-events"
+  printf 'stop\nrollback\n' | cmp - <(tail -2 "$fixture/retry-events")
+  : > "$fixture/retry-events"
   cp "$fixture/calls" "$fixture/before-retry"
-  cp .hostenv-provider/results/a.system.json "$fixture/failed-system"
-  reject deploy --node a
+  export FAIL_INSPECTION=1
+  reject deploy
   grep -F 'System inspection failed' "$fixture/log"
-  printf 'stop\nrollback\ninspect\n' | cmp - "$fixture/retry-events"
+  printf 'system\n' | cmp - "$fixture/retry-events"
   cmp "$fixture/before-retry" "$fixture/calls"
-  cmp "$fixture/failed-system" .hostenv-provider/results/a.system.json
+  rm "$fixture/fleet"
 )
 
 # Check an unfinished application before stopping a retiring account or activating the system.
@@ -1298,26 +1704,29 @@ done
   echo '"verify"' >value.nix
   touch "$fixture/fleet"
   reject deploy --environment first
-  jq -e '.activation=="succeeded" and .verification=="failed"' .hostenv-provider/results/a.first.json
-  cp .hostenv-provider/results/a.first.json "$fixture/failed-application"
+  grep -F "Verification failed for a.first" "$fixture/log"
+
   cp "$fixture/calls" "$fixture/before-retry"
   echo '{retiring = {uid=2100; userName="retiring"; virtualHosts=[];};}' >extra.nix
   export RETIRING_ACCOUNT=$'first:x:2000:x\nretiring:x:2100:x'
   : >"$fixture/retry-events"
-  FAIL_APPLICATION_INSPECTION=1 reject deploy --node a
+  FAIL_APPLICATION_INSPECTION=1 reject deploy
   grep -F 'Application inspection failed' "$fixture/log"
-  printf 'inspect\n' | cmp - "$fixture/retry-events"
+  grep -Fx first "$fixture/retry-events"
+  if grep -Fxq stop "$fixture/retry-events"; then fail 'Stopped the retiring account before inspecting first'; fi
+  : > "$fixture/retry-events"
   cmp "$fixture/before-retry" "$fixture/calls"
-  cmp "$fixture/failed-application" .hostenv-provider/results/a.first.json
+
   test ! -e .hostenv-provider/results/a.system.json
 
-  # A matching profile needs verification only, even when the system must activate.
+  # Both profiles must be inspected before the account can be stopped.
   touch "$fixture/healthy" "$fixture/installed"
-  "$cli" deploy --node a
-  printf 'inspect\ninspect\nstop\n' | cmp - "$fixture/retry-events"
-  grep -F '#"a"."first"' "$fixture/before-retry" >"$fixture/application-calls"
-  grep -F '#"a"."first"' "$fixture/calls" | cmp - "$fixture/application-calls"
-  jq -e '.verification=="passed"' .hostenv-provider/results/a.first.json
+  "$cli" deploy >"$fixture/retried"
+  grep -Fx first "$fixture/retry-events"
+  grep -Fx retiring "$fixture/retry-events"
+  test "$(tail -1 "$fixture/retry-events")" = stop
+  rm "$fixture/retry-events"
+  grep -F "Verification passed for a.first" "$fixture/retried"
   rm "$fixture/fleet" "$fixture/healthy" "$fixture/installed"
 )
 
@@ -1331,21 +1740,25 @@ done
   touch "$fixture/migrating"
   echo 1111111111111111 > "$fixture/snapshot"
   reject deploy
-  jq -e '.activation=="succeeded" and .verification=="failed"' .hostenv-provider/results/b.first.json
+  grep -F "Verification failed for b.first" "$fixture/log"
   cmp "$fixture/snapshot" "$fixture/consumed"
   test ! -e "$fixture/cleaned"
   echo 2222222222222222 > "$fixture/snapshot"
   touch "$fixture/healthy"
+  for receipt in missing stale; do
+    BAD_RECEIPT=$receipt reject deploy
+    grep -F 'Could not confirm demo-migrate snapshot 2222222222222222' "$fixture/log"
+    test ! -e "$fixture/cleaned"
+  done
   FAIL_ACCEPTANCE=1 reject deploy
   grep -F 'passed for first (HTTP 200)' "$fixture/log"
   grep -F 'Cannot acknowledge migration' "$fixture/log"
   grep -F 'migration could not continue' "$fixture/log"
-  "$operations" status | jq -e 'any(.outstanding[]; .==["b","first"]) and
-    any(.attempts[]; .node=="b" and .target=="first" and .verification=="passed" and .confirmed==null)'
+  grep -F "Migration failed" "$fixture/log"
   test ! -e "$fixture/cleaned"
   echo 3333333333333333 > "$fixture/snapshot"
-  "$cli" deploy
-  jq -e '.confirmed==.generation and .verification=="passed"' .hostenv-provider/results/b.first.json
+  "$cli" deploy >"$fixture/migrated"
+  grep -F "Confirmed b.first" "$fixture/migrated"
   cmp "$fixture/snapshot" "$fixture/consumed"
   test ! -e "$fixture/restore-plan"
   test -e "$fixture/cleaned"
@@ -1415,7 +1828,7 @@ git clone -q . "$fixture/no-records"
 (
   cd "$fixture/no-records"
   git -c protocol.file.allow=always submodule update --init
-  git rm -q generated/plan.json state.json generated/state.json
+  git rm -q generated/plan.json state.json
   touch "$fixture/dns-fail"
   reject recover --confirm
   grep 'DNS could not be checked' "$fixture/log"
@@ -1434,18 +1847,16 @@ git clone -q . "$fixture/no-records"
   cmp state.json "$selected/state.json"
   "$cli" plan --dry-run
 )
-# The temporary allocator reads generated/state.json even when the only
-# surviving backup is the root state.json.
+# Recovery uses all surviving claims when allocating a new account.
 (
   git clone -q . "$fixture/root-only"
   cd "$fixture/root-only"
   git -c protocol.file.allow=always submodule update --init
-  git rm -q generated/plan.json generated/state.json
+  git rm -q generated/plan.json
   echo '{"retired":{"uid":2050}}' >state.json
   sed -i '/environments = {second =/a\        newcomer = entry "newcomer" (if state ? retired then state.retired.uid + 1 else 2050) "b";' flake.nix
   "$cli" recover --confirm
   jq -e '.retired.uid==2050 and .newcomer.uid==2051' state.json
-  test ! -e generated/state.json
 )
 # Use uncommitted settings unique to this installation so no other
 # installation can keep this store path alive during archive recovery.
@@ -1526,6 +1937,7 @@ git init -q -b main "$fixture/replacement"
   test -z "$(git ls-files -- .hostenv-provider)"
   "$cli" plan --dry-run
 )
+echo '"concurrent edit"' >value.nix
 echo state.json >"$fixture/stop-before"
 cp state.json "$fixture/concurrent"
 printf '\n' >>"$fixture/concurrent"
@@ -1557,7 +1969,7 @@ touch "$fixture/healthy"
 echo '"running edit"' >value.nix
 touch "$fixture/hold"
 : > "$fixture/calls"
-"$cli" deploy --environment first &
+  "$cli" deploy --environment first >"$fixture/running-output" &
 pid=$!
 for ((i=0; i<200 && $(wc -l < "$fixture/calls")<1; i++)); do sleep .1; done
 running=$(readlink -f "$selected")
@@ -1578,7 +1990,7 @@ cmp "$fixture/running.lock" "$running/generated/flake.lock"
 rm "$fixture/hold"
 wait "$pid"
 grep -F first.hosting.test "$fixture/verification"
-jq -e --arg running "$running" '.confirmed==$running' .hostenv-provider/results/a.first.json
+grep -F "Confirmed a.first" "$fixture/running-output"
 nix-store --delete "$running"
 touch "$fixture/prune"
 cp "$fixture/ssh" "$fixture/before"

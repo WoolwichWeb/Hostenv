@@ -22,8 +22,8 @@ dependencies and acceptance criteria of each stage.
 | `[x]` 1a | [Extract the shared provider library](#1a-extract-the-shared-provider-library) | `refactor/provider-operations` |
 | `[x]` 1b | [Improve deployment access](#1b-improve-deployment-access) | `feature/provider-service-deployment-access` |
 | `[ ]` 1c | [Show provider repository status](#1c-show-provider-repository-status) | `feature/provider-service-repository-status` |
-| `[~]` 2 | [Save deployment plans as generations](#2-save-deployment-plans-as-generations) | `feature/provider-plan-generations` |
-| `[ ]` 2a | [Simplify the shared provider API](#2a-simplify-the-shared-provider-api) | `refactor/provider-core-api` |
+| `[x]` 2 | [Save deployment plans as generations](#2-save-deployment-plans-as-generations) | `feature/provider-plan-generations` |
+| `[x]` 2a | [Simplify the shared provider API](#2a-simplify-the-shared-provider-api) | `refactor/provider-core-api` |
 | `[ ]` 3 | [Deploy locally or through the hosted service](#3-deploy-locally-or-through-the-hosted-service) | `feature/provider-local-and-hosted-cli` |
 | `[ ]` 4 | [Move the hosted service between servers](#4-move-the-hosted-service-between-servers) | `feature/provider-service-handoff` |
 | `[ ]` 5 | [Complete automatic setup](#5-complete-automatic-setup) | `feature/provider-service-setup` |
@@ -142,9 +142,10 @@ from both pages, including when a check fails or finishes late.
 ### 2. Save deployment plans as generations
 
 Save each validated plan and its inputs in a read-only
-[Nix generation](provider-plan-generations.md). Import existing
-reservations into the provider repository's root `state.json` and keep
-the locked revisions. Each generation includes a snapshot of the
+[Nix generation](provider-plan-generations.md). Keep reservations for
+active and retired accounts in `state.json` at the root of the provider
+repository.
+Each generation includes the locked revisions and a snapshot of the
 reservations used to prepare it. A [restore](provider-plan-generations.md#restoring-a-previous-generation)
 creates a new generation with the earlier configuration and current
 reservations. It leaves the checkout and servers untouched.
@@ -172,9 +173,14 @@ and retry. Remove the separate workstation identity, duplicate selection
 records and local deployment history. Check that a fresh checkout with
 current reservations can deploy without any of them.
 
-[Compare both publication orders](provider-core-api.md#when-to-switch-the-profile)
-to see whether switching the profile first would let Hostenv recover
-without a journal while preserving the operator's edits.
+The [stage 2a assessment](provider-core-api-assessment.md) records the
+results for each criterion and [compares both publication orders](provider-core-api-assessment.md#publication-order).
+The CLI [switches the Nix profile](provider-core-api.md#when-to-switch-the-profile)
+to the new generation before copying its `state.json` into the checkout.
+If an interruption leaves reservations missing from the checkout, Hostenv
+stops planning until the operator [recovers them from the selected generation](../provider-reference.md#recover-a-provider).
+The hosted service selects a generation only after confirming its
+revision in Git.
 
 ### 3. Deploy locally or through the hosted service
 

@@ -41,7 +41,8 @@ in
 {
   provider-cli-typecheck = cliPkg;
   provider-cli-generations = pkgs.runCommand "provider-cli-generations" {
-    nativeBuildInputs = providerCliPackage.runtimeInputs ++ [ pkgs.git pkgs.nix ];
+    nativeBuildInputs = providerCliPackage.runtimeInputs ++ [ pkgs.git pkgs.nix pkgs.python3 ]
+      ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.strace;
   } ''
     bash ${src}/test-generations.sh ${cliPkg}/bin/hostenv-provider ${operations}
     echo ok > "$out"
@@ -157,7 +158,7 @@ in
     expect_failure 1 deploy --dry-run --migration-source broken
     grep -F 'ENV=NODE' result
     expect_failure 1 deploy --dry-run
-    grep -F 'generated/state.json' result
+    grep -F 'state.json' result
 
     "$cli" deploy --environment acme-test
     grep '^nix run ' calls > deploy-calls
@@ -202,7 +203,7 @@ in
     EOF
     printf '{}\n' > "$work/generated/flake.nix"
 
-    cat > "$work/generated/state.json" <<'EOF'
+    cat > "$work/state.json" <<'EOF'
     {
       "acme-prod": {
         "userName": "acme-prod",
@@ -302,6 +303,11 @@ in
       exit 0
     fi
 
+    if [[ "$script" == *hostenv-check-profile* ]]; then
+      echo absent
+      exit 0
+    fi
+
     if printf '%s\n' "$script" | ${pkgs.gnugrep}/bin/grep -Fq "# HOSTENV_RUNTIME_PROBE"; then
       case "$target" in
         *old-node.hosting.test*)
@@ -324,7 +330,7 @@ in
     if printf '%s\n' "$script" | ${pkgs.gnugrep}/bin/grep -Fq "'getent' 'passwd'"; then
       case "$target" in
         *old-node.hosting.test*)
-          if [ "''${ORPHANED_ACME:-0}" = 1 ]; then
+          if [ "''${ORPHANED_ACME:-0}" = 1 ] || [ "''${CLEAN_SOURCE:-0}" = 1 ]; then
             :
           elif [ "''${UID_DRIFT:-0}" = 1 ]; then
             printf 'acme-prod:x:2999:100::/home/acme-prod:/bin/sh\n'
@@ -447,21 +453,32 @@ in
       # must still be cleaned from linger, user@UID, and /run/user/UID.
       : > "$log"
       : > "$sshLog"
+      if PATH="$fakeBin:$PATH" NIX_LOG="$log" SSH_LOG="$sshLog" ORPHAN_RUNTIME=1 CLEAN_SOURCE=1 RETIRED_DESTINATION_EMPTY=1 \
+        ${cliPkg}/bin/hostenv-provider deploy --node retired-node --remote-build --skip-verification > "$TMPDIR/orphan" 2>&1; then
+        echo "A server deployment accepted an outstanding runtime removal."
+        exit 1
+      fi
+      grep -F 'orphan-prod on retired-node' "$TMPDIR/orphan"
+      test ! -s "$log"
+      if grep -Fq "loginctl disable-linger" "$sshLog"; then
+        echo "The refused server deployment stopped the orphaned account."
+        exit 1
+      fi
       PATH="$fakeBin:$PATH" NIX_LOG="$log" SSH_LOG="$sshLog" ORPHAN_RUNTIME=1 \
-        ${cliPkg}/bin/hostenv-provider deploy --node retired-node --remote-build --skip-verification
+        ${cliPkg}/bin/hostenv-provider deploy --remote-build --skip-verification
       ${pkgs.gnugrep}/bin/grep -Fq "/var/lib/systemd/linger/orphan-prod" "$sshLog"
       ${pkgs.gnugrep}/bin/grep -Fq "user@2002.service" "$sshLog"
       ${pkgs.gnugrep}/bin/grep -Fq "/run/user/2002" "$sshLog"
 
       # Real deploys observe node passwd state, but state.json itself is an
       # input/reservation file and must remain byte-for-byte unchanged.
-      cp generated/state.json "$TMPDIR/state-before.json"
+      cp state.json "$TMPDIR/state-before.json"
       : > "$log"
       : > "$sshLog"
       PATH="$fakeBin:$PATH" NIX_LOG="$log" SSH_LOG="$sshLog" \
         ${cliPkg}/bin/hostenv-provider deploy --remote-build --skip-verification
 
-      ${pkgs.diffutils}/bin/cmp "$TMPDIR/state-before.json" generated/state.json
+      ${pkgs.diffutils}/bin/cmp "$TMPDIR/state-before.json" state.json
       ${pkgs.gnugrep}/bin/grep -Fq "loginctl disable-linger 'acme-prod'" "$sshLog"
       ${pkgs.gnugrep}/bin/grep -Fq "user@2000.service" "$sshLog"
       ${pkgs.gnugrep}/bin/grep -Fq "loginctl disable-linger 'retired-prod'" "$sshLog"
@@ -504,7 +521,7 @@ in
       mv "$TMPDIR/malformed-plan.json" generated/plan.json
       : > "$log"
       : > "$sshLog"
-      PATH="$fakeBin:$PATH" NIX_LOG="$log" SSH_LOG="$sshLog" \
+      PATH="$fakeBin:$PATH" NIX_LOG="$log" SSH_LOG="$sshLog" CLEAN_SOURCE=1 RETIRED_DESTINATION_EMPTY=1 \
         ${cliPkg}/bin/hostenv-provider deploy --remote-build --node retired-node
       grep -F '#"retired-node"."system"' "$log"
       : > "$log"
@@ -941,7 +958,7 @@ in
       fi
       test ! -s "$log"
       ! ${pkgs.gnugrep}/bin/grep -Fq "loginctl disable-linger" "$sshLog"
-      ${pkgs.diffutils}/bin/cmp "$TMPDIR/state-before.json" generated/state.json
+      ${pkgs.diffutils}/bin/cmp "$TMPDIR/state-before.json" state.json
     )
 
     echo ok > "$out"
@@ -1020,7 +1037,7 @@ in
     EOF
     printf '{}\n' > "$work/generated/flake.nix"
 
-    cat > "$work/generated/state.json" <<'EOF'
+    cat > "$work/state.json" <<'EOF'
     {
       "acme-prod": {
         "userName": "acme-prod",
@@ -1096,6 +1113,11 @@ in
       exit 0
     fi
 
+    if [[ "$script" == *hostenv-check-profile* ]]; then
+      echo absent
+      exit 0
+    fi
+
     if printf '%s\n' "$script" | ${pkgs.gnugrep}/bin/grep -Fq "# HOSTENV_RUNTIME_PROBE"; then
       case "$target" in
         *old-node.hosting.test*)
@@ -1168,6 +1190,14 @@ in
 
     if printf '%s\n' "$script" | ${pkgs.gnugrep}/bin/grep -Fq "'getent' 'passwd'"; then
       case "$target" in
+        *new-node.hosting.test*)
+          if [[ -f "$HANDOFF_DIR/new-node-acme-prod" && "''${MISSING_DESTINATION:-0}" != 1 ]]; then
+            printf 'acme-prod:x:2000:100::/home/acme-prod:/bin/sh\n'
+          fi
+          if [[ -f "$HANDOFF_DIR/new-node-acme-stage" ]]; then
+            printf 'acme-stage:x:2001:100::/home/acme-stage:/bin/sh\n'
+          fi
+          ;;
         *old-node.hosting.test*)
           if [ "''${ORPHAN_SOURCE:-0}" != 1 ] && [ "''${SOURCE_REMOVED:-0}" != 1 ] && [ ! -f "$SOURCE_STATE_DIR/provider-retired" ]; then
             printf 'acme-prod:x:2000:100::/home/acme-prod:/bin/sh\n'
@@ -1187,6 +1217,13 @@ in
 
     if printf '%s\n' "$script" | ${pkgs.gnugrep}/bin/grep -Fq "snapshots --latest 1"; then
       printf '[{"id":"0123456789abcdef"}]\n'
+      exit 0
+    fi
+
+    if [[ "$script" == *hostenv-check-restore* ]]; then
+      [[ "$target" == *new-node.hosting.test* && "$script" == *"/restored/demo"* ]]
+      printf 'RESTORE_CHECKED\n' >> "$EVENT_LOG"
+      printf '0123456789abcdef\n'
       exit 0
     fi
 
@@ -1370,7 +1407,7 @@ in
       export SOURCE_STATE_DIR="$TMPDIR/source-state"
       export DNS_STATE_DIR="$TMPDIR/dns-state"
       mkdir -p "$HANDOFF_DIR" "$SOURCE_STATE_DIR" "$DNS_STATE_DIR"
-      cp generated/state.json "$TMPDIR/state-before.json"
+      cp state.json "$TMPDIR/state-before.json"
       cp generated/plan.json "$TMPDIR/canonical-plan.json"
 
       forbidEvent() {
@@ -1477,7 +1514,7 @@ in
       ${pkgs.gnugrep}/bin/grep -Fq '#"new-node"."acme-prod"' "$nixLog"
       forbidEvent -F '#"old-node"."system"' "$nixLog" "Unexpected #old-node.system during move recovery."
       forbidEvent -F 'CLEANUP acme-prod' "$eventLog" "Unexpected CLEANUP acme-prod during move recovery."
-      ${pkgs.diffutils}/bin/cmp "$TMPDIR/state-before.json" generated/state.json
+      ${pkgs.diffutils}/bin/cmp "$TMPDIR/state-before.json" state.json
 
       # Activation alone is not enough to retire the source when verification
       # is enforced. A failed destination health check must leave the source
@@ -1501,7 +1538,7 @@ in
       ${pkgs.gnugrep}/bin/grep -Fq '#"new-node"."acme-prod"' "$nixLog"
       forbidEvent -F '#"old-node"."system"' "$nixLog" "Unexpected #old-node.system during move recovery."
       forbidEvent -F 'CLEANUP acme-prod' "$eventLog" "Unexpected CLEANUP acme-prod during move recovery."
-      ${pkgs.diffutils}/bin/cmp "$TMPDIR/state-before.json" generated/state.json
+      ${pkgs.diffutils}/bin/cmp "$TMPDIR/state-before.json" state.json
 
       : > "$nixLog"
       : > "$sshLog"
@@ -1534,7 +1571,7 @@ in
       # Provision a provider service destination without the ordinary migration
       # or DNS phase. The system creates the account before SSH writes the ticket.
       git init -q -b main
-      git add generated/plan.json generated/state.json
+      git add generated/plan.json state.json
       git -c user.name=Fixture -c user.email=fixture@example.test commit -qm 'Review provider service move.'
       reviewed=$(git rev-parse HEAD)
       ticket="$TMPDIR/provider-handoff-ticket.json"
@@ -1664,6 +1701,15 @@ in
       : > "$nixLog"
       : > "$sshLog"
       : > "$eventLog"
+      if PATH="$fakeBin:$PATH" NIX_LOG="$nixLog" SSH_LOG="$sshLog" EVENT_LOG="$eventLog" MISSING_DESTINATION=1 \
+        ${cliPkg}/bin/hostenv-provider deploy --remote-build >"$TMPDIR/missing-destination" 2>&1; then
+        echo "Hostenv accepted a migration record without the destination account." >&2
+        exit 1
+      fi
+      grep -F 'destination account and UID' "$TMPDIR/missing-destination"
+      test ! -s "$nixLog"
+      forbidEvent -E 'CLEANUP|HANDOFF_CLEARED' "$eventLog" "Hostenv changed the source or its migration record without a destination account."
+      : > "$sshLog"
       if PATH="$fakeBin:$PATH" NIX_LOG="$nixLog" SSH_LOG="$sshLog" EVENT_LOG="$eventLog" FAIL_DEST_ENV=1 \
         ${cliPkg}/bin/hostenv-provider deploy --remote-build --skip-verification; then
         echo "stale completed handoff suppressed a fresh migration"
@@ -1886,6 +1932,7 @@ in
       ${pkgs.gnugrep}/bin/grep -Fq 'HTTPS_READY_VANITY acme-prod' "$eventLog"
       dest_system_line="$(${pkgs.gnugrep}/bin/grep -n -F '#"new-node"."system"' "$eventLog" | head -n1 | cut -d: -f1)"
       dest_env_line="$(${pkgs.gnugrep}/bin/grep -n -F '#"new-node"."acme-prod"' "$eventLog" | head -n1 | cut -d: -f1)"
+      receipt_line="$(${pkgs.gnugrep}/bin/grep -n -F 'RESTORE_CHECKED' "$eventLog" | head -n1 | cut -d: -f1)"
       accepted_line="$(${pkgs.gnugrep}/bin/grep -n -F 'HANDOFF_ACCEPTED acme-prod' "$eventLog" | head -n1 | cut -d: -f1)"
       cleanup_line="$(${pkgs.gnugrep}/bin/grep -n -F 'CLEANUP acme-prod' "$eventLog" | head -n1 | cut -d: -f1)"
       quiesced_line="$(${pkgs.gnugrep}/bin/grep -n -F 'HANDOFF_QUIESCED acme-prod' "$eventLog" | head -n1 | cut -d: -f1)"
@@ -1893,7 +1940,8 @@ in
       https_ready_line="$(${pkgs.gnugrep}/bin/grep -n -F 'HTTPS_READY acme-prod' "$eventLog" | head -n1 | cut -d: -f1)"
       source_system_line="$(${pkgs.gnugrep}/bin/grep -n -F '#"old-node"."system"' "$eventLog" | head -n1 | cut -d: -f1)"
       test "$dest_system_line" -lt "$dest_env_line"
-      test "$dest_env_line" -lt "$accepted_line"
+      test "$dest_env_line" -lt "$receipt_line"
+      test "$receipt_line" -lt "$accepted_line"
       test "$accepted_line" -lt "$cleanup_line"
       test "$cleanup_line" -lt "$quiesced_line"
       test "$quiesced_line" -lt "$dns_line"
@@ -1907,7 +1955,7 @@ in
         and .nodes["new-node"].services.nginx.virtualHosts["acme-prod.hosting.test"].forceSSL == true
       ' generated/plan.json >/dev/null
       ${pkgs.diffutils}/bin/cmp "$TMPDIR/canonical-plan.json" generated/plan.json
-      ${pkgs.diffutils}/bin/cmp "$TMPDIR/state-before.json" generated/state.json
+      ${pkgs.diffutils}/bin/cmp "$TMPDIR/state-before.json" state.json
 
       # If the source system succeeds but clearing the destination handoff
       # fails, the next deploy can see that the old account and runtime are
@@ -2022,8 +2070,8 @@ in
           "uid": 2001,
           "virtualHosts": []
         }
-      ' generated/state.json > "$TMPDIR/multi-state.json"
-      mv "$TMPDIR/multi-state.json" generated/state.json
+      ' state.json > "$TMPDIR/multi-state.json"
+      mv "$TMPDIR/multi-state.json" state.json
 
       : > "$nixLog"
       : > "$sshLog"
@@ -2105,7 +2153,7 @@ in
     printf '{}\n' > "$work/generated/flake.nix"
     cp "$work/generated/plan.json" "$TMPDIR/fresh-canonical-plan.json"
 
-    cat > "$work/generated/state.json" <<'EOF'
+    cat > "$work/state.json" <<'EOF'
     {
       "fresh-prod": {
         "userName": "fresh-prod",
@@ -2327,7 +2375,7 @@ in
     }
     EOF
 
-    cat > "$work/generated/state.json" <<'EOF'
+    cat > "$work/state.json" <<'EOF'
     {
       "acme-prod": {
         "userName": "acme-prod",
@@ -2512,7 +2560,7 @@ in
       cd "$work"
       git init -q
       touch flake.nix
-      git add flake.nix generated
+      git add flake.nix generated state.json
       ${cliPkg}/bin/hostenv-provider adopt
 
       # Check the candidate before publishing any files, even for a check
@@ -2578,7 +2626,7 @@ in
         test ! -e generated
         PATH="$fakeBin:$PATH" NEW_PLAN="$newPlan" NEW_STATE="$newState" NEW_FLAKE="$newFlake" NODE_EMPTY=1 \
           ${cliPkg}/bin/hostenv-provider plan
-        cmp "$newState" generated/state.json
+        cmp "$newState" state.json
       )
 
       for stage in first update last; do
@@ -2605,13 +2653,14 @@ in
             echo "Expected plan to stop at $stage with the command error and recovery advice. Exit status was $status." >&2
             exit 1
           fi
-          test ! -e .hostenv-provider/provider-plan
           if [[ $stage == last ]]; then
-            cmp "$newState" generated/state.json
+            cmp "$newState" state.json
             cmp "$newFlake" generated/flake.nix
             jq -S . "$newPlan" | cmp - generated/plan.json
-            jq -e '.next == "staging provider records"' .hostenv-provider/publication.json
+            cmp state.json .hostenv-provider/provider-plan/state.json
+            test ! -e .hostenv-provider/publication.json
           else
+            test ! -e .hostenv-provider/provider-plan
             test ! -e generated
             test ! -e .hostenv-provider/publication.json
           fi
@@ -2677,12 +2726,13 @@ in
       PATH="$fakeBin:$PATH" NEW_PLAN="$newPlan" NEW_STATE="$newState" NEW_FLAKE="$newFlake" NODE_EMPTY=1 \
         ${cliPkg}/bin/hostenv-provider plan --dry-run
 
-      # state.json keeps old UID and hostname reservations, but those
-      # reservations are not evidence that an environment is still deployed.
-      # If this old hostname were queried, the fake DNS response would point at
-      # old-node and make the plan fail.
+      # An account name alone does not establish which hostname it used.
       PATH="$fakeBin:$PATH" NEW_PLAN="$newPlan" NEW_STATE="$newState" NEW_FLAKE="$newFlake" NODE_EMPTY=1 DNS_RETIRED=1 \
-        ${cliPkg}/bin/hostenv-provider plan --dry-run
+        ${cliPkg}/bin/hostenv-provider plan --dry-run 2>result
+      if grep -F 'retired.hosting.test' result; then
+        echo "Inferred a hostname from the retired account name."
+        exit 1
+      fi
 
       # Editing or removing the generated copy cannot erase the retirement
       # or bypass a pending migration on the selected generation.
@@ -2727,7 +2777,7 @@ in
       ${pkgs.jq}/bin/jq -S . generated/plan.json > "$TMPDIR/published.json"
       ${pkgs.jq}/bin/jq -S . "$newPlan" > "$TMPDIR/expected.json"
       ${pkgs.diffutils}/bin/cmp "$TMPDIR/expected.json" "$TMPDIR/published.json"
-      ${pkgs.jq}/bin/jq -e '.retired.uid == 2002' generated/state.json >/dev/null
+      ${pkgs.jq}/bin/jq -e '.retired.uid == 2002' state.json >/dev/null
       test -z "$(find generated -maxdepth 1 -name '.plan.json.tmp-*' -print -quit)"
     )
 

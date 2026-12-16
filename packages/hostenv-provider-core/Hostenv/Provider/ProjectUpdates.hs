@@ -3,6 +3,7 @@ module Hostenv.Provider.ProjectUpdates
     , PinBackend (..)
     , UpdateRequest (..)
     , UpdateError (..)
+    , UpdateResult (..)
     , withPlanLock
     , readPinBackend
     , planProvider, prepareProvider, initCandidate
@@ -51,7 +52,7 @@ data Ops = Ops
     { checkout :: FilePath
     , checkHealth :: KM.KeyMap A.Object -> ([Text], [Text])
     , startingFiles :: [(FilePath, Maybe BL.ByteString)]
-    , finish :: FilePath -> [FilePath] -> D.Targets -> Planning ()
+    , finish :: FilePath -> [FilePath] -> Planning ()
     , formatPlan :: BL.ByteString -> Planning BL.ByteString
     , report :: Text -> IO ()
     , reportError :: Text -> IO ()
@@ -266,7 +267,7 @@ prepareProject backend ops slots directory system before project = do
     void (activationPaths slots directory (projectEnvironments after))
     state <- buildOutput directory system "state"
     io "Could not save the candidate environment reservations" $
-        BL.writeFile (directory </> "generated/state.json") state
+        BL.writeFile (directory </> "state.json") state
     pure after
 
 readBytes :: FilePath -> Planning BL.ByteString
@@ -387,6 +388,14 @@ checkParents file = do
 
 snapshot :: FilePath -> [FilePath] -> FilePath -> Planning ()
 snapshot checkout planFiles directory = do
+    -- Recursive ls-files silently omits uninitialised submodules. Check the
+    -- Git links independently before enumerating the files to copy.
+    entries <- run checkout "git" ["ls-files", "--stage", "-z"]
+    when (any (T.isPrefixOf "160000 ") (T.splitOn "\0" entries)) $ do
+        status <- run checkout "git" ["submodule", "status", "--recursive"]
+        let incomplete = filter (not . T.isPrefixOf " ") (T.lines status)
+        unless (null incomplete) $
+            throwE ("Check these provider submodules against their pinned revisions. Save any local work before running git submodule update --init --recursive.\n" <> T.unlines incomplete)
     paths <- run checkout "git" ["ls-files", "-z", "--cached", "--recurse-submodules"]
     let tracked = filter (\path -> not (null path) && path `notElem` planFiles) (map T.unpack (T.splitOn "\0" paths))
     forM_ tracked $ \path -> do
@@ -473,7 +482,7 @@ planProvider backend ops = fmap (either (Left . UpdateFailed) Right) $
     withSystemTempDirectory "hostenv-plan" $ \directory -> runExceptT $ do
         initCandidate ops.checkout directory ops.startingFiles
         paths <- prepareProvider backend ops.formatPlan ops.startingFiles directory
-        ops.finish directory paths D.PublishOnly
+        ops.finish directory paths
         pure D.PublishOnly
 
 -- Recovery evaluates the same flake and locks as ordinary planning,
@@ -482,7 +491,7 @@ prepareProvider :: PinBackend -> (BL.ByteString -> Planning BL.ByteString) ->
     [(FilePath, Maybe BL.ByteString)] -> FilePath -> Planning [FilePath]
 prepareProvider backend formatPlan startingFiles directory = do
     system <- T.unpack . T.strip <$> nix directory ["eval", "--impure", "--raw", "--expr", "builtins.currentSystem"]
-    let generated = ["generated/flake.nix", "generated/state.json", "generated/plan.json"]
+    let generated = ["generated/flake.nix", "state.json", "generated/plan.json"]
         applicationLock = "generated/flake.lock"
     case backend of
         NativePins -> do
@@ -502,7 +511,7 @@ prepareProvider backend formatPlan startingFiles directory = do
     writeCandidate directory system plan
     state <- buildOutput directory system "state"
     io "Could not save the candidate environment reservations" $
-        BL.writeFile (directory </> "generated/state.json") state
+        BL.writeFile (directory </> "state.json") state
     locks <- case backend of
         NativePins -> do
             -- A plain lock preserves the transitive inputs of path:..
@@ -537,7 +546,10 @@ data UpdateError
     = UpdateFailed Text
     | WebhookProjectUnavailable Text
 
-updateProjects :: PinBackend -> Ops -> UpdateRequest -> IO (Either UpdateError D.Targets)
+data UpdateResult = UpdateResult
+    { targets :: D.Targets, acceptedProjects :: [Text], rejectedProjects :: [Text] }
+
+updateProjects :: PinBackend -> Ops -> UpdateRequest -> IO (Either UpdateError UpdateResult)
 updateProjects backend ops request =
     withSystemTempDirectory "hostenv-project-updates" $ \directory -> runExceptT $ do
         let original = ops.startingFiles
@@ -605,16 +617,13 @@ updateProjects backend ops request =
                 let files = case backend of
                         NativePins -> publishFiles
                         TackPins -> tackManifest : publishFiles
-                ops.finish directory (files <> ["generated/plan.json"]) targets
+                ops.finish directory (files <> ["generated/plan.json"])
                 let summary = T.intercalate ", " (S.toList saved)
                 lift $ ops.report $ if dryRun
                     then "Dry run: project updates ready for " <> summary <> ". No files changed."
                     else "Prepared project updates for " <> summary <> "."
             pure targets
-        unless (null rejected) $
-            throwE (UpdateFailed ("Kept the previous revisions for " <> T.intercalate ", " (reverse rejected)
-                <> ". See 'Update project revisions' in docs/provider-reference.md."))
-        pure targets
+        pure (UpdateResult targets (S.toList saved) (reverse rejected))
   where
     checked :: Planning a -> ExceptT UpdateError IO a
     checked = withExceptT UpdateFailed
@@ -625,7 +634,7 @@ updateProjects backend ops request =
     nativeAppLock = case backend of
         NativePins -> ["generated/flake.lock"]
         TackPins -> []
-    publishFiles = rootLocks <> nativeAppLock <> ["generated/flake.nix", "generated/state.json"]
+    publishFiles = rootLocks <> nativeAppLock <> ["generated/flake.nix", "state.json"]
     trialFiles = case backend of
         NativePins -> publishFiles
         TackPins -> tackManifest : publishFiles

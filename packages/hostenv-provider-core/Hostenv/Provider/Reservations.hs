@@ -1,12 +1,13 @@
 module Hostenv.Provider.Reservations
-    ( Reservations, decode, merge, requireRetained, accounts, fromEnvironments, useKnownUids, toObject ) where
+    ( Reservations, decode, merge, requireRetained, accounts, retiredHostnames, validProfileName, checkPlanAccounts, fromEnvironments, useKnownUids, toObject ) where
 
 import Control.Monad (foldM, forM_, unless, when)
 import Data.Aeson ((.:), (.:?), (.!=), (.=))
 import Data.Aeson qualified as A
 import Data.Aeson.Key qualified as K
 import Data.Aeson.KeyMap qualified as KM
-import Data.Aeson.Types (Parser, parseEither)
+import Data.Aeson.Types (Parser, parseEither, (<?>), JSONPathElement(Key))
+import Data.Char (isAlphaNum)
 import Data.ByteString.Lazy qualified as BL
 import Data.Map.Strict qualified as M
 import Data.Set qualified as S
@@ -18,6 +19,10 @@ newtype Reservations = Reservations (M.Map Text Reservation) deriving Eq
 
 accounts :: Reservations -> M.Map Text Integer
 accounts (Reservations rs) = M.map (\(Reservation uid _) -> uid) rs
+
+retiredHostnames :: S.Set Text -> Reservations -> S.Set Text
+retiredHostnames active (Reservations rs) =
+    S.unions [hosts | Reservation _ hosts <- M.elems (M.withoutKeys rs active)]
 
 toObject :: Reservations -> A.Object
 toObject (Reservations rs) = KM.fromList
@@ -36,18 +41,32 @@ decode raw = do
         hosts <- o .:? "virtualHosts" .!= S.empty
         reservation name user uid hosts
 
+validProfileName :: Text -> Bool
+validProfileName name = not (T.null name) && T.all (\c -> isAlphaNum c || c == '-' || c == '_') name
+
 reservation :: K.Key -> Text -> Integer -> S.Set Text -> Parser Reservation
 reservation name user uid hosts = do
-    unless (user == K.toText name && not (T.null (T.strip user))) $
+    unless (user == K.toText name && validProfileName user && user /= "system") $
         fail ("Check the account and UID reserved for " <> K.toString name)
     pure (Reservation uid hosts)
+
+-- A plan being imported describes existing accounts. Never allocate an
+-- identity from its contents to fill a gap in the supplied reservations.
+checkPlanAccounts :: Reservations -> KM.KeyMap A.Object -> Either Text ()
+checkPlanAccounts known envs = do
+    active <- fromEnvironments envs
+    let reserved = accounts known
+    forM_ (M.toList (accounts active)) $ \(user, uid) ->
+        unless (M.lookup user reserved == Just uid) $
+            Left ("There is no matching reservation for " <> user <> " with UID " <> T.pack (show uid) <> ".")
 
 fromEnvironments :: KM.KeyMap A.Object -> Either Text Reservations
 fromEnvironments envs = do
     entries <- either (Left . T.pack) Right $ parseEither (KM.traverseWithKey entry) envs
     checked (M.fromList [(K.toText name, r) | (name, r) <- KM.toList entries])
   where
-    entry name env = do
+    entry name env = parseAccount name env <?> Key name
+    parseAccount name env = do
         host <- env .: "hostenv"
         user <- host .: "userName"
         uid <- env .: "uid"
@@ -70,7 +89,7 @@ checked rs = do
             | (value, owners) <- M.toList (M.fromListWith S.union entries), S.size owners > 1]
         conflicts = claims "UID " [(T.pack (show uid), S.singleton name) | (name, Reservation uid _) <- M.toList rs]
             <> claims "hostname " [(T.toLower host, S.singleton name) | (name, Reservation _ hosts) <- M.toList rs, host <- S.toList hosts]
-    unless (null conflicts) $ Left ("Compare state.json and generated/state.json with your backups. Resolve " <> T.intercalate ", " conflicts <> ".")
+    unless (null conflicts) $ Left ("Compare state.json with your backups. Resolve " <> T.intercalate ", " conflicts <> ".")
     pure (Reservations rs)
 
 -- Historical snapshots can show that the checkout has lost an allocation.

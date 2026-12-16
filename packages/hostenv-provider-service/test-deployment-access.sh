@@ -73,7 +73,7 @@ wait_for success_count "$((baseline+1))"
   [[ $(key_action "$admin_session" "$admin_csrf" check) == 200 ]] &&
   [[ $(access_queue) == "$before_queue" ]] &&
   cmp "$HOME/.ssh/known_hosts" "$scratch/access-trust" &&
-  grep -Fq 'Retry will queue Project example/single for node-1' "$scratch/response" &&
+  grep -Fq 'Retry will queue Project example/single. Hostenv can connect to node-1' "$scratch/response" &&
   grep -Fq 'Project example/both</strong> is on hold' "$scratch/response" &&
   ! grep -Fq 'Retry will queue Project example/both' "$scratch/response" ||
   fail "A check changed trust or the queue, or failed to show the two different retry scopes."

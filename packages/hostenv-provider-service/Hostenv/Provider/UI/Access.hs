@@ -118,10 +118,10 @@ hostKeysPage cfg csrf sign message result identity change =
           forM_ jobs $ \job -> do
             let names = T.intercalate ", " (map (.node) job.required)
             if ready job
-              then p_ (toHtml ("Retry will queue " <> jobName job <> " for " <> names <> "."))
+              then p_ (toHtml ("Retry will queue " <> jobName job <> ". Hostenv can connect to " <> names <> "."))
               else p_ $ do
                 strong_ (toHtml (jobName job <> ". "))
-                toHtml ("Required servers: " <> names <> ".")
+                toHtml ("Hostenv needs SSH access to " <> names <> ".")
           when (any ready jobs) $ action "retry" Nothing "Retry ready deployments"
           p_ "Hostenv checks each connection automatically. You can check again now without starting a deployment."
           action "check" Nothing "Check deployment access"
@@ -319,10 +319,13 @@ hostKeysPage cfg csrf sign message result identity change =
               Just value -> code_ [class_ "key-line"] (toHtml ("\"" <> value <> "\""))
               Nothing -> " Use the service account’s public key in double quotes."
         li_ $ do
-          "Preview the changes from "
+          "Run the following commands from "
           if cfg.appFlakeRoot `elem` ["", "."]
             then "the repository root."
             else code_ (toHtml cfg.appFlakeRoot) >> "."
+          " If the root state.json is missing, recover the latest reservations from the last deployment before continuing."
+        li_ $ do
+          "Preview the changes."
           code_ [class_ "command"] "nix run .#hostenv-provider -- plan --dry-run"
           "Stop if you see unexpected changes, such as a site moving to another server."
         li_ $ do

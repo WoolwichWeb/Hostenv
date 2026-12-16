@@ -228,6 +228,10 @@ prepareSchema cfg initialise = withDb cfg $ \conn -> withTransaction conn $ do
           \CHECK ((project_id IS NULL AND ref IS NULL AND before_commit IS NULL AND after_commit IS NULL) OR \
           \(project_id IS NOT NULL AND ref IS NOT NULL AND before_commit IS NOT NULL AND after_commit IS NOT NULL)));"
         , "CREATE TABLE IF NOT EXISTS webhook_event_push (event_id BIGINT NOT NULL REFERENCES webhook_events(id) ON DELETE CASCADE, ref TEXT NOT NULL, before_commit TEXT NOT NULL, after_commit TEXT NOT NULL, generation BIGINT NOT NULL, PRIMARY KEY (event_id, ref, before_commit, after_commit));"
+        , "CREATE TABLE IF NOT EXISTS provider_attempt (id BIGSERIAL PRIMARY KEY, provider_url TEXT NOT NULL, provider_branch TEXT NOT NULL, revision TEXT NOT NULL, event_id BIGINT, delivery_generation BIGINT, started_at TIMESTAMPTZ NOT NULL DEFAULT now(), finished_at TIMESTAMPTZ, failure JSONB);"
+        , "ALTER TABLE provider_attempt DROP COLUMN IF EXISTS targets;"
+        , "CREATE TABLE IF NOT EXISTS provider_progress (sequence BIGSERIAL PRIMARY KEY, attempt BIGINT NOT NULL REFERENCES provider_attempt(id), recorded_at TIMESTAMPTZ NOT NULL DEFAULT now(), event JSONB NOT NULL);"
+        , "CREATE INDEX IF NOT EXISTS provider_progress_attempt ON provider_progress (attempt, sequence);"
         , "CREATE TABLE IF NOT EXISTS provider_publication (singleton BOOLEAN PRIMARY KEY CHECK (singleton), event_id BIGINT NOT NULL UNIQUE REFERENCES webhook_events(id) ON DELETE CASCADE, generation BIGINT NOT NULL, provider_url TEXT NOT NULL, provider_branch TEXT NOT NULL, base_commit TEXT NOT NULL, proposed_commit TEXT NOT NULL, deploy_commit TEXT, targets JSONB NOT NULL);"
         , "ALTER TABLE provider_publication ADD COLUMN IF NOT EXISTS requested_generation TEXT;"
         , "ALTER TABLE provider_publication ADD COLUMN IF NOT EXISTS allow_dropped_webhook_hosts BOOLEAN NOT NULL DEFAULT FALSE;"

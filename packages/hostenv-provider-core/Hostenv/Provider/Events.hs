@@ -1,0 +1,124 @@
+-- | The caller chooses where to send diagnostics and how to retain progress.
+-- Only structured events take part in deployment decisions.
+module Hostenv.Provider.Events where
+
+import Data.Aeson (FromJSON, ToJSON)
+import Data.Map.Strict (Map)
+import Data.Map.Strict qualified as M
+import Data.Text (Text)
+import GHC.Generics (Generic)
+
+data Step = Authority | Planning | Validation | Publication | Activation | Verification | Dns | Migration | Cleanup | Recording
+    deriving (Eq, Show, Generic)
+data Problem = Failure Step Text | Review Text | Unavailable Text | Cancelled Text
+    | ProjectsRejected {publishedProjects :: [Text], rejectedProjects :: [Text]}
+    deriving (Eq, Show, Generic)
+data Target = Target {serverName :: Text, profileName :: Text}
+    deriving (Eq, Ord, Show, Generic)
+data CheckResult = ChecksPassed | ChecksFailed Text | ChecksSkipped | NoChecksRequired
+    deriving (Eq, Show, Generic)
+
+data ProgressEvent
+    = StepCompleted Step
+    | RetiredDnsRecord Text Text
+    | DeploymentPlanned FilePath (Maybe Text) [Target]
+    | DeploymentStarted
+    | SelectionNotMade
+    | ApplicationVerified Target
+    | ProfileInspected Target (Maybe FilePath)
+    | ActivationStarted Target
+    | Activated Target
+    | VerificationFinished Target CheckResult
+    | RestorePrepared Target Text [(Text,Text)]
+    | RestoreConfirmed Target [(Text,Text)]
+    | MigrationAccepted Target Text
+    | MigrationCompleted Target Text
+    | TargetFailed Target Problem
+    | TargetConfirmed Target
+    deriving (Eq, Show, Generic)
+
+instance ToJSON Step
+instance FromJSON Step
+instance ToJSON Problem
+instance FromJSON Problem
+instance ToJSON Target
+instance FromJSON Target
+instance ToJSON CheckResult
+instance FromJSON CheckResult
+instance ToJSON ProgressEvent
+instance FromJSON ProgressEvent
+
+retiredDnsWarning :: Text -> Text -> Text
+retiredDnsWarning host destination =
+    "Warning. The retired hostname " <> host <> " still points to " <> destination <>
+    ". Check the CNAME record and remove it if it is no longer needed. Keep the reservation in state.json."
+
+type ProgressHandler = ProgressEvent -> IO (Either Problem ())
+
+data Output = Output
+    { message :: Text -> IO ()
+    , diagnostic :: Text -> IO ()
+    , receive :: ProgressHandler
+    }
+
+quiet :: Output
+quiet = Output (const (pure ())) (const (pure ())) (const (pure (Right ())))
+
+-- | Summarise the caller's history for scope and retry checks. Starting an
+-- attempt preserves the previous confirmation, even for the same store path.
+data Result = Result
+    { node :: Text, target :: Text, generation :: FilePath
+    , activated :: Bool, verification :: Maybe CheckResult, confirmed :: Maybe FilePath
+    , assignments :: [Text], pending :: Bool, awaitingCompletion :: Bool
+    } deriving (Eq, Show, Generic)
+instance ToJSON Result
+instance FromJSON Result
+
+data History = History
+    { latest :: Map Target Result
+    , checkoutBase :: Maybe (FilePath, Text)
+    , planned :: Maybe (FilePath, Maybe Text, [Target])
+    , requests :: [Target]
+    } deriving (Eq, Show)
+
+emptyHistory :: History
+emptyHistory = History M.empty Nothing Nothing []
+
+-- An interrupted switch can have taken effect even if the caller received
+-- no reply. The queue still owns the request in either case.
+selectionOutcome :: Maybe FilePath -> History -> Maybe ProgressEvent
+selectionOutcome selected history = do
+    (store,_,_) <- history.planned
+    pure (if selected == Just store then DeploymentStarted else SelectionNotMade)
+
+reconcile :: Maybe FilePath -> History -> History
+reconcile selected history = maybe history (advance history) (selectionOutcome selected history)
+
+advance :: History -> ProgressEvent -> History
+advance history event = case event of
+    DeploymentPlanned store base targets -> history{planned = Just (store,base,targets)}
+    SelectionNotMade -> history{planned = Nothing}
+    DeploymentStarted | Just (store,base,targets) <- history.planned ->
+        let accounts = M.fromListWith (<>) [(n,[p]) | Target n p <- targets, p /= "system"]
+            start t@(Target n p) =
+                let lastConfirmed = (.confirmed) =<< M.lookup t history.latest
+                    users = if p == "system" then M.findWithDefault [] n accounts else []
+                    -- A profile activation cannot complete a server's DNS or
+                    -- migration work, even if it passes its own health checks.
+                    wider = p /= "system" && (Target n "system" `elem` targets ||
+                        maybe False (.awaitingCompletion) (M.lookup t history.latest))
+                in Result n p store False Nothing lastConfirmed users True wider
+        in history{latest = M.union (M.fromList [(t,start t) | t <- targets]) history.latest,
+                   checkoutBase = (store,) <$> base, planned = Nothing}
+    ActivationStarted t -> change t (\r -> r{activated = False, verification = Nothing, pending = True})
+    Activated t -> change t (\r -> r{activated = True})
+    VerificationFinished t checks -> change t (\r -> r{verification = Just checks})
+    TargetConfirmed t@(Target n p) ->
+        let confirmed = change t (\r -> r{confirmed = Just r.generation, pending = False, awaitingCompletion = False})
+        in case M.lookup t confirmed.latest of
+            Just r | p == "system" -> confirmed{latest = M.filterWithKey
+                (\(Target node name) _ -> node /= n || name == "system" || name `elem` r.assignments) confirmed.latest}
+            _ -> confirmed
+    _ -> history
+  where
+    change t f = history{latest = M.adjust f t history.latest}

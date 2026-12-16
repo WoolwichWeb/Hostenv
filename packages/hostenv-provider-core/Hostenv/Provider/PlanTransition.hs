@@ -8,6 +8,7 @@
 -- handoffs, and the DNS fallback used when plan history is unavailable.
 module Hostenv.Provider.PlanTransition
     ( Ops (..)
+    , DnsObservations (..)
     , planConnectionNodes
     , planDeployUser
     , planSystemTargetNodes
@@ -20,6 +21,7 @@ import Control.Monad.Trans.Except (ExceptT, throwE)
 import Data.Aeson qualified as A
 import Data.Aeson.Key qualified as K
 import Data.Aeson.KeyMap qualified as KM
+import Data.Char (isAlphaNum)
 import Data.List ((\\))
 import Data.Map.Strict qualified as M
 import Data.Maybe (fromMaybe, isNothing, mapMaybe)
@@ -97,12 +99,25 @@ requireHostname :: Text -> KM.KeyMap A.Value -> ExceptT Text IO Text
 requireHostname source plan =
     maybe (throwE ("Check hostenvHostname in " <> source <> ". It must be a string.")) pure (lookupText "hostenvHostname" plan)
 
-validatePlanDnsSafety :: Maybe D.Plan -> D.Plan -> ExceptT Text IO ()
-validatePlanDnsSafety previousPlan newPlan = do
+data DnsObservations = DnsObservations
+    { destinations :: M.Map Text [Text]
+    , retiredRecords :: [(Text, Text)]
+    }
+
+validatePlanDnsSafety :: Maybe D.Plan -> Reservations.Reservations -> D.Plan -> ExceptT Text IO DnsObservations
+validatePlanDnsSafety previousPlan reservations newPlan = do
     hostenvHostname <- requireHostname "the generated plan" newPlan.settings
     let inventory = S.fromList (map Dns.normalizeName (serverNames newPlan))
-        hostnames = S.toList . S.fromList $
-            planEnvironmentHostnames newPlan ++ maybe [] planEnvironmentHostnames previousPlan
+        suffix = "." <> Dns.normalizeName hostenvHostname
+        names = S.fromList . map Dns.normalizeName . planEnvironmentHostnames
+        active = names newPlan
+        -- A retired account may have disappeared from both plans. Only use
+        -- explicit provider hostnames, and always give an active name priority.
+        accounts = S.fromList (map K.toText (KM.keys newPlan.environments))
+        managed name = suffix `T.isSuffixOf` name && maybe False (isAlphaNum . fst) (T.uncons name)
+        reserved = S.map Dns.normalizeName (Reservations.retiredHostnames accounts reservations)
+        retired = S.filter managed reserved S.\\ active
+        hostnames = S.toList (active <> maybe S.empty names previousPlan <> retired)
 
     lookupResults <-
         forM hostnames $ \hostname -> do
@@ -119,17 +134,15 @@ validatePlanDnsSafety previousPlan newPlan = do
                 <> T.intercalate "; " lookupFailures
             )
 
-    let domain = Dns.normalizeName hostenvHostname
-    let suffix = "." <> domain
-    let violations =
-            [ (hostname, nodeName)
+    let outside =
+            [ (hostname, cname, nodeName)
             | (hostname, Right cnames) <- lookupResults
             , cname <- cnames
-            , let normalizedTarget = Dns.normalizeName cname
-            , Just nodeName <- [T.stripSuffix suffix normalizedTarget]
+            , Just nodeName <- [T.stripSuffix suffix cname]
             , not (T.null nodeName)
             , not (S.member nodeName inventory)
             ]
+        violations = [(host, node) | (host, _, node) <- outside, S.notMember host retired]
 
     unless (null violations) $
         throwE
@@ -142,6 +155,10 @@ validatePlanDnsSafety previousPlan newPlan = do
                     )
                 <> ".\n\nRestore the node to provider.nodeSystems, move or retire the environment, then run plan again before changing DNS."
             )
+    pure DnsObservations
+        { destinations = M.fromList [(name, targets) | (name, Right targets) <- lookupResults]
+        , retiredRecords = [(host, target) | (host, target, _) <- outside, S.member host retired]
+        }
 
 validatePendingMigrationHandoffs ::
     Ops ->
@@ -185,7 +202,7 @@ validatePendingMigrationHandoffs ops plan inventoryNodes = do
                 <> ".\n\nKeep each source node in provider.nodeSystems until deploy removes its old account and finishes migration clean-up."
             )
 
-validatePlanTransition :: Ops -> Maybe D.Plan -> Reservations.Reservations -> D.Plan -> ExceptT Text IO ()
+validatePlanTransition :: Ops -> Maybe D.Plan -> Reservations.Reservations -> D.Plan -> ExceptT Text IO DnsObservations
 validatePlanTransition ops previousPlan reservations newPlan = do
     let newNodes = serverNames newPlan
         removedNodes = maybe [] (\old -> serverNames old \\ newNodes) previousPlan
@@ -300,5 +317,6 @@ validatePlanTransition ops previousPlan reservations newPlan = do
     when (not (null removedNodes)) $
         validatePendingMigrationHandoffs ops newPlan.settings newNodes
 
-    when (isNothing previousPlan || not (null removedNodes)) $
-        validatePlanDnsSafety previousPlan newPlan
+    if isNothing previousPlan || not (null removedNodes)
+        then validatePlanDnsSafety previousPlan reservations newPlan
+        else pure (DnsObservations M.empty [])

@@ -85,6 +85,7 @@ cat >> flake.nix <<'EOF'
       byEnvironment = f: byProject f // (if inputs.org__beta.release == "remove-canary" then {} else {
         beta-canary = f "beta-canary" inputs.org__beta;
       });
+      uids = { alpha = 2000; beta = 2001; beta-canary = 2002; zeta = 2003; };
       projectFor = name: if name == "beta-canary" then "beta" else name;
       appInputs = byEnvironment (name: input: {
         url = (import ./repos.nix) + "/${projectFor name}?ref=main"
@@ -114,6 +115,8 @@ cat >> flake.nix <<'EOF'
             release = if name == "alpha" && inputs.org__beta.release == "change-alpha" then "unexpected" else input.release;
             providerInput = "org__${projectFor name}";
             node = if name == "beta-canary" || (name == "beta" && input.release == "move-beta") then "node-arm" else "node-x86";
+            uid = uids.${name};
+            hostenv.userName = name;
             hostenv.environmentName = if name == "beta-canary" then "canary" else "main";
             deploymentVerification.checks = [{
               request.virtualHost = "${name}.example.test";
@@ -127,14 +130,14 @@ cat >> flake.nix <<'EOF'
         flake = builtins.toFile "flake.nix" generatedFlake;
         state =
           let
-            existing = if builtins.pathExists ./generated/state.json
-              then builtins.fromJSON (builtins.readFile ./generated/state.json) else {};
+            existing = if builtins.pathExists ./state.json
+              then builtins.fromJSON (builtins.readFile ./state.json) else {};
             highest = builtins.foldl' (uid: item: if item.uid > uid then item.uid else uid)
               1001 (builtins.attrValues existing);
             allocation = if existing ? former && !(existing ? newcomer)
               then { newcomer = { userName = "newcomer"; uid = highest + 1; virtualHosts = []; }; }
               else {};
-          in builtins.toFile "state.json" (builtins.toJSON (existing // allocation));
+          in builtins.toFile "state.json" (builtins.toJSON ((builtins.mapAttrs (_: uid: { inherit uid; }) uids) // existing // allocation));
       };
     in {
       providerRelease = inputs.org__alpha.release;
@@ -155,10 +158,12 @@ system="$(nix eval --impure --raw --expr builtins.currentSystem)"
 for output in plan flake state; do
   suffix=json
   if [ "$output" = flake ]; then suffix=nix; fi
+  destination="generated/$output.$suffix"
+  if [ "$output" = state ]; then destination=state.json; fi
   cp "$(nix build --no-link --print-out-paths ".#lib.provider.planPaths.$system.$output")" \
-    "generated/$output.$suffix"
+    "$destination"
 done
-git add generated
+git add generated state.json
 nix flake lock ./generated
 git add generated/flake.lock
 git commit -qm 'Prepare the initial provider plan'
@@ -202,67 +207,43 @@ assert_revision() {
     '.nodes as $nodes | $nodes[$nodes[.root].inputs[$input]].locked.rev == $rev' "$file"
 }
 
-# An upgrade must keep application pins even when their branches advance.
-for source in legacy root both empty uid hostname; do
-  git clone -q . "$fixture/$source"
-  (
-    cd "$fixture/$source"
-    selected=.hostenv-provider/provider-plan
-    legacy='{"alpha":{"uid":2000,"virtualHosts":["active.test"]},"former":{"uid":10042,"virtualHosts":["reserved.test"]}}'
-    printf '%s\n' "$legacy" >generated/state.json
-    case $source in
-      legacy) ;;
-      root) mv generated/state.json state.json ;;
-      both) echo '{"other":{"uid":10043,"virtualHosts":["other.test"]}}' >state.json ;;
-      empty) echo '{}' >state.json ;;
-      uid) echo '{"other":{"uid":10042}}' >state.json ;;
-      hostname) echo '{"other":{"uid":10043,"virtualHosts":["RESERVED.test"]}}' >state.json ;;
-    esac
-    if [[ $source == uid || $source == hostname ]]; then
-      cp state.json "$fixture/root-before"
-      cp generated/state.json "$fixture/legacy-before"
-      if "$cli" adopt >"$fixture/conflict" 2>&1; then exit 1; fi
-      grep 'former and other' "$fixture/conflict"
-      cmp state.json "$fixture/root-before"
-      cmp generated/state.json "$fixture/legacy-before"
-      test ! -e "$selected"
-      exit 0
-    fi
-    "$cli" adopt
-    jq -e '.former.uid==10042' state.json
-    git show :state.json | cmp - state.json
-    # Changing the compatibility copy after adoption cannot reserve a UID.
-    echo '{"unrelated":{"uid":10500}}' > generated/state.json
-    "$cli" plan
-    jq -e 'has("unrelated") | not' state.json
-    test ! -e .hostenv-provider/reservations.json
-    git show :state.json | cmp - "$selected/generated/state.json"
-    jq -e '.alpha.uid==2000 and .alpha.virtualHosts==["active.test"] and .former.uid==10042 and .former.virtualHosts==["reserved.test"]' state.json
-    if [[ $source == both ]]; then
-      jq -e '.other.uid==10043 and .newcomer.uid==10044' state.json
-    else
-      jq -e '.newcomer.uid==10043' state.json
-    fi
-    for project in alpha beta zeta; do
-      assert_revision "$selected/generated/flake.lock" "$project" "${old[$project]}"
-    done
-    if [[ $source == legacy ]]; then
-      nix flake update org__alpha
-      "$cli" plan
-      store=$(readlink -f "$selected")
-      test "$(nix eval --raw "path:$store#providerRelease")" = new
-      test "$(nix eval --raw "path:$store?dir=generated#providerRelease")" = new
-      test "$(nix eval --raw "path:$store?dir=generated#applicationRelease")" = old
-      assert_revision "$store/generated/flake.lock" beta "${old[beta]}"
-      rm state.json
-      if "$cli" plan >"$fixture/missing" 2>&1; then exit 1; fi
-      grep 'state.json is missing' "$fixture/missing"
-      test ! -e state.json
-      test "$(readlink -f "$selected")" = "$store"
-    fi
-  )
-done
-git commit -qm 'Save the imported reservations.'
+# Import an existing plan without changing the pinned application revisions.
+git clone -q . "$fixture/root"
+(
+  cd "$fixture/root"
+  selected=.hostenv-provider/provider-plan
+  jq '.alpha.virtualHosts=["active.test"] | .former={uid:10042,virtualHosts:["reserved.test"]}' state.json >claims
+  mv claims state.json
+  for conflict in '{uid:10042}' '{uid:10043,virtualHosts:["RESERVED.test"]}'; do
+    cp state.json "$fixture/root-before"
+    jq ".other=$conflict" "$fixture/root-before" >state.json
+    if "$cli" adopt >"$fixture/conflict" 2>&1; then exit 1; fi
+    grep 'former and other' "$fixture/conflict"
+    test ! -e "$selected"
+    mv "$fixture/root-before" state.json
+  done
+  "$cli" adopt
+  git show :state.json | cmp - state.json
+  "$cli" plan
+  git show :state.json | cmp - "$selected/state.json"
+  jq -e '.alpha.uid==2000 and .alpha.virtualHosts==["active.test"] and .former.uid==10042 and .former.virtualHosts==["reserved.test"] and .newcomer.uid==10043' state.json
+  for project in alpha beta zeta; do
+    assert_revision "$selected/generated/flake.lock" "$project" "${old[$project]}"
+  done
+  nix flake update org__alpha
+  "$cli" plan
+  store=$(readlink -f "$selected")
+  test "$(nix eval --raw "path:$store#providerRelease")" = new
+  test "$(nix eval --raw "path:$store?dir=generated#providerRelease")" = new
+  test "$(nix eval --raw "path:$store?dir=generated#applicationRelease")" = old
+  assert_revision "$store/generated/flake.lock" beta "${old[beta]}"
+  rm state.json
+  if "$cli" plan >"$fixture/missing" 2>&1; then exit 1; fi
+  grep 'state.json is missing' "$fixture/missing"
+  test ! -e state.json
+  test "$(readlink -f "$selected")" = "$store"
+)
+git commit -qm 'Save the imported reservations.' --allow-empty
 
 assert_partial_plan() {
   assert_revision flake.lock org__alpha "${latest[alpha]}"
@@ -296,7 +277,10 @@ grep -Fq 'Nix detects 32 CPUs' "$fixture/plan.log"
 grep -Fq "See 'Checking several environments at once' in docs/provider-reference.md." "$fixture/plan.log"
 test -z "$(git status --porcelain)"
 
-reject --update-projects
+"$operations" partial-update reject
+"$operations" partial-update preview
+test -z "$(git status --porcelain)"
+"$operations" partial-update publish
 assert_partial_plan
 
 # A failure while locking the app also rolls back the project's config revision.
@@ -304,6 +288,7 @@ git restore --staged --worktree -- flake.lock generated
 latest[beta]="$(set_revision beta invalid-app)"
 reject --update-projects
 grep -Fq 'missing' "$fixture/plan.log"
+grep -Fq 'Published updates for org__alpha, org__zeta' "$fixture/plan.log"
 assert_partial_plan
 
 # The ARM canary package is missing even though the x86 packages evaluate.

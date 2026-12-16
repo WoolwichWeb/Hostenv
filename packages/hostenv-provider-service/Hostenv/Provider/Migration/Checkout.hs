@@ -34,7 +34,7 @@ import System.FilePath ((</>), isAbsolute, makeRelative, normalise)
 import System.IO.Error (isDoesNotExistError, tryIOError)
 import System.Posix.Files (setFileMode)
 
-import Hostenv.Provider.Command (commandErrorText, runCommandSpec, runProviderGit)
+import Hostenv.Provider.Command (commandErrorText, initialiseSubmodules, runCommandSpec, runProviderGit)
 import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..), appWorkDir)
 import Hostenv.Provider.DB (recordProviderPush, withDb)
 import Hostenv.Provider.Repo (providerContext)
@@ -264,6 +264,7 @@ prepareCheckout cfg change = runWork $ do
   when exists (gitLogged root ["worktree", "remove", "--force", T.pack worktree])
   logStep "Preparing a separate checkout of the provider."
   gitLogged root ["worktree", "add", "--detach", T.pack worktree, base]
+  io (initialiseSubmodules cfg worktree) >>= either (throwE . commandErrorText) pure
   result <- case change of
     TackMigration -> do
       warnings <- migrateToTack candidate
@@ -372,9 +373,13 @@ publishCheckout cfg change reviewedTree = runWork $ do
       (do
         requireClean root relative
         io (Core.captureBaseline provider) >>= either throwE pure
-        gitLogged root ["merge", "--ff-only", headCommit])
+        gitLogged root ["merge", "--ff-only", headCommit]
+        io (initialiseSubmodules cfg root) >>= either (throwE . commandErrorText) pure)
         `catchE` \err -> throwE ("The change was pushed but the service checkout could not be updated. Check the local branch and any pending deployments before retrying. " <> err)
     else logStep "Hostenv will compare the provider branch with its current copy when it next plans a deployment."
   logStep ("Published " <> headCommit <> ".")
-  (gitLogged root ["worktree", "remove", T.pack worktree] >> io (removeFile snapshotPath))
+  (do
+    requireClean worktree relative
+    gitLogged root ["worktree", "remove", "--force", T.pack worktree]
+    io (removeFile snapshotPath))
     `catchE` \err -> logStep ("Could not remove the preview worktree. The change has been published. " <> err)

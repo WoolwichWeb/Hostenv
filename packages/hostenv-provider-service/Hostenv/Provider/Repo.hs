@@ -50,7 +50,7 @@ import Network.HTTP.Types.URI (urlEncode)
 
 import qualified Hostenv.Provider.Decision as D
 import qualified Hostenv.Provider.Operation as Core
-import Hostenv.Provider.Command (commandErrorText, runCommand, runProviderGit)
+import Hostenv.Provider.Command (commandErrorText, initialiseSubmodules, runCommand, runProviderGit)
 import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..), appWorkDir)
 import Hostenv.Provider.DB (queueIsOpen, queuePausedMessage, withDb)
 import Hostenv.Provider.Gitlab (accessGitlabConnection)
@@ -112,11 +112,16 @@ connectRepository cfg repository = withRepositorySetup cfg $ do
         current <- git directory ["symbolic-ref", "HEAD"]
         unless (remote == repository.url && pushRemote == repository.url && current == ref) $
           throwE "The existing checkout uses a different repository or branch. Review its origin and current branch before connecting it."
+        -- This can be a new clone, a restored handoff or an existing checkout.
+        -- Do not reset a locally changed submodule when reconnecting.
+        changes <- git directory ["status", "--porcelain=v1", "--untracked-files=no"]
+        when (T.null changes) $
+          ExceptT (fmap (either (Left . commandErrorText) Right) (initialiseSubmodules cfg directory))
         flakeDirectory <- lift (canonicalizePath (directory </> cfg.appFlakeRoot))
         let relative = makeRelative expectedRoot flakeDirectory
         when (isAbsolute relative) $
           throwE "flakeRoot must point inside the provider checkout."
-        forM_ ["flake.nix", "generated/plan.json", "generated/state.json"] $ \path -> do
+        forM_ ["flake.nix", "generated/plan.json", "state.json"] $ \path -> do
           exists <- lift (doesFileExist (flakeDirectory </> path))
           unless exists $
             throwE ("The provider checkout is missing " <> T.pack path <> ". Restore the files from the last deployment before connecting it.")
@@ -195,7 +200,7 @@ checkProviderPlan :: AppConfig -> IO (Either T.Text ())
 checkProviderPlan cfg = runExceptT $ do
   let generated = appWorkDir cfg </> "generated"
       planPath = generated </> "plan.json"
-      statePath = generated </> "state.json"
+      statePath = appWorkDir cfg </> "state.json"
   hasPlan <- lift (doesFileExist planPath)
   unless hasPlan $
     throwE ("The provider plan is missing at " <> T.pack planPath

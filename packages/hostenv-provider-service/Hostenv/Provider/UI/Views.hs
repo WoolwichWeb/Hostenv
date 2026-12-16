@@ -116,8 +116,8 @@ migrationPage cfg csrf migration =
       maybe mempty (\tree -> input_ [type_ "hidden", name_ "tree", value_ tree]) reviewed
       button_ [class_ "btn", type_ "submit"] (toHtml label)
 
-indexPage :: AppConfig -> SessionInfo -> [(ProjectRow, Bool)] -> Either Text [PinnedProject] -> Either Text Access -> Maybe Text -> Maybe Text -> [(Text, Text, Maybe Text, Maybe Text)] -> Maybe (FilePath, Text, Text) -> Maybe Bool -> [(Text, Text, Text, Bool)] -> [(Text, Text, Bool)] -> [(Int64, Int64, Text)] -> [(Int64, Int64, Text, Text)] -> Html ()
-indexPage cfg sess projects pins waiting publication handoff webhookUpdates repository providerHook fleet project notices moves =
+indexPage :: AppConfig -> SessionInfo -> [(ProjectRow, Bool)] -> Either Text [PinnedProject] -> Either Text Access -> [Text] -> Maybe Text -> Maybe Text -> [(Text, Text, Maybe Text, Maybe Text)] -> Maybe (FilePath, Text, Text) -> Maybe Bool -> [(Text, Text, Text, Bool)] -> [(Text, Text, Bool)] -> [(Int64, Int64, Text)] -> [(Int64, Int64, Text, Text)] -> Html ()
+indexPage cfg sess projects pins waiting progress publication handoff webhookUpdates repository providerHook fleet project notices moves =
   page cfg "Projects" $ do
     div_ [class_ "header"] $ do
       h1_ "Projects"
@@ -164,6 +164,9 @@ indexPage cfg sess projects pins waiting publication handoff webhookUpdates repo
       Nothing -> pure ()
     section_ [class_ "card"] $ do
       h2_ "Deployment status"
+      unless (null progress) $ details_ $ do
+        summary_ "Recent deployment events"
+        pre_ (toHtml (T.unlines progress))
       case providerHook of
         Just True -> deploymentAction "setup-provider-webhook" "Refresh provider webhook"
         Just False -> do

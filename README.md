@@ -181,23 +181,19 @@ still working on improvements to Provider support.
      For instance, in the above example the canonical branch for `org__project`
      is `main`.
 
-5. **Generate plan/state/flake**
+5. **Prepare the provider plan**
+
+   For a new fleet, run `nix run .#hostenv-provider -- initialise` once.
+   For an existing fleet, check that the root `state.json` contains the
+   current UID and hostname reservations before planning.
 
    ```bash
    nix run .#hostenv-provider -- plan
    ```
 
-   This writes: `generated/{flake.nix,plan.json,state.json}`.
-   
-   Commit `generated/state.json` as it contains UID and hostname reservations that
-   must be preserved across deployments. `generated/plan.json` is used only during
-   a deployment, and can be deleted after. However, we recommend committing it as:
-
-      1) Hostenv uses it to perform additional correctness checks;
-      2) Nix requires files be `git add`ed for those files to be readable from Nix
-      code;
-      3) it may be used as an audit log of changes to your servers.
-
+   Review and commit `state.json`, the files under `generated/` and the
+   dependency locks together. Hostenv uses the previous plan to check
+   server removals. See [Planning and deployment](docs/provider-reference.md#planning-and-deployment).
 
 6. **Deploy**
 

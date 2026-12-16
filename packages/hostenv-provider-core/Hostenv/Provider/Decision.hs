@@ -237,6 +237,13 @@ nodes (OneProfile _ node) = [node]
 nodes (Servers servers) = NE.toList servers
 nodes _ = []
 
+-- System deployments look for old accounts on other servers. Needing
+-- SSH access for inspection never grants permission to activate them.
+inspectionNodes :: Targets -> [Text] -> [Text] -> [Text]
+inspectionNodes PublishOnly _ _ = []
+inspectionNodes (OneProfile _ node) _ _ = [node]
+inspectionNodes _ inventory connections = sort (nub (inventory <> connections))
+
 handoffNodes :: Text -> BL.ByteString -> BL.ByteString -> Either Text (Text, Text)
 handoffNodes profile current proposed = do
   before <- (.assignments) <$> readPlan current

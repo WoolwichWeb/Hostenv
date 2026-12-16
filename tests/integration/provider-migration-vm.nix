@@ -201,6 +201,8 @@ let
             chown '${user}:${user}' '/home/${user}/data/sentinel.txt'
             touch '/home/${user}/activated'
             chown '${user}:${user}' '/home/${user}/activated'
+            install -d -o '${user}' -g '${user}' '/home/${user}/.local/state/hostenv/restored'
+            echo '${snapshotId}' > '/home/${user}/.local/state/hostenv/restored/demo'
             rm -f '$restore_plan'
           "
         else
@@ -373,7 +375,7 @@ pkgs.testers.runNixOSTest {
         old.succeed("test -e /var/lib/systemd/linger/${orphanUser}")
 
         controller.succeed("cp ${orphanPlan} /root/provider/generated/plan.json")
-        controller.succeed("cp ${orphanState} /root/provider/generated/state.json")
+        controller.succeed("cp ${orphanState} /root/provider/state.json")
         controller.succeed(": > /tmp/orphan-nix.log")
 
         orphan_command = (
@@ -397,7 +399,7 @@ pkgs.testers.runNixOSTest {
 
     with subtest("destination activation failure leaves source recoverable"):
         controller.succeed("cp ${movePlan} /root/provider/generated/plan.json")
-        controller.succeed("cp ${moveState} /root/provider/generated/state.json")
+        controller.succeed("cp ${moveState} /root/provider/state.json")
         controller.succeed(": > /tmp/move-nix.log")
 
         move_command = (
@@ -499,7 +501,7 @@ pkgs.testers.runNixOSTest {
 
     with subtest("fresh migration-capable environment deploys from reservation only"):
         controller.succeed("cp ${freshPlan} /root/provider/generated/plan.json")
-        controller.succeed("cp ${freshState} /root/provider/generated/state.json")
+        controller.succeed("cp ${freshState} /root/provider/state.json")
         controller.succeed(": > /tmp/fresh-nix.log")
 
         fresh_command = (

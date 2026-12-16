@@ -370,7 +370,7 @@ pkgs.testers.runNixOSTest {
       cp ${providerFlake} flake.nix
       cp ${generatedFlake} generated/flake.nix
       cp ${planSource} generated/plan.json
-      cp ${state} generated/state.json
+      cp ${state} state.json
       touch .tack/default.nix .tack/pins.toml
       printf '{}\n' > .tack/pins.lock.json
       git add .
@@ -444,7 +444,7 @@ pkgs.testers.runNixOSTest {
       git -C ${home}/repo worktree add -b reviewed ${home}/review
       cd ${home}/review
       ${provider}/bin/hostenv-provider adopt
-      git show :state.json | cmp - generated/state.json
+      git show :state.json | cmp - state.json
       cp --remove-destination ${planDestination} generated/plan.json
       git -c user.name=Fixture -c user.email=fixture@example.test commit -am 'Move the provider service.'
       git rev-parse HEAD
@@ -563,7 +563,8 @@ pkgs.testers.runNixOSTest {
     review = "curl --fail --silent --cookie hostenv_session=review http://destination:8080/ui/host-keys"
     page = destination.succeed(review)
     assert "${destinationNode} · SSH access verified" in page, page
-    assert "Retry will queue Project fixture/site for ${destinationNode}." in page, page
+    assert "Retry will queue Project fixture/site." in page, page
+    assert "Hostenv can connect to ${destinationNode}." in page, page
     assert 'name="action" value="retry"' in page, page
     destination.succeed(review + " --data 'csrf=fixture&action=retry'")
     destination.succeed(as_provider("psql -h /run/postgresql -Atc 'SELECT NOT waiting_for_host_key AND pending_ssh IS NULL AND generation = 4 FROM webhook_events' | grep -Fx t"))

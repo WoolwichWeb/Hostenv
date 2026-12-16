@@ -8,6 +8,8 @@ build-type: Simple
 library
   exposed-modules:
     Hostenv.Provider.Operation
+    Hostenv.Provider.Events
+    Hostenv.Provider.Request
     Hostenv.Provider.Registration
     Hostenv.Provider.Decision
     Hostenv.Provider.Dns

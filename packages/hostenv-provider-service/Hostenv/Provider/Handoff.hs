@@ -195,7 +195,7 @@ handoffTicket handoff token proof source destination profile reviewed sourceConn
 planConnection :: AppConfig -> Text -> Text -> Handoff SSH.Connection
 planConnection cfg revision node = do
   plan <- git cfg ["show", revision <> ":" <> planPath cfg]
-  connections <- either (throwE . T.pack) pure (A.eitherDecodeStrict' (TE.encodeUtf8 plan) >>= parseEither (SSH.planConnections True))
+  connections <- either (throwE . T.pack) pure (A.eitherDecodeStrict' (TE.encodeUtf8 plan) >>= parseEither (SSH.planConnections (Just D.WholeFleet)))
   case filter (\target -> target.node == node) connections of
     [found] -> pure found
     _ -> throwE ("The plan at " <> revision <> " has no deployment SSH address for " <> node <> ". Check the server's deployment SSH settings in the provider configuration.")
@@ -474,7 +474,7 @@ destinationTarget :: AppConfig -> Text -> Text -> Handoff (SSH.Connection, Text)
 destinationTarget cfg reviewed destination = do
   profile <- serviceProfile cfg
   raw <- git cfg ["show", reviewed <> ":" <> planPath cfg]
-  connections <- either (throwE . T.pack) pure (A.eitherDecodeStrict' (TE.encodeUtf8 raw) >>= parseEither (SSH.planConnections True))
+  connections <- either (throwE . T.pack) pure (A.eitherDecodeStrict' (TE.encodeUtf8 raw) >>= parseEither (SSH.planConnections (Just D.WholeFleet)))
   case filter (\target -> target.node == destination) connections of
     [found] -> pure (found, profile)
     _ -> throwE "The plan for the move is missing the new server's deployment SSH address. Check that server in the provider configuration."
