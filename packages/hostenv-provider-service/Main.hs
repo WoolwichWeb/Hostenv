@@ -26,6 +26,7 @@ import Hostenv.Provider.HandoffCredentials (installHandoffCredentials)
 import Hostenv.Provider.HandoffReservation (checkDestinationReservation, destinationWaitingForOwnership, installRenewedTicket, prepareQueue, reserveFromTicket, restorePrivateTicket, takeOverFromTicket)
 import Hostenv.Provider.HandoffSnapshot (restoreHandoffSnapshot, writeHandoffSnapshot)
 import Hostenv.Provider.Publication (checkHandoffCutover)
+import Hostenv.Provider.RepositoryCheck (runKeyEvaluation)
 import Hostenv.Provider.Repo (checkGitCredentialsPath, checkProviderCheckout, checkProviderPlan, checkTackCheckout, providerContext, checkoutIdentity, connectRepository, ensureGitConfig, hasTackCheckout, withCheckoutLock, writeGitCredentials)
 import Hostenv.Provider.Server (runServer, runSetupServer)
 import Hostenv.Provider.Util (serviceFailure)
@@ -54,6 +55,7 @@ runService = do
     case args of
       ["--config", path] -> serveProvider path
       ["--worker", "--config", path] -> serveWorker path
+      ["--evaluate-deployment-keys", gitConfig] -> runKeyEvaluation gitConfig
       ["--take-over-handoff", ticket, "--config", path] -> do
         cfg <- loadConfig path
         takeOverFromTicket cfg ticket >>= either startupError pure

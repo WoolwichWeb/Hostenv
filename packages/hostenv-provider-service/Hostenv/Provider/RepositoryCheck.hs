@@ -6,6 +6,7 @@
 
 module Hostenv.Provider.RepositoryCheck
   ( CheckMode(..), CheckedBranch(..), checkForUpdates, repositoryStatus, reserveComparison
+  , runKeyEvaluation
   , RepositoryStatus(..), Result(..), Comparison(..), Inputs(..), Problem(..)
   , Relationship(..), KeyState(..), ServerKey(..), keyConnection, currentKeys, correctsKeys
   ) where
@@ -21,12 +22,13 @@ import Data.Int (Int64)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
+import Data.Text.Encoding.Error (lenientDecode)
 import qualified Data.Text.IO as TIO
 import Data.Time (UTCTime, getCurrentTime)
 import Database.PostgreSQL.Simple (Only(..), execute, query, query_, withTransaction)
 import GHC.Generics (Generic)
 import System.Directory (canonicalizePath, createDirectory)
-import System.Environment (setEnv)
+import System.Environment (getExecutablePath, setEnv)
 import System.Exit (ExitCode(..))
 import System.FilePath ((</>), isAbsolute, makeRelative)
 import System.IO (stderr)
@@ -34,15 +36,19 @@ import System.IO.Temp (withSystemTempDirectory)
 import System.IO.Error (isDoesNotExistError, tryIOError)
 import System.Posix.Process (ProcessStatus(..), createSession, exitImmediately, forkProcess, getProcessStatus)
 import System.Posix.Signals (sigKILL, signalProcess, signalProcessGroup)
+import qualified System.Process.Typed as Proc
 import System.Timeout (timeout)
 import Text.Read (readMaybe)
 
 import Hostenv.Provider.Command (commandErrorText, exactRemoteRef, initialiseSubmodules, runProviderGit, runCommandSpec)
 import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..))
 import Hostenv.Provider.DB (withDb)
+import qualified Hostenv.Provider.Decision as D
 import Hostenv.Provider.HostKeys (Connection(..), DeploymentIdentity(..), deploymentIdentity)
 import Hostenv.Provider.Migration.Checkout (evaluateKeys)
 import Hostenv.Provider.Migration.DeploymentKey (deploymentKeyOptions, hasDeploymentKey)
+import qualified Hostenv.Provider.Operation as Core
+import Hostenv.Provider.Repo (checkoutIdentity, providerContext, writeGitConfig, writeGitCredentials)
 import Hostenv.Provider.Service (CommandError(..), CommandSpec(..), CommandOutput(..))
 import Hostenv.Provider.Util (serviceFailure, trySynchronous)
 
@@ -335,9 +341,48 @@ compareBranch cfg mode original tmp (tip, observed) = do
       candidate <- liftIO (canonicalizePath (root </> original.root))
       let relative = makeRelative root candidate
       when (isAbsolute relative) $ throwE "Check flakeRoot. It points outside the fetched repository."
-      nodes <- ExceptT (evaluateKeys cfg candidate)
-      pure [ServerKey conn.node conn.destination conn.sshOpts (keyState key entries) | (conn,entries) <- nodes]
+      case mode of
+        Manual -> manualKeys cfg candidate key
+        Worker -> liftIO (providerContext cfg) >>= \provider -> serverKeys provider candidate key
   pure (Comparison original observed tip subject relationship keys)
+
+serverKeys :: Core.Provider -> FilePath -> Text -> Git [ServerKey]
+serverKeys provider candidate key = do
+  nodes <- ExceptT (evaluateKeys provider candidate)
+  pure [ServerKey conn.node conn.destination conn.sshOpts (keyState key entries) | (conn,entries) <- nodes]
+
+-- Nix and Tack inherit Git settings from the process evaluating the plan.
+-- Start a fresh process without the HTTP service's sockets or checkout locks.
+-- Keep the credentials outside the source tree and out of the arguments.
+manualKeys :: AppConfig -> FilePath -> Text -> Git [ServerKey]
+manualKeys cfg candidate key = ExceptT $ withSystemTempDirectory "hostenv-project-git" $ \tmp -> runExceptT $ do
+  let private = cfg { appGitCredentialsPath = tmp </> "git-credentials", appGitConfigPath = tmp </> "gitconfig" }
+  liftIO (writeGitCredentials private)
+  writeGitConfig private
+  identity <- liftIO (checkoutIdentity cfg)
+  executable <- liftIO getExecutablePath
+  let repo = cfg.appRepository
+      input = A.encode (identity, cfg.appServiceProfile, repo.url, repo.branch, candidate, key)
+      command = Proc.setCloseFds True $ Proc.setStdin (Proc.byteStringInput input) $
+        Proc.proc executable ["--evaluate-deployment-keys", private.appGitConfigPath]
+  (status, out, err) <- liftIO (Proc.readProcess command)
+  unless (status == ExitSuccess) $
+    throwE ("Could not evaluate the deployment keys. " <> TE.decodeUtf8With lenientDecode (BL.toStrict err))
+  case A.eitherDecode out of
+    Left why -> throwE ("Could not read the deployment key check. Check the service log and retry. " <> T.pack why)
+    Right answer -> either throwE pure answer
+
+runKeyEvaluation :: FilePath -> IO ()
+runKeyEvaluation config = do
+  setEnv "GIT_CONFIG_GLOBAL" config
+  setEnv "GIT_TERMINAL_PROMPT" "0"
+  input <- BL.getContents
+  answer <- case A.eitherDecode input of
+    Left why -> pure (Left ("Could not read the deployment key request. " <> T.pack why))
+    Right (identity, profile, url, branch, candidate, key) -> do
+      let provider = Core.hosted identity ((\name -> D.Service name url branch) <$> profile)
+      runExceptT (serverKeys provider candidate key)
+  BL.putStr (A.encode answer)
 
 keyState :: Text -> [Text] -> KeyState
 keyState key entries =

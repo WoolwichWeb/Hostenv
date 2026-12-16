@@ -194,22 +194,21 @@ data KeyAdvice
   | ManualSetup Text (Maybe FilePath)
   | Overridden Text
 
-generatePlan :: AppConfig -> FilePath -> Work D.Plan
-generatePlan cfg candidate = do
+generatePlan :: Core.Provider -> FilePath -> Work D.Plan
+generatePlan provider candidate = do
   logStep "Generating the deployment plan."
-  provider <- io (providerContext cfg)
   report@(Core.Report outcome _) <- io (Core.proposal provider candidate Core.Configuration)
   _ <- either throwE pure (Core.describe report)
   case outcome of
     Core.Proposed plan -> pure plan
     _ -> throwE "The provider returned no proposed plan. Check the service log and retry the preview."
 
-evaluateKeys :: AppConfig -> FilePath -> IO (Either Text [(Connection, [Text])])
-evaluateKeys cfg candidate = fst <$> runWork (planKeys cfg candidate)
+evaluateKeys :: Core.Provider -> FilePath -> IO (Either Text [(Connection, [Text])])
+evaluateKeys provider candidate = fst <$> runWork (planKeys provider candidate)
 
-planKeys :: AppConfig -> FilePath -> Work [(Connection, [Text])]
-planKeys cfg candidate = do
-  plan <- generatePlan cfg candidate
+planKeys :: Core.Provider -> FilePath -> Work [(Connection, [Text])]
+planKeys context candidate = do
+  plan <- generatePlan context candidate
   either (throwE . ("Could not read deployment keys from the proposed plan. " <>) . T.pack) pure $
     parseEither readKeys plan
   where
@@ -225,11 +224,11 @@ planKeys cfg candidate = do
 
 -- Evaluate the fetched configuration before editing. A provider can
 -- supply the key from another file or override the template's list.
-prepareKey :: AppConfig -> FilePath -> Text -> Work (Maybe KeyAdvice)
-prepareKey cfg candidate key = do
+prepareKey :: Core.Provider -> FilePath -> Text -> Work (Maybe KeyAdvice)
+prepareKey provider candidate key = do
   let flake = candidate </> "flake.nix"
       evaluate = do
-        entries <- planKeys cfg candidate
+        entries <- planKeys provider candidate
         pure (Map.fromList [(conn.node, keys) | (conn, keys) <- entries])
       names predicate nodes = T.intercalate ", " (Map.keys (Map.filter predicate nodes))
       restricted = names (any (\entry -> isDeploymentKey key entry && not (hasDeploymentKey key entry)))
@@ -280,17 +279,18 @@ prepareCheckout cfg change = runWork $ do
   logStep "Preparing a separate checkout of the provider."
   gitLogged root ["worktree", "add", "--detach", T.pack worktree, base]
   io (initialiseSubmodules cfg worktree) >>= either (throwE . commandErrorText) pure
+  provider <- io (providerContext cfg)
   result <- case change of
     TackMigration -> do
       warnings <- migrateToTack candidate
-      _ <- generatePlan cfg candidate
+      _ <- generatePlan provider candidate
       pure (Right warnings)
     DeploymentKey key -> do
       worktreeRoot <- io (canonicalizePath worktree)
       directoryInWorktree <- io (canonicalizePath candidate)
       when (isAbsolute (makeRelative worktreeRoot directoryInWorktree)) $
         throwE "flakeRoot points outside the preview checkout after refreshing the provider branch. Check the service configuration and prepare the change again."
-      maybe (Right []) Left <$> prepareKey cfg candidate key
+      maybe (Right []) Left <$> prepareKey provider candidate key
   case result of
     Left advice -> pure (Left advice)
     Right warnings -> do

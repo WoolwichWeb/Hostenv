@@ -76,6 +76,7 @@ if [[ $1 == --extra-experimental-features ]]; then
       if [[ -e "$d/pause-comparison" ]] &&
          mv "$d/pause-comparison" "$d/comparing"; then
         echo "$PWD" > "$d/comparison-plan"
+        printf '%s\n' "$GIT_CONFIG_GLOBAL" > "$d/comparison-gitconfig"
         while [[ -e "$d/comparing" ]]; do sleep .05; done
       fi
       if [[ -e keys.json ]]; then

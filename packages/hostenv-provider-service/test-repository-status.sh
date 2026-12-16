@@ -80,6 +80,40 @@ git_origin branch test/refs/heads/main
 public=$(cat "$managed_key.pub")
 ssh-keygen -q -t ed25519 -N '' -f "$scratch/alternate-key"
 managed_db -c 'CREATE TABLE saved_hook AS WITH removed AS (DELETE FROM webhooks WHERE provider_url IS NOT NULL RETURNING *) SELECT * FROM removed'
+
+# The provider account still works, but a different account owns the
+# private project. Only the manual evaluation should see its renewed token.
+managed_db -v host="$gitlab_host" <<'SQL'
+INSERT INTO projects (org, project, git_host, repo_id, repo_url, repo_path, flake_input)
+VALUES ('example','private',:'host',910,'https://' || :'host' || '/example/private.git','example/private','example__private');
+INSERT INTO gitlab_tokens (user_id, project_id, git_host, token, scopes)
+SELECT users.id, projects.id, projects.git_host, 'old-registration', 'api read_repository'
+FROM users JOIN projects ON users.gitlab_host = projects.git_host WHERE users.gitlab_user_id = 43 AND projects.repo_id = 910;
+UPDATE gitlab_tokens SET expires_at = now() - interval '1 day' WHERE token = 'sign-in-user' AND project_id IS NULL;
+SQL
+printf 'fixture-refresh-0' > "$scratch/oauth-current-refresh"
+shared_git_files() { sha256sum "$scratch/managed-state/"{gitconfig,git-credentials,git-credentials.config}; }
+before_credentials=$(shared_git_files)
+pause_comparison projects
+wait_for test -s "$scratch/comparison-gitconfig"
+check_config=$(cat "$scratch/comparison-gitconfig")
+[[ $check_config != "$scratch/managed-state/gitconfig" &&
+   $(shared_git_files) == "$before_credentials" &&
+   $(cat "$scratch/oauth-refreshes") == 1 ]] &&
+  printf 'url=https://%s/example/private.git\n\n' "$gitlab_host" |
+    GIT_CONFIG_GLOBAL="$check_config" GIT_TERMINAL_PROMPT=0 git credential fill |
+    grep -Fxq 'password=fixture-access-1' ||
+  fail "The manual plan did not receive the renewed project credential in a separate Git configuration."
+rm "$scratch/comparing"
+wait "$delayed_pid"
+grep -q '^302 ' "$scratch/delayed-response" && key_page_shows 'Repository up to date.' &&
+  [[ ! -d $(dirname "$check_config") && $(shared_git_files) == "$before_credentials" ]] ||
+  fail "The manual check failed, left its credentials behind or replaced the worker's Git files."
+managed_db -c "DELETE FROM projects WHERE repo_id = 910"
+rm "$scratch/oauth-current-refresh" "$scratch/oauth-current-access" "$scratch/oauth-refreshes"
+[[ $(http "$callback?code=user&state=$(new_oauth_state)") == 302 ]] ||
+  fail "Could not restore the project owner's sign-in after checking renewal."
+
 for automation in 'Automatic deployments are off' 'Automatic deployments are enabled'; do
   for page in projects access; do
     echo "Checking the provider repository from $page. $automation."
