@@ -17,6 +17,7 @@ import unittest
 RUNTIME = Path(os.environ["HOSTENV_SYSTEM_TEST_BINARY"])
 UNIT = "acme-order-renew-example.test.service"
 OTHER = "acme-order-renew-other.test.service"
+ACCOUNT = "acme-account-28d1621257d87a208bf5.service"
 TRUE = shutil.which("true")
 SH = shutil.which("sh")
 TOUCH = shutil.which("touch")
@@ -106,9 +107,10 @@ elif "start" in args:
         for key in ("DRY_ACTIVATE", "BOOT", "TEST"):
             self.env.pop(key, None)
 
-    def write_manifest(self, path, units):
+    def write_manifest(self, path, units, accounts=None):
         path.write_text(json.dumps({
             "version": 1, "units": units,
+            **({"accountUnits": accounts} if accounts is not None else {}),
             "unitsByHost": {"example.test": [UNIT]} if UNIT in units else {},
         }))
 
@@ -252,6 +254,48 @@ while not (root / "release").exists():
         self.installed.unlink()
         self.assertEqual(self.run_guard("run", "--", TRUE).returncode, 0)
         self.assertEqual(self.calls(), [])
+
+    def test_activation_waits_for_registration_while_order_is_inactive(self):
+        self.write_manifest(self.installed, [UNIT], [ACCOUNT])
+        self.set_state(UNIT, "inactive", "dead")
+        self.set_state(ACCOUNT, "activating", "start")
+        process = self.launch(wait=False)
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline and not (self.root / "ready").exists():
+            if sum(ACCOUNT in call for call in self.calls()) >= 2:
+                break
+            time.sleep(0.01)
+        self.assertFalse((self.root / "ready").exists(), "Activation ran during registration")
+        self.assertGreaterEqual(sum(ACCOUNT in call for call in self.calls()), 2)
+        (self.root / "finish-order").touch()
+        self.wait_file(self.root / "ready")
+        (self.root / "release").touch()
+        self.assertEqual(process.wait(timeout=20), 0)
+        self.assertTrue(all(call[0] == "show" for call in self.calls() if ACCOUNT in call))
+        self.assertIn(["--no-block", "start", "--", UNIT], self.calls())
+
+    def test_failed_registration_is_cleared_before_switch(self):
+        self.write_manifest(self.installed, [UNIT], [ACCOUNT])
+        self.set_state(ACCOUNT, "failed", "failed")
+        result = self.run_guard("run", "--", TRUE)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(["reset-failed", "--", ACCOUNT], self.calls())
+        self.assertIn(["--no-block", "start", "--", UNIT], self.calls())
+
+    def test_retry_never_manages_account_services_directly(self):
+        self.write_manifest(self.manifest, [UNIT, OTHER], [ACCOUNT])
+        self.set_state(ACCOUNT, "failed", "failed")
+        result = self.run_guard("retry", "example.test")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(all(ACCOUNT not in call for call in self.calls()))
+        self.assertIn(["--no-block", "start", "--", UNIT], self.calls())
+
+    def test_manifest_rejects_non_account_services_before_activation(self):
+        for unit in ["database.service", "acme-account-*.service", UNIT]:
+            with self.subTest(unit=unit):
+                self.write_manifest(self.installed, [], [unit])
+                self.assertEqual(self.run_guard("run", "--", TRUE).returncode, 1)
+                self.assertEqual(self.calls(), [])
 
     def test_resume_uses_installed_generation_manifest(self):
         command = f"cp '{self.manifest}' '{self.installed}'"

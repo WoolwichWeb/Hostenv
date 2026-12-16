@@ -31,8 +31,7 @@ in
 
       config = lib.mkIf (!(inputs ? hostenv)) {
         hostenv.haskell.devPackages =
-          [ "haskell-language-server" ]
-          ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux config.packages.hostenv-provider-service.haskellDeps
+          lib.optionals pkgs.stdenv.hostPlatform.isLinux config.packages.hostenv-provider-service.haskellDeps
           ++ (lib.attrByPath [ "provider" "haskellDevPackages" ] [ ] config);
         devshells.default = {
           devshell = {
@@ -43,6 +42,8 @@ in
                 pkgs.sops
                 pkgs.age
                 haskellPackages.cabal-install
+                # Putting the language server in devGhc also exposes its own cabal.
+                haskellPackages.haskell-language-server
                 devGhc
               ];
             startup.cabal-project = { text = cabalHook; };

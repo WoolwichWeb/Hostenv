@@ -31,6 +31,21 @@ package for manual runs on hosts with KVM:
 nix build .#systemd-services-vm-test -L
 ```
 
+## Development shell
+
+After changing the Haskell tools or updating nixpkgs, run these commands
+from the repository root on Linux. The [shell wrapper test](integration/devshells.nix)
+uses a small fixture, so it cannot detect conflicting executables in
+the full development shell.
+
+```sh
+nix develop --command haskell-language-server --version
+nix develop --command cabal test all --offline
+```
+
+Check that the language server reports its version and both Cabal test
+suites pass.
+
 ## Deployment access
 
 Add fingerprint comparison and review expiry cases to

@@ -5,7 +5,7 @@ import Control.Exception (IOException, bracket, catch, displayException, finally
 import Control.Monad (forM, forM_, unless, void, when)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Trans.Except (runExceptT, throwE)
-import Data.Aeson (FromJSON (..), (.:), withObject)
+import Data.Aeson (FromJSON (..), (.:), (.:!), (.!=), withObject)
 import qualified Data.Aeson as A
 import qualified Data.ByteString as BS
 import Data.Char (isAlphaNum, isAscii)
@@ -81,6 +81,7 @@ parseArgs = go defaults
 
 data Manifest = Manifest
   { units :: [T.Text]
+  , accountUnits :: [T.Text]
   , unitsByHost :: Map.Map T.Text [T.Text]
   } deriving (Show)
 
@@ -89,21 +90,27 @@ instance FromJSON Manifest where
     version <- obj .: "version"
     when (version /= (1 :: Int)) (fail "unsupported ACME manifest version")
     listed <- obj .: "units"
+    -- Installed generations from before separate registration only list orders.
+    accounts <- obj .:! "accountUnits" .!= []
     mapped <- obj .: "unitsByHost"
     unless (all validUnit listed) (fail "invalid ACME order unit")
+    unless (all (validService "acme-account-") accounts) (fail "invalid ACME account unit")
     unless (all (all (flip elem listed)) (Map.elems mapped)) (fail "invalid ACME host mapping")
-    pure (Manifest listed mapped)
+    pure (Manifest listed accounts mapped)
 
 validUnit :: T.Text -> Bool
-validUnit unit =
-  case T.stripPrefix "acme-order-renew-" unit >>= T.stripSuffix ".service" of
+validUnit = validService "acme-order-renew-"
+
+validService :: T.Text -> T.Text -> Bool
+validService prefix unit =
+  case T.stripPrefix prefix unit >>= T.stripSuffix ".service" of
     Nothing -> False
     Just name -> not (T.null name) && T.all validChar name
   where
     validChar c = isAscii c && (isAlphaNum c || c `elem` ("_.:@-" :: String))
 
 emptyManifest :: Manifest
-emptyManifest = Manifest [] Map.empty
+emptyManifest = Manifest [] [] Map.empty
 
 readManifest :: FilePath -> Bool -> HostenvM Manifest
 readManifest path optional =
@@ -139,7 +146,7 @@ systemctl opts arguments = do
 
 unitState :: Options -> T.Text -> HostenvM (Maybe UnitState)
 unitState opts unit =
-  withContext (While ("inspecting ACME order " ++ T.unpack unit)) $ do
+  withContext (While ("inspecting ACME " ++ kind ++ T.unpack unit)) $ do
     output <- systemctl opts
       ["show", "--property=LoadState,ActiveState,SubState", "--", T.unpack unit]
     let properties = Map.fromList (mapMaybe property (T.lines output))
@@ -158,6 +165,8 @@ unitState opts unit =
                   (InvalidState ("Could not read the state of " ++ T.unpack unit))
       _ -> at (While "reading the ACME unit load state")
               (InvalidState ("Could not read the load state of " ++ T.unpack unit))
+  where
+    kind = if validUnit unit then "order " else "account service "
 
 stopDelayed :: UnitState -> Bool
 stopDelayed state =
@@ -176,9 +185,9 @@ startOrders opts names =
       void $ systemctl opts
         (["--no-block", "start", "--"] ++ map T.unpack (sort (nub names)))
 
-pauseOrders :: Options -> [T.Text] -> IORef (Maybe Signal) -> HostenvM ()
-pauseOrders opts names interrupted =
-  withContext (While "waiting for outstanding ACME orders") $ do
+pauseAcme :: Options -> Manifest -> IORef (Maybe Signal) -> HostenvM ()
+pauseAcme opts installed interrupted =
+  withContext (While "waiting for ACME registration and certificate orders") $ do
     start <- liftIO getMonotonicTimeNSec
     let deadline = start + 120000000000
         loop [] = pure ()
@@ -197,11 +206,13 @@ pauseOrders opts names interrupted =
           unless (null remaining) $ do
             now <- liftIO getMonotonicTimeNSec
             when (now >= deadline) $
-              at (While "waiting for ACME orders to finish")
+              at (While "waiting for ACME services to finish")
                 (TimedOut)
             liftIO (threadDelay 100000)
             loop remaining
-    loop (nub names)
+    -- An order can still be inactive while its account is registering.
+    -- Only orders are started again. systemd starts their dependencies.
+    loop (nub (accountUnits installed ++ units installed))
 
 unitLockPath :: FilePath -> T.Text -> FilePath
 unitLockPath lock unit = takeDirectory lock </> (T.unpack unit ++ ".lock")
@@ -373,7 +384,7 @@ activate opts (program : arguments) =
               -- Older generations have no manifest. Their failed units are
               -- deliberately left alone and can be repaired by the operator.
               installed <- readManifest (installedPath opts) True
-              pauseOrders opts (units installed) interrupted
+              pauseAcme opts installed interrupted
               signal <- liftIO (readIORef interrupted)
               when (signal /= Nothing) $
                 at (While "preparing system activation")
