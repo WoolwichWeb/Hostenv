@@ -23,7 +23,9 @@
         enable = lib.mkEnableOption "Gotenberg PDF conversion";
         package = lib.mkPackageOption pkgs "gotenberg" { };
         chromium.package = lib.mkPackageOption pkgs "chromium" { };
-        libreoffice.package = lib.mkPackageOption pkgs "libreoffice" { };
+        libreoffice.package = lib.mkPackageOption pkgs "libreoffice" {
+          default = "libreoffice-unwrapped";
+        };
         extraFontPackages = lib.mkOption {
           type = lib.types.listOf lib.types.package;
           default = [ ];
