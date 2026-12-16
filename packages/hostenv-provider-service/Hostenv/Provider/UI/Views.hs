@@ -30,7 +30,7 @@ import Hostenv.Provider.Gitlab (GitlabProject(..))
 import Hostenv.Provider.HostKeys (Access(..), Connection(..), Server(..), NodeTrust(..), serverId)
 import Hostenv.Provider.Migration (ChangeState(..), Preview(..))
 import Hostenv.Provider.Project (PinnedProject(..))
-import Hostenv.Provider.Service (cleanupStatus, externalRunnerStatus)
+import Hostenv.Provider.Service (cleanupStatus, externalRunnerStatus, recoveryStatus)
 
 repositorySetupPage :: AppConfig -> ProviderRepository -> Text -> Maybe Text -> Html ()
 repositorySetupPage cfg repository csrf problem =
@@ -206,6 +206,11 @@ indexPage cfg sess projects pins waiting publication handoff webhookUpdates repo
       button_ [class_ "btn", type_ "submit", name_ "action", value_ action] (toHtml label)
     deploymentStatus :: Text -> Text -> Text -> Html ()
     deploymentStatus status revision details
+      | recoveryStatus `T.isPrefixOf` status = div_ [class_ "alert"] $ do
+          strong_ title
+          p_ "Deployments are paused. Restore the missing generation on the provider server before selecting Retry deployment."
+          a_ [href_ "https://gitlab.com/woolwichweb/hostenv/-/blob/main/docs/provider-reference.md#recover-a-provider"] "Review recovery instructions"
+          deploymentDetails details
       | cleanupStatus `T.isPrefixOf` status = div_ [class_ "alert"] $ do
           strong_ title
           p_ "Deployments are paused. Confirm which copy is abandoned and remove it before selecting Retry deployment."

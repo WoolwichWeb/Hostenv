@@ -20,7 +20,6 @@ import Control.Monad.Trans.Except (ExceptT, throwE)
 import Data.Aeson qualified as A
 import Data.Aeson.Key qualified as K
 import Data.Aeson.KeyMap qualified as KM
-import Data.ByteString.Lazy qualified as BL
 import Data.List ((\\))
 import Data.Map.Strict qualified as M
 import Data.Maybe (fromMaybe, isNothing, mapMaybe)
@@ -31,12 +30,12 @@ import Hostenv.Provider.DeployVerification (NodeConnection, nodeConnectionFor)
 import Hostenv.Provider.Dns qualified as Dns
 import Hostenv.Provider.EnvironmentState qualified as EnvironmentState
 import Hostenv.Provider.MigrationHandoff qualified as MigrationHandoff
+import Hostenv.Provider.Reservations qualified as Reservations
 import Hostenv.Provider.UserLifecycle qualified as UserLifecycle
-import System.Directory qualified as Dir
+import Hostenv.Provider.Decision qualified as D
 
 data Ops = Ops
     { makeUserLifecycleOps :: Text -> (Text -> NodeConnection) -> UserLifecycle.Ops
-    , printLine :: Text -> IO ()
     }
 
 lookupText :: K.Key -> KM.KeyMap A.Value -> Maybe Text
@@ -87,58 +86,23 @@ planNodeStatus plan nodeName =
         statuses <- lookupObj (K.fromString "nodeStatus") plan
         lookupText (K.fromText nodeName) statuses
 
-planEnvironmentAssignments :: KM.KeyMap A.Value -> [(Text, Text)]
-planEnvironmentAssignments plan =
-    case lookupObj (K.fromString "environments") plan of
-        Nothing -> []
-        Just environments ->
-            mapMaybe assignment (KM.toList environments)
-  where
-    assignment (key, A.Object envObj) = do
-        nodeName <- lookupText (K.fromString "node") envObj
-        pure (K.toText key, nodeName)
-    assignment _ = Nothing
+serverNames :: D.Plan -> [Text]
+serverNames plan = map K.toText (KM.keys plan.machines)
 
-planEnvironmentHostnames :: KM.KeyMap A.Value -> [Text]
+planEnvironmentHostnames :: D.Plan -> [Text]
 planEnvironmentHostnames plan =
-    case lookupObj (K.fromString "environments") plan of
-        Nothing -> []
-        Just environments ->
-            mapMaybe hostnameFor (KM.elems environments)
-  where
-    hostnameFor (A.Object envObj) = do
-        hostenvObj <- lookupObj (K.fromString "hostenv") envObj
-        lookupText (K.fromString "hostname") hostenvObj
-    hostnameFor _ = Nothing
+    mapMaybe (\env -> lookupObj "hostenv" env >>= lookupText "hostname") (KM.elems plan.environments)
 
 requireHostname :: Text -> KM.KeyMap A.Value -> ExceptT Text IO Text
 requireHostname source plan =
     maybe (throwE ("Check hostenvHostname in " <> source <> ". It must be a string.")) pure (lookupText "hostenvHostname" plan)
 
-loadProviderState :: Text -> ExceptT Text IO (KM.KeyMap A.Value)
-loadProviderState statePath = do
-    stateExists <- liftIO $ Dir.doesFileExist (T.unpack statePath)
-    if not stateExists
-        then pure KM.empty
-        else do
-            stateRaw <- liftIO $ BL.readFile (T.unpack statePath)
-            case A.eitherDecode' stateRaw of
-                Left err ->
-                    throwE ("Cannot read " <> statePath <> ". Compare it with the last deployed state. " <> T.pack err)
-                Right value -> pure value
-
-validatePlanDnsSafety ::
-    Ops ->
-    Maybe (KM.KeyMap A.Value) ->
-    KM.KeyMap A.Value ->
-    ExceptT Text IO ()
-validatePlanDnsSafety ops previousPlan newPlan = do
-    hostenvHostname <- requireHostname "the generated plan" newPlan
-    let inventory = S.fromList (map Dns.normalizeName (planSystemTargetNodes newPlan Nothing))
-    let hostnames =
-            S.toList . S.fromList $
-                planEnvironmentHostnames newPlan
-                    ++ maybe [] planEnvironmentHostnames previousPlan
+validatePlanDnsSafety :: Maybe D.Plan -> D.Plan -> ExceptT Text IO ()
+validatePlanDnsSafety previousPlan newPlan = do
+    hostenvHostname <- requireHostname "the generated plan" newPlan.settings
+    let inventory = S.fromList (map Dns.normalizeName (serverNames newPlan))
+        hostnames = S.toList . S.fromList $
+            planEnvironmentHostnames newPlan ++ maybe [] planEnvironmentHostnames previousPlan
 
     lookupResults <-
         forM hostnames $ \hostname -> do
@@ -221,40 +185,10 @@ validatePendingMigrationHandoffs ops plan inventoryNodes = do
                 <> ".\n\nKeep each source node in provider.nodeSystems until deploy removes its old account and finishes migration clean-up."
             )
 
-validatePlanTransition :: Ops -> Text -> Text -> BL.ByteString -> ExceptT Text IO ()
-validatePlanTransition ops planPath statePath newPlanRaw = do
-    newPlan <-
-        case A.eitherDecode' newPlanRaw of
-            Left err ->
-                throwE ("The generated plan contains invalid JSON. Check the plan output. " <> T.pack err)
-            Right value -> pure (value :: KM.KeyMap A.Value)
-
-    state <- loadProviderState statePath
-
-    previousPlanExists <- liftIO $ Dir.doesFileExist (T.unpack planPath)
-    previousPlan <-
-        if not previousPlanExists
-            then pure Nothing
-            else do
-                previousRaw <- liftIO $ BL.readFile (T.unpack planPath)
-                case A.eitherDecode' previousRaw of
-                    Left err -> do
-                        liftIO $ ops.printLine
-                            ( "Warning: existing "
-                                <> planPath
-                                <> " is invalid; using DNS checks instead of the previous plan ("
-                                <> T.pack err
-                                <> ")"
-                            )
-                        pure Nothing
-                    Right value -> pure (Just (value :: KM.KeyMap A.Value))
-
-    let newNodes = planSystemTargetNodes newPlan Nothing
-    let removedNodes =
-            maybe
-                []
-                (\oldPlan -> planSystemTargetNodes oldPlan Nothing \\ newNodes)
-                previousPlan
+validatePlanTransition :: Ops -> Maybe D.Plan -> Reservations.Reservations -> D.Plan -> ExceptT Text IO ()
+validatePlanTransition ops previousPlan reservations newPlan = do
+    let newNodes = serverNames newPlan
+        removedNodes = maybe [] (\old -> serverNames old \\ newNodes) previousPlan
 
     let validateRemovedNode nodeName status lifecycleOps managedIdentityState = do
             unless (status == "retiring") $
@@ -331,8 +265,8 @@ validatePlanTransition ops planPath statePath newPlanRaw = do
         Just oldPlan -> do
             let removedSet = S.fromList removedNodes
             let removedAssignments =
-                    [ (envName, nodeName)
-                    | (envName, nodeName) <- planEnvironmentAssignments oldPlan
+                    [ (K.toText name, nodeName)
+                    | (name, nodeName) <- KM.toList oldPlan.assignments
                     , S.member nodeName removedSet
                     ]
 
@@ -349,29 +283,22 @@ validatePlanTransition ops planPath statePath newPlanRaw = do
                     )
 
             unless (null removedNodes) $ do
-                let previousEnvironments =
-                        fromMaybe KM.empty (lookupObj (K.fromString "environments") oldPlan)
-                let managedIdentityState = KM.union state previousEnvironments
-                let deployUser = planDeployUser oldPlan
-                oldHostname <- requireHostname planPath oldPlan
-                let resolveOldConnection = nodeConnectionFor oldPlan oldHostname
+                let managedIdentityState = KM.union (Reservations.toObject reservations) (A.Object <$> oldPlan.environments)
+                let deployUser = planDeployUser oldPlan.settings
+                oldHostname <- requireHostname "the selected plan" oldPlan.settings
+                let resolveOldConnection = nodeConnectionFor oldPlan.settings oldHostname
                 let lifecycleOps = ops.makeUserLifecycleOps deployUser resolveOldConnection
                 forM_ removedNodes $ \nodeName ->
                     validateRemovedNode
                         nodeName
-                        (planNodeStatus oldPlan nodeName)
+                        (planNodeStatus oldPlan.settings nodeName)
                         lifecycleOps
                         managedIdentityState
         Nothing -> pure ()
 
-    -- Check handoff markers only when the previous plan proves that a node is
-    -- being removed. When plan history is missing, do not probe every proposed
-    -- node for handoffs: a new provider may not have working SSH access until
-    -- its first deployment. This intentionally means that deleting plan.json
-    -- also loses the handoff-based removal warning. DNS remains the best-effort
-    -- warning in that case, and provider inventory is still the source of truth.
+    -- A new fleet may have DNS records before any server accepts SSH.
     when (not (null removedNodes)) $
-        validatePendingMigrationHandoffs ops newPlan newNodes
+        validatePendingMigrationHandoffs ops newPlan.settings newNodes
 
     when (isNothing previousPlan || not (null removedNodes)) $
-        validatePlanDnsSafety ops previousPlan newPlan
+        validatePlanDnsSafety previousPlan newPlan

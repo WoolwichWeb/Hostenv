@@ -1,5 +1,6 @@
 {-# LANGUAGE OverloadedStrings #-}
 
+import Control.Monad (forM_)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.IO as TIO
@@ -53,20 +54,18 @@ main = do
         (Right (Just quiesced))
         (parseMigrationHandoff "old-node\n")
     assertEqual "empty parse" (Right Nothing) (parseMigrationHandoff "")
-    assertEqual
-        "handoff listing parse"
-        (Right [(2000, quiesced), (2001, MigrationHandoff "older-node" HandoffAccepted)])
-        (parseHandoffListing "2000\tquiesced old-node\n2001\taccepted older-node\n")
-    case parseHandoffListing "not-a-uid\tquiesced old-node\n" of
-        Left _ -> pure ()
-        Right parsed -> do
-            TIO.putStrLn ("assertion failed (invalid handoff listing accepted): " <> T.pack (show parsed))
-            exitFailure
-
-    assertContains
-        "handoff listing is provider-rooted"
-        "/var/lib/hostenv/provider/migration-handoffs"
-        listCommand
+    let directory = "/var/lib/hostenv/provider/migration-handoffs"
+    assertEqual "directory absent" (Right []) (parseHandoffListing "")
+    assertEqual "empty directory" (Right []) (parseHandoffListing ("d" <> directory <> "\0"))
+    assertEqual "marker UIDs" (Right [2000,2001])
+        (parseHandoffListing ("f" <> markerPath 2000 <> "\0f" <> markerPath 2001 <> "\0"))
+    forM_ ["l" <> directory, "l" <> markerPath 2000, "d" <> markerPath 2000,
+           "f" <> directory <> "/other", "f" <> directory <> "/02000"] $ \invalid ->
+        case parseHandoffListing (invalid <> "\0") of
+            Left _ -> pure ()
+            Right parsed -> do
+                TIO.putStrLn ("Accepted " <> invalid <> " in the migration listing as " <> T.pack (show parsed))
+                exitFailure
 
     let writeScript = writeAtomicCommand 2000 quiesced
     assertContains "provider root" "/var/lib/hostenv/provider/migration-handoffs" writeScript

@@ -427,31 +427,21 @@ readNodeMigrationHandoffs ::
     Ops ->
     Text ->
     IO (Either Text [(Integer, MigrationHandoff.MigrationHandoff)])
-readNodeMigrationHandoffs ops nodeName = do
-    (code, out, err) <- ops.runRemoteScriptOutput nodeName MigrationHandoff.listCommand
-    case code of
-        ExitFailure exitCode ->
-            pure
-                ( Left
-                    ( "could not inspect migration recovery state on "
-                        <> nodeName
-                        <> " (exit "
-                        <> T.pack (show exitCode)
-                        <> "): "
-                        <> T.strip err
-                    )
-                )
-        ExitSuccess ->
-            pure $
-                case MigrationHandoff.parseHandoffListing out of
-                    Left parseErr ->
-                        Left
-                            ( "Invalid migration recovery state on "
-                                <> nodeName
-                                <> ": "
-                                <> parseErr
-                            )
-                    Right handoffs -> Right handoffs
+readNodeMigrationHandoffs ops nodeName = runExceptT $ do
+    let failed detail = throwE ("Could not inspect migration recovery state on " <> nodeName <>
+            ". Check SSH and sudo access and the migration files. " <> detail)
+    listing <- lift $ tryIOError $ ops.runRemoteOutput nodeName MigrationHandoff.listArgs
+    uids <- case listing of
+        Left err -> failed (T.pack (show err))
+        Right (ExitFailure code, _, err) -> failed ("The command exited with status " <> T.pack (show code) <> ". " <> T.strip err)
+        Right (ExitSuccess, out, _) -> either failed pure (MigrationHandoff.parseHandoffListing out)
+    forM uids $ \uid -> do
+        let label = "UID " <> T.pack (show uid)
+        result <- lift (readMigrationHandoff ops label uid nodeName)
+        case result of
+            Left err -> throwE (renderHandoffReadFailure err)
+            Right Nothing -> failed ("The file for " <> label <> " disappeared during inspection. Check for a concurrent deployment and retry.")
+            Right (Just handoff) -> pure (uid, handoff)
 
 writeMigrationHandoff ::
     Ops ->
@@ -467,14 +457,13 @@ writeMigrationHandoff ops userName uid destinationNode sourceNode phase = do
             case phase of
                 MigrationHandoff.HandoffAccepted -> "destination accepted"
                 MigrationHandoff.HandoffQuiesced -> "source stopped"
-    result <-
-        lift $ ops.runRemote
-            destinationNode
-            [ "bash"
-            , "-lc"
-            , MigrationHandoff.writeAtomicCommand uid handoff
-            ]
-    case result of
+    let failure reason = throwE ("Could not save migration progress for " <> userName <> " on " <>
+            destinationNode <> " (" <> phaseDescription <> "). " <> reason <>
+            " Check the migration record on " <> destinationNode <> " before retrying.")
+    result <- lift $ tryIOError $ ops.runRemoteOutput destinationNode
+        ["bash", "-lc", MigrationHandoff.writeAtomicCommand uid handoff]
+    (code, _, err) <- either (failure . T.pack . show) pure result
+    case code of
         ExitSuccess ->
             lift $ ops.printLine
                 ( "Saved migration progress for "
@@ -485,16 +474,7 @@ writeMigrationHandoff ops userName uid destinationNode sourceNode phase = do
                     <> phaseDescription
                     <> ")"
                 )
-        ExitFailure code ->
-            throwE . T.pack $
-                ( "could not save migration progress for "
-                    <> T.unpack userName
-                    <> " ("
-                    <> T.unpack phaseDescription
-                    <> "; exit "
-                    <> show code
-                    <> ")"
-                )
+        ExitFailure status -> failure ("SSH exited with status " <> T.pack (show status) <> ". " <> T.strip err)
 
 writeMigrationHandoffAccepted ::
     Ops ->

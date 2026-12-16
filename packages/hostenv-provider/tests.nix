@@ -21,17 +21,7 @@ let
         p.text
         p.turtle
       ]);
-  operations = pkgs.runCommand "provider-operation-fixture" {
-    nativeBuildInputs = [
-      ((import ../../lib/haskell-packages.nix pkgs).ghcWithPackages (p: [
-        (pkgs.callPackage ../hostenv-provider-core/package.nix { })
-        p.aeson
-        p.text
-      ]))
-    ];
-  } ''
-    ghc -outputdir "$TMPDIR" -o "$out" ${../hostenv-provider-core/test/Spec.hs}
-  '';
+  operations = import ../hostenv-provider-core/test/fixture.nix { inherit pkgs; };
   providerCliDnsObservationCache = pkgs.runCommand "provider-cli-dns-observation-cache" { } ''
     set -euo pipefail
     ${ghc}/bin/runghc -i${../hostenv-provider-core} ${src}/TestDnsObservationCache.hs
@@ -2486,7 +2476,11 @@ in
         exit 97
       fi
       if [ "''${HANDOFF_PENDING:-0}" = 1 ]; then
-        printf '2000\tquiesced old-node\n'
+        if [[ "$script" == *"sudo cat"* ]]; then
+          printf 'quiesced old-node\n'
+        else
+          printf 'f/var/lib/hostenv/provider/migration-handoffs/2000\0'
+        fi
       fi
       exit 0
     fi
@@ -2639,12 +2633,26 @@ in
         exit 1
       fi
 
+      # Even an empty server must be declared retiring first.
+      cp generated/plan.json "$TMPDIR/assigned.json"
+      jq '.environments["acme-prod"].node = "new-node" | .nodeStatus["old-node"]="active"' \
+        "$TMPDIR/assigned.json" >"$TMPDIR/active-plan.json"
+      PATH="$fakeBin:$PATH" NEW_PLAN="$TMPDIR/active-plan.json" NEW_STATE="$newState" NEW_FLAKE="$newFlake" \
+        ${cliPkg}/bin/hostenv-provider plan
+      if PATH="$fakeBin:$PATH" NEW_PLAN="$newPlan" NEW_STATE="$newState" NEW_FLAKE="$newFlake" NODE_EMPTY=1 \
+        ${cliPkg}/bin/hostenv-provider plan --dry-run >result 2>&1; then
+        echo "Hostenv accepted an empty server without a retirement declaration."
+        exit 1
+      fi
+      grep -F 'provider.nodeStatus.old-node' result
+
       # A proper drain first moves the environment while keeping the source
       # node in inventory as retiring.
       ${pkgs.jq}/bin/jq \
         '.nodeStatus["old-node"] = "retiring" | .environments["acme-prod"].node = "new-node"' \
         generated/plan.json > "$TMPDIR/retiring-plan.json"
-      mv "$TMPDIR/retiring-plan.json" generated/plan.json
+      PATH="$fakeBin:$PATH" NEW_PLAN="$TMPDIR/retiring-plan.json" NEW_STATE="$newState" NEW_FLAKE="$newFlake" \
+        ${cliPkg}/bin/hostenv-provider plan
       if PATH="$fakeBin:$PATH" NEW_PLAN="$newPlan" NEW_STATE="$newState" NEW_FLAKE="$newFlake" \
         ${cliPkg}/bin/hostenv-provider plan --dry-run; then
         echo "retiring node with a live Hostenv account was removed"
@@ -2676,29 +2684,21 @@ in
       PATH="$fakeBin:$PATH" NEW_PLAN="$newPlan" NEW_STATE="$newState" NEW_FLAKE="$newFlake" NODE_EMPTY=1 DNS_RETIRED=1 \
         ${cliPkg}/bin/hostenv-provider plan --dry-run
 
-      # plan.json is disposable. Without historical plan data, live DNS is
-      # the safety tripwire: a CNAME to the removed node blocks publication.
-      rm generated/plan.json
-      if PATH="$fakeBin:$PATH" NEW_PLAN="$newPlan" NEW_STATE="$newState" NEW_FLAKE="$newFlake" DNS_OLD=1 \
-        ${cliPkg}/bin/hostenv-provider plan --dry-run; then
-        echo "missing previous plan ignored DNS pointing at the removed node"
-        exit 1
-      fi
-      # Missing plan history still uses DNS as a warning, but does not SSH
-      # into every proposed node looking for migration handoffs.
-      PATH="$fakeBin:$PATH" NEW_PLAN="$newPlan" NEW_STATE="$newState" NEW_FLAKE="$newFlake" HANDOFF_PENDING=1 HANDOFF_PROBE_FAIL=1 \
-        ${cliPkg}/bin/hostenv-provider plan --dry-run
-
-      # A malformed generated plan has the same semantics: skip historical
-      # comparison, but still fail closed while DNS identifies the old node.
-      printf 'deliberately not JSON\n' > generated/plan.json
-      if PATH="$fakeBin:$PATH" NEW_PLAN="$newPlan" NEW_STATE="$newState" NEW_FLAKE="$newFlake" DNS_OLD=1 \
-        ${cliPkg}/bin/hostenv-provider plan --dry-run; then
-        echo "malformed previous plan ignored DNS pointing at the removed node"
-        exit 1
-      fi
-      PATH="$fakeBin:$PATH" NEW_PLAN="$newPlan" NEW_STATE="$newState" NEW_FLAKE="$newFlake" HANDOFF_PROBE_FAIL=1 \
-        ${cliPkg}/bin/hostenv-provider plan --dry-run
+      # Editing or removing the generated copy cannot erase the retirement
+      # or bypass a pending migration on the selected generation.
+      for change in missing malformed; do
+        if [[ $change == missing ]]; then
+          rm generated/plan.json
+        else
+          printf 'deliberately not JSON\n' > generated/plan.json
+        fi
+        if PATH="$fakeBin:$PATH" NEW_PLAN="$newPlan" NEW_STATE="$newState" NEW_FLAKE="$newFlake" NODE_EMPTY=1 HANDOFF_PENDING=1 \
+          ${cliPkg}/bin/hostenv-provider plan --dry-run >result 2>&1; then
+          echo "A $change checkout plan allowed removal during migration"
+          exit 1
+        fi
+        grep -F 'migration clean-up' result
+      done
 
       # DNS is checked before the candidate plan is published. If live Hostenv
       # DNS still identifies a node outside proposed inventory, the old file

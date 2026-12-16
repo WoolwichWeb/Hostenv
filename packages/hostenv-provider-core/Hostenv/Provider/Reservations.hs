@@ -1,12 +1,12 @@
 module Hostenv.Provider.Reservations
-    ( Reservations, decode, merge, accounts, fromPlan, toObject ) where
+    ( Reservations, decode, merge, requireRetained, accounts, fromEnvironments, useKnownUids, toObject ) where
 
-import Control.Monad (foldM, unless, when)
+import Control.Monad (foldM, forM_, unless, when)
 import Data.Aeson ((.:), (.:?), (.!=), (.=))
 import Data.Aeson qualified as A
 import Data.Aeson.Key qualified as K
 import Data.Aeson.KeyMap qualified as KM
-import Data.Aeson.Types (parseEither)
+import Data.Aeson.Types (Parser, parseEither)
 import Data.ByteString.Lazy qualified as BL
 import Data.Map.Strict qualified as M
 import Data.Set qualified as S
@@ -33,35 +33,58 @@ decode raw = do
     entry name = A.withObject "reservation" $ \o -> do
         user <- o .:? "userName" .!= K.toText name
         uid <- o .: "uid"
-        unless (user == K.toText name && not (T.null user) && uid > 0 && uid < 4294967295) $
-            fail ("Check the account and UID reserved for " <> T.unpack user)
-        Reservation uid <$> o .:? "virtualHosts" .!= S.empty
+        hosts <- o .:? "virtualHosts" .!= S.empty
+        reservation name user uid hosts
 
-fromPlan :: M.Map Text Integer -> A.Object -> Either Text Reservations
-fromPlan known plan = do
-    envs <- either (Left . T.pack) Right $ parseEither (.: "environments") plan
+reservation :: K.Key -> Text -> Integer -> S.Set Text -> Parser Reservation
+reservation name user uid hosts = do
+    unless (user == K.toText name && not (T.null (T.strip user))) $
+        fail ("Check the account and UID reserved for " <> K.toString name)
+    pure (Reservation uid hosts)
+
+fromEnvironments :: KM.KeyMap A.Object -> Either Text Reservations
+fromEnvironments envs = do
     entries <- either (Left . T.pack) Right $ parseEither (KM.traverseWithKey entry) envs
-    decode (A.encode entries)
+    checked (M.fromList [(K.toText name, r) | (name, r) <- KM.toList entries])
   where
-    entry name = A.withObject "environment" $ \env -> do
+    entry name env = do
         host <- env .: "hostenv"
         user <- host .: "userName"
-        unless (user == K.toText name) (fail "Environment name and account differ")
-        proposed <- env .: "uid"
-        let uid = M.findWithDefault proposed user known
+        uid <- env .: "uid"
         hosts <- env .:? "virtualHosts" .!= KM.empty
-        pure $ A.object ["userName" .= user, "uid" .= (uid :: Integer), "virtualHosts" .= KM.keys (hosts :: A.Object)]
+        reservation name user uid (S.fromList (map K.toText (KM.keys (hosts :: A.Object))))
+
+-- Only a fresh evaluation has provisional UIDs. Never renumber a saved plan.
+useKnownUids :: M.Map Text Integer -> Reservations -> Either Text Reservations
+useKnownUids known (Reservations rs) = checked (M.mapWithKey assign rs)
+  where
+    assign user (Reservation uid hosts) = Reservation (M.findWithDefault uid user known) hosts
 
 checked :: M.Map Text Reservation -> Either Text Reservations
 checked rs = do
-    let duplicates names = M.keys (M.filter (> (1 :: Int)) (M.fromListWith (+) [(n, 1) | n <- names]))
-        conflicts = duplicates [T.pack (show uid) | Reservation uid _ <- M.elems rs]
-            <> duplicates [T.toLower host | Reservation _ hosts <- M.elems rs, host <- S.toList hosts]
-    unless (null conflicts) $ Left ("Several accounts claim the same UID or hostname. Review " <> T.intercalate ", " conflicts)
+    forM_ (M.toList rs) $ \(user, Reservation uid _) ->
+        unless (uid > 0 && uid < 4294967295) $
+            Left ("Check the UID reserved for " <> user <> ".")
+    let claims kind entries =
+            [kind <> value <> " claimed by " <> T.intercalate " and " (S.toList owners)
+            | (value, owners) <- M.toList (M.fromListWith S.union entries), S.size owners > 1]
+        conflicts = claims "UID " [(T.pack (show uid), S.singleton name) | (name, Reservation uid _) <- M.toList rs]
+            <> claims "hostname " [(T.toLower host, S.singleton name) | (name, Reservation _ hosts) <- M.toList rs, host <- S.toList hosts]
+    unless (null conflicts) $ Left ("Compare state.json and generated/state.json with your backups. Resolve " <> T.intercalate ", " conflicts <> ".")
     pure (Reservations rs)
 
--- A checkout may have moved backwards while the installation retained
--- newer allocations. Neither side may release an existing reservation.
+-- Historical snapshots can show that the checkout has lost an allocation.
+-- Only explicit recovery can put it back.
+requireRetained :: Reservations -> Reservations -> Either Text ()
+requireRetained (Reservations previous) (Reservations current) =
+    forM_ (M.toList previous) $ \(name, Reservation uid hosts) -> do
+        let missing item = Left ("state.json has lost " <> item <> " reserved for " <> name <>
+                ". Compare the saved generation with Git and backups, then run hostenv-provider recover before planning.")
+        case M.lookup name current of
+            Just (Reservation actual retained) | actual == uid ->
+                forM_ (S.toList (hosts S.\\ retained)) (missing . ("hostname " <>))
+            _ -> missing ("UID " <> T.pack (show uid))
+
 merge :: Reservations -> Reservations -> Either Text Reservations
 merge (Reservations previous) (Reservations incoming) =
     foldM add previous (M.toList incoming) >>= checked

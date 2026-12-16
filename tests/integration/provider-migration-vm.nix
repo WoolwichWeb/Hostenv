@@ -258,7 +258,13 @@ let
       enable = true;
       settings.PermitRootLogin = "prohibit-password";
     };
+    users.users.deploy = {
+      isNormalUser = true;
+      uid = 1001;
+      extraGroups = [ "wheel" ];
+    };
     security.sudo.enable = true;
+    security.sudo.wheelNeedsPassword = false;
     virtualisation = {
       cores = 1;
       memorySize = 768;
@@ -304,6 +310,7 @@ pkgs.testers.runNixOSTest {
       environment.systemPackages = [
         cliPkg
         pkgs.openssh
+        pkgs.git
       ] ++ providerCliPackage.runtimeInputs;
     };
   };
@@ -338,6 +345,8 @@ pkgs.testers.runNixOSTest {
                 + " > /root/.ssh/authorized_keys"
             )
             machine.succeed("chmod 0600 /root/.ssh/authorized_keys")
+            machine.succeed("install -d -m 0700 -o deploy /home/deploy/.ssh")
+            machine.succeed("install -m 0600 -o deploy /root/.ssh/authorized_keys /home/deploy/.ssh/")
 
         controller.succeed("ln -s ${fakeDeployNix} /root/fake-bin/nix")
         controller.succeed("ln -s ${fakeDig} /root/fake-bin/dig")
@@ -446,6 +455,32 @@ pkgs.testers.runNixOSTest {
         controller.succeed(
             "grep -Fq 'generated/.#\"old-node\".\"system\"' /tmp/move-nix.log"
         )
+
+    with subtest("recovery as deploy sees root-owned migration records"):
+        new.fail("sudo -u deploy ls /var/lib/hostenv/provider/migration-handoffs")
+        controller.succeed("git init -q /root/recovery && mkdir /root/recovery/generated")
+        recovery = (
+            "cd /root/recovery && PATH=/root/fake-bin:$PATH "
+            "${cliPkg}/bin/hostenv-provider recover"
+        )
+        for machine, node in [(old, "old-node"), (new, "new-node")]:
+            builders = machine.succeed("getent passwd | cut -d: -f1 | grep -E '^nixbld[0-9]+$'")
+            for builder in builders.splitlines():
+                recovery += f" --unmanaged {node}={builder}"
+
+        def recovery_plan(destination):
+            controller.succeed(
+                "jq --arg node " + shlex.quote(destination)
+                + """ '.deployUser="deploy" | .environments["${user}"].node=$node' """
+                + "${movePlan} > /root/recovery/generated/plan.json"
+            )
+
+        recovery_plan("old-node")
+        status, output = controller.execute(recovery + " --confirm 2>&1")
+        assert status != 0 and "disagrees with the recovery plan" in output, output
+        controller.fail("test -e /root/recovery/state.json")
+        recovery_plan("new-node")
+        controller.succeed(recovery)
 
     with subtest("retry skips source migration and completes finalization"):
         controller.succeed(": > /tmp/move-nix.log")

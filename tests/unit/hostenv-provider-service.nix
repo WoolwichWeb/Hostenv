@@ -2,6 +2,7 @@
 let
   service = pkgs.callPackage ../../packages/hostenv-provider-service/package.nix { };
   inherit (service) src;
+  operations = import ../../packages/hostenv-provider-core/test/fixture.nix { inherit pkgs; };
   haskellPackages = import ../../lib/haskell-packages.nix pkgs;
   core = pkgs.callPackage ../../packages/hostenv-provider-core/package.nix { };
   ghc = (haskellPackages.ghcWithPackages.override {
@@ -31,7 +32,7 @@ in
         exit 1
       fi
     done
-    ${pkgs.strace}/bin/strace -f --seccomp-bpf -e execve -s 512 -o trace bash ${src}/test-webhook-queue.sh ${service}/bin/hostenv-provider-service
+    ${pkgs.strace}/bin/strace -f --seccomp-bpf -e execve -s 512 -o trace bash ${src}/test-webhook-queue.sh ${service}/bin/hostenv-provider-service ${operations}
     grep -E 'execve\("${service}/bin/hostenv-provider-service".*"--worker"' trace
     if grep -E 'execve\("[^"]*/(ghc|runghc|hostenv-provider)"|#hostenv-provider"' trace; then
       echo "The service invoked a compiler or the provider CLI." >&2

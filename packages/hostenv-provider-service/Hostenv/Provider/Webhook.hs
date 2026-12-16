@@ -45,7 +45,6 @@ import Hostenv.Provider.Service
   , WebhookConfig(..)
   , WebhookError(..)
   , WebhookResult(..)
-  , cleanupStatus
   , externalRunnerStatus
   , verifyGitHubSignature
   , verifyGitLabToken
@@ -231,11 +230,11 @@ runFleetIteration cfg = do
                   "UPDATE provider_project_deployment SET status = 'Project update deployed with the fleet' WHERE event_id = ?" (Only eventId)
                 finishProjectDelivery conn eventId projectGeneration
           forM_ proposals $ \(Only proposal) -> releaseProposal cfg proposal
-        Right (Left (WebhookCleanupRequired details)) -> do
-          logOperator (cleanupStatus <> ". " <> details)
+        Right (Left (WebhookPaused reason details)) -> do
+          logOperator (reason <> ". " <> details)
           withDb cfg $ \conn -> void $ execute conn
             "UPDATE provider_branch_deployment SET waiting_for_cleanup = true, retry_at = NULL, pending_ssh = NULL, status = ?, details = ? WHERE (provider_url, provider_branch) = (?, ?)"
-            (cleanupStatus, details, repo.url, repo.branch)
+            (reason, details, repo.url, repo.branch)
         Right (Right (FleetWaitingForHostKeys keys)) -> do
           let status = "Fleet deployment is waiting for SSH access" :: Text
           logOperator (status <> ". On Projects, select Set up deployment access to see which servers are waiting.")
@@ -340,8 +339,8 @@ runProjectIteration cfg = do
             status (". " <> msg)
             logOperator (projectName <> ". " <> msg)
             finish
-          Right (Left (WebhookCleanupRequired details)) -> do
-            let message = cleanupStatus <> " for " <> projectName
+          Right (Left (WebhookPaused reason details)) -> do
+            let message = reason <> " for " <> projectName
             logOperator (message <> ". " <> details)
             withDb cfg $ \conn -> void $ execute conn
               "UPDATE webhook_events SET waiting_for_cleanup = true, failure = ?, failure_details = deployment.details || E'\\n' || ? \
@@ -384,7 +383,7 @@ failureDetails = \case
   Right (Left (WebhookExternalRunnerRequired msg)) -> msg
   Right (Left (WebhookMoveConfirmation node)) -> "Confirm the move to " <> node <> " on Projects."
   Right (Left (WebhookHandoffStarted msg)) -> msg
-  Right (Left (WebhookCleanupRequired msg)) -> msg
+  Right (Left (WebhookPaused _ msg)) -> msg
   Right (Left (WebhookWaitingForHostKeys _)) -> "Review the pending SSH host keys before retrying."
   Right (Right _) -> "See the node deployment results above."
 

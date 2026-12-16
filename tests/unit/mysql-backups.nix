@@ -30,6 +30,35 @@ let
 
 in
 {
+  mysql-migration-retry = pkgs.runCommand "mysql-migration-retry" { } ''
+    set -eu
+    restore_plan="$PWD/plan.json"
+    restore_marker="$PWD/restored"
+    restore_key=demo
+    finish() {
+      ${hostenv.lib.hostenv.mysql.finishMigration pkgs}
+    }
+    echo '{"snapshots":{"demo":"second","other":"third"}}' > "$restore_plan"
+    cp "$restore_plan" original
+    for previous in "" first; do
+      printf '%s' "$previous" > "$restore_marker"
+      if (finish); then
+        echo "Activation accepted a new snapshot without restoring it." >&2
+        exit 1
+      fi
+      cmp original "$restore_plan"
+    done
+    echo second > "$restore_marker"
+    finish
+    ${pkgs.jq}/bin/jq -e '.snapshots=={"other":"third"}' "$restore_plan"
+    restore_key=other
+    echo third > "$restore_marker"
+    finish
+    test ! -e "$restore_plan"
+    finish
+    touch "$out"
+  '';
+
   mysql-backup-scripts = asserts.assertTrue "mysql-backup-scripts" ok
     "mysql backup scripts should be available when backups are enabled";
 }

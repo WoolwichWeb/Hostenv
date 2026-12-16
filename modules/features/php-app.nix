@@ -363,22 +363,11 @@ in
               ${config.systemd.package}/bin/systemctl --user start nginx.service || true
 
               mkdir -p "$restore_marker_dir"
-              touch "$restore_marker"
+              printf '%s\n' "$restore_snapshot" > "$restore_marker" || exit 1
               rm -rf "$restore_tmp"
             fi
           fi
-          if [ -f "$restore_plan" ]; then
-            plan_tmp="$(mktemp)"
-            if ${pkgs.jq}/bin/jq -e '(.snapshots // {}) | has("'"$restore_key"'")' "$restore_plan" >/dev/null; then
-              ${pkgs.jq}/bin/jq 'del(.snapshots["'"$restore_key"'"])' "$restore_plan" > "$plan_tmp"
-              if ${pkgs.jq}/bin/jq -e '(.snapshots // {}) | length == 0' "$plan_tmp" >/dev/null; then
-                rm -f "$restore_plan"
-              else
-                mv "$plan_tmp" "$restore_plan"
-              fi
-            fi
-            rm -f "$plan_tmp"
-          fi
+          ${libHostenv.mysql.finishMigration pkgs}
           # HOSTENV_RESTORE_PHP_APP_END
         '';
       };

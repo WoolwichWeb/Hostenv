@@ -25,6 +25,7 @@ module Hostenv.Provider.Service
   , serviceServingHostsInPlan
   , externalRunnerStatus
   , cleanupStatus
+  , recoveryStatus
   ) where
 
 import Data.Foldable (toList)
@@ -273,7 +274,7 @@ data WebhookError
   | WebhookMoveConfirmation Text
   | WebhookHandoffStarted Text
   | WebhookWaitingForHostKeys Text
-  | WebhookCleanupRequired Text
+  | WebhookPaused Text Text
   deriving (Eq, Show)
 
 
@@ -289,6 +290,9 @@ deploymentScope (D.Servers nodes) =
 
 cleanupStatus :: Text
 cleanupStatus = "Deployment incomplete after a cancelled move"
+
+recoveryStatus :: Text
+recoveryStatus = "Provider generation needs recovery"
 
 externalRunnerStatus :: Text
 externalRunnerStatus = "Deploy this change from another machine"

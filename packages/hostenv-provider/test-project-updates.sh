@@ -58,6 +58,8 @@ let
     (builtins.filter (name: plan.environments.${name}.node != node)
       (builtins.attrNames plan.environments));
 in {
+  providerRelease = inputs.parent.providerRelease;
+  applicationRelease = inputs.beta.release;
   deploy.nodes = builtins.mapAttrs (node: system: {
     profiles = builtins.mapAttrs (name: env: {
       path = inputs.${name}.packages.${system}.${env.hostenv.environmentName};
@@ -123,9 +125,19 @@ cat >> flake.nix <<'EOF'
           });
         });
         flake = builtins.toFile "flake.nix" generatedFlake;
-        state = builtins.toFile "state.json" "{}";
+        state =
+          let
+            existing = if builtins.pathExists ./generated/state.json
+              then builtins.fromJSON (builtins.readFile ./generated/state.json) else {};
+            highest = builtins.foldl' (uid: item: if item.uid > uid then item.uid else uid)
+              1001 (builtins.attrValues existing);
+            allocation = if existing ? former && !(existing ? newcomer)
+              then { newcomer = { userName = "newcomer"; uid = highest + 1; virtualHosts = []; }; }
+              else {};
+          in builtins.toFile "state.json" (builtins.toJSON (existing // allocation));
       };
     in {
+      providerRelease = inputs.org__alpha.release;
       lib.provider.pinBackend = "native";
       lib.provider.planPaths = builtins.listToAttrs (map (name: { inherit name; value = path; })
         [ "aarch64-darwin" "aarch64-linux" "x86_64-darwin" "x86_64-linux" ]);
@@ -190,6 +202,68 @@ assert_revision() {
     '.nodes as $nodes | $nodes[$nodes[.root].inputs[$input]].locked.rev == $rev' "$file"
 }
 
+# An upgrade must keep application pins even when their branches advance.
+for source in legacy root both empty uid hostname; do
+  git clone -q . "$fixture/$source"
+  (
+    cd "$fixture/$source"
+    selected=.hostenv-provider/provider-plan
+    legacy='{"alpha":{"uid":2000,"virtualHosts":["active.test"]},"former":{"uid":10042,"virtualHosts":["reserved.test"]}}'
+    printf '%s\n' "$legacy" >generated/state.json
+    case $source in
+      legacy) ;;
+      root) mv generated/state.json state.json ;;
+      both) echo '{"other":{"uid":10043,"virtualHosts":["other.test"]}}' >state.json ;;
+      empty) echo '{}' >state.json ;;
+      uid) echo '{"other":{"uid":10042}}' >state.json ;;
+      hostname) echo '{"other":{"uid":10043,"virtualHosts":["RESERVED.test"]}}' >state.json ;;
+    esac
+    if [[ $source == uid || $source == hostname ]]; then
+      cp state.json "$fixture/root-before"
+      cp generated/state.json "$fixture/legacy-before"
+      if "$cli" adopt >"$fixture/conflict" 2>&1; then exit 1; fi
+      grep 'former and other' "$fixture/conflict"
+      cmp state.json "$fixture/root-before"
+      cmp generated/state.json "$fixture/legacy-before"
+      test ! -e "$selected"
+      exit 0
+    fi
+    "$cli" adopt
+    jq -e '.former.uid==10042' state.json
+    git show :state.json | cmp - state.json
+    # Changing the compatibility copy after adoption cannot reserve a UID.
+    echo '{"unrelated":{"uid":10500}}' > generated/state.json
+    "$cli" plan
+    jq -e 'has("unrelated") | not' state.json
+    test ! -e .hostenv-provider/reservations.json
+    git show :state.json | cmp - "$selected/generated/state.json"
+    jq -e '.alpha.uid==2000 and .alpha.virtualHosts==["active.test"] and .former.uid==10042 and .former.virtualHosts==["reserved.test"]' state.json
+    if [[ $source == both ]]; then
+      jq -e '.other.uid==10043 and .newcomer.uid==10044' state.json
+    else
+      jq -e '.newcomer.uid==10043' state.json
+    fi
+    for project in alpha beta zeta; do
+      assert_revision "$selected/generated/flake.lock" "$project" "${old[$project]}"
+    done
+    if [[ $source == legacy ]]; then
+      nix flake update org__alpha
+      "$cli" plan
+      store=$(readlink -f "$selected")
+      test "$(nix eval --raw "path:$store#providerRelease")" = new
+      test "$(nix eval --raw "path:$store?dir=generated#providerRelease")" = new
+      test "$(nix eval --raw "path:$store?dir=generated#applicationRelease")" = old
+      assert_revision "$store/generated/flake.lock" beta "${old[beta]}"
+      rm state.json
+      if "$cli" plan >"$fixture/missing" 2>&1; then exit 1; fi
+      grep 'state.json is missing' "$fixture/missing"
+      test ! -e state.json
+      test "$(readlink -f "$selected")" = "$store"
+    fi
+  )
+done
+git commit -qm 'Save the imported reservations.'
+
 assert_partial_plan() {
   assert_revision flake.lock org__alpha "${latest[alpha]}"
   assert_revision flake.lock org__beta "${old[beta]}"
@@ -235,9 +309,16 @@ assert_partial_plan
 # The ARM canary package is missing even though the x86 packages evaluate.
 git restore --staged --worktree -- flake.lock generated
 latest[beta]="$(set_revision beta missing-activation)"
-reject --update-projects
+reject --update-projects org__alpha org__beta
 grep -Fq 'Could not evaluate the activation package for beta-canary on node-arm' "$fixture/plan.log"
-assert_partial_plan
+assert_revision flake.lock org__alpha "${latest[alpha]}"
+assert_revision generated/flake.lock alpha "${latest[alpha]}"
+assert_revision flake.lock org__beta "${old[beta]}"
+assert_revision generated/flake.lock beta "${old[beta]}"
+assert_revision generated/flake.lock beta-canary "${old[beta]}"
+cmp flake.lock .hostenv-provider/provider-plan/flake.lock
+cmp generated/flake.lock .hostenv-provider/provider-plan/generated/flake.lock
+test ! -d .hostenv-provider/results
 
 latest[beta]="$(set_revision beta fixed)"
 PATH="$fixture/bin:$PATH" HOSTENV_TEST_MAX_JOBS=fail "$cli" plan --update-projects org__beta
@@ -287,16 +368,19 @@ git diff --exit-code HEAD -- flake.lock generated/
 git show HEAD:flake.nix > flake.nix
 
 # A pre-existing broken lock outside a named update still fails the final check.
+previous=$(readlink -f .hostenv-provider/provider-plan)
 set_revision alpha next >/dev/null
+set_revision zeta next >/dev/null
 nix flake update org__beta
 git add flake.lock
 git commit -qm 'Advance the beta lock manually'
-if "$cli" plan --update-projects org__alpha > "$fixture/plan.log" 2>&1; then
+if "$cli" plan --update-projects org__alpha org__zeta > "$fixture/plan.log" 2>&1; then
   echo "Plan published an update alongside a pre-existing invalid health check" >&2
   exit 1
 fi
 cat "$fixture/plan.log"
 grep -Fq 'The combined plan was rejected before saving updates' "$fixture/plan.log"
+test "$(readlink -f .hostenv-provider/provider-plan)" = "$previous"
 test -z "$(git status --porcelain)"
 
 git revert --no-edit HEAD
@@ -307,8 +391,29 @@ tail -n 1 "$fixture/plan.log" | jq -e '. == []'
 git show :generated/plan.json | jq -e '.environments | has("beta-canary") | not'
 git commit -qm 'Save the removal for fleet deployment.'
 
+# The operator restored the old plan, leaving the incoming provider lock
+# and the generated files that a fresh evaluation would produce.
+selected=.hostenv-provider/provider-plan
+number=$(readlink "$selected" | cut -d- -f3)
+before=$(readlink -f "$selected")
+old_beta=$(jq -r '.nodes as $nodes | $nodes[$nodes[.root].inputs.org__beta].locked.rev' flake.lock)
+new_beta=$(set_revision beta move-beta)
+nix flake update org__beta
+"$cli" plan
+git commit -qm 'Prepare a move with the new provider lock.'
+"$cli" restore "$number" --confirm
+"$cli" deploy --dry-run >"$fixture/dry"
+test -z "$(git status --porcelain)"
+"$cli" deploy --prepare-only >"$fixture/review"
+for file in dry review; do
+  sed '/Changes to working files/,$d' "$fixture/$file" >"$fixture/diff"
+  for expected in node-x86 node-arm "$old_beta" "$new_beta"; do grep -F "$expected" "$fixture/diff"; done
+  if sed -n '/Changes to working files/,$p' "$fixture/$file" | grep -F '(proposed)'; then exit 1; fi
+  test "$(readlink -f "$selected")" = "$before"
+done
+git revert --no-edit HEAD
 # Moving an existing project environment also needs the source node.
-set_revision beta move-beta >/dev/null
+
 "$cli" plan --update-projects org__beta --webhook-project org__beta > "$fixture/plan.log"
 tail -n 1 "$fixture/plan.log" | jq -e '. == []'
 git show :generated/plan.json | jq -e '.environments.beta.node == "node-arm"'

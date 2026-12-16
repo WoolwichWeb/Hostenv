@@ -440,8 +440,11 @@ pkgs.testers.runNixOSTest {
     """))
     base = source.succeed(as_provider("git -C ${home}/repo rev-parse HEAD")).strip()
     reviewed = source.succeed(as_provider("""
+      set -euo pipefail
       git -C ${home}/repo worktree add -b reviewed ${home}/review
       cd ${home}/review
+      ${provider}/bin/hostenv-provider adopt
+      git show :state.json | cmp - generated/state.json
       cp --remove-destination ${planDestination} generated/plan.json
       git -c user.name=Fixture -c user.email=fixture@example.test commit -am 'Move the provider service.'
       git rev-parse HEAD
@@ -459,7 +462,7 @@ pkgs.testers.runNixOSTest {
     source.succeed(as_provider(f"umask 077; hostenv-provider-handoff --begin-handoff {base} {reviewed} > {ticket}"))
     handoff = source.succeed(as_provider(f"jq -er .handoff {ticket}")).strip()
     deliver("source", 202)
-    source.succeed(as_provider(f"cd ${home}/review && ${provider}/bin/hostenv-provider adopt && ${provider}/bin/hostenv-provider deploy --prepare-provider-handoff {ticket}"))
+    source.succeed(as_provider(f"cd ${home}/review && ${provider}/bin/hostenv-provider deploy --prepare-provider-handoff {ticket}"))
     destination.wait_for_unit("user@2000.service")
     source.succeed(as_provider(
         f"jq -er .token {ticket} | hostenv-provider-handoff --stage-handoff-data {handoff} {reviewed} ${destinationNode}"

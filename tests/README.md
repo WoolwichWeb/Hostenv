@@ -79,7 +79,7 @@ Add shared planning, deployment and retry decisions to
 Run them on their own with `cabal test hostenv-provider-core:operations`
 from the repository root in the development shell.
 
-Add publication and deployment scope tests to
+Add publication, recovery and deployment scope tests to
 [test-generations.sh](../packages/hostenv-provider/test-generations.sh).
 Use [test-project-updates.sh](../packages/hostenv-provider/test-project-updates.sh)
 for changes to project selection and pinned revisions. Both use an isolated
@@ -94,6 +94,7 @@ Run the checks from the repository root on x86-64 Linux.
 nix build --no-link -L \
   .#checks.x86_64-linux.hostenv-provider-core \
   .#checks.x86_64-linux.provider-cli-generations \
+  .#checks.x86_64-linux.provider-cli-node-retirement-plan \
   .#checks.x86_64-linux.provider-cli-project-updates \
   .#checks.x86_64-linux.hostenv-provider-service-tests \
   .#checks.x86_64-linux.provider-webhook-queue

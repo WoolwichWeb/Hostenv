@@ -689,6 +689,19 @@ On the server, run this as the service account.
 journalctl --user -u hostenv-provider.service -u hostenv-provider-worker.service -n 100
 ```
 
+If **Deployment status** shows **Provider generation needs recovery**,
+open **Deployment output** to find the missing path. Hostenv keeps the
+requests queued and pauses deployments. Check the publication record
+and the retained generations on the worker's server. The worker can
+recreate a missing link when it can verify the recorded generation.
+
+If you have a [Nix archive](provider-reference.md#recover-a-provider),
+set `HOSTENV_PROVIDER_ARCHIVE` in the worker's environment to the trusted
+cache URL. The worker must have access to the cache. Once the worker
+has the setting, sign in as an administrator and select **Retry
+deployment** on **Projects**. The worker fetches the exact store path
+and verifies it before resuming the request.
+
 If the log says the service will retry, fix the reported problem. Hostenv
 can try again after 30 seconds. Use **Retry deployment** when it appears
 on the **Projects** page to request an earlier retry. If the service was

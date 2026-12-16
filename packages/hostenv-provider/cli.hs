@@ -94,12 +94,29 @@ cliParser =
             ( OA.command "plan" (OA.info (CmdPlan <$> dryRunOpt <*> updateProjectsOpt <*> webhookProjectOpt) (OA.progDesc "Generate the provider plan, state, and deployment flake"))
                 <> OA.command "initialise" (OA.info (pure (CmdInitialise False)) (OA.progDesc "Create empty reservations for a new provider"))
                 <> OA.command "adopt" (OA.info (pure (CmdInitialise True)) (OA.progDesc "Confirm this installation controls an existing provider"))
+                <> OA.command "recover" (OA.info recoveryParser (OA.progDesc "Check restored reservations against the fleet before saving them"))
+                <> OA.command "repair" (OA.info repairParser (OA.progDesc "Repair verified profile links and list any missing generations"))
+                <> OA.command "restore" (OA.info restoreParser (OA.progDesc "Compare an earlier configuration with the selected generation"))
+                <> OA.command "update" (OA.info (CmdPlan <$> dryRunOpt <*> (Just <$> OA.many (T.pack <$> OA.strArgument (OA.metavar "INPUT"))) <*> pure Nothing) (OA.progDesc "Update project revisions without deploying"))
                 <> OA.command "migrate-tack" (OA.info migrateTackParser (OA.progDesc "Convert this provider checkout to Tack"))
                 <> OA.command "deploy" (OA.info deployParser (OA.progDesc "Deploy the fleet, one node or one existing environment"))
                 <> OA.command "cutover-provider-handoff" (OA.info cutoverParser (OA.progDesc "Point the webhook hostnames at the new server"))
                 <> OA.command "retire-provider-source" (OA.info retirementParser (OA.progDesc "Remove the old provider service account after a move"))
             )
   where
+    recoveryParser =
+        CmdRecover
+            <$> OA.optional (OA.strOption (OA.long "archive" <> OA.metavar "STORE-PATH" <> OA.help "Recover a copied Nix generation into an empty Git checkout"))
+            <*> OA.switch (OA.long "confirm" <> OA.help "Save the reviewed reservations and restore any archived source")
+            <*> OA.many (OA.strOption (OA.long "unmanaged" <> OA.metavar "NODE=ACCOUNT" <> OA.help "Identify an unrelated Unix account after checking its owner"))
+    repairParser =
+        CmdRepair
+            <$> OA.optional (OA.option OA.auto (OA.long "remove" <> OA.metavar "NUMBER" <> OA.help "Review an obsolete broken link for removal"))
+            <*> OA.switch (OA.long "confirm" <> OA.help "Remove the reviewed link")
+    restoreParser =
+        CmdRestore
+            <$> OA.strArgument (OA.metavar "NUMBER" <> OA.help "Number from a retained provider-plan-N-link")
+            <*> OA.switch (OA.long "confirm" <> OA.help "Publish the earlier configuration with current reservations")
     cutoverParser =
         CmdCutoverProviderHandoff
             <$> (T.pack <$> OA.strOption (OA.long "ticket" <> OA.metavar "FILE"))
@@ -121,6 +138,11 @@ migrateTackParser =
 
 deployParser :: OA.Parser Command
 deployParser =
+    OA.flag' CmdPrepare (OA.long "prepare-only" <> OA.help "Save the provider generation for review without publishing or deploying")
+    <|> (CmdRequest <$> OA.optional (OA.strOption (OA.long "generation" <> OA.metavar "ID" <> OA.help "Use a prepared or selected generation for this deployment")) <*> deployOptions)
+
+deployOptions :: OA.Parser DeploymentCommand
+deployOptions =
     ( (CmdDeployProfile <$> environmentOpt <*> OA.optional expectedNodeOpt)
         <|> (CmdDeploy <$> nodeOpt <*> tokenOpt <*> zoneOpt <*> remoteBuildOpt <*> skipVerificationOpt <*> skipMigrationsOpt <*> migrationSourceOpt <*> OA.many cancelledCopyOpt <*> ignoreMigrationErrorsOpt
                 <*> OA.optional (T.pack <$> OA.strOption (OA.long "prepare-provider-handoff" <> OA.metavar "TICKET" <> OA.internal)))

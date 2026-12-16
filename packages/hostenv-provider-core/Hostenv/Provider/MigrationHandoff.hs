@@ -11,13 +11,14 @@ module Hostenv.Provider.MigrationHandoff
     , parseHandoffListing
     , parseMigrationHandoff
     , phaseText
-    , listCommand
+    , listArgs
     , readCommand
     , renderMigrationHandoff
     , writeAtomicCommand
     )
 where
 
+import Data.Maybe (catMaybes)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Read as TR
@@ -63,49 +64,28 @@ parseMigrationHandoff raw =
         ["quiesced", sourceNode] -> Right (Just (MigrationHandoff sourceNode HandoffQuiesced))
         _ -> Left ("Invalid migration recovery file: " <> T.strip raw)
 
-parseHandoffListing :: Text -> Either Text [(Integer, MigrationHandoff)]
-parseHandoffListing raw =
-    mapM parseLine (filter (not . T.null) (T.lines raw))
-  where
-    parseLine line =
-        let (uidText, payloadWithTab) = T.breakOn "\t" line
-         in case TR.decimal uidText of
-                Left _ -> Left ("Invalid UID in migration recovery listing: " <> uidText)
-                Right (uid, trailing)
-                    | not (T.null trailing) -> Left ("Invalid UID in migration recovery listing: " <> uidText)
-                    | T.null payloadWithTab -> Left ("Missing migration recovery data for UID " <> uidText)
-                    | otherwise ->
-                        case parseMigrationHandoff (T.drop 1 payloadWithTab) of
-                            Left err -> Left err
-                            Right Nothing -> Left ("Empty migration recovery data for UID " <> uidText)
-                            Right (Just handoff) -> Right (uid, handoff)
+-- A server with no migrations may have none of these directories. Start
+-- at /var/lib so find can distinguish an absent directory from a failed
+-- lookup. Prune unrelated directories and never follow symbolic links.
+listArgs :: [Text]
+listArgs =
+    [ "sudo", "-n", "find", "/var/lib", "-mindepth", "1", "-maxdepth", "4"
+    , "(", "-path", "/var/lib/hostenv", "-o", "-path", "/var/lib/hostenv/provider"
+    , "-o", "-path", markerDirectory, "-o", "-path", markerDirectory <> "/*", ")"
+    , "-printf", "%y%p\\0", "-o", "-prune"
+    ]
 
-listCommand :: Text
-listCommand =
-    T.unlines
-        [ "set -euo pipefail"
-        , "marker_dir=" <> shellQuote markerDirectory
-        , "if sudo test -L \"$marker_dir\"; then"
-        , "  echo \"migration recovery directory must not be a symbolic link: $marker_dir\" >&2"
-        , "  exit 94"
-        , "fi"
-        , "if sudo test -e \"$marker_dir\"; then"
-        , "  if ! sudo test -d \"$marker_dir\"; then"
-        , "    echo \"migration recovery path is not a directory: $marker_dir\" >&2"
-        , "    exit 94"
-        , "  fi"
-        , "  for marker in \"$marker_dir\"/*; do"
-        , "    sudo test -e \"$marker\" || continue"
-        , "    if sudo test -L \"$marker\" || ! sudo test -f \"$marker\"; then"
-        , "      echo \"Invalid migration recovery file: $marker\" >&2"
-        , "      exit 94"
-        , "    fi"
-        , "    uid=${marker##*/}"
-        , "    printf '%s\\t' \"$uid\""
-        , "    sudo cat \"$marker\""
-        , "  done"
-        , "fi"
-        ]
+parseHandoffListing :: Text -> Either Text [Integer]
+parseHandoffListing raw = catMaybes <$> traverse entry (T.splitOn "\0" (T.stripStart raw))
+  where
+    entry "" = Right Nothing
+    entry record
+        | Just path <- T.stripPrefix "d" record
+        , path `elem` ["/var/lib/hostenv", "/var/lib/hostenv/provider", markerDirectory] = Right Nothing
+        | Just name <- T.stripPrefix ("f" <> markerDirectory <> "/") record
+        , Right (uid, "") <- TR.decimal name
+        , T.pack (show uid) == name = Right (Just uid)
+        | otherwise = Left ("Expected a regular migration file named by UID. Check " <> T.drop 1 record <> ".")
 
 -- The remote shell can print to stdout even when there is no marker.
 missingReadExitCode :: Int

@@ -23,6 +23,7 @@ library
     Hostenv.Provider.PlanTransition
     Hostenv.Provider.ProjectUpdates
     Hostenv.Provider.Reservations
+    Hostenv.Provider.Recovery
     Hostenv.Provider.Generation
     Hostenv.Provider.SigningTarget
     Hostenv.Provider.TlsReadiness

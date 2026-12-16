@@ -3,6 +3,7 @@ module Main where
 
 import Control.Monad (forM_, unless)
 import Data.Aeson qualified as A
+import Data.ByteString.Lazy.Char8 qualified as BL
 import Data.Aeson.KeyMap qualified as KM
 import Data.List.NonEmpty (NonEmpty(..))
 import Data.Text qualified as T
@@ -88,6 +89,43 @@ main = do
         apply target = Core.apply owner path target Nothing []
     case args of
         [] -> decisions
+        ["server",node] -> check (Core.Deployed (D.Servers (T.pack node :| []))) $
+            Core.runLocal (Core.CmdRequest Nothing (Core.CmdDeploy (Just (T.pack node)) Nothing Nothing False False [] [] [] False Nothing Nothing False))
+        ["publish",installation] -> check Core.Published $
+            Core.apply (Core.hosted (T.pack installation, T.pack path) Nothing) path D.PublishOnly Nothing []
+        ["local-profile",name,node,expected] -> do
+            report@(Core.Report outcome _) <- Core.runLocal (Core.CmdRequest Nothing (Core.CmdDeployProfile (T.pack name) (Just (T.pack node)) Nothing False))
+            case (expected,outcome) of
+                ("passed",Core.Deployed _) -> pure ()
+                ("failed",Core.Held (Core.Failure Core.Verification _)) -> pure ()
+                _ -> die (show report)
+        ["adopt"] -> check Core.Completed (Core.runLocal (Core.CmdInitialise True))
+        ["status"] -> Core.reopen path >>= either (die . T.unpack) (BL.putStrLn . A.encode)
+        ["bind"] -> do
+            Core.bindProvider owner >>= either (die . T.unpack) pure
+            Core.captureBaseline owner >>= either (die . T.unpack) pure
+        ["fleet-failure", checkout] -> do
+            report <- Core.apply owner checkout D.WholeFleet Nothing []
+            case report of
+                Core.Report (Core.Held (Core.Failure Core.Verification _)) _ -> pure ()
+                _ -> die ("Expected verification to fail in the temporary worktree. " <> show report)
+        ["finalisation-failure", node, reason] -> do
+            report <- apply D.WholeFleet
+            case report of
+                Core.Report (Core.Held (Core.Failure Core.Activation _)) details
+                    | (T.pack node,"first","succeeded","passed") `elem` details.results
+                    , any (T.isInfixOf (T.pack reason)) details.diagnostics -> pure ()
+                _ -> die ("Expected a failure after verification. " <> show report)
+        ["hosted-server", node] -> do
+            let target = D.Servers (T.pack node :| [])
+            check (Core.Deployed target) (apply target)
+        ["hosted-profile", name, node] -> do
+            let target = D.OneProfile (T.pack name) (T.pack node)
+            check (Core.Deployed target) (apply target)
+        ["publish"] -> check Core.Published (apply D.PublishOnly)
+        ["restore",number] -> do
+            let running = Core.hosted ("service", T.pack path) (Just (D.Service "first" "https://git.example.test/provider" "main"))
+            check Core.Published (Core.restore running number True)
         ["managed", preview] -> do
             denied <- Core.apply owner path D.PublishOnly Nothing []
             case denied of
@@ -108,7 +146,7 @@ main = do
             forM_ [D.OneProfile "first" "a",D.OneProfile "second" "b"] $ \target ->
                 check (Core.Deployed target) (apply target)
         ["failure", kind] -> do
-            let command = Core.CmdDeployProfile "first" (Just "a") Nothing False
+            let command = Core.CmdRequest Nothing (Core.CmdDeployProfile "first" (Just "a") Nothing False)
             report <- Core.runLocal command
             case (kind, report) of
                 ("validation", Core.Report (Core.Held (Core.Failure Core.Validation cause)) details)
@@ -122,6 +160,6 @@ main = do
         ["local"] -> do
             check Core.Published (Core.runLocal (Core.CmdPlan False Nothing Nothing))
             check (Core.Deployed (D.OneProfile "first" "a")) $
-                Core.runLocal (Core.CmdDeployProfile "first" (Just "a") Nothing False)
+                Core.runLocal (Core.CmdRequest Nothing (Core.CmdDeployProfile "first" (Just "a") Nothing False))
         ["update", input] -> check Core.Published (Core.runLocal (Core.CmdPlan False (Just [T.pack input]) Nothing))
         _ -> die "Use the operations test without arguments or run it from a provider fixture."

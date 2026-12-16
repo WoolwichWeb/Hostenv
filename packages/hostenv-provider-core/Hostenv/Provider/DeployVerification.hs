@@ -5,6 +5,7 @@
 module Hostenv.Provider.DeployVerification (
     NodeConnection (..),
     defaultNodeConnection,
+    parseNodeConnection,
     nodeConnectionFor,
     TargetHostSource (..),
     TlsMode (..),

@@ -369,7 +369,10 @@ publishCheckout cfg change reviewedTree = runWork $ do
       headBeforeMerge <- revision root "HEAD"
       unless (branch == upstream.branch && headBeforeMerge == checkoutHead) $
         throwE "The change was pushed but the service checkout changed. Check the local branch and any pending deployments before retrying."
-      (requireClean root relative >> gitLogged root ["merge", "--ff-only", headCommit])
+      (do
+        requireClean root relative
+        io (Core.captureBaseline provider) >>= either throwE pure
+        gitLogged root ["merge", "--ff-only", headCommit])
         `catchE` \err -> throwE ("The change was pushed but the service checkout could not be updated. Check the local branch and any pending deployments before retrying. " <> err)
     else logStep "Hostenv will compare the provider branch with its current copy when it next plans a deployment."
   logStep ("Published " <> headCommit <> ".")

@@ -1,14 +1,14 @@
 # Provider implementation roadmap
 
-Hostenv operators should be able to set up a server, deploy from a
-workstation and later hand deployments over to a hosted service. The
-command-line interface (CLI) and the web interface should agree on the
-current plan, what each server is running and what still needs attention.
+An operator can deploy applications from a workstation and set up
+the hosted provider service to handle future deployments from GitLab.
+If the service fails, the operator can switch back to local deployment
+to repair it.
 
-Stages 1a, 1b and 1c can start in parallel. The two improvements to the
-web interface can ship independently. This lets operators check whether
-Hostenv has picked up a corrected deployment key while work on the
-underlying deployment code continues.
+Both routes use the same library to decide what can safely change on
+the servers. A local command reports what it finds on the fleet. The
+hosted service also keeps a record of each request, what succeeded and
+what remains to be done.
 
 ## Progress
 
@@ -19,29 +19,43 @@ dependencies and acceptance criteria of each stage.
 
 | Stage | Deliverable | Suggested branch |
 | --- | --- | --- |
-| `[~]` 1a | [Extract the shared provider library](#1a-extract-the-shared-provider-library) | `refactor/provider-operations` |
-| `[~]` 1b | [Improve deployment access](#1b-improve-deployment-access) | `feature/provider-service-deployment-access` |
+| `[x]` 1a | [Extract the shared provider library](#1a-extract-the-shared-provider-library) | `refactor/provider-operations` |
+| `[x]` 1b | [Improve deployment access](#1b-improve-deployment-access) | `feature/provider-service-deployment-access` |
 | `[ ]` 1c | [Show provider repository status](#1c-show-provider-repository-status) | `feature/provider-service-repository-status` |
-| `[ ]` 2 | [Save deployment plans as generations](#2-save-deployment-plans-as-generations) | `feature/provider-plan-generations` |
+| `[~]` 2 | [Save deployment plans as generations](#2-save-deployment-plans-as-generations) | `feature/provider-plan-generations` |
+| `[ ]` 2a | [Simplify the shared provider API](#2a-simplify-the-shared-provider-api) | `refactor/provider-core-api` |
 | `[ ]` 3 | [Deploy locally or through the hosted service](#3-deploy-locally-or-through-the-hosted-service) | `feature/provider-local-and-hosted-cli` |
-| `[ ]` 4 | [Transfer responsibility for deployments](#4-transfer-responsibility-for-deployments) | `feature/provider-service-handoff` |
+| `[ ]` 4 | [Move the hosted service between servers](#4-move-the-hosted-service-between-servers) | `feature/provider-service-handoff` |
 | `[ ]` 5 | [Complete automatic setup](#5-complete-automatic-setup) | `feature/provider-service-setup` |
 | `[ ]` 6 | [Deploy Tack providers from the root flake](#6-deploy-tack-providers-from-the-root-flake) | `refactor/tack-deployment-entrypoint` |
 
 ## Assessing a stage
 
-Each criterion has a stable identifier. For example, `1a.01` belongs to
-stage 1a. Keep the identifiers when revising a proposal so that earlier
-reviews still refer to the same requirements.
+Each acceptance criterion has a stable identifier. For example, `1a.01`
+belongs to stage 1a. Keep these identifiers when revising a proposal
+so that earlier reviews remain easy to follow.
 
-Before reporting a stage as implemented, account for every identifier
-in the implementation report or merge request. Give the revision under
-review, the result for each criterion and the evidence for that result.
-One test may cover several criteria. Record which cases it exercised.
-Where a criterion covers several cases, all of them must pass. For
-example, a successful retry for an unchanged project covers only half
-of `1a.07`. The report must also show what happened when another project
-on the same server had an outstanding change.
+The table for each stage assigns the work to the components below.
+The numbered criteria that follow the table describe how to test
+each requirement.
+
+| Component | Responsibility |
+| --- | --- |
+| `hostenv-provider-core` | Interpret provider data, inspect servers, decide what can change and carry out the operation. |
+| `hostenv-provider-cli` | Run a local operation or act as a hosted client. Present the result to the operator. |
+| `hostenv-provider-service` | Serve the web interface. In hosted mode, authorise requests, maintain the queue and deployment history, and run the worker. |
+
+The tables use the shorter package names. A dash means the component
+has no separate task for that criterion. A local browser session uses
+the service executable with the same capabilities as the local CLI.
+When a CLI command submits a hosted request, the service runs it.
+
+In the implementation report or merge request, give the revision under
+review and a result for every criterion. One test can cover several
+criteria. Record which cases it exercised and check that each one passed.
+For example, `1a.07` tests a retry for project A on a server it
+shares with project B. The retry should proceed when B is unchanged
+and stop when it would deploy B's pending changes.
 
 | Result | Evidence to include |
 | --- | --- |
@@ -51,36 +65,45 @@ on the same server had an outstanding change.
 | Outstanding | What remains to be built. |
 | Blocked | What prevented implementation or verification and what would resolve it. |
 
-Keep the stage in progress if any criterion is missing from the report
-or has a result other than **Implemented and verified**. If all criteria
-pass before merge, report the stage as verified and awaiting merge.
-Keep test results with the change. Distinguish simulated services,
-browser checks, virtual machines and live integrations. For a structural
-requirement, trace the code as well as testing its behaviour.
+Keep the evidence with the change. Distinguish tests with simulated
+services from browser checks, virtual machine tests and live
+integrations. For a structural requirement, trace the code as well
+as testing its behaviour.
+
+Keep the stage in progress until every criterion is **Implemented and
+verified**. If they all pass before merge, report the stage as verified
+and awaiting merge. When a later stage changes a requirement, repeat
+the affected checks and keep the earlier assessment as a record of
+what shipped.
 
 ## Dependencies and merge order
 
-Each arrow marks a prerequisite. Work on a later stage can expose gaps
-in an earlier one. Verify the prerequisite before signing off the
-dependent stage, even when both are delivered together.
+Each stage builds on the work listed below. The three parts of stage 1
+can start in parallel. Improvements to deployment access and repository
+status can ship separately.
 
-```text
-1a ──▶ 2 ──▶ 3 ──▶ 4 ──┐
-             │         │
-             └───▶ 6   │
-1b ────────────────────┼──▶ 5
-1c ────────────────────┘
-```
+| Stage | Prerequisites |
+| --- | --- |
+| 1a, 1b, 1c | None |
+| 2 | 1a |
+| 2a | 2 |
+| 3 | 2a |
+| 4 | 3 |
+| 5 | 1b, 1c and 4 |
+| 6 | 3 |
 
-Merge the three parts of stage 1 in any order. Stage 2 can start as soon
-as 1a is in place. Stages 3 and 4 then establish where deployments run
-and how that responsibility moves. Stage 5 brings those changes together
-with the two earlier improvements to the interface.
+Stage 2 establishes how a saved plan behaves during deployment and
+recovery. Stage 2a gives the CLI and service a common way to request
+those operations and separates their storage needs. Stage 3 uses that
+API to choose where a deployment runs. Stage 4 covers a move between
+two hosted servers. Stage 5 brings the setup and deployment controls
+together. If work on a later stage exposes a gap in a prerequisite,
+verify the fix before signing off the dependent stage.
 
 The suggested release order leaves stage 6 until last so that the
-existing deployment code provides a stable comparison throughout the
-change. It can proceed independently of stages 4 and 5 once the new
-CLI can deploy a saved generation.
+existing deployment code provides a stable comparison. It can proceed
+independently of stages 4 and 5 once the new CLI can deploy a saved
+generation.
 
 ### 1a. Extract the shared provider library
 
@@ -94,7 +117,8 @@ trace each deployment decision into the library, compare local and
 hosted requests and exercise the packaged service and worker without
 the provider CLI or a Haskell compiler at runtime.
 The [implementation report](provider-operation-assessment.md) records
-the evidence for each check.
+the results for the original criteria. Stages 2a and 3 cover the
+move from local installation identities to a configured publisher.
 
 ### 1b. Improve deployment access
 
@@ -117,17 +141,40 @@ from both pages, including when a check fails or finishes late.
 
 ### 2. Save deployment plans as generations
 
-Extend the library to save each validated plan and its inputs together
-in a read-only [Nix generation](provider-plan-generations.md). Import
-existing account and hostname reservations and locked revisions.
-Record deployment results for each target separately from the selected
-generation. Keep the existing deployment entry points for native Nix
-and Tack providers.
+Save each validated plan and its inputs in a read-only
+[Nix generation](provider-plan-generations.md). Import existing
+reservations into the provider repository's root `state.json` and keep
+the locked revisions. Each generation includes a snapshot of the
+reservations used to prepare it. A [restore](provider-plan-generations.md#restoring-a-previous-generation)
+creates a new generation with the earlier configuration and current
+reservations. It leaves the checkout and servers untouched.
 
-Run the [stage 2 checks](provider-plan-generations.md#acceptance-criteria)
-through the shared operations. They cover generation storage, use and
-recovery with the existing interfaces. Stage 3 introduces the new command
-workflow and stage 4 moves those records between installations.
+The [stage 2 checks](provider-plan-generations.md#acceptance-criteria)
+cover publication, deployment and recovery with the existing interfaces
+and deployment flakes. Compare the selected generation with the profiles
+actually installed. Check that an interrupted hosted deployment leaves
+a retrievable request. The [stage 2 assessment](provider-plan-generations-assessment.md)
+records the results for each criterion and retains the earlier review
+for comparison.
+
+### 2a. Simplify the shared provider API
+
+Replace the positional arguments to `runDeploy` with a
+[typed deployment request](provider-core-api.md#requesting-an-operation).
+The library checks which profiles the request can cover and
+[reports progress](provider-core-api.md#reporting-progress) as each step
+finishes. The CLI prints the results. The hosted service saves each
+event alongside the accepted request in PostgreSQL.
+
+The [stage 2a checks](provider-core-api.md#stage-2a-acceptance-criteria)
+exercise the same operation through both callers, including interruption
+and retry. Remove the separate workstation identity, duplicate selection
+records and local deployment history. Check that a fresh checkout with
+current reservations can deploy without any of them.
+
+[Compare both publication orders](provider-core-api.md#when-to-switch-the-profile)
+to see whether switching the profile first would let Hostenv recover
+without a journal while preserving the operator's edits.
 
 ### 3. Deploy locally or through the hosted service
 
@@ -136,47 +183,52 @@ Make planning part of `deploy`. Migrate existing callers before removing
 the separate `plan` command. Update both provider templates, command
 help and setup instructions together. The `hostenv-provider serve`
 command starts the provider service in [local mode](provider-operation.md#local-operation).
-When a hosted installation controls the provider, both workstation
-interfaces send it requests.
+New providers default to [local deployment](provider-operation.md#where-the-work-runs).
+The CLI suggests switching `provider.deployment.publisher` to
+`"service"` once it confirms the service is ready for this provider.
 
 Test [local and hosted operation](provider-operation.md#stage-3-acceptance-criteria)
-separately. Verify that both interfaces show the same history and that
-deploying a reviewed generation preserves its scope. Disconnect the
-CLI during a hosted deployment and confirm it can find the original
-request on reconnection. Stage 4 covers transfers between installations.
+separately. Use the CLI to repair a failed service without contacting
+it. Push a change to local deployment and check that the worker pauses
+even when other requests are waiting. Disconnect during a hosted
+deployment and retrieve the original request on reconnection.
 
-### 4. Transfer responsibility for deployments
+### 4. Move the hosted service between servers
 
-Support [transfers between local and hosted installations](provider-operation.md#transfer-responsibility).
-Preserve the full retained history when moving to a hosted service.
-For a [move to a workstation](provider-service-handoff.md#returning-to-local-operation),
-show the operator which history would be lost and verify that the CLI
-can finish outstanding work and deploy the next change.
+[Move a running service](provider-service-handoff.md) with its Git
+repository, PostgreSQL records, credentials and retained Nix generations.
+Keep the same public address and preserve the work accepted during
+the move.
 
-Run the [stage 4 checks](provider-service-handoff.md#stage-4-acceptance-criteria)
-in both directions and between [two virtual machines](../../tests/README.md#vm-tests).
-Interrupt a move and confirm that only one installation can resume
-deployments and that every acknowledged request is accounted for.
+The [stage 4 checks](provider-service-handoff.md#stage-4-acceptance-criteria)
+also exercise [switching publishers](provider-operation.md#transfer-responsibility)
+after a partial deployment. For a hosted move, interrupt the transfer
+between [two virtual machines](../../tests/README.md#vm-tests). Check
+which worker can resume and account for every acknowledged request.
 
 ### 5. Complete automatic setup
 
 Connect the [GitLab registration and deployment controls](provider-service-setup.md#connect-the-provider-repository)
-to the shared history. Let an operator review a revision, update the
-working copy or deploy the reviewed changes. Preserve existing providers'
-choices about automatic deployments.
+to the hosted deployment history. Let an operator review a revision,
+update the working copy or deploy the reviewed changes. Preserve the
+provider's existing choice about automatic deployments.
 
 Run the [stage 5 checks](provider-service-setup.md#stage-5-acceptance-criteria).
 After verifying the servers' identities, close the browser and finish
 setup from the CLI. Confirm that waiting work resumes only when the
-service has control and access, and that a late GitLab notification
-cannot repeat a completed deployment.
+branch selects the service and the required servers are accessible.
+Deliver a delayed GitLab notification and check that the worker
+recognises completed deployments and leaves them in place.
 
 ### 6. Deploy Tack providers from the root flake
 
-Switch Tack providers to the [root deployment entry point](tack-deployment-entrypoint.md)
-when they publish a new generation. Retain the entry point recorded in
-earlier generations and keep native Nix providers on their existing path.
+Deploy new Tack generations from the [root flake](tack-deployment-entrypoint.md).
+Keep the provider configuration, Tack resolver, declarations, lock and
+root `state.json` in Git. Once the CLI, service and worker read plans
+from saved generations, remove `generated/` from the Tack repository.
+Native Nix providers keep their generated flake and application lock.
 
-Compare [activation packages and locked revisions](tack-deployment-entrypoint.md#acceptance-criteria)
+Start from a fresh clone and compare [activation packages and locked revisions](tack-deployment-entrypoint.md#acceptance-criteria)
 before and after the switch. Run the [local and remote deployment tests](../../tests/README.md#vm-tests)
-and deploy a retained generation that uses the previous entry point.
+and restore an earlier configuration. Deploy the new generation through
+the original entry point.

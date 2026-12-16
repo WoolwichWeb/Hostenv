@@ -5,7 +5,7 @@ module Hostenv.Provider.ProjectUpdates
     , UpdateError (..)
     , withPlanLock
     , readPinBackend
-    , planProvider
+    , planProvider, prepareProvider, initCandidate
     , Planning, run, nix, io, readBytes, readCheckoutFiles, replaceFile, writePublishedFile
     , pathIsLink, tackArtifacts, artifactChanges, snapshot
     , updateProjects
@@ -154,6 +154,12 @@ lockSources bytes = either (Left . T.pack) Right $ do
                 follows -> pure follows
             pure (K.toText key, source)) lock
 
+relativeParent :: BL.ByteString -> Bool
+relativeParent bytes =
+    let path = A.object ["type" A..= ("path" :: Text), "path" A..= (".." :: Text)]
+        parent = A.object ["original" A..= path, "locked" A..= path]
+    in (M.lookup "parent" <$> lockSources bytes) == Right (Just parent)
+
 unchangedSources :: FilePath -> S.Set Text -> BL.ByteString -> BL.ByteString -> Planning ()
 unchangedSources = compareSources lockSources
 
@@ -219,7 +225,7 @@ prepareProject backend ops slots directory system before project = do
     previousPaths <- case backend of
         NativePins -> pure []
         TackPins -> do
-            previous <- tackPlanBytes directory ops before
+            previous <- tackPlanBytes directory ops.formatPlan before
             writeCandidate directory system previous
             activationPaths slots directory (unrelated before)
     updatePin backend directory project
@@ -238,9 +244,7 @@ prepareProject backend ops slots directory system before project = do
         NativePins -> do
             let appLock = directory </> "generated/flake.lock"
             beforeApps <- readBytes appLock
-            previous <- either throwE pure (lockSources beforeApps)
-            let relativeParent = A.object ["type" A..= ("path" :: Text), "path" A..= (".." :: Text)]
-                checkoutParent = M.lookup "parent" previous == Just (A.object ["original" A..= relativeParent, "locked" A..= relativeParent])
+            let checkoutParent = relativeParent beforeApps
                 targets = ["parent" | checkoutParent] <> apps
                 allowed = concatMap (\name -> [name, name <> "-cf"]) changedApps
             writeCandidate directory system after.rawPlan
@@ -254,7 +258,7 @@ prepareProject backend ops slots directory system before project = do
             syncTackDeployment directory system apps
             readBytes (directory </> tackLock) >>= compareSources tackSources tackLock
                 (tackChangedNames (map environmentPin changedApps)) beforeApps
-            candidate <- tackPlanBytes directory ops after
+            candidate <- tackPlanBytes directory ops.formatPlan after
             writeCandidate directory system candidate
             currentPaths <- activationPaths slots directory (unrelated after)
             unless (currentPaths == previousPaths) $
@@ -331,13 +335,13 @@ renderEnvironmentPins bytes = do
         A.Object values -> Toml.Table' () <$> tomlTable values
         A.Null -> Left "A generated Tack environment pin contains a null setting."
 
-tackPlanBytes :: FilePath -> Ops -> Candidate -> Planning BL.ByteString
-tackPlanBytes directory ops candidate = do
+tackPlanBytes :: FilePath -> (BL.ByteString -> Planning BL.ByteString) -> Candidate -> Planning BL.ByteString
+tackPlanBytes directory formatPlan candidate = do
     lockHash <- T.strip <$> nix directory ["hash", "file", "--type", "sha256", "--base16", tackLock]
     manifestHash <- T.strip <$> nix directory ["hash", "file", "--type", "sha256", "--base16", tackManifest]
     let plan = KM.insert "_tackLock" (A.String lockHash) $
             KM.insert "_tackManifest" (A.String manifestHash) candidate.plan
-    ops.formatPlan (A.encode plan)
+    formatPlan (A.encode plan)
 
 
 tackManifest, tackLock :: FilePath
@@ -468,40 +472,52 @@ planProvider :: PinBackend -> Ops -> IO (Either UpdateError D.Targets)
 planProvider backend ops = fmap (either (Left . UpdateFailed) Right) $
     withSystemTempDirectory "hostenv-plan" $ \directory -> runExceptT $ do
         initCandidate ops.checkout directory ops.startingFiles
-        system <- T.unpack . T.strip <$> nix directory ["eval", "--impure", "--raw", "--expr", "builtins.currentSystem"]
-        let generated = ["generated/flake.nix", "generated/state.json", "generated/plan.json"]
-            applicationLock = "generated/flake.lock"
-        case backend of
-            NativePins -> do
-                _ <- nix directory ["flake", "lock"]
-                _ <- run directory "git" ["add", "--force", "flake.lock"]
-                pure ()
-            TackPins -> pure ()
-        raw <- buildOutput directory system "plan"
-        plan <- case backend of
-            NativePins -> ops.formatPlan raw
-            TackPins -> do
-                candidate <- buildCandidate directory system
-                locked <- readBytes (directory </> tackLock) >>= either throwE pure . tackSources
-                let new = filter (\name -> M.notMember (environmentPin name) locked) (map K.toText (KM.keys candidate.environments))
-                syncTackDeployment directory system new
-                tackPlanBytes directory ops candidate
-        writeCandidate directory system plan
-        state <- buildOutput directory system "state"
-        io "Could not save the candidate environment reservations" $
-            BL.writeFile (directory </> "generated/state.json") state
-        locks <- case backend of
-            NativePins -> do
-                _ <- withExceptT ("Nix could not update generated/flake.lock in the candidate checkout. Check the flake inputs before retrying.\n" <>) $
-                    nix directory ["flake", "lock", "./generated"]
-                pure ["flake.lock", applicationLock]
-            TackPins -> do
-                let path = directory </> applicationLock
-                exists <- lift (Dir.doesFileExist path)
-                when exists (lift (Dir.removeFile path))
-                pure ([tackManifest, tackLock] <> [applicationLock | exists])
-        ops.finish directory (locks <> generated) D.PublishOnly
+        paths <- prepareProvider backend ops.formatPlan ops.startingFiles directory
+        ops.finish directory paths D.PublishOnly
         pure D.PublishOnly
+
+-- Recovery evaluates the same flake and locks as ordinary planning,
+-- keeping them in the temporary checkout until the operator confirms.
+prepareProvider :: PinBackend -> (BL.ByteString -> Planning BL.ByteString) ->
+    [(FilePath, Maybe BL.ByteString)] -> FilePath -> Planning [FilePath]
+prepareProvider backend formatPlan startingFiles directory = do
+    system <- T.unpack . T.strip <$> nix directory ["eval", "--impure", "--raw", "--expr", "builtins.currentSystem"]
+    let generated = ["generated/flake.nix", "generated/state.json", "generated/plan.json"]
+        applicationLock = "generated/flake.lock"
+    case backend of
+        NativePins -> do
+            _ <- nix directory ["flake", "lock"]
+            _ <- run directory "git" ["add", "--force", "flake.lock"]
+            pure ()
+        TackPins -> pure ()
+    raw <- buildOutput directory system "plan"
+    plan <- case backend of
+        NativePins -> formatPlan raw
+        TackPins -> do
+            candidate <- buildCandidate directory system
+            locked <- readBytes (directory </> tackLock) >>= either throwE pure . tackSources
+            let new = filter (\name -> M.notMember (environmentPin name) locked) (map K.toText (KM.keys candidate.environments))
+            syncTackDeployment directory system new
+            tackPlanBytes directory formatPlan candidate
+    writeCandidate directory system plan
+    state <- buildOutput directory system "state"
+    io "Could not save the candidate environment reservations" $
+        BL.writeFile (directory </> "generated/state.json") state
+    locks <- case backend of
+        NativePins -> do
+            -- A plain lock preserves the transitive inputs of path:..
+            -- even when the root flake.lock has advanced.
+            let refresh = maybe False relativeParent (lookup applicationLock startingFiles >>= id)
+            _ <- withExceptT ("Nix could not update generated/flake.lock in the candidate checkout. Check the flake inputs before retrying.\n" <>) $
+                nix directory (if refresh then ["flake","update","--flake","./generated","--","parent"]
+                               else ["flake","lock","./generated"])
+            pure ["flake.lock", applicationLock]
+        TackPins -> do
+            let path = directory </> applicationLock
+            exists <- lift (Dir.doesFileExist path)
+            when exists (lift (Dir.removeFile path))
+            pure ([tackManifest, tackLock] <> [applicationLock | exists])
+    pure (locks <> generated)
 
 data UpdateRequest = ManualUpdate Bool [Text] | WebhookUpdate Text
 
@@ -579,7 +595,7 @@ updateProjects backend ops request =
                     throwE (T.unlines errors <> "The combined plan was rejected before saving updates. See 'Fix a rejected health check' in docs/provider-reference.md.")
                 pretty <- case backend of
                     NativePins -> ops.formatPlan final.rawPlan
-                    TackPins -> tackPlanBytes directory ops final
+                    TackPins -> tackPlanBytes directory ops.formatPlan final
                 pure (final, pretty)
             targets <- case webhookProject of
                 Just input -> either throwE pure (webhookTargets input (lookup "generated/plan.json" original >>= id) final)

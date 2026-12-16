@@ -2,6 +2,7 @@
 set -euo pipefail
 
 service=$1
+operations=$2
 scratch=$(mktemp -d /tmp/hostenv-webhook.XXXXXX)
 checkout=$scratch/checkout
 mkdir -p "$scratch/bin" "$scratch/repository" "$scratch/home"
@@ -63,6 +64,7 @@ if [[ $1 == --extra-experimental-features ]]; then
         jq -c '.nodes | keys' "${path%%\?*}/generated/plan.json"
       } ;;
     *'.drvPath') echo checked ;;
+    *'.outPath') echo /nix/store/expected ;;
     *'.state') echo "$PWD/generated/state.json" ;;
     *'.flake') echo "$PWD/flake.nix" ;;
     *'.plan')
@@ -107,6 +109,7 @@ case "$*" in
   'run path:'*'#deploy-rs '*)
     path=${2#path:}; store=${path%%\?*}
     target=${!#}; target=${target##*#}
+    if [[ -n ${LOCAL_PROFILE_TEST:-} ]]; then exit 0; fi
     echo "$target" >> "$d/activated"
     if [[ ! -e "$store/generated/provider-revision" ]]; then
       if [[ $target == '"node1"."system"' ]]; then
@@ -153,6 +156,10 @@ esac
 MOCK
 for tool in nix-store nix-env ssh dig; do printf '#!%s\n' "$BASH" > "$scratch/bin/$tool"; done
 cat >> "$scratch/bin/nix-store" <<'MOCK'
+if [[ $1 == --verify-path ]]; then
+  test -f "$2/state.json" && echo "$2" >>"$WEBHOOK_TEST_DIR/verified"
+  exit $?
+fi
 ln -s "$2" "$4"
 MOCK
 cat >> "$scratch/bin/nix-env" <<'MOCK'
@@ -194,6 +201,8 @@ if [[ $1 != -G && ${!#} != true && "$*" != *hostenv-provider-handoff* ]] || [[ $
       while [[ ! -e "$d/allow-cutover" ]]; do sleep .05; done
       echo hosting.test ;;
     *handoff-reservation.json*) head -n1 <<< "$script" > "$d/destination-reservation.json" ;;
+    *hostenv-check-profile*)
+      if [[ -e "$d/installed" ]]; then echo /nix/store/expected; else echo absent; fi ;;
     *'/etc/os-release'*) echo ID=nixos ;;
     *"'id' '-u'"*) echo 2000 ;;
     *"'getent' 'passwd'"*)
@@ -592,7 +601,7 @@ expect_startup_error "$scratch/config.json" 'missing generated/plan.json' "$scra
 db -c 'DELETE FROM projects WHERE repo_id IN (90, 91)'
 cp "$scratch/candidate-plan.json" "$checkout/generated/plan.json"
 expect_startup_error "$scratch/config.json" 'missing generated/state.json' "$scratch/missing-state.log"
-printf '{}\n' > "$checkout/generated/state.json"
+printf '%s\n' '{"main":{"userName":"main","uid":2000,"virtualHosts":["main.hosting.test"]},"retired":{"userName":"retired","uid":2100,"virtualHosts":["retired.test"]}}' > "$checkout/generated/state.json"
 save_fixture_plan "Save the fixture plan."
 
 touch "$scratch/tack-evaluation-failed"
@@ -837,6 +846,23 @@ records="$checkout/.hostenv-provider"
 selected="$records/provider-plan"
 saved=$(readlink -f "$selected")
 : > "$scratch/activated"
+# Keep the request until an administrator restores the selected path.
+mv "$saved" "$saved.offline"
+token_delivery 202 "$address" db-token
+profile_held() { [[ $(db -c 'SELECT waiting_for_cleanup FROM webhook_events') == t ]]; }
+wait_for profile_held
+[[ $(http --cookie hostenv_session=admin http://localhost/ui) == 200 &&
+   ! -s "$scratch/activated" ]] &&
+   grep -Fq "$saved" "$scratch/response" && grep -Fq 'Retry deployment' "$scratch/response" ||
+  fail "The worker did not hold the delivery and show the lost profile to the administrator."
+mv "$saved.offline" "$saved"
+rm "$selected"
+[[ $(http --cookie hostenv_session=admin --data 'csrf=csrf&action=retry' http://localhost/ui/deployment) == 302 ]] ||
+  fail "The administrator could not resume the delivery after restoring the store path."
+wait_for queue_empty
+grep -Fxq "$saved" "$scratch/verified" || fail "The worker did not verify the restored generation before relinking it."
+saved=$(readlink -f "$selected")
+: > "$scratch/activated"
 cp "$scratch/candidate-plan.json" "$scratch/valid-plan"
 jq '.environments.main.deploymentVerification.enable = "invalid"' "$scratch/valid-plan" > "$scratch/candidate-plan.json"
 token_delivery 202 "$address" db-token
@@ -877,9 +903,42 @@ jq -e --arg old "$confirmed" '.activation=="succeeded" and .verification=="faile
   [[ $(db -c "SELECT failure LIKE '%Verification failed%Health fixture unavailable%' FROM webhook_events") == t &&
      $(cat "$scratch/activated") == '"node1"."main"' ]] ||
   fail "The failed health check lost the activation, the previous confirmation or the curl error."
+# Replay the same two revisions locally, then reopen both installations
+# with the library in a new process. The local command has no database.
+stop_service
+(
+  git clone -q "$checkout" "$scratch/local-profile"
+  cd "$scratch/local-profile"
+  export LOCAL_PROFILE_TEST=1
+  git checkout -q "$(cat "$confirmed/generated/provider-revision")"
+  "$operations" adopt
+  "$operations" server node1
+  git restore --staged --worktree .
+  git checkout -q "$(cat "$selected/generated/provider-revision")"
+  cp generated/plan.json "$scratch/access-plan"
+  "$operations" local-profile main node1 failed
+  rm "$scratch/access-plan"
+  "$operations" status >"$scratch/local-status"
+)
+(cd "$checkout" && "$operations" status) >"$scratch/worker-status"
+for installation in local worker; do
+  jq -e '. as $s | (.attempts[] | select(.node=="node1" and .target=="main")) as $r |
+    .reservations.main.uid==2000 and .reservations.retired.virtualHosts==["retired.test"] and
+    $r.confirmed != null and $r.generation==$s.selected and $r.confirmed!=$s.selected and
+    $r.activation=="succeeded" and $r.verification=="failed" and (.outstanding == [["node1","main"]])' "$scratch/$installation-status"
+  jq -S '(.attempts[] | select(.target=="main").confirmed) as $before |
+    {acceptedPlan,reservations,outstanding,targets:([.attempts[] | [.node,.target,.activation,.verification,.confirmed==$before]] | sort)}' "$scratch/$installation-status" >"$scratch/$installation-result"
+  jq -S . "$(jq -r '.attempts[] | select(.node=="node1" and .target=="main").confirmed' "$scratch/$installation-status")/generated/plan.json" >"$scratch/$installation-confirmed"
+done
+cmp "$scratch/local-result" "$scratch/worker-result"
+cmp "$scratch/local-confirmed" "$scratch/worker-confirmed"
 rm "$scratch/failed-check"
+touch "$scratch/installed"
+start_service
 retry_now
 wait_for queue_empty
+rm "$scratch/installed"
+[[ $(cat "$scratch/activated") == '"node1"."main"' ]] || fail "The retry repeated an installed activation."
 kill -0 "$service_pid" && jq -e '.verification=="passed" and .confirmed==.generation' "$result" ||
   fail "The same worker did not complete the next verification."
 mv "$scratch/valid-plan" "$scratch/candidate-plan.json"
@@ -901,6 +960,28 @@ hold_retry() {
   [[ ! -s "$scratch/activated" && $(db -c "SELECT failure LIKE '%$1%' FROM webhook_events") == t ]] ||
     fail "The retry did not stop before activation and identify $1."
 }
+# Supply a saved, authorised generation request at the worker boundary.
+# A different store path must stay pending even at the same Git revision.
+touch "$scratch/fail"
+token_delivery 202 "$address" db-token
+wait_for queued_for_retry
+rm "$scratch/fail"
+exact=$(readlink -f "$selected")
+scope=$(db -c 'SELECT targets FROM provider_publication')
+[[ $(jq -r '.tag' <<<"$scope") == OneProfile ]] || fail "Expected a single profile for the saved generation."
+db -c "UPDATE provider_publication SET requested_generation = '$exact-other'"
+hold_retry "$exact-other"
+[[ $(db -c 'SELECT targets FROM provider_publication') == "$scope" ]] ||
+  fail "The worker replaced the requested scope after the generation check failed."
+stop_service
+db -c "UPDATE provider_publication SET requested_generation = '$exact'"
+start_service
+retry_now
+wait_for queue_empty
+[[ $(cat "$scratch/activated") == '"node1"."main"' && $(readlink -f "$selected") == "$exact" ]] &&
+  jq -e --arg path "$exact" '.generation==$path and .confirmed==$path' "$result" ||
+  fail "The worker changed the requested generation or profile after restart."
+
 touch "$scratch/fail"
 token_delivery 202 "$retry_address" db-token
 wait_for queued_for_retry
@@ -913,7 +994,16 @@ db -c "UPDATE provider_publication SET targets = '$saved_targets'"
 cp "$checkout/.tack/pins.lock.json" "$scratch/before-neighbour"
 jq '.["env-main"].rev = "unpublished-application"' "$scratch/before-neighbour" > "$checkout/.tack/pins.lock.json"
 accept_fixture "Accept another application revision on the same server."
+stop_service
+pending=$(db -c 'SELECT row_to_json(p) FROM provider_publication p')
+installation=$(jq -r 'split(" ")[1]' "$records/installation.json")
+(cd "$checkout" && "$operations" publish "$installation")
+newer=$(readlink -f "$selected")
+test "$(cat "$newer/generated/provider-revision")" = "$(git -C "$checkout" rev-parse HEAD)"
+start_service
 hold_retry "acme__site"
+[[ $(readlink -f "$selected") == "$newer" && $(db -c 'SELECT row_to_json(p) FROM provider_publication p') == "$pending" ]] ||
+  fail "Restarting the worker lost the selected revision or changed the original request."
 cp "$scratch/before-neighbour" "$checkout/.tack/pins.lock.json"
 accept_fixture "Restore the confirmed application revision."
 retry_now
@@ -1667,6 +1757,7 @@ resume_managed
 wait_for test -s "$scratch/deployment-commits"
 wait_for managed_retry
 [[ $(git_origin rev-parse main) == "$proposal" &&
+   $(managed_db -c "SELECT count(*) FROM provider_published_push WHERE after_commit='$proposal'") == 1 &&
    $(managed_db -c 'SELECT deploy_commit FROM provider_publication') == "$proposal" ]] ||
   fail "The worker did not recover the published revision before deployment."
 
@@ -1797,6 +1888,7 @@ touch "$scratch/reject-webhook"
   fail "A rejected GitLab webhook queued publication or failed to explain the partial registration."
 rm "$scratch/reject-webhook"
 touch "$scratch/reject-push"
+cp -R "$scratch/managed-checkout/.hostenv-provider/results" "$scratch/before-registration"
 registration_before=$(readlink -f "$scratch/managed-checkout/.hostenv-provider/provider-plan")
 [[ $(add_managed_project) == 200 ]] &&
   grep -Fq 'queued for publication' "$scratch/response" ||
@@ -1810,6 +1902,7 @@ rm "$scratch/reject-push"
 resume_managed
 wait_for managed_empty
 jq -e '.environments.registration.providerInput=="fixture__new"' "$scratch/managed-checkout/.hostenv-provider/provider-plan/generated/plan.json"
+diff -r "$scratch/before-registration" "$scratch/managed-checkout/.hostenv-provider/results"
 registered_plan=$(git_origin show main:generated/plan.json)
 git_origin show main:.tack/pins.toml | grep -Fq '?ref=refs/heads/deploy/production' ||
   fail "Project registration did not save the selected configuration branch."
@@ -1849,6 +1942,7 @@ token_delivery 202 "$address" db-token
 resume_managed
 wait_for managed_empty
 corrected=$(git_origin rev-parse main)
+jq -e '.environments.registration.providerInput=="fixture__new"' "$scratch/managed-checkout/.hostenv-provider/provider-plan/generated/plan.json"
 [[ $(git_origin show main:.tack/pins.lock.json | jq -c '.acme__site') == '{"corrected":true}' &&
    $(git_origin rev-parse main^) == "$before_rejection" &&
    $(tail -n 1 "$scratch/deployment-commits") == "$corrected" ]] &&
@@ -1896,7 +1990,10 @@ wait_for managed_retry
 failed_project=$(managed_db -c 'SELECT deploy_commit FROM provider_publication')
 project_attempts=$(wc -l < "$scratch/deployment-commits")
 touch "$scratch/fail-fleet"
-git_origin -c user.name=Fixture -c user.email=fixture@example.test commit --allow-empty -qm 'Change the fleet plan.'
+jq '.fleet={uid:2444,userName:"fleet",virtualHosts:["fleet.test"]}' "$scratch/provider-origin/state.json" >"$scratch/with-fleet"
+cp "$scratch/with-fleet" "$scratch/provider-origin/state.json"
+cp "$scratch/with-fleet" "$scratch/provider-origin/generated/state.json"
+commit_origin 'Reserve an account on the provider branch.'
 failed_fleet=$(git_origin rev-parse main)
 queue_provider_deployment
 wait_for fleet_retry
@@ -1904,6 +2001,12 @@ wait_for fleet_retry
    $(git -C "$scratch/managed-checkout" rev-parse HEAD) == "$failed_project" &&
    $(managed_db -c 'SELECT deploy_commit FROM provider_publication') == "$failed_project" ]] ||
   fail "A failed fleet deployment changed the managed checkout, cleared the pending project deployment or tried the wrong revision."
+
+(cd "$scratch/managed-checkout" && "$operations" status) | jq -e --arg revision "$failed_fleet" '
+  .providerCommit==$revision and .reservations.fleet.uid==2444 and
+  (.outstanding|length)>0 and any(.attempts[]; .activation=="failed")' ||
+  fail "The failed fleet revision or its reserved account was lost before the checkout advanced."
+jq -e 'has("fleet")|not' "$scratch/managed-checkout/state.json"
 
 retry_url=http://localhost/ui/deployment
 [[ $(http --cookie "hostenv_session=$admin_session" http://localhost/ui) == 200 ]] &&
@@ -1993,8 +2096,7 @@ managed_base=$(git -C "$scratch/managed-checkout" rev-parse HEAD)
 fleet_before=$(wc -l < "$scratch/fleet-deployment-commits")
 jq '.nodeConnections.node1.hostname = "pending.test"' "$scratch/provider-origin/generated/plan.json" > "$scratch/pending-plan"
 cp "$scratch/pending-plan" "$scratch/provider-origin/generated/plan.json"
-printf '%s\n' '{"main":{"uid":2000,"userName":"main","virtualHosts":[]}}' > "$scratch/provider-origin/state.json"
-cp "$scratch/provider-origin/state.json" "$scratch/provider-origin/generated/state.json"
+jq -e '.retired.uid==2100 and .main.uid==2000' "$scratch/provider-origin/state.json"
 commit_origin 'Change the deployment address.'
 pending_commit=$(git_origin rev-parse main)
 queue_provider_deployment

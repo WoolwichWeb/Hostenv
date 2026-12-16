@@ -1,206 +1,178 @@
-# Transfer Hostenv deployments between installations
+# Move the hosted provider service between servers
 
-For instructions on moving a running service, see the
-[provider service reference](../provider-service-reference.md#move-between-servers).
+The hosted provider service can run on a server it manages. Moving
+the service means handing over deployments while GitLab continues to
+send notifications and operators follow requests at the same public
+address. Removing the old service account too soon could interrupt
+the move or lose a request that Hostenv has acknowledged.
 
-An operator can run deployments from a workstation or through the
-hosted provider service. The service saves requests from the command
-line, the web interface and GitLab in PostgreSQL. Its worker calls the
-shared provider library to prepare a plan, save it with its inputs as a
-[generation](provider-plan-generations.md) and apply it to the servers.
+The [provider service reference](../provider-service-reference.md#move-between-servers)
+describes the current procedure.
 
-The provider service can run on a server it manages. If a deployment
-moves it to another server, removing the original service account too
-soon can interrupt the move. The service should set up the new server
-first, hand over deployments, then remove the old account. GitLab and
-CLI clients should keep using the same public address. Every request
-Hostenv acknowledges must survive the move.
+## Stage 4. Move a running service
 
-## Stage 4. Transfer deployment control
+An operator can [switch to local deployment](provider-operation.md#returning-to-local-deployment)
+to repair a server from a workstation. The CLI uses current
+reservations and inspects the fleet. The service keeps its queue and
+history. When hosted deployments resume, the worker checks the provider
+branch and verifies the effects of the repair before repeating any work.
 
-Once [stage 3](provider-operation.md#stage-3-acceptance-criteria) supports
-both local and hosted operation, an operator can move responsibility for
-deployments between installations. At most one installation may publish
-or deploy. If an interruption leaves ownership uncertain, both wait until
-they can establish which installation controls the provider.
+When the service itself moves, the new server needs that queue and
+history. Both servers may be able to deploy, so they must agree which
+worker can start work, even after a restart. If ownership is uncertain,
+both workers wait.
 
-The [transfer procedure](provider-operation.md#transfer-responsibility)
-applies to workstations, automation runners and hosted installations.
-The library, `hostenv-provider-core`, checks authority, determines which
-records the destination needs and verifies them before the source hands
-over control. Each installation supplies the storage and means of copying
-those records. The hosted service also handles its database, credentials
-and incoming GitLab notifications.
+The service coordinates the transfer of the repository, PostgreSQL
+records, credentials and notifications. The shared library checks
+placement and provides the operations to inspect, copy and verify
+[generations](provider-plan-generations.md). The operator can follow
+the move at the existing public address.
 
 ### Records required at the destination
 
-Pause new publications and deployments and keep that pause across
-restarts. Let active operations finish before copying their results.
-Every destination needs enough information to continue from the last
-confirmed result on each server.
+The new server needs enough information to continue each request
+from the last confirmed result on each target.
 
 | Records to keep | What the destination must be able to do |
 | --- | --- |
-| Provider identity, ownership and transfer records | Establish which installation may publish and deploy, including after a lost confirmation. |
-| Selected generation, provider source, dependency locks and latest reservations | Evaluate the accepted plan and avoid reusing reserved account names, numeric user IDs (UIDs) or hostnames, including retired ones. |
-| Last confirmed results for each server and profile, later incomplete attempts and outstanding migrations or retirements | Identify what is running, what needs verification and which changes still need applying. |
-| Unfinished requests, pending reviews, outstanding approvals and evidence of completed work | Preserve the original scope and reviewed inputs, account for each accepted notification and avoid repeating completed work. |
+| Provider repository, branch and transfer receipt | Establish which hosted worker can deploy, including after a lost confirmation. |
+| Publishing checkout, including the latest `state.json` and dependency locks | Prepare the next plan with all reserved account names, numeric user IDs (UIDs) and hostnames, including those added since the selected generation. |
+| Nix profile, retained generations and saved sources | Preserve the selected generation and evaluate earlier plans with their original entry points and locked inputs. |
+| Hosted deployment history, including incomplete attempts and outstanding migrations or retirements | Compare confirmed work with current observations and identify what still needs checking. |
+| Prepared generations and their starting inputs | Check that a generation prepared before the transfer can still be published. |
+| Unfinished requests, outstanding approvals and evidence of completed work | Preserve each request's scope, account for every accepted notification and avoid repeating completed work. |
 
-Include any older generation, commit or saved proposal that these
-records depend on. Preserve the identifiers used to find them. Check
-that the destination can read the records and evaluate the required
-store paths before recording the transfer. If a required record is
-missing or inconsistent, identify it and stop the transfer. Recheck the
-destination's authority and the inputs of any saved review when applying
-it. A change of owner grants no outstanding approval.
+Include any older generations and commits these records depend on.
+Preserve their identifiers and protect the required store paths from
+garbage collection. Check that the destination can read the records
+and evaluate the generations before recording the transfer. If a
+record is missing or inconsistent, identify it and stop the transfer.
 
-A hosted destination also receives the full retained generation and
-deployment history. Preserve any requests it has already accepted.
-For a move between hosted servers, the [database transfer](#set-up-the-new-server)
-and [notification forwarding](#forward-notifications-and-remove-the-old-account)
-keep the service available at its existing address.
-
-### Returning to local operation
-
-When the destination is a workstation or a local automation runner,
-Hostenv can leave behind older generations, superseded attempts, expired
-reviews, logs and completed webhook deliveries once the provider no
-longer needs them. For example, keep generation 11 if Hostenv needs it
-to check an incomplete deployment on one server, even if generation 12
-is selected. The full contents of a completed notification can stay
-behind if the CLI can still recognise which targets received the change.
-
-If the transfer would omit history, show what will be unavailable locally
-and the effect on inspection and rollback. Let the operator continue or
-cancel while the source still controls the provider. Cancellation leaves
-the source's records intact. The operator can accept gaps in older
-history only after Hostenv verifies all the required records.
-
-When leaving a hosted service, stop automatic deployments and close
-notification intake before the final copy. Account for every notification
-already acknowledged, including any that arrived during preparation.
-After transfer, the CLI must show outstanding work and allow the operator
-to complete it with their own credentials, without PostgreSQL, a public
-webhook or a running service. The former owner remains unable to deploy
-after a restart.
-
-### Moving between hosted servers
-
-The following steps cover moving the running service, including its
-database and public address. [Stage 5](provider-service-setup.md#stage-5-acceptance-criteria)
-adds automatic registration and resumption during initial setup.
+When asked to publish a generation prepared on the old server, the
+new worker checks that it can deploy and that the [starting inputs](provider-plan-generations.md#saving-the-plan-and-handling-an-interruption)
+still match. The operator chooses the targets for each new request.
+A request already in progress keeps its original scope and outstanding
+approvals.
 
 ## Save the proposed generation and pause deployments
 
-Start the move when a deployment requests the change of server. A
-preview or a plan saved for review leaves the running service alone.
-Record the generation, its source revision and the current provider
-branch revision. If Hostenv needs to publish the change, prepare the
-Git commit and leave the branch at its previous revision until the
-destination is ready. If an operator has already pushed the change,
-verify that the branch still points to the reviewed revision. Keep the
-previous generation selected while preparing the move. Only one move
-should run at a time.
+A deployment that changes the service's placement starts the move.
+Previewing or saving a plan for review leaves the running service in
+place. The old server records both server names, the request, the
+proposed generation, its source revision and the current provider
+branch revision. It sets a deadline one hour from the start.
 
-The old server should record both server names, the request that started
-the move and a deadline one hour from the start. Finish any other active
-deployment and pause new deployments, changes to the managed checkout,
-publication of generations and changes to registrations. Keep this pause
-across restarts.
+If Hostenv needs to push a commit, it prepares the commit and waits
+for the new server to be ready before updating the branch. If the
+operator has already pushed the change, Hostenv checks that the branch
+still points to the reviewed revision. The previous generation stays
+selected during preparation.
 
-On **Projects** and in `hostenv-provider status`, show which server is
-responsible and the stage of the move. Any available read-only branch
-checks can continue without changing the checkout. If a CLI or web request
-would change the provider during the pause, explain when to retry it.
-A workstation must keep directing requests to the hosted service.
+The old server lets active deployments finish and pauses new ones,
+including other moves. It also pauses changes to the managed checkout,
+publication of generations and changes to registrations. The pause
+survives a restart.
 
-The old server should continue accepting GitLab notifications. Before
-copying the database, it should wait for any requests that are already
-saving to finish. It should save later notifications separately so it
-can forward them to the new server. Hostenv should acknowledge a
-notification only after saving it to the database.
+**Projects** and `hostenv-provider status` show which server is
+responsible and how far the move has progressed. Read-only branch
+checks can continue. If a CLI or web request would change the provider
+during the pause, the service explains when to retry it.
+
+The old server continues to accept GitLab notifications. Before copying
+the database it waits for any writes in progress to finish. It saves
+later notifications separately in the database for forwarding to the
+new server. It acknowledges each notification only after saving it.
 
 ## Set up the new server
 
-Hostenv should create the service account on the new server and start
-the service with deployments and public webhooks paused there. The
-old server should stay available while Hostenv prepares and checks
-the new one.
+Hostenv creates the service account on the new server and starts the
+service with deployments and public webhooks paused. The old server
+continues to serve requests.
 
-Over the deployment SSH connection, Hostenv should copy the old
-server's PostgreSQL database into an empty database on the new server.
-The copy should include registrations, webhook settings and waiting
-deployments, including retries and SSH approvals. Notifications saved
-separately during the move and the record of which server is
-responsible for deployments should stay on the old server. Before
-publishing the plan, Hostenv should check that the new service can use
-the copied database.
+Over the deployment SSH connection, Hostenv copies the old server's
+PostgreSQL database into an empty database on the new server. The
+copy includes registrations, webhook settings, waiting deployments,
+retries and SSH approvals. Notifications awaiting forwarding and the
+record of which server controls deployments stay on the old server.
+Hostenv checks that the new service can use the copy before publishing
+the plan.
 
-Transfer the publishing checkout, latest reservations, dependency locks,
-retained generations and proposals, including the generation for the
-move. Preserve the identifiers used by CLI clients and the results
-recorded for each target. Copy the required Nix store paths and protect
-them from garbage collection on the destination. A Git clone alone can
-omit inputs such as local changes saved in a generation.
+Hostenv copies the publishing checkout with its latest `state.json`
+and locks. While the old worker is paused, the service reads the Nix
+profile to find the selected link and the store path of each retained
+generation. It also collects prepared generations, their starting inputs,
+the proposal for the move and any paths referenced by waiting requests.
+The old server protects these paths from garbage collection throughout
+the transfer.
+
+Hostenv supplies any missing store paths with `nix copy`, either
+directly or through a trusted cache. On the new server it uses the
+library's [generation repair checks](provider-plan-generations.md#records-kept-for-recovery)
+to verify the paths, recreate the numbered links, register garbage
+collection roots and restore the selection. Each generation keeps its
+number even when an older one is selected. Hostenv checks that each
+retained and prepared generation evaluates. If any path is missing or
+fails verification, Hostenv identifies it and stops the transfer. A
+retry can reuse the paths already verified.
 
 The new server also needs the service's Git and deployment credentials
-and the commits used by pending requests. Keep credentials outside the
-Nix store. Send a one-time credential for the transfer over SSH, together
-with the expected revision, generation and an SSH address for the old
-server that will still work after public DNS changes. Only the new
-service account should be able to read the file containing the
-credential. The old server should store a hash of it.
+and the commits used by pending requests. Credentials stay outside the
+Nix store. Over SSH the old server sends a one-time credential for the
+transfer, the expected revision and generation, and an SSH address
+that will still reach it after public DNS changes. Only the new service
+account can read the credential file. The old server stores a hash of
+the credential.
 
 ## Publish the plan and hand over deployments
 
-Once the new server has verified the copied records, store paths and
-proposed generation, it should report that it is ready. The old server
-checks the credential, destination, revision and generation. If a push
-is needed, it updates the branch only from the recorded base revision.
-If someone else has advanced the branch, stop for a fresh review.
+The new server reports that it is ready once it has verified the
+copied records, store paths and proposed generation. The old server
+checks the credential, destination, revision and generation. If a
+push is needed, it updates the branch only from the recorded base
+revision. A competing push requires a fresh review.
 
-The new server should confirm that the branch points to the expected
-commit before asking to take over. The old server has until the deadline
-to record the transfer and consume the credential in one database
-transaction. If the confirmation is lost, a retry for that same move
-should return the recorded result even if the branch has since advanced.
-Keep the later push for the new owner. Once the old server has handed
-over deployments, it should stay paused even after a restart or timeout.
+The new server confirms the branch points to the expected commit
+before asking to take over. Before the deadline the old server records
+the transfer and consumes the credential in one database transaction.
+If the reply is lost, a retry for the same move returns the recorded
+result. Any later push belongs to the new worker. Once the transfer
+is recorded the old worker stays paused, even after a restart or
+timeout.
 
-After confirming ownership, the new server should select the generation
-for the move and resume processing only when that selection succeeds.
-If selection fails, the new owner stays paused and retries that step.
-The old server cannot resume deployments. The new owner should
-[recheck waiting deployments](provider-plan-generations.md#retrying-automatic-deployments)
-against the new placement and request verification of any new or changed
-SSH host keys. Preserve the scope of each request and keep work awaiting
-an exact review separate from automatic retries.
+The new server can now select the generation for the move. If selection
+fails, the new worker stays paused and retries that step. Before resuming
+work it [checks the publisher on the branch](provider-operation.md#checking-the-publisher-before-hosted-work)
+and [rechecks waiting deployments](provider-plan-generations.md#retrying-automatic-deployments)
+against the new placement. It requests verification of any new or
+changed SSH host keys. Each request stays within its authorised scope
+and waits for any outstanding approvals.
 
 ## Forward notifications and remove the old account
 
-The old server should send its saved notifications to the new one
-with a unique ID for each delivery. The new server should save the
-ID and queue the deployment in one transaction so a retry cannot
-queue the same delivery twice. The old server should keep each
-notification until the new one confirms it was saved. The move record
-should also identify the deployment that started the move so it
-cannot start it again.
+The old server forwards each saved notification with a unique delivery
+ID. The new server saves the ID and queues the deployment in one
+transaction. A retry with the same ID returns the acknowledgement
+without queuing the work twice. The old server keeps each notification
+until it receives that acknowledgement. The move record identifies
+the original deployment so that a retry can find the move in progress.
 
-Once the new server can receive webhooks, Hostenv should point public
-DNS to it and check that it is serving requests. Some requests can
-still reach the old server while DNS changes take effect. The old
-server should forward those, stop accepting new webhooks and finish
-forwarding any requests it already accepted. Later requests to the old
-server should receive HTTP 503 so GitLab reports a temporary failure.
-The old account can then be removed by the new server or by a deployment
-process running independently of the old account.
+Once the new server can receive webhooks, Hostenv points public DNS to
+it and checks that it is serving requests. The old server forwards
+notifications that reach it while the DNS change takes effect. It
+then stops accepting new webhooks and finishes forwarding any remaining
+deliveries. Later requests to the old endpoint receive HTTP 503 so
+GitLab reports a temporary failure.
+
+After the new server has confirmed receipt of every saved delivery,
+it can remove the old account. A deployment process running independently
+of that account can also perform the removal.
 
 ## Recover an interrupted move
 
 If preparation times out before a push or transfer starts, check whether
 the branch still points to the original revision with the service on the
 old server. If so, the old server can cancel the move, revoke the
-credential and resume deployments with the notifications it saved.
+credential and recheck the publisher before resuming any saved work.
 The new server stays paused. The notice should show the servers, the
 commit, what failed and how to try the move again. Retrying the move
 requires a decision by the administrator.
@@ -214,12 +186,13 @@ cancel once it confirms that the operation has ended, the branch still
 points to the revision that placed the service on the old server and
 that server remains responsible.
 
-If the commit reached the branch and the transfer was recorded, the
-new server can recover that result. If the commit reached the branch
-and the transfer is still outstanding, both servers should stay
-paused. An administrator can retry the move against that commit with
-a renewed credential. To abandon the move, first confirm the old server
-still owns deployments and revoke the transfer credential. Restore the
+If the commit reached the branch, check the transfer record. A
+completed transfer lets the new server recover the result. While the
+transfer is outstanding, both workers stay paused. An administrator
+can retry the move against that commit with a renewed credential.
+
+To abandon the move, first confirm that the old server still controls
+deployments and revoke the transfer credential. Restore the
 service's placement on the provider branch and verify that it agrees
 with the running service before resuming. The notice should say which
 step finished, which server is responsible and what to check next.
@@ -227,37 +200,52 @@ step finished, which server is responsible and what to check next.
 ## Stage 4 acceptance criteria
 
 For the [stage assessment](README.md#assessing-a-stage), record the
-owner and selected generation on each side before and after the move.
-Trace request identifiers through the transfer, including retries and
-any work still awaiting approval.
+configured publisher and the observed state of the servers. For a
+hosted move, also record which worker may deploy, the selected generation
+on each side and the identifiers of waiting requests and approvals.
 
-### Transfers involving a workstation
+| Criterion | provider-core | provider-cli | provider-service |
+| --- | --- | --- | --- |
+| 4.01 | Compare observations with the change requested. | Choose hosted deployment. | Reassess work after local deployment. |
+| 4.02 | Read the setting from the supplied revision. | Follow the working configuration. | Check the configured branch after restart. |
+| 4.03 | Check profiles and preserve reservations. | Complete a repair independently. | Keep later pushes and verify the repair. |
+| 4.04 | Check reservations before allocation. | Handle an outage and an explicit switch. | — |
+| 4.05 | Identify a service move. | Show progress as a client. | Pause conflicting operations and let active work finish. |
+| 4.06 | Verify store paths, plans and inputs. | — | Copy the database, repository, generations and approvals. |
+| 4.07 | Check current placement. | — | Enforce the deadline and conditions for cancellation. |
+| 4.08 | Check the reviewed revision. | — | Recover the transfer receipt and preserve later pushes. |
+| 4.09 | Verify selection and reassess scope. | — | Keep only the new worker eligible to resume. |
+| 4.10 | — | — | Save and forward each accepted delivery. Queue it once. |
+| 4.11 | — | Reconnect using the original request identifier. | Preserve identifiers and serve prior results. |
+| 4.12 | Recreate the profile, selection and roots. | — | Transfer every retained and prepared generation. |
+| 4.13 | Identify missing reservations and migration evidence. | — | Stop the move and preserve outstanding approvals. |
 
-- **4.01** Deploy locally, save a review and leave one target with a
-  failed verification. Authorise a transfer to a hosted service that
-  has already received a notification. The destination retains both
-  histories, the failure, the saved review and the latest reservations.
-  Find the review by its original identifier and recheck its scope and
-  inputs before acceptance. The operator's personal credentials stay
-  on the workstation.
-- **4.02** Restart both installations before recording the transfer,
-  then repeat after recording it but before confirmation. While ownership
-  is uncertain neither side deploys. A retry recovers the recorded
-  outcome. Once confirmed, the CLI follows the new owner and the former
-  installation cannot publish independently.
-- **4.03** Return control to a workstation after a deployment succeeded
-  on one server but failed on another. Have the service acknowledge a
-  later push for a different project before intake closes. Omit unneeded
-  history, stop the service and run the CLI without PostgreSQL. `status`
-  shows the confirmed and unfinished targets and the later push. Finish
-  the outstanding work once without repeating the successful activation.
-  Deploy a new change and verify that retired UIDs and hostnames stay
-  reserved. Repeat between two local machines with a pending change.
-- **4.04** Disconnect the owner and start from a fresh clone. Neither
-  the outage nor the clone permits takeover. Exercise the
-  [recovery procedure](provider-operation.md#transfer-responsibility)
-  with the old owner prevented from resuming. Missing reservations or
-  unresolved server results require review before a replacement can act.
+### Switching publishers
+
+- **4.01** Deploy locally and leave one target with a failed check.
+  Connect a service that has already received a notification. Select
+  hosted deployment and publish the change. The service checks the
+  revision, reservations and fleet, identifies the unfinished target
+  and preserves the notification. The operator's personal credentials
+  stay on the workstation.
+- **4.02** Edit the publisher on the workstation and restart the
+  service before pushing. The CLI follows the working configuration
+  and reports any disagreement on a hosted request. The worker follows
+  the branch. Push the change and restart after the notification was
+  saved but before it was processed. Check that the worker reads the
+  current revision before acting and accounts for the delivery once.
+- **4.03** Start a hosted deployment that succeeds on one server and
+  fails on another. Accept a later push for a different project. Switch
+  to local deployment, stop the service and finish the repair using the
+  CLI without PostgreSQL. Deploy a new change and verify that retired
+  UIDs and hostnames remain reserved. Resume hosted deployment and check
+  that the worker verifies the repair and preserves the later push.
+- **4.04** Make the hosted service unreachable. With `"service"` still
+  selected, a command from a fresh clone reports the outage and leaves
+  servers unchanged. Set `"local"` with the current reservations and
+  deploy from the same clone. Require no hosted approval or transfer.
+  Repeat with a missing reservation file. Show how to recover it before
+  any new allocation.
 
 ### Moves between hosted servers
 
@@ -282,33 +270,39 @@ move with a commit Hostenv must publish and one already on the branch.
   reviewed move with a renewed credential. Lose the confirmation and
   advance the branch. Repeating the same request returns the recorded
   transfer once and preserves the later push.
-- **4.09** Fail generation selection after transfer. The new owner alone
-  can retry selection. Restart both servers and confirm the old worker
+- **4.09** Simulate a failed profile switch after transfer. Only the new
+  owner can retry it. Restart both servers and confirm the old worker
   stays paused. A failed deployment of an earlier project update retries
-  against the new placement without moving the service back. An exact
-  review stays bound to its saved generation.
+  against the new placement without moving the service back. A retry
+  of a request for a specific generation uses the original store path
+  and stays within the authorised scope.
 - **4.10** Send notifications during the database copy and DNS change,
   then lose a forwarding acknowledgement. Every acknowledged delivery
   reaches the destination once. The old account remains until all saved
-  deliveries are confirmed. Requests arriving after intake closes receive
-  HTTP 503 while the old endpoint is still serving.
+  deliveries are confirmed. Once the old endpoint stops accepting
+  webhooks, requests receive HTTP 503 while it is still running.
 - **4.11** Disconnect a CLI client during the move. After the public
   address switches, the client can find the original request, earlier
-  deployment results and retained proposals by their identifiers. A
+  deployment results and prepared generations by their identifiers. A
   deliberate return to the previous server requires a new reviewed
   handoff.
 
 ### Checking the transferred records
 
-- **4.12** Offer a local transfer that omits an unused generation and
-  old logs. The operator sees which rollback and inspection options
-  would be lost. Cancel and verify that the source retains control,
-  history and waiting work. Repeat and accept the omission. The CLI
-  can deploy as in 4.03. Repeat between hosted servers and verify that
-  the full retained history survives, including the older generation.
-- **4.13** Withhold the latest reservations, a generation needed by a
-  pending review and an unfinished migration record in separate runs.
-  Try a local and a hosted destination. Each identifies the missing
-  record and refuses the transfer. Supply the missing record, repeat
-  the checks and confirm that the destination still requires the
-  outstanding approval before applying the reviewed change.
+- **4.12** Start with an existing profile that already selects 11
+  while retaining 12. Prepare another generation for review. Withhold
+  generation 12 at the destination and check that the transfer stops.
+  Supply the path, retry and run garbage collection on the destination
+  before selecting the generation for the move. Confirm 11 is selected,
+  both numbers still identify the original store paths and all retained
+  generations evaluate. Repeat with a profile where restoring 11 created
+  generation 13. The destination must preserve 13 and its current
+  reservations under the same number without repeating the restore. After
+  cutover, check the new selection, earlier deployment history and
+  prepared generation by their original identifiers. Recheck the
+  starting inputs before accepting any earlier preparation.
+- **4.13** Withhold the latest `state.json`, a generation needed by a
+  pending request and evidence of an unfinished migration in separate
+  runs. The destination identifies each gap and the source retains
+  responsibility. Supply the missing information and retry. The worker
+  must still obtain any outstanding approval before applying the change.
