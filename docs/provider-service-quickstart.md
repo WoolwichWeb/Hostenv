@@ -222,6 +222,12 @@ Commit and push any manual changes with the updated plan and locks.
 If you already have a provider webhook for automatic deployments, a push
 can deploy all servers.
 
+On **Set up deployment access** or **Projects**, select **Check for updates**
+under **Provider repository**. Check that GitLab has the key for each
+server. You can do this before setting up a webhook. The check leaves
+the working copy and waiting deployments alone.
+[Check the provider branch](provider-service-reference.md#check-the-provider-branch)
+
 Hostenv tries to connect over SSH to each server whose identity you’ve
 verified, even after you close the page. **Deployment access verified**
 means it can connect to every server. **Check deployment access** runs

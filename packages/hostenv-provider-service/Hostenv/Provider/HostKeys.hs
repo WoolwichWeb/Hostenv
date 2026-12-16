@@ -7,6 +7,7 @@ module Hostenv.Provider.HostKeys
   ( HostKey(..)
   , Connection(..)
   , planConnections
+  , proposalConnections
   , sshArgs
   , NodeTrust(..)
   , DeploymentIdentity(..)
@@ -146,9 +147,16 @@ readConnections targets cfg = do
 -- Without a pending request the page lists the configured servers.
 planConnections :: Maybe D.Targets -> A.Value -> Parser [Connection]
 planConnections targets = A.withObject "deployment plan" $ \o -> do
+  nodes <- o A..: "nodes"
+  connectionsFor targets nodes o
+
+proposalConnections :: D.Plan -> Parser [Connection]
+proposalConnections plan = connectionsFor Nothing plan.machines plan.settings
+
+connectionsFor :: Maybe D.Targets -> A.Object -> A.Object -> Parser [Connection]
+connectionsFor targets nodes o = do
   hostname <- o A..: "hostenvHostname"
   user <- o A..:? "deployUser" A..!= "deploy"
-  nodes <- o A..: "nodes" :: Parser A.Object
   connections <- o A..:? "nodeConnections" A..!= KM.empty
   let inventory = sort (map K.toText (KM.keys nodes))
       required request = D.inspectionNodes request inventory (map K.toText (KM.keys connections))

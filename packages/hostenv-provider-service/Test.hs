@@ -17,7 +17,7 @@ import System.IO (hClose, openTempFile)
 
 import Hostenv.Provider.Service
 import Hostenv.Provider.Fingerprint
-import Hostenv.Provider.Migration.DeploymentKey (addDeploymentKey)
+import Hostenv.Provider.Migration.DeploymentKey (addDeploymentKey, deploymentKeyOptions)
 
 assert :: Bool -> String -> IO ()
 assert cond msg = unless cond $ do
@@ -39,6 +39,13 @@ main = do
 
 testKeySource :: IO ()
 testKeySource = do
+  let key = "ssh-ed25519 fixture"
+      options = "restrict,command=\"run  \\\"ssh-ed25519 fixture\\\"\""
+  assert (deploymentKeyOptions key (options <> " " <> key <> " user") == Just options)
+    "preserve quoted spaces and escaped quotes in the configured key restrictions"
+  assert (all ((== Nothing) . deploymentKeyOptions key)
+    ["# " <> key, "ssh-ed25519 other " <> key, key])
+    "ignore commented entries, comments on other keys and keys with no restrictions"
   let preview expr = addDeploymentKey "ssh-ed25519 fixture" $
         "{ outputs = { self }: let pins = import ./.tack; in pins.hostenv.lib.provider.mkTackProvider " <>
         "{ modules = [{ provider.deployPublicKeys = " <> expr <> "; }]; }; }"

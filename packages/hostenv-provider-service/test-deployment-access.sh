@@ -60,6 +60,7 @@ SELECT id,true,CASE project WHEN 'single' THEN '[["node-1","deploy@node-1.access
 FROM projects WHERE org = 'example';
 SQL
 access_queue() { managed_db -c 'SELECT row_to_json(e) FROM webhook_events e ORDER BY id'; }
+source "$(dirname "${BASH_SOURCE[0]}")/test-repository-status.sh"
 before_queue=$(access_queue)
 stop_service
 start_service

@@ -21,7 +21,7 @@ dependencies and acceptance criteria of each stage.
 | --- | --- | --- |
 | `[x]` 1a | [Extract the shared provider library](#1a-extract-the-shared-provider-library) | `refactor/provider-operations` |
 | `[x]` 1b | [Improve deployment access](#1b-improve-deployment-access) | `feature/provider-service-deployment-access` |
-| `[ ]` 1c | [Show provider repository status](#1c-show-provider-repository-status) | `feature/provider-service-repository-status` |
+| `[~]` 1c | [Show provider repository status](#1c-show-provider-repository-status) | `feature/provider-service-repository-status` |
 | `[x]` 2 | [Save deployment plans as generations](#2-save-deployment-plans-as-generations) | `feature/provider-plan-generations` |
 | `[x]` 2a | [Simplify the shared provider API](#2a-simplify-the-shared-provider-api) | `refactor/provider-core-api` |
 | `[ ]` 3 | [Deploy locally or through the hosted service](#3-deploy-locally-or-through-the-hosted-service) | `feature/provider-local-and-hosted-cli` |
@@ -138,6 +138,8 @@ push a corrected key to a test repository on GitLab. Verify that Hostenv
 recognises it without changing its working copy, registering a webhook
 or starting a deployment. Repeat the [stage 1c checks](provider-service-setup.md#stage-1c-acceptance-criteria)
 from both pages, including when a check fails or finishes late.
+The [stage 1c assessment](provider-service-repository-status-assessment.md)
+records the results for the test repository and the deployment worker.
 
 ### 2. Save deployment plans as generations
 

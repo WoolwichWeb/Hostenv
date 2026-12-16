@@ -21,12 +21,13 @@ import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, readMVar
 import Control.Exception (mask_, try)
 import Control.Monad (void)
 import Data.Text (Text)
-import Database.PostgreSQL.Simple (execute, query)
+import Database.PostgreSQL.Simple (execute, execute_, query)
 
 import Hostenv.Provider.Util (serviceFailure)
 import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..))
 import Hostenv.Provider.DB (withDb)
 import Hostenv.Provider.HostKeys (DeploymentIdentity(..), deploymentIdentity)
+import Hostenv.Provider.RepositoryCheck (invalidateComparison)
 import Hostenv.Provider.Migration.Checkout (Change(..), Preview(..), KeyAdvice(..), changeDescription, prepareCheckout, publishCheckout)
 import Hostenv.Provider.Repo (withCheckoutLock, withQueueChanges)
 
@@ -51,9 +52,11 @@ reviewedChangeState (ReviewedChange state) = readMVar state
 newKeyPreview :: AppConfig -> IO ReviewedChange
 newKeyPreview cfg = do
   let repo = cfg.appRepository
-  saved <- withDb cfg $ \conn -> query conn
-    "SELECT public_key, reason, key_file FROM provider_key_advice WHERE provider_url = ? AND branch = ?"
-    (repo.url, repo.branch)
+  saved <- withDb cfg $ \conn -> do
+    -- A request from the previous service configuration may still be running.
+    void $ execute_ conn "UPDATE provider_repository_check SET request = request + 1"
+    query conn "SELECT public_key, reason, key_file FROM provider_key_advice WHERE provider_url = ? AND branch = ?"
+      (repo.url, repo.branch)
   case saved of
     [(key, reason, file)] -> do
       identity <- deploymentIdentity cfg
@@ -80,6 +83,9 @@ prepareChange :: AppConfig -> Change -> ReviewedChange -> IO Bool
 prepareChange cfg change job =
   launch job start $ \_ -> do
     (result, logOutput) <- withCheckoutLock cfg (prepareCheckout cfg change)
+    case change of
+      DeploymentKey _ -> invalidateComparison cfg
+      TackMigration -> pure ()
     case (change, result) of
       (DeploymentKey key, Right (Left (ManualSetup reason file))) -> withDb cfg $ \conn -> do
         let repo = cfg.appRepository

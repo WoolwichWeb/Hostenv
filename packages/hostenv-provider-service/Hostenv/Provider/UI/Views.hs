@@ -30,6 +30,8 @@ import Hostenv.Provider.Gitlab (GitlabProject(..))
 import Hostenv.Provider.HostKeys (Access(..), Connection(..), Server(..), NodeTrust(..), serverId)
 import Hostenv.Provider.Migration (ChangeState(..), Preview(..))
 import Hostenv.Provider.Project (PinnedProject(..))
+import Hostenv.Provider.RepositoryCheck (RepositoryStatus(..))
+import Hostenv.Provider.UI.Repository (repositoryPanel)
 import Hostenv.Provider.Service (cleanupStatus, externalRunnerStatus, recoveryStatus)
 
 repositorySetupPage :: AppConfig -> ProviderRepository -> Text -> Maybe Text -> Html ()
@@ -116,8 +118,8 @@ migrationPage cfg csrf migration =
       maybe mempty (\tree -> input_ [type_ "hidden", name_ "tree", value_ tree]) reviewed
       button_ [class_ "btn", type_ "submit"] (toHtml label)
 
-indexPage :: AppConfig -> SessionInfo -> [(ProjectRow, Bool)] -> Either Text [PinnedProject] -> Either Text Access -> [Text] -> Maybe Text -> Maybe Text -> [(Text, Text, Maybe Text, Maybe Text)] -> Maybe (FilePath, Text, Text) -> Maybe Bool -> [(Text, Text, Text, Bool)] -> [(Text, Text, Bool)] -> [(Int64, Int64, Text)] -> [(Int64, Int64, Text, Text)] -> Html ()
-indexPage cfg sess projects pins waiting progress publication handoff webhookUpdates repository providerHook fleet project notices moves =
+indexPage :: AppConfig -> SessionInfo -> [(ProjectRow, Bool)] -> Either Text [PinnedProject] -> Either Text Access -> [Text] -> Maybe Text -> Maybe Text -> [(Text, Text, Maybe Text, Maybe Text)] -> RepositoryStatus -> [(Text, Text, Text, Bool)] -> [(Text, Text, Bool)] -> [(Int64, Int64, Text)] -> [(Int64, Int64, Text, Text)] -> Html ()
+indexPage cfg sess projects pins waiting progress publication handoff webhookUpdates repository fleet project notices moves =
   page cfg "Projects" $ do
     div_ [class_ "header"] $ do
       h1_ "Projects"
@@ -153,26 +155,15 @@ indexPage cfg sess projects pins waiting progress publication handoff webhookUpd
     forM_ handoff $ \message -> div_ [class_ "alert"] $ do
       p_ (toHtml message)
       a_ [href_ "https://gitlab.com/woolwichweb/hostenv/-/blob/main/docs/provider-service-reference.md#recover-a-provider-service-handoff"] "Recover a move that has stalled"
-    case repository of
-      Just (directory, branch, revision) -> p_ $ do
-        "Provider checkout "
-        code_ (toHtml directory)
-        " on "
-        code_ (toHtml branch)
-        " at "
-        code_ (toHtml revision)
-      Nothing -> pure ()
+    repositoryPanel cfg csrfToken "projects" waiting repository
     section_ [class_ "card"] $ do
       h2_ "Deployment status"
       unless (null progress) $ details_ $ do
         summary_ "Recent deployment events"
         pre_ (toHtml (T.unlines progress))
-      case providerHook of
-        Just True -> deploymentAction "setup-provider-webhook" "Refresh provider webhook"
-        Just False -> do
-          p_ "Deploy all your servers when changes reach the provider branch."
-          deploymentAction "setup-provider-webhook" "Set up provider webhook"
-        Nothing -> pure ()
+      p_ "Setting up or refreshing the webhook checks the provider branch and can deploy outstanding changes to all servers."
+      deploymentAction "setup-provider-webhook" $
+        if repository.automatic then "Refresh provider webhook" else "Set up provider webhook"
       mapM_ (\(status, revision, details, _) -> deploymentStatus status revision details) fleet
       mapM_ (\(status, details, _) -> deploymentStatus status "" details) project
       forM_ moves $ \(eventId, generation, name, node) -> do
@@ -206,7 +197,7 @@ indexPage cfg sess projects pins waiting progress publication handoff webhookUpd
     deploymentAction :: Text -> Text -> Html ()
     deploymentAction action label = form_ [method_ "post", action_ (uiPath cfg "/deployment")] $ do
       input_ [type_ "hidden", name_ "csrf", value_ csrfToken]
-      button_ [class_ "btn", type_ "submit", name_ "action", value_ action] (toHtml label)
+      button_ [class_ (if action == "setup-provider-webhook" then "btn subtle" else "btn"), type_ "submit", name_ "action", value_ action] (toHtml label)
     deploymentStatus :: Text -> Text -> Text -> Html ()
     deploymentStatus status revision details
       | recoveryStatus `T.isPrefixOf` status = div_ [class_ "alert"] $ do
@@ -373,6 +364,10 @@ pageStyles =
     , ".alert{background:#fce8e8;color:#9b1c1c;padding:10px 12px;border-radius:10px;margin-bottom:16px;}"
     , ".changed-key{padding:12px 16px;border-left:4px solid #9b1c1c;}.changed-key h2{font-size:1.2rem;margin:.5em 0;}.changed-key a{color:#254b73;font-weight:600;}"
     , "code{background:#f4f4f0;padding:2px 6px;border-radius:6px;}"
+    , ".repository{border-block:1px solid #deddd8;padding:16px 0;margin:16px 0;}.repository h2{font-size:1.2rem;margin:0;}"
+    , ".repository p,.repository ul,.repository details{margin:8px 0;}.repository li{line-height:1.6;}.repository ul{padding-left:1.3em;}"
+    , ".repository summary{cursor:pointer;color:#254b73;}.repository code,.repository pre{font-size:.9375rem;font-weight:400;white-space:pre-wrap;}"
+    , ".repository form{display:flex;gap:8px 12px;align-items:center;flex-wrap:wrap;margin-top:12px;}.repository .btn{font-size:1rem;}"
     , "pre{max-width:100%;overflow:auto;}"
     , "@media(max-width:650px){main{margin:10px auto;padding:0 6px;}.shell{padding:14px;}.header h1{font-size:1.55rem;}"
     , ".footer{display:flex;flex-wrap:wrap;gap:8px;}.footer .btn{margin:0;}th,td{padding:5px;}}"

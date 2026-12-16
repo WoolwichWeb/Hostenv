@@ -187,7 +187,12 @@ main = do
         ["managed", preview] -> do
             Core.bindProvider owner >>= either (die . T.unpack) pure
             check Core.Published (apply D.PublishOnly)
-            check Core.Previewed (Core.proposal owner preview Core.Configuration)
+            result <- Core.proposal owner preview Core.Configuration
+            case result of
+                Core.Report (Core.Proposed proposed) _ ->
+                    expect "Release from the proposed configuration" (Just "preview")
+                        (KM.lookup "first" proposed.environments >>= D.field "release")
+                _ -> die ("Expected the proposed plan. " <> show result)
             let refuse provider checkout = do
                     result <- publish provider checkout D.WholeFleet
                     case result of

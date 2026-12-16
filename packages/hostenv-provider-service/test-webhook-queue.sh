@@ -73,6 +73,16 @@ if [[ $1 == --extra-experimental-features ]]; then
       if [[ ! -f .git/base-plan ]]; then cp generated/plan.json .git/base-plan; fi
       cp .git/base-plan .git/evaluated
       if [[ -e "$d/access-plan" ]]; then cp "$d/access-plan" .git/evaluated; fi
+      if [[ -e "$d/pause-comparison" ]] &&
+         mv "$d/pause-comparison" "$d/comparing"; then
+        while [[ -e "$d/comparing" ]]; do sleep .05; done
+      fi
+      if [[ -e keys.json ]]; then
+        grep -Fxq pinned module/value || { echo "The key check needs the pinned provider module." >&2; exit 1; }
+        jq --slurpfile keys keys.json '.nodes |= with_entries(.value.provider.deployPublicKeys = $keys[0][.key])' \
+          .git/evaluated > .git/tmp
+        mv .git/tmp .git/evaluated
+      fi
       if [[ -e .git/project ]]; then
         jq --arg input "$(cat .git/project)" --slurpfile update "$d/candidate-plan.json" '
           . as $original | $update[0] as $new |
@@ -80,7 +90,7 @@ if [[ $1 == --extra-experimental-features ]]; then
           .environments = ((.environments | with_entries(select(.value.providerInput != $input))) +
             ($new.environments | with_entries(select(.value.providerInput == $input))))' .git/base-plan > .git/evaluated
         if [[ -e $d/project-fleet && ! -e $d/test-worker-handoff ]]; then
-          jq '.nodes.node2 = {}' .git/evaluated >.git/tmp && mv .git/tmp .git/evaluated
+          jq '.nodes.node2.provider.deployPublicKeys = []' .git/evaluated >.git/tmp && mv .git/tmp .git/evaluated
         fi
       fi
       if [[ -f "$d/managed-state/deployment-ssh/id_ed25519.pub" && ! -f "$d/omit-deployment-key" ]]; then
@@ -327,7 +337,7 @@ stop_peer() {
     peer_pid=
   fi
 }
-trap 'rm -f "$scratch/hold" "$scratch/pause-before" "$scratch/pause-after"; stop_peer; stop_service; if [[ -n $worker_pid ]]; then kill "$worker_pid" 2>/dev/null || true; wait "$worker_pid" 2>/dev/null || true; fi; if [[ -n $destination_worker_pid ]]; then kill "$destination_worker_pid" 2>/dev/null || true; wait "$destination_worker_pid" 2>/dev/null || true; fi; if [[ -n $gitlab_pid ]]; then kill "$gitlab_pid" 2>/dev/null || true; fi; pg_ctl -D "$scratch/db" -m fast stop >/dev/null' EXIT
+trap 'rm -f "$scratch/hold" "$scratch/comparing" "$scratch/pause-before" "$scratch/pause-after"; stop_peer; stop_service; if [[ -n $worker_pid ]]; then kill "$worker_pid" 2>/dev/null || true; wait "$worker_pid" 2>/dev/null || true; fi; if [[ -n $destination_worker_pid ]]; then kill "$destination_worker_pid" 2>/dev/null || true; wait "$destination_worker_pid" 2>/dev/null || true; fi; if [[ -n $gitlab_pid ]]; then kill "$gitlab_pid" 2>/dev/null || true; fi; pg_ctl -D "$scratch/db" -m fast stop >/dev/null' EXIT
 
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \
   -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1' -keyout "$scratch/gitlab.key" -out "$scratch/gitlab.crt" >/dev/null 2>&1
@@ -1617,7 +1627,9 @@ managed_key="$scratch/managed-state/deployment-ssh/id_ed25519"
 
 deployment_url=http://localhost/ui/deployment
 setup_provider_webhook() {
-  http --cookie "hostenv_session=$admin_session" --data "csrf=$1&action=setup-provider-webhook" "$deployment_url"
+  # The worker holds the checkout lock while comparing and deploying the branch.
+  http --show-error --max-time 30 --cookie "hostenv_session=$admin_session" \
+    --data "csrf=$1&action=setup-provider-webhook" "$deployment_url"
 }
 touch "$scratch/reject-provider-lookup"
 [[ $(setup_provider_webhook wrong) == 403 &&
@@ -2205,6 +2217,8 @@ wait_for branch_seen "$next_fleet"
 [[ $(sed -n '6p' "$scratch/fleet-deployment-commits") == "$first_fleet" &&
    $(sed -n '7p' "$scratch/fleet-deployment-commits") == "$next_fleet" ]] ||
   fail "The worker lost a provider webhook received during a fleet deployment."
+
+check_during_deployment
 
 # The pending destination belongs to the proposed revision only. Approval
 # must work after a restart and resume that revision without a second push.

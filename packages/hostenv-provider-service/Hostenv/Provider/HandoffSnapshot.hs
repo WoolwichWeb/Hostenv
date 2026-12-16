@@ -184,6 +184,7 @@ localTables =
   , "provider_queue_state"
   , "provider_ssh_success"
   , "provider_key_advice"
+  , "provider_repository_check"
   , "provider_handoff_destination"
   , "provider_handoff_source"
   , "provider_forwarded_delivery"

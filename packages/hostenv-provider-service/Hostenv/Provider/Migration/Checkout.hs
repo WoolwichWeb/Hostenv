@@ -10,17 +10,20 @@ module Hostenv.Provider.Migration.Checkout
   , changeDescription
   , Preview(..)
   , KeyAdvice(..)
+  , evaluateKeys
   , prepareCheckout
   , publishCheckout
   ) where
 
 import Control.Exception (displayException, try)
-import Control.Monad (forM_, unless, when)
+import Control.Monad (forM, forM_, unless, when)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Except (ExceptT(..), catchE, runExceptT, throwE)
 import Control.Monad.Trans.Writer.Strict (WriterT(..), tell)
 import "cryptonite" Crypto.Hash (Digest, SHA256, hash)
 import qualified Data.Aeson as A
+import qualified Data.Aeson.Key as K
+import Data.Aeson.Types (parseEither)
 import qualified Data.Map.Strict as Map
 import qualified Data.ByteString.Lazy as BL
 import Data.Text (Text)
@@ -36,6 +39,7 @@ import System.Posix.Files (setFileMode)
 
 import Hostenv.Provider.Command (commandErrorText, initialiseSubmodules, runCommandSpec, runProviderGit)
 import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..), appWorkDir)
+import Hostenv.Provider.HostKeys (Connection(..), proposalConnections)
 import Hostenv.Provider.DB (recordProviderPush, withDb)
 import Hostenv.Provider.Repo (providerContext)
 import qualified Hostenv.Provider.Operation as Core
@@ -182,40 +186,49 @@ ignoreMissing action = do
   result <- tryIOError action
   either (\err -> unless (isDoesNotExistError err) (ioError err)) pure result
 
-newtype NodeDeploymentKeys = NodeDeploymentKeys (Map.Map Text [Text])
-
-instance A.FromJSON NodeDeploymentKeys where
-  parseJSON = A.withObject "deployment plan" $ \plan -> do
-    nodes <- plan A..: "nodes"
-    NodeDeploymentKeys <$> traverse (A.withObject "node" $ \node -> do
-      provider <- node A..: "provider"
-      provider A..:? "deployPublicKeys" A..!= []) nodes
-
 data KeyAdvice
   = AlreadyConfigured Text
   | Restricted Text
   | ManualSetup Text (Maybe FilePath)
   | Overridden Text
 
-generatePlan :: AppConfig -> FilePath -> Work ()
+generatePlan :: AppConfig -> FilePath -> Work D.Plan
 generatePlan cfg candidate = do
   logStep "Generating the deployment plan."
   provider <- io (providerContext cfg)
-  result <- io (Core.proposal provider candidate Core.Configuration)
-  either throwE (const (pure ())) (Core.describe result)
+  report@(Core.Report outcome _) <- io (Core.proposal provider candidate Core.Configuration)
+  _ <- either throwE pure (Core.describe report)
+  case outcome of
+    Core.Proposed plan -> pure plan
+    _ -> throwE "The provider returned no proposed plan. Check the service log and retry the preview."
+
+evaluateKeys :: AppConfig -> FilePath -> IO (Either Text [(Connection, [Text])])
+evaluateKeys cfg candidate = fst <$> runWork (planKeys cfg candidate)
+
+planKeys :: AppConfig -> FilePath -> Work [(Connection, [Text])]
+planKeys cfg candidate = do
+  plan <- generatePlan cfg candidate
+  either (throwE . ("Could not read deployment keys from the proposed plan. " <>) . T.pack) pure $
+    parseEither readKeys plan
+  where
+    readKeys plan = do
+      connections <- proposalConnections plan
+      when (null connections) $
+        fail "Configure at least one deployment node and check the plan again."
+      forM connections $ \conn -> do
+        node <- plan.machines A..: K.fromText conn.node
+        provider <- node A..: "provider"
+        keys <- provider A..:? "deployPublicKeys" A..!= []
+        pure (conn, keys)
 
 -- Evaluate the fetched configuration before editing. A provider can
 -- supply the key from another file or override the template's list.
 prepareKey :: AppConfig -> FilePath -> Text -> Work (Maybe KeyAdvice)
 prepareKey cfg candidate key = do
   let flake = candidate </> "flake.nix"
-      plan = "generated/plan.json"
       evaluate = do
-        generatePlan cfg candidate
-        NodeDeploymentKeys nodes <- io (BL.readFile (candidate </> plan)) >>= decodeJson (T.pack plan)
-        when (Map.null nodes) $
-          throwE "No deployment nodes are listed in generated/plan.json. Configure a deployment node and prepare the change again."
-        pure nodes
+        entries <- planKeys cfg candidate
+        pure (Map.fromList [(conn.node, keys) | (conn, keys) <- entries])
       names predicate nodes = T.intercalate ", " (Map.keys (Map.filter predicate nodes))
       restricted = names (any (\entry -> isDeploymentKey key entry && not (hasDeploymentKey key entry)))
       missing = names (not . any (hasDeploymentKey key))
@@ -268,7 +281,7 @@ prepareCheckout cfg change = runWork $ do
   result <- case change of
     TackMigration -> do
       warnings <- migrateToTack candidate
-      generatePlan cfg candidate
+      _ <- generatePlan cfg candidate
       pure (Right warnings)
     DeploymentKey key -> do
       worktreeRoot <- io (canonicalizePath worktree)

@@ -231,6 +231,18 @@ async function run() {
     assert.ok(fs.readFileSync(trust,'utf8').includes(server(17)+key('first')));
     assert.ok(!fs.readFileSync(trust,'utf8').includes(server(17)+key('rotated')));
     assert.equal(await page.getByText('Retry ready deployments').count(),0);
+    for (const path of ['/ui','/ui/host-keys']) {
+      await page.goto(origin+path);
+      const repository = page.locator('#repository');
+      const checked = page.waitForResponse(r => r.url().endsWith('/ui/deployment') && r.status() === 302);
+      await repository.getByRole('button',{name:'Check for updates'}).press('Enter');
+      await checked;
+      await repository.getByText('Repository up to date.').waitFor();
+      assert.equal(new URL(page.url()).pathname,path);
+      await repository.getByText('Compared revisions and deployment key').press('Enter');
+      await repository.getByText(/Provider checkout/).waitFor();
+      await noOverflow();
+    }
     assert.deepEqual(errors,[]);
     console.log('Deployment access browser scenarios passed.');
   } finally {

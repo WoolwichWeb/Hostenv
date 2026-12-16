@@ -34,6 +34,7 @@ import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..))
 import Hostenv.Provider.DB (WebhookIntake(..), enqueueProjectPush, enqueueProviderPush, finishProjectDelivery, isOwnProviderPush, lockWebhookIntake, queueIsOpen, providerProjectId, providerPushProjectId, withDb)
 import Hostenv.Provider.Handoff (recoverExpiredHandoff)
 import qualified Hostenv.Provider.Decision as D
+import Hostenv.Provider.RepositoryCheck (CheckedBranch(..))
 import Hostenv.Provider.Publication (FleetOutcome(..), checkProviderBranch, releaseProposal, runFleetDeployment, runHandoffCutover, runHandoffRetirement, runPublication)
 import Hostenv.Provider.Repo (tryWithCheckoutLock, writeGitCredentials)
 import Hostenv.Provider.Http (ErrorResponse(..), errorWithBody)
@@ -206,13 +207,13 @@ runFleetIteration cfg = do
         checkProviderBranch cfg repo baseline
       case outcome of
         Right (Right (tip, Just targets)) -> deploy repo tip generation targets
-        Right (Right (tip, Nothing)) ->
+        Right (Right (CheckedBranch tip _, Nothing)) ->
           withDb cfg $ \conn -> void $ execute conn
             "UPDATE provider_branch_deployment SET seen_commit = ?, attempted_commit = NULL, pending_ssh = NULL, retry_at = CASE WHEN delivery_generation = ? THEN NULL ELSE retry_at END, status = CASE WHEN status IN ('Could not check the provider branch', 'Fleet deployment is waiting for SSH host key approval', 'Fleet deployment is waiting for SSH access') THEN '' ELSE status END, details = CASE WHEN status = 'Could not check the provider branch' THEN '' ELSE details END WHERE (provider_url, provider_branch) = (?, ?)"
             (tip, generation, repo.url, repo.branch)
         failure -> retry repo generation "Could not check the provider branch" (failureDetails failure)
 
-    deploy repo commit generation targets = do
+    deploy repo (CheckedBranch commit confirmAdvance) generation targets = do
       withDb cfg $ \conn -> void $ execute conn
         "UPDATE provider_branch_deployment SET attempted_commit = ?, status = 'Preparing or deploying the fleet', details = ? WHERE (provider_url, provider_branch) = (?, ?)"
         (commit, "Deploying changes from the provider branch " <> repo.branch <> ".", repo.url, repo.branch)
@@ -229,6 +230,7 @@ runFleetIteration cfg = do
                 _ <- execute conn
                   "UPDATE provider_project_deployment SET status = 'Project update deployed with the fleet' WHERE event_id = ?" (Only eventId)
                 finishProjectDelivery conn eventId projectGeneration
+          confirmAdvance
           forM_ proposals $ \(Only proposal) -> releaseProposal cfg proposal
         Right (Left (WebhookPaused reason details)) -> do
           logOperator (reason <> ". " <> details)

@@ -562,6 +562,7 @@ git clone -q . "$fixture/managed"
   git clone -q . "$fixture/preview"
   git -C "$fixture/preview" -c protocol.file.allow=always submodule update --init
   echo '{preview = {uid=2055;userName="preview";virtualHosts=[];};}' > "$fixture/preview/extra.nix"
+  echo '"preview"' > "$fixture/preview/value.nix"
   "$operations" managed "$fixture/preview"
   jq -e '.preview.uid == 2055' "$fixture/preview/state.json"
   test ! -e "$fixture/preview/.hostenv-provider"
