@@ -381,14 +381,16 @@ in
 
   provider-plan-acme-settings = asserts.assertTrue "provider-plan-acme-settings" (
     lib.all (nodeName:
-      let acme = plan.nodes.${nodeName}.security.acme;
+      let
+        node = plan.nodes.${nodeName};
+        acme = node.security.acme;
       in (acme.acceptTerms or false)
         && (acme.defaults.email or null) == "ops@example.test"
-        && acme.certs."00-hostenv-account".domain == "${nodeName}.hosting.test"
-        && plan.nodes.${nodeName}.services.nginx.virtualHosts."${nodeName}.hosting.test".useACMEHost
-          == "00-hostenv-account"
+        && !(acme ? certs)
+        && !(builtins.hasAttr "${nodeName}.hosting.test" (node.services.nginx.virtualHosts or { }))
     ) [ "node-a" "old-node" ]
-  ) "the account certificate must preserve ACME terms and email on populated and empty nodes";
+    && !(plan.nodes.old-node.services.nginx.enable or false)
+  ) "keep the ACME terms and email on every node without creating a certificate or nginx host for the node itself";
 
   provider-plan-acme-disabled =
     let
@@ -402,7 +404,7 @@ in
           && acme.defaults.email == "disabled@example.test"
           && !(acme ? certs)
       ) [ "node-a" "old-node" ]
-    ) "disabling Let's Encrypt must omit the account certificate and preserve configured ACME settings";
+    ) "disabling Let's Encrypt must preserve configured ACME settings without adding certificates";
 
   provider-plan-retiring-node-status = asserts.assertTrue "provider-plan-retiring-node-status" (
     retiringPlanData.nodeStatus.old-node == "retiring"

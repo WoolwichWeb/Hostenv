@@ -459,22 +459,28 @@ let
   );
 
   nginxOk = systemEval.config.services.nginx.enable == true;
-  accountCert = systemEval.config.security.acme.certs."00-hostenv-account";
-  accountOrder = "acme-order-renew-00-hostenv-account.service";
-  accountLeaderOk =
-    accountCert.domain == "${nodeName}.hosting.test"
-    && accountCert.webroot == "/var/lib/acme/acme-challenge"
-    && accountCert.email == systemEval.config.security.acme.certs.${aliasHostName}.email
-    && lib.any (target:
-      builtins.elem accountOrder target.requires
-      && builtins.elem "acme-order-renew-${aliasHostName}.service" target.requiredBy
-      && builtins.elem "acme-order-renew-4-example.test.service" target.requiredBy
-    ) (lib.attrValues systemEval.config.systemd.targets)
-    && accountCert.group == systemEval.config.services.nginx.group
-    && systemEval.config.services.nginx.virtualHosts."${nodeName}.hosting.test"
-      .useACMEHost == "00-hostenv-account"
-    && systemEval.config.services.nginx.virtualHosts."${nodeName}.hosting.test"
-      .acmeRoot == accountCert.webroot;
+  accountServiceOk =
+    let
+      cfg = systemEval.config;
+      services = cfg.systemd.services;
+      order = cert: services."acme-order-renew-${cert}";
+      accounts = cert: lib.filter (lib.hasPrefix "acme-account-") (order cert).requires;
+      shared = accounts aliasHostName;
+      guarded = service: lib.any (lib.hasInfix "/hostenv-acme-deploy condition")
+        (service.serviceConfig.ExecCondition or [ ]);
+      registrationReady = unit:
+        let service = services.${lib.removeSuffix ".service" unit};
+        in guarded service
+          && lib.elem "network-online.target" service.wants
+          && lib.all (target: lib.elem target service.after)
+            [ "network.target" "network-online.target" "nss-lookup.target" ];
+    in
+    !(cfg.security.acme.certs ? "00-hostenv-account")
+    && !(builtins.hasAttr "${nodeName}.hosting.test" cfg.services.nginx.virtualHosts)
+    && builtins.length shared == 1
+    && shared == accounts "4-example.test"
+    && lib.all registrationReady shared
+    && lib.all (cert: guarded (order cert)) [ aliasHostName "4-example.test" ];
   vhostOk = builtins.hasAttr hostName systemEval.config.services.nginx.virtualHosts;
   primaryVhost = systemEval.config.services.nginx.virtualHosts.${hostName} or { };
   aliasVhost = systemEval.config.services.nginx.virtualHosts.${aliasHostName} or { };
@@ -615,7 +621,7 @@ let
     && hasAssertionMessage "provider.cache.publicKey must be configured when provider.cache.enable is true" systemCacheMissing;
   failedSystemChecks = builtins.attrNames (lib.filterAttrs (_: ok: !ok) {
     inherit
-      nginxOk accountLeaderOk vhostOk vhostTlsOk vhostBoundaryOk preRenderedNginxSkippedOk
+      nginxOk accountServiceOk vhostOk vhostTlsOk vhostBoundaryOk preRenderedNginxSkippedOk
       deployKeysOk trustedPublicKeysOk secretsOk requiredSecretRestartsUserServicesOk
       requiredSecretsInPlanOk environmentAccountOk deployProfilesOk firewallPortsOk;
     rejectsMissingRequiredSecret = !missingRequiredSecretEval.success;

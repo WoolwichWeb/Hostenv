@@ -1,8 +1,5 @@
-# Prevent ACME / Let's Encrypt renewal services breaking deployments.
-#
-# This breakage happens when an ACME timer starts a certificate renewal that fails
-# in the middle of a deployment. That registers as a deployment failure, and the
-# deployment is rolled back.
+# Defer ACME registration and certificate requests during a system switch.
+# A failed request during activation can cause deploy-rs to roll back the system.
 
 { config, ... }:
 let
@@ -14,7 +11,13 @@ in
     let
       certs = config.security.acme.certs;
       names = builtins.attrNames certs;
-      orderUnit = name: "acme-order-renew-${name}.service";
+      orderName = name: "acme-order-renew-${name}";
+      orderUnit = name: "${orderName name}.service";
+      orderService = name: config.systemd.services.${orderName name};
+      accountUnitsFor = name: lib.filter
+        (unit: lib.hasPrefix "acme-account-" unit && lib.hasSuffix ".service" unit)
+        (orderService name).requires;
+      accountUnits = lib.unique (lib.concatMap accountUnitsFor names);
       hostEntry = cert: host: {
         ${lib.toLower (lib.removeSuffix "." host)} = [ (orderUnit cert) ];
       };
@@ -32,6 +35,7 @@ in
         config.services.nginx.virtualHosts);
       manifest = pkgs.writeText "acme-manifest.json" (builtins.toJSON {
         version = 1;
+        inherit accountUnits;
         units = map orderUnit names;
         unitsByHost = lib.zipAttrsWith (_: values: lib.unique (lib.concatLists values))
           (certificateHosts ++ nginxHosts);
@@ -57,6 +61,24 @@ in
       '';
     in
     {
+      # systemd starts the account service before checking the order's
+      # ExecCondition. Check the activation lock on both services. Extend
+      # existing services so their names can come from the order dependencies.
+      imports = [{
+        options.systemd.services = lib.mkOption {
+          type = lib.types.attrsOf (lib.types.submodule ({ name, ... }: {
+            config = lib.mkIf (lib.hasPrefix "acme-account-" name && lib.elem "${name}.service" accountUnits) {
+              # Registration may contact the CA before any order can start.
+              wants = [ "network-online.target" ];
+              after = [ "network.target" "network-online.target" "nss-lookup.target" ];
+              serviceConfig.ExecCondition = lib.mkBefore [
+                "+${helper}/bin/hostenv-acme-deploy condition"
+              ];
+            };
+          }));
+        };
+      }];
+
       system.build.hostenvAcmeDeployment = helper;
       environment.systemPackages = [ helper ];
       environment.etc."hostenv/acme-manifest.json".source = manifest;
@@ -66,26 +88,18 @@ in
       systemd.tmpfiles.rules = [ acmeRuntimeRule ];
 
       # Certificate setup still runs during activation so nginx has certificate
-      # files to load. Only the network-dependent order is skipped. The check
-      # runs as root because application users must not control the lock.
+      # files to load. The checks run as root because application users
+      # must not control the lock.
       systemd.services = lib.mapAttrs'
         (name: _:
-          let
-            unit = orderUnit name;
-          in
-          lib.nameValuePair (lib.removeSuffix ".service" unit) {
+          lib.nameValuePair (orderName name) {
             serviceConfig.ExecCondition = lib.mkBefore [
-              "+${helper}/bin/hostenv-acme-deploy condition ${unit}"
+              "+${helper}/bin/hostenv-acme-deploy condition ${orderUnit name}"
             ];
           })
         certs;
 
-      assertions = lib.optional (certs ? "00-hostenv-account") {
-        assertion = lib.any
-          (target: builtins.elem (orderUnit "00-hostenv-account") target.requires)
-          (lib.attrValues config.systemd.targets);
-        message = "Hostenv's 00-hostenv-account certificate must be the ACME account leader. Check for earlier certificate names or certificates using DNS validation, which nixpkgs prioritises.";
-      } ++ lib.concatMap (name: [
+      assertions = lib.concatMap (name: [
         {
           # Certificate names appear in ExecCondition arguments and the
           # manifest read by hostenv-system. Match its accepted characters;
@@ -98,8 +112,12 @@ in
           # changes it, certificate orders must not bypass ExecCondition.
           assertion =
             (config.systemd.timers."acme-renew-${name}".timerConfig.Unit or null) == orderUnit name
-            && (config.systemd.services.${lib.removeSuffix ".service" (orderUnit name)}.script or "") != "";
+            && ((orderService name).script or "") != "";
           message = "Hostenv does not recognise the ACME order service for '${name}'. Check the nixpkgs ACME integration before deploying.";
+        }
+        {
+          assertion = accountUnitsFor name != [ ];
+          message = "The ACME order for '${name}' has no account service. Update the provider's nixpkgs input and regenerate the plan. See docs/provider-reference.md#dns-and-https-during-deployment.";
         }
       ]) names;
     };

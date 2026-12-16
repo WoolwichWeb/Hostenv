@@ -5,10 +5,44 @@ let
   fakeLego = pkgs.writeShellScriptBin "lego" ''
     # The ACME service and its sandbox are real. Only the external certificate
     # authority is replaced, so this test never contacts Let's Encrypt.
-    printf 'attempt\n' >> /var/lib/acme/${domain}/attempts
-    exit 10
+    case "$1" in
+      accounts)
+        case "$2" in
+          list)
+            if [ ! -e accounts/admin@example.test.key ]; then
+              echo 'No accounts were found'
+            fi
+            ;;
+          register)
+            if [ -e /run/acme/hold-registration ]; then
+              touch /run/acme/registering
+              while [ -e /run/acme/hold-registration ]; do sleep 0.1; done
+              exit 1
+            fi
+            # The order service looks for the account key before calling lego.
+            echo registered > accounts/admin@example.test.key
+            ;;
+          *) exit 1 ;;
+        esac
+        ;;
+      run)
+        printf 'attempt\n' >> /var/lib/acme/${domain}/attempts
+        exit 10
+        ;;
+      *) exit 1 ;;
+    esac
   '';
-  certificateConfig = { lib, pkgs, ... }: {
+  certificateConfig = { lib, ... }: {
+    # Both account registration and certificate orders invoke lego.
+    imports = [{
+      options.systemd.services = lib.mkOption {
+        type = lib.types.attrsOf (lib.types.submodule ({ name, ... }: {
+          config = lib.mkIf (lib.hasPrefix "acme-" name) {
+            path = lib.mkBefore [ fakeLego ];
+          };
+        }));
+      };
+    }];
     services.nginx = {
       enable = true;
       virtualHosts.${domain} = {
@@ -22,9 +56,6 @@ let
       defaults.email = "admin@example.test";
     };
     systemd.services."acme-order-renew-${domain}" = {
-      # Put the fake ACME client first without dropping the commands in the
-      # NixOS-generated service path (including findutils).
-      path = lib.mkBefore [ fakeLego ];
       serviceConfig = {
         Restart = lib.mkForce "on-failure";
         RestartSec = lib.mkForce "1h";
@@ -76,7 +107,7 @@ pkgs.testers.runNixOSTest {
     attempts = "/var/lib/acme/${domain}/attempts"
     order = "${order}"
 
-    with subtest("new certificate is skipped during a real system switch"):
+    with subtest("account registration and certificate orders wait for the system switch"):
         machine.succeed("test ! -e " + attempts)
         machine.succeed("test -d /run/hostenv/acme")
         machine.succeed("test \"$(stat -c %a /run/hostenv/acme)\" = 700")
@@ -112,10 +143,34 @@ pkgs.testers.runNixOSTest {
         machine.succeed("test \"$(stat -c %a /run/hostenv/acme)\" = 700")
         machine.succeed("test -s /var/lib/acme/${domain}/fullchain.pem")
         machine.succeed("test ! -e " + attempts)
-        machine.succeed("test \"$(systemctl show -p Result --value " + order + ")\" = exec-condition")
-        machine.fail("systemctl is-failed --quiet " + order)
+        dependencies = machine.succeed("systemctl show -p Requires --value " + order).split()
+        [account] = [unit for unit in dependencies if unit.startswith("acme-account-")]
+        for unit in [account, order]:
+            machine.succeed("test \"$(systemctl show -p Result --value " + unit + ")\" = exec-condition")
+            machine.fail("systemctl is-failed --quiet " + unit)
+        registered = "grep -qx registered /var/lib/acme/.lego/accounts/*/admin@example.test.key"
+        machine.fail(registered)
         machine.succeed("curl --silent --fail --insecure --resolve ${domain}:443:127.0.0.1 https://${domain}/ | grep ready")
-        machine.succeed("touch /run/release-switch")
+        machine.succeed("touch /run/acme/hold-registration && touch /run/release-switch")
+
+    with subtest("the next activation waits for registration and recovers from its failure"):
+        machine.wait_until_succeeds("test -e /run/acme/registering")
+        machine.succeed("test \"$(systemctl show -p ActiveState --value " + order + ")\" = inactive")
+        machine.succeed(
+            "systemd-run --unit=next-switch " + helper
+            + " run -- ${pkgs.bash}/bin/bash -c "
+            + "'test ! -e /run/acme/hold-registration && ${pkgs.coreutils}/bin/touch /run/next-switch'"
+        )
+        machine.wait_until_succeeds(
+            "systemctl is-failed --quiet next-switch.service || ! " + helper + " condition",
+            timeout=30,
+        )
+        machine.fail("systemctl is-failed --quiet next-switch.service")
+        assert machine.execute(helper + " condition")[0] == 1, "Activation did not hold the ACME lock"
+        machine.succeed("test ! -e /run/next-switch")
+        machine.succeed("rm /run/acme/hold-registration")
+        machine.wait_until_succeeds("test -e /run/next-switch", timeout=30)
+        machine.wait_until_succeeds(registered)
         machine.wait_until_succeeds("test -s " + attempts)
         machine.wait_until_succeeds("test \"$(systemctl show -p SubState --value " + order + ")\" = auto-restart")
         machine.succeed("systemctl is-active acme-renew-${domain}.timer")

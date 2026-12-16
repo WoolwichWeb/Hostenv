@@ -700,6 +700,19 @@ node-a.hosting.example.net      A      192.0.2.10
 The server hostname can also have an AAAA record for IPv6. The CNAME
 lets Hostenv move the environment by changing which server it points to.
 
+For Let's Encrypt, the provider's nixpkgs revision must include the
+[separate ACME account service](https://github.com/NixOS/nixpkgs/commit/e4a7457d347eb86ef0d8c55e455a4a64436fe65d).
+If Hostenv reports a missing account service, update the provider's
+`nixpkgs` input. From the provider directory, run
+`nix run .#hostenv-provider -- plan --dry-run` and review the changes
+before [publishing the plan](#planning-and-deployment).
+
+Hostenv no longer requests a certificate for the server hostname.
+If another service needs one, configure it in the server's NixOS
+configuration. During a system switch, nginx can start with a temporary
+certificate. Hostenv resumes account registration and certificate
+requests when the switch finishes.
+
 Hostenv manages its environment records under `provider.hostenvHostname`.
 With Cloudflare configured, `deploy` can update those records. Hostenv needs
 these records to be DNS-only and disables proxying on them when it
