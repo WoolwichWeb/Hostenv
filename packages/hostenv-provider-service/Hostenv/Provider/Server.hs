@@ -22,10 +22,11 @@ import Data.Maybe (fromMaybe, isJust)
 import Network.HTTP.Types (methodGet, methodPost, status204, status503)
 import qualified Network.Socket as Socket
 import Network.Wai (Application, pathInfo, requestMethod, responseLBS)
-import Network.Wai.Handler.Warp (defaultSettings, runSettingsSocket, setBeforeMainLoop)
+import Network.Wai.Handler.Warp (defaultSettings, runSettingsSocket, setBeforeMainLoop, setGracefulShutdownTimeout, setInstallShutdownHandler)
 import Servant
 import System.Directory (doesDirectoryExist, doesFileExist)
 import System.IO (stderr)
+import qualified System.Posix.Signals as Signals
 
 import Hostenv.Provider.Config (AppConfig(..), ProviderRepository)
 import Hostenv.Provider.DB (WebhookIntake(..), lockWebhookIntake, withDb)
@@ -127,7 +128,13 @@ serveProvider cfg initial = do
       _ -> runWithWorker
   where
     AppConfig { appListenSocket = listenSocket } = cfg
-    settings = setBeforeMainLoop (putStrLn ("hostenv-provider-service: listening on " <> listenSocket)) defaultSettings
+    -- Stop accepting requests on SIGTERM. A slow client must not hold up
+    -- the restart while the deployment worker waits for activation.
+    settings = setInstallShutdownHandler onShutdown
+      $ setGracefulShutdownTimeout (Just 10)
+      $ setBeforeMainLoop (putStrLn ("hostenv-provider-service: listening on " <> listenSocket)) defaultSettings
+    onShutdown closeSocket =
+      void (Signals.installHandler Signals.sigTERM (Signals.Catch closeSocket) Nothing)
 
 app :: AppConfig -> Bool -> Bool -> Maybe (ReviewedChange, IO ()) -> AccessSetup -> Maybe Application -> Application
 app cfg active preparingMove migration deploymentKey setup request respond =

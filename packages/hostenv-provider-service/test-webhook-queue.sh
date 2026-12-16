@@ -315,9 +315,13 @@ peer_pid=
 gitlab_pid=
 stop_service() {
   if [[ -n $service_pid ]]; then
-    kill "$service_pid" 2>/dev/null || true
-    wait "$service_pid" 2>/dev/null || true
+    local status=0
+    kill -TERM "$service_pid" || status=$?
+    wait "$service_pid" || status=$?
     service_pid=
+    if (( status != 0 )) && [[ ${1:-} != cleanup ]]; then
+      fail "Expected the HTTP service to exit successfully on SIGTERM, got status $status."
+    fi
   fi
 }
 stop_peer() {
@@ -327,7 +331,7 @@ stop_peer() {
     peer_pid=
   fi
 }
-trap 'rm -f "$scratch/hold" "$scratch/pause-before" "$scratch/pause-after"; stop_peer; stop_service; if [[ -n $worker_pid ]]; then kill "$worker_pid" 2>/dev/null || true; wait "$worker_pid" 2>/dev/null || true; fi; if [[ -n $destination_worker_pid ]]; then kill "$destination_worker_pid" 2>/dev/null || true; wait "$destination_worker_pid" 2>/dev/null || true; fi; if [[ -n $gitlab_pid ]]; then kill "$gitlab_pid" 2>/dev/null || true; fi; pg_ctl -D "$scratch/db" -m fast stop >/dev/null' EXIT
+trap 'rm -f "$scratch/hold" "$scratch/pause-before" "$scratch/pause-after"; stop_peer; stop_service cleanup; if [[ -n $worker_pid ]]; then kill "$worker_pid" 2>/dev/null || true; wait "$worker_pid" 2>/dev/null || true; fi; if [[ -n $destination_worker_pid ]]; then kill "$destination_worker_pid" 2>/dev/null || true; wait "$destination_worker_pid" 2>/dev/null || true; fi; if [[ -n $gitlab_pid ]]; then kill "$gitlab_pid" 2>/dev/null || true; fi; pg_ctl -D "$scratch/db" -m fast stop >/dev/null' EXIT
 
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \
   -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1' -keyout "$scratch/gitlab.key" -out "$scratch/gitlab.crt" >/dev/null 2>&1
