@@ -13,12 +13,21 @@ build, service tests and full webhook queue suite passed, including the
 browser scenarios and a check that reads a pinned provider submodule.
 The separate GitLab CE and VM results below are from the original run.
 
-To compare the rebased patch with SHA-256
-`05f84c5bc9296b8f496b25239aba76b440a21738247986cb30860da0f5be4ffe`,
-run this command from the repository root.
+The reviewed revision `4c3ba90` also includes the change to return the
+parsed plan from the provider library. The earlier digest covered the
+rebase before that change. To verify the implementation, tests and guides
+at the reviewed revision, run this command from the repository root.
+The SHA-256 digest should be
+`e44989d5e72d5a80d8c6a9aa3723beffa68c3984ad5ff1b6a077f1e81aa28560`.
 
 ```sh
-git diff --binary d801ce2 -- packages tests docs/provider-service-quickstart.md docs/provider-service-reference.md docs/proposals/README.md | sha256sum
+git diff --no-ext-diff --no-textconv --no-color --full-index --binary \
+  --no-renames --diff-algorithm=myers --no-indent-heuristic \
+  --src-prefix=a/ --dst-prefix=b/ -U3 \
+  d801ce29ad0c90ef3e0a20b838b64158f6552849 \
+  4c3ba906156dd2951fef5edd28b989f6ffab28b8 \
+  -- packages tests docs/provider-service-quickstart.md \
+  docs/provider-service-reference.md docs/proposals/README.md | sha256sum
 ```
 
 ## Test conditions

@@ -5,9 +5,9 @@
 {-# LANGUAGE OverloadedStrings #-}
 
 module Hostenv.Provider.RepositoryCheck
-  ( CheckMode(..), CheckedBranch(..), checkForUpdates, repositoryStatus, invalidateComparison
+  ( CheckMode(..), CheckedBranch(..), checkForUpdates, repositoryStatus, reserveComparison, invalidateComparison
   , RepositoryStatus(..), Result(..), Comparison(..), Inputs(..), Problem(..)
-  , Relationship(..), KeyState(..), ServerKey(..), currentKeys
+  , Relationship(..), KeyState(..), ServerKey(..), keyConnection, currentKeys
   ) where
 
 import Control.Exception (tryJust, fromException, SomeAsyncException)
@@ -21,7 +21,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Time (UTCTime, getCurrentTime)
-import Database.PostgreSQL.Simple (Only(..), execute, execute_, query, query_)
+import Database.PostgreSQL.Simple (Only(..), execute, query, query_)
 import GHC.Generics (Generic)
 import System.Directory (canonicalizePath)
 import System.Exit (ExitCode(..))
@@ -42,7 +42,7 @@ data Inputs = Inputs
   { url :: Text, branch :: Text, root :: FilePath, working :: Text, publicKey :: Maybe Text }
   deriving (Eq, Generic, A.ToJSON, A.FromJSON)
 
-data KeyState = Missing | Configured | RestrictedKey [Text]
+data KeyState = Missing | Configured | RestrictedKey [Text] | UnrestrictedDuplicate [Text]
   deriving (Eq, Generic, A.ToJSON, A.FromJSON)
 
 data ServerKey = ServerKey
@@ -66,9 +66,12 @@ data Result = Unchecked | Historical Comparison | Latest Comparison
 data RepositoryStatus = RepositoryStatus
   { checkout :: Maybe Text, automatic :: Bool, result :: Result, problem :: Maybe Problem }
 
-currentKeys :: RepositoryStatus -> [(Text, KeyState)]
+keyConnection :: ServerKey -> Connection
+keyConnection key = Connection key.node key.destination key.sshOpts
+
+currentKeys :: RepositoryStatus -> [(Connection, KeyState)]
 currentKeys status = case status.result of
-  Latest comparison -> [(key.node, key.state) | key <- comparison.keys]
+  Latest comparison -> [(keyConnection key, key.state) | key <- comparison.keys]
   _ -> []
 
 type Git = ExceptT Text IO
@@ -91,11 +94,16 @@ readInputs cfg identity = runExceptT $ do
     Left reason -> throwE reason
   pure (Inputs repo.url repo.branch cfg.appFlakeRoot working key)
 
--- A new preview may have found a problem after the last comparison.
--- An earlier check must not suppress its advice, even across processes.
-invalidateComparison :: AppConfig -> IO ()
-invalidateComparison cfg = withDb cfg $ \db -> void $ execute_ db
-  "UPDATE provider_repository_check SET request = request + 1, historical = true, failure = NULL"
+-- Order previews and branch checks by when they start, including across processes.
+reserveComparison :: AppConfig -> IO Int64
+reserveComparison cfg = do
+  [Only request] <- withDb cfg $ \db -> query_ db
+    "INSERT INTO provider_repository_check (request) VALUES (1) ON CONFLICT (singleton) DO UPDATE SET request = provider_repository_check.request + 1 RETURNING request"
+  pure request
+
+invalidateComparison :: AppConfig -> Int64 -> IO ()
+invalidateComparison cfg request = withDb cfg $ \db -> void $ execute db
+  "UPDATE provider_repository_check SET historical = true, failure = NULL WHERE request = ?" (Only request)
 
 repositoryStatus :: AppConfig -> Either Text DeploymentIdentity -> IO RepositoryStatus
 repositoryStatus cfg identity = do
@@ -149,59 +157,75 @@ confirmAdvance cfg request comparison = do
 -- paths compare the same two histories and evaluate a disposable copy.
 checkForUpdates :: AppConfig -> CheckMode -> IO (Either Text CheckedBranch)
 checkForUpdates cfg mode = do
-  [Only request] <- withDb cfg $ \db -> query_ db
-    "INSERT INTO provider_repository_check (request) VALUES (1) ON CONFLICT (singleton) DO UPDATE SET request = provider_repository_check.request + 1 RETURNING request"
+  request <- reserveComparison cfg
   start <- deploymentIdentity cfg >>= readInputs cfg
-  case start of
-    Left reason -> do
-      withDb cfg $ \db -> void $ execute db
-        "UPDATE provider_repository_check SET historical = true WHERE request = ?" (Only request)
-      pure (Left reason)
-    Right original -> do
-      attempt <- tryJust synchronous $ withSystemTempDirectory "hostenv-repository" $ \tmp ->
-        runExceptT (compareBranch cfg mode original tmp)
-      end <- deploymentIdentity cfg >>= readInputs cfg
-      let result | end /= Right original = Left InputsChanged
-                 | otherwise = either (Left . LocalFailure . serviceFailure) id attempt
-      case result of
-        Right success -> saveComparison cfg request success
-        Left problem -> withDb cfg $ \db -> void $ execute db
-          "UPDATE provider_repository_check SET failure = ?::jsonb, historical = true WHERE request = ?"
-          (TE.decodeUtf8 (BL.toStrict (A.encode (original,problem))), request)
-      -- The worker validates its own candidate before deploying. An error
-      -- inspecting the key must not change how a notification is processed.
-      pure $ case result of
-        Right success -> Right (CheckedBranch success.remote (confirmAdvance cfg request success))
-        Left (EvaluationFailed tip _) -> Right (CheckedBranch tip (pure ()))
-        Left MissingBranch -> Left ("GitLab has no branch named " <> original.branch <> ". Check the configured branch.")
-        Left (LookupFailed why) -> Left why
-        Left (FetchFailed _ why) -> Left why
-        Left (LocalFailure why) -> Left why
-        Left InputsChanged -> Left "The provider checkout or deployment key changed. Check the branch again."
+  withSystemTempDirectory "hostenv-repository" $ \tmp -> do
+    let (directory, source) = case mode of
+          Manual -> (tmp, cfg.appRepository.url)
+          Worker -> (cfg.appDataDir, "origin")
+    fetched <- runExceptT $ do
+      case (mode, start) of
+        (Manual, Left reason) -> throwE (LocalFailure reason)
+        _ -> pure ()
+      void $ withExceptT LocalFailure (git cfg tmp ["init", "--quiet"])
+      fetchBranch cfg directory source
+    -- A verified fetch is sufficient for the worker. Identity inspection and
+    -- the disposable preview supply advice only, even if the key changes.
+    confirm <- case start of
+      Left _ -> do
+        withDb cfg $ \db -> void $ execute db
+          "UPDATE provider_repository_check SET historical = true WHERE request = ?" (Only request)
+        pure (pure ())
+      Right original -> do
+        attempt <- tryJust synchronous $ runExceptT $ do
+          tip <- either throwE pure fetched
+          compareBranch cfg mode original tmp tip
+        end <- deploymentIdentity cfg >>= readInputs cfg
+        let result | end /= Right original = Left InputsChanged
+                   | otherwise = either (Left . LocalFailure . serviceFailure) id attempt
+        case result of
+          Right success -> do
+            saveComparison cfg request success
+            pure (confirmAdvance cfg request success)
+          Left problem -> do
+            withDb cfg $ \db -> void $ execute db
+              "UPDATE provider_repository_check SET failure = ?::jsonb, historical = true WHERE request = ?"
+              (TE.decodeUtf8 (BL.toStrict (A.encode (original,problem))), request)
+            pure (pure ())
+    pure $ case fetched of
+      Right tip -> Right (CheckedBranch tip confirm)
+      Left MissingBranch -> Left ("GitLab has no branch named " <> cfg.appRepository.branch <> ". Check the configured branch.")
+      Left (LookupFailed why) -> Left why
+      Left (FetchFailed _ why) -> Left why
+      Left (LocalFailure why) -> Left why
+      Left (EvaluationFailed _ why) -> Left why
+      Left InputsChanged -> Left "The working copy changed. Check the branch again."
   where
     synchronous err = case fromException err :: Maybe SomeAsyncException of
       Just _ -> Nothing
       Nothing -> Just err
 
-compareBranch :: AppConfig -> CheckMode -> Inputs -> FilePath -> ExceptT Problem IO Comparison
-compareBranch cfg mode original tmp = do
-  let ref = "refs/heads/" <> original.branch
-      local = git cfg tmp
-      (directory,source) = case mode of
-        Manual -> (tmp, original.url)
-        Worker -> (cfg.appDataDir, "origin")
-  withExceptT LocalFailure $ local ["init", "--quiet"]
-  lookupResult <- liftIO $ runProviderGit cfg tmp ["ls-remote","--exit-code","--refs","--",original.url,ref]
+fetchBranch :: AppConfig -> FilePath -> Text -> ExceptT Problem IO Text
+fetchBranch cfg directory source = do
+  let repo = cfg.appRepository
+      ref = "refs/heads/" <> repo.branch
+  lookupResult <- liftIO $ runProviderGit cfg directory ["ls-remote","--exit-code","--refs","--",repo.url,ref]
   tip <- case lookupResult of
     Left err | err.errExit == ExitFailure 2 -> throwE MissingBranch
              | otherwise -> throwE (LookupFailed (commandErrorText err))
     Right out -> case T.words out.outStdout of
       [sha,name] | name == ref -> pure sha
       _ -> throwE (LookupFailed "GitLab did not return the requested branch and commit. Check the branch name.")
-  (relationship,subject) <- withExceptT (FetchFailed tip) $ do
+  withExceptT (FetchFailed tip) $ do
     void $ git cfg directory ["fetch","--no-tags","--",source,ref]
     actual <- git cfg directory ["rev-parse","--verify","FETCH_HEAD^{commit}"]
     unless (actual == tip) $ throwE "The branch moved during the check. Check for updates again."
+  pure tip
+
+compareBranch :: AppConfig -> CheckMode -> Inputs -> FilePath -> Text -> ExceptT Problem IO Comparison
+compareBranch cfg mode original tmp tip = do
+  let local = git cfg tmp
+  (relationship,subject) <- withExceptT (FetchFailed tip) $ do
     let commits = case mode of
           Manual -> [original.working]
           Worker -> [original.working,tip]
@@ -236,5 +260,8 @@ compareBranch cfg mode original tmp = do
 keyState :: Text -> [Text] -> KeyState
 keyState key entries =
   let options = [value | entry <- entries, Just value <- [deploymentKeyOptions key entry]]
-  in if not (null options) then RestrictedKey options
-     else if any (hasDeploymentKey key) entries then Configured else Missing
+  in case (options, any (hasDeploymentKey key) entries) of
+    ([], False) -> Missing
+    ([], True) -> Configured
+    (_, False) -> RestrictedKey options
+    (_, True) -> UnrestrictedDuplicate options

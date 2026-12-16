@@ -27,7 +27,7 @@ import Hostenv.Provider.Util (serviceFailure)
 import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..))
 import Hostenv.Provider.DB (withDb)
 import Hostenv.Provider.HostKeys (DeploymentIdentity(..), deploymentIdentity)
-import Hostenv.Provider.RepositoryCheck (invalidateComparison)
+import Hostenv.Provider.RepositoryCheck (reserveComparison, invalidateComparison)
 import Hostenv.Provider.Migration.Checkout (Change(..), Preview(..), KeyAdvice(..), changeDescription, prepareCheckout, publishCheckout)
 import Hostenv.Provider.Repo (withCheckoutLock, withQueueChanges)
 
@@ -82,10 +82,11 @@ clearSetupError cfg (ReviewedChange state) = modifyMVar_ state $ \current ->
 prepareChange :: AppConfig -> Change -> ReviewedChange -> IO Bool
 prepareChange cfg change job =
   launch job start $ \_ -> do
+    invalidate <- case change of
+      DeploymentKey _ -> invalidateComparison cfg <$> reserveComparison cfg
+      TackMigration -> pure (pure ())
     (result, logOutput) <- withCheckoutLock cfg (prepareCheckout cfg change)
-    case change of
-      DeploymentKey _ -> invalidateComparison cfg
-      TackMigration -> pure ()
+    invalidate
     case (change, result) of
       (DeploymentKey key, Right (Left (ManualSetup reason file))) -> withDb cfg $ \conn -> do
         let repo = cfg.appRepository

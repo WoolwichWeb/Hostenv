@@ -157,14 +157,18 @@ hostKeysPage cfg csrf sign message result identity change repository =
           <> if null refused || outstanding > 0 then "" else " Sign-in refused. Check the deployment key in step 1."
     -- A comparison can replace preview advice, never a publication error.
     checked = currentKeys repository
-    missing = [name | (name, Missing) <- checked]
-    useComparison = not (null checked) && (complete || any ((/= Missing) . snd) checked) && case change of
-      AwaitingPreview _ -> True
-      KeySetup {} -> True
+    missing = [conn.node | (conn, Missing) <- checked]
+    duplicates = [conn.node | (conn, UnrestrictedDuplicate _) <- checked]
+    resolved = complete || any ((/= Missing) . snd) checked
+    useComparison = not (null checked) && case change of
+      KeySetup (AlreadyConfigured _) _ -> True
+      KeySetup (Restricted _) _ -> True
+      AwaitingPreview _ -> resolved
+      KeySetup {} -> resolved
       _ -> False
     onlyIdentitiesLeft = not (null known) && null refused && not (null pending) && all ((< 2) . priority) pending
     keyDone = case change of
-      _ | useComparison -> null missing
+      _ | useComparison -> null missing && null duplicates
       ReadyToPublish {} -> False
       Publishing -> False
       Preparing -> False
@@ -179,6 +183,7 @@ hostKeysPage cfg csrf sign message result identity change repository =
       Refused _ -> False
       _ -> server.lastSuccess /= Nothing
     keyStatus
+      | useComparison && not (null duplicates) = "Review the unrestricted copy of the key."
       | useComparison && not (null missing) = "Add the key for " <> T.intercalate ", " missing <> "."
       | useComparison = "Key configured on GitLab"
       | complete && keyDone = "Access verified"
@@ -230,16 +235,18 @@ hostKeysPage cfg csrf sign message result identity change repository =
             manual
       case change of
         _ | useComparison -> do
-          if null missing
-            then p_ "GitLab already has the key for every server. If sign-in fails, check that you deployed this configuration and that SSH permits the deployment account."
-            else do
-              p_ $ do
-                "On your workstation, add the public key to "
-                code_ "provider.deployPublicKeys"
-                " for "
-                strong_ (toHtml (T.intercalate ", " missing))
-                " only. Keep existing keys and their restrictions."
-              manual
+          unless (null duplicates) $ p_ $ toHtml $
+            "An unrestricted copy of this key can bypass the SSH options on " <> T.intercalate ", " duplicates <> ". Review both entries on GitLab."
+          when (null missing && null duplicates) $
+            p_ "GitLab already has the key for every server. If sign-in fails, check that you deployed this configuration and that SSH permits the deployment account."
+          unless (null missing) $ do
+            p_ $ do
+              "On your workstation, add the public key to "
+              code_ "provider.deployPublicKeys"
+              " for "
+              strong_ (toHtml (T.intercalate ", " missing))
+              " only. Keep existing keys and their restrictions."
+            manual
           p_ $ a_ [href_ "#repository"] "See the key and connection status for each server"
         KeySetup (ManualSetup reason file) output -> do
           section_ [class_ "manual-setup"] $ do
@@ -387,8 +394,11 @@ hostKeysPage cfg csrf sign message result identity change repository =
             0 -> "Review changed key"
             1 -> "Verify identity"
             _ -> "View details"
-          configured = maybe False (/= Missing) (lookup name checked)
+          state = lookup conn checked
+          changed = state == Nothing && any ((== name) . (.node) . fst) checked
+          configured = maybe False (/= Missing) state
           version = case server.trust of
+            Refused _ | changed -> label <> " · different connection"
             Refused _ | configured -> label <> " · configured"
             ReviewKey _ _ (preferred :| others) -> T.concat (map (reviewId jobs server) (preferred:others))
             _ -> label
@@ -405,9 +415,10 @@ hostKeysPage cfg csrf sign message result identity change repository =
               "Hostenv verified the server but could not sign in as "
               code_ (toHtml (T.takeWhile (/= '@') conn.destination))
               ". "
-              if configured
-                then "Check that the configuration on GitLab has been deployed and that SSH permits this account."
-                else a_ [href_ "#authorise"] "Authorise Hostenv’s deployment key" >> " in step 1."
+              case state of
+                Nothing | changed -> "GitLab lists a different SSH connection for this server. Check the address, account and SSH options before changing the key."
+                Just value | value /= Missing -> "Check that the configuration on GitLab has been deployed and that SSH permits this account."
+                _ -> a_ [href_ "#authorise"] "Authorise Hostenv’s deployment key" >> " in step 1."
             technical reason
           ConnectionProblem reason -> do
             p_ (toHtml ("Check the address and SSH service on " <> server.address <> "."))

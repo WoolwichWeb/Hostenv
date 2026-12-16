@@ -107,17 +107,26 @@ access_page && grep -Fq 'Server unreachable' "$scratch/response" &&
   fail "The offline server lost its last success or offered an empty deployment retry."
 rm "$scratch/offline-node-1.access.test" "$scratch/allow-node-1.access.test" "$scratch/allow-node-2.access.test"
 cp "$scratch/before-trust" "$HOME/.ssh/known_hosts"
+check_removed_keys() {
+  cp "$scratch/provider-origin/generated/plan.json" "$scratch/access-plan"
+  [[ $(repository_post service access) == '302 '* ]] &&
+    key_page_shows 'Add the key for node-1, node-2.' &&
+    ! grep -Eq 'The plan already includes this key|The key has SSH options on' "$scratch/response" ||
+    fail "Removing every deployment key left the previous preview advice in step 1."
+}
 # An effective key from another file must be detected before attempting an edit.
 jq --arg key "$(cut -d' ' -f1,2 "$managed_key.pub")" '.nodes[].provider.deployPublicKeys = [$key]' \
   "$scratch/provider-origin/generated/plan.json" > "$scratch/access-plan"
 prepare_key && wait_for key_page_shows 'The plan already includes this key for node-1, node-2' &&
   ! grep -Fq 'Commit and push deployment key' "$scratch/response" ||
   fail "Hostenv offered a duplicate of the key supplied by the external list."
+check_removed_keys
 jq --arg key "$(cut -d' ' -f1,2 "$managed_key.pub")" '.nodes["node-1"].provider.deployPublicKeys = ["restrict " + $key]' \
   "$scratch/provider-origin/generated/plan.json" > "$scratch/access-plan"
 prepare_key && wait_for key_page_shows 'The key has SSH options on node-1' &&
   ! grep -Fq 'Commit and push deployment key' "$scratch/response" ||
   fail "Hostenv offered an unrestricted copy of the restricted key."
+check_removed_keys
 if [[ -n ${PLAYWRIGHT_CORE:-} ]]; then
   access_plan 20
   sync_access_plan 'Add twenty servers for browser checks.'

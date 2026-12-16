@@ -2196,8 +2196,13 @@ sleep 6
 branch_seen "$own_fleet" && fleet_attempts 4 &&
   [[ $(wc -l < "$scratch/provider-fetches") == "$fetches_before" ]] ||
   fail "The worker contacted GitLab without a delivery from the provider branch."
+# The worker can still use the private key if the public file is missing.
+mv "$managed_key.pub" "$scratch/hidden-key.pub"
 queue_provider_deployment
 wait_for branch_seen "$promotion"
+mv "$scratch/hidden-key.pub" "$managed_key.pub"
+[[ $(managed_db -c 'SELECT historical FROM provider_repository_check') == t ]] ||
+  fail "The worker reported a current comparison despite the missing public key."
 fleet_attempts 5 && [[ $(tail -n 1 "$scratch/fleet-deployment-commits") == "$promotion" ]] ||
   fail "The worker did not deploy the provider change promoted from staging."
 queue_provider_deployment

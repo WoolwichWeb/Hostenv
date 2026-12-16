@@ -11,7 +11,7 @@ import Data.Time (defaultTimeLocale, formatTime)
 import Lucid
 
 import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..), uiPath)
-import Hostenv.Provider.HostKeys (Access(..), Connection(..), Server(..), NodeTrust(..))
+import Hostenv.Provider.HostKeys (Access(..), Server(..), NodeTrust(..))
 import Hostenv.Provider.RepositoryCheck
 
 repositoryPanel :: AppConfig -> Text -> Text -> Either Text Access -> RepositoryStatus -> Html ()
@@ -65,7 +65,7 @@ repositoryPanel cfg csrf returnTo access status = section_ [id_ "repository", cl
     keyList live keys = unless (null keys) $ do
       let connection :: ServerKey -> [NodeTrust]
           connection key = [server.trust | Right snapshot <- [access], server <- snapshot.servers,
-                              server.connection == Connection key.node key.destination key.sshOpts]
+                              server.connection == keyConnection key]
           rows = ul_ $ forM_ keys $ \key -> li_ $ do
             strong_ (toHtml key.node)
             case key.state of
@@ -73,6 +73,10 @@ repositoryPanel cfg csrf returnTo access status = section_ [id_ "repository", cl
               Configured -> " · Key configured"
               RestrictedKey restrictions -> do
                 " · Key configured with restrictions "
+                code_ (toHtml (T.intercalate ", " restrictions))
+              UnrestrictedDuplicate restrictions -> do
+                strong_ " · Unrestricted copy of the same key"
+                " · Options on the restricted entry "
                 code_ (toHtml (T.intercalate ", " restrictions))
             when live $ case connection key of
               [Connected] -> do
@@ -83,6 +87,10 @@ repositoryPanel cfg csrf returnTo access status = section_ [id_ "repository", cl
               [NeedsReview _] -> " · Verify the server identity to check access."
               [ReviewKey {}] -> " · Verify the server identity to check access."
               _ -> " · Check the server address. No matching connection was confirmed."
+      let duplicates = [key.node | key <- keys, UnrestrictedDuplicate _ <- [key.state]]
+      when (live && not (null duplicates)) $ div_ [class_ "alert"] $ do
+        strong_ (toHtml ("Review the unrestricted key on " <> T.intercalate ", " duplicates <> ". "))
+        "An unrestricted copy can bypass the SSH options on the same key. Check provider.deployPublicKeys and remove the unrestricted copy if those options should apply."
       if length keys <= 4 then rows else do
         let atRisk = [key.node | live, key <- keys, key.state == Missing, [Connected] <- [connection key]]
         unless (null atRisk) $ p_ $ strong_ $ toHtml $

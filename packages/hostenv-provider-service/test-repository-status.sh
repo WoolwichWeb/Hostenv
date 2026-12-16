@@ -188,6 +188,51 @@ for automation in 'Automatic deployments are off' 'Automatic deployments are ena
     managed_db -c 'INSERT INTO webhooks SELECT * FROM saved_hook; DROP TABLE saved_hook'
   fi
 done
+# A preview that fetched the old configuration must leave the newer
+# observation intact, including an unsuccessful lookup.
+preview_finished() {
+  key_page_shows 'Authorise Hostenv' && ! grep -Fq 'Preparing preview' "$scratch/response"
+}
+for newer in success failure; do
+  touch "$scratch/pause-comparison"
+  prepare_key || fail "Could not start a key preview before the newer $newer."
+  wait_for test -f "$scratch/comparing"
+  if [[ $newer == success ]]; then
+    key_config "$public" "$public"
+    expected='GitLab already has the key for every server.'
+  else
+    touch "$scratch/preview-unavailable"
+    expected='Could not look up the branch on GitLab.'
+  fi
+  [[ $(repository_post service access) == '302 '* ]] || fail "The newer repository check failed to return to setup."
+  latest=$(managed_db -c 'SELECT row_to_json(r) FROM provider_repository_check r')
+  rm "$scratch/comparing"
+  wait_for preview_finished
+  [[ $(managed_db -c 'SELECT row_to_json(r) FROM provider_repository_check r') == "$latest" ]] &&
+    grep -Fq "$expected" "$scratch/response" ||
+    fail "An older preview invalidated a newer repository $newer."
+  if [[ $newer == success ]]; then git_origin reset -q --hard "$initial"; else rm "$scratch/preview-unavailable"; fi
+done
+
+# Retain both forms of the key, even when one copy has no restrictions.
+jq -n --arg key "$public" '{"node-1":[("from=\"office\" " + $key),$key],"node-2":[]}' > "$scratch/provider-origin/keys.json"
+git_origin add keys.json
+commit_origin 'Add an unrestricted copy of a restricted key.'
+compare_branch 'Unrestricted copy of the same key' 'office' 'can bypass the SSH options'
+! grep -Fq 'Key configured with restrictions' "$scratch/response" ||
+  fail "The unrestricted copy was described as restricted."
+
+# A waiting deployment still uses the original connection for this name.
+key_config "$public" ''
+for setting in '.nodeConnections["node-1"].hostname="new.access.test"' '.deployUser="other"' '.nodeConnections["node-1"].sshOpts=["-p","2223"]'; do
+  jq "$setting" "$scratch/provider-origin/generated/plan.json" > "$scratch/access-plan"
+  compare_branch 'No matching connection was confirmed.'
+  grep -Fq 'GitLab lists a different SSH connection' "$scratch/response" &&
+    ! grep -Fq 'Check that the configuration on GitLab has been deployed' "$scratch/response" ||
+    fail "The proposed $setting was applied to an existing SSH connection."
+done
+cp "$scratch/provider-origin/generated/plan.json" "$scratch/access-plan"
+git_origin reset -q --hard "$initial"
 managed_db -c 'DELETE FROM provider_repository_check; DELETE FROM provider_ssh_success'
 
 # Run later, once the worker can deploy. Keep an unrelated delivery on
