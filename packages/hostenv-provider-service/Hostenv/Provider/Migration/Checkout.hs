@@ -15,7 +15,6 @@ module Hostenv.Provider.Migration.Checkout
   , publishCheckout
   ) where
 
-import Control.Exception (displayException, try)
 import Control.Monad (forM, forM_, unless, when)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Except (ExceptT(..), catchE, runExceptT, throwE)
@@ -30,7 +29,8 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.Text.IO as TIO
-import Database.PostgreSQL.Simple (SqlError, execute_)
+import Data.Time (UTCTime, getCurrentTime)
+import Database.PostgreSQL.Simple (execute_)
 import GHC.Generics (Generic)
 import System.Directory (XdgDirectory(XdgState), canonicalizePath, createDirectoryIfMissing, doesDirectoryExist, getXdgDirectory, pathIsSymbolicLink, removeFile)
 import System.FilePath ((</>), isAbsolute, makeRelative, normalise)
@@ -42,6 +42,7 @@ import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..), appWorkDi
 import Hostenv.Provider.HostKeys (Connection(..), proposalConnections)
 import Hostenv.Provider.DB (recordProviderPush, withDb)
 import Hostenv.Provider.Repo (providerContext)
+import Hostenv.Provider.Util (serviceFailure, trySynchronous)
 import qualified Hostenv.Provider.Operation as Core
 import qualified Hostenv.Provider.Decision as D
 import qualified Hostenv.Provider.Migration.Import as Migration
@@ -72,6 +73,7 @@ data Preview = Preview
   , diff :: Text
   , target :: Text
   , warnings :: [Text]
+  , prepared :: UTCTime
   }
 
 data Upstream = Upstream
@@ -296,7 +298,8 @@ prepareCheckout cfg change = runWork $ do
       tree <- T.strip <$> git candidate ["write-tree"]
       diff <- git candidate ["diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color"]
       io (BL.writeFile snapshotPath (A.encode (Snapshot base checkoutHead upstream tree)))
-      pure (Right (Preview tree diff (upstream.remote <> " " <> upstream.ref) warnings))
+      prepared <- io getCurrentTime
+      pure (Right (Preview tree diff (upstream.remote <> " " <> upstream.ref) warnings prepared))
 
 migrateToTack :: FilePath -> Work [Text]
 migrateToTack candidate = do
@@ -311,7 +314,7 @@ migrateToTack candidate = do
   gitLogged candidate ["add", "-A", "--", "flake.nix", ".tack"]
   pure warnings
 
-publishCheckout :: AppConfig -> Change -> Text -> IO (Either Text (), Text)
+publishCheckout :: AppConfig -> Change -> Text -> IO (Either Text [Text], Text)
 publishCheckout cfg change reviewedTree = runWork $ do
   provider <- io (providerContext cfg)
   io (Core.checkAuthority provider) >>= either throwE pure
@@ -354,29 +357,40 @@ publishCheckout cfg change reviewedTree = runWork $ do
   unless (currentUpstream == upstream) $
     throwE "The provider's push destination changed. Prepare a new preview."
   logStep "Pushing the commit to the configured upstream."
-  let invalidate = forM_ (deploymentKey change) $ \_ -> io $ withDb cfg $ \conn ->
+  let pushAndRecord = do
+        when (decision == D.Push) $ do
+          pushed <- remoteGit cfg root ["push", "--no-follow-tags", "--force-with-lease=" <> upstream.ref <> ":" <> verifiedTip,
+                                        "--", upstream.remote, headCommit <> ":" <> upstream.ref]
+            `catchE` \err -> do
+              logStep err
+              throwE ("Git did not confirm the push of " <> headCommit <> " to " <> upstream.ref
+                <> ". Check the branch and publication log before retrying. The service checkout has not been updated.")
+          unless (T.null pushed) (logStep pushed)
+          confirmed <- readTip `catchE` \err -> throwE ("GitLab may have accepted " <> headCommit
+            <> ". Check the branch before retrying. " <> err)
+          either throwE pure (D.confirmPush headCommit (confirmed == headCommit))
+        forM_ (deploymentKey change) $ \_ -> do
+          saved <- io $ trySynchronous $ withDb cfg $ \conn ->
+            recordProviderPush conn cfg.appRepository upstream.ref base headCommit
+          case saved of
+            Left err -> throwE ("Git accepted the change. Hostenv could not save a record of the push. Retry publishing the same preview so Hostenv can recognise its own push for commit "
+              <> headCommit <> ". " <> serviceFailure err)
+            Right () -> pure ()
+  -- The worker needs the push record even if the advisory update fails.
+  -- An unconfirmed push may also have changed the remote branch.
+  publication <- (Right <$> pushAndRecord) `catchE` (pure . Left)
+  warnings <- case deploymentKey change of
+    Nothing -> pure []
+    Just _ -> do
+      invalidated <- io $ trySynchronous $ withDb cfg $ \conn ->
         execute_ conn "UPDATE provider_repository_check SET request = request + 1, historical = true, failure = NULL"
-  if decision /= D.Push then invalidate else do
-    pushed <- remoteGit cfg root ["push", "--no-follow-tags", "--force-with-lease=" <> upstream.ref <> ":" <> verifiedTip,
-                                  "--", upstream.remote, headCommit <> ":" <> upstream.ref]
-      `catchE` \err -> do
-        invalidate
-        logStep err
-        throwE ("Git did not confirm the push of " <> headCommit <> " to " <> upstream.ref
-          <> ". Check the branch and publication log before retrying. The service checkout has not been updated.")
-    -- GitLab may already have the commit even if confirmation or a local update fails.
-    invalidate
-    unless (T.null pushed) (logStep pushed)
-    confirmed <- readTip
-    either throwE pure (D.confirmPush headCommit (confirmed == headCommit))
-  forM_ (deploymentKey change) $ \_ -> do
-    let repo = cfg.appRepository
-    saved <- io $ try @SqlError $ withDb cfg $ \conn ->
-      recordProviderPush conn repo upstream.ref base headCommit
-    case saved of
-      Left err -> throwE ("Git accepted the change. Hostenv could not save a record of the push. Retry publishing the same preview so Hostenv can recognise its own push for commit "
-        <> headCommit <> ". " <> T.pack (displayException err))
-      Right () -> pure ()
+      case invalidated of
+        Right _ -> pure []
+        Left err -> do
+          let warning = "The repository comparison may be out of date. Select Check for updates before changing any keys. " <> serviceFailure err
+          logStep warning
+          pure [warning]
+  either throwE pure publication
   -- If the preview includes upstream commits beyond the checkout, the
   -- deployment worker still needs the checkout as its placement baseline.
   if checkoutHead == base
@@ -399,3 +413,4 @@ publishCheckout cfg change reviewedTree = runWork $ do
     gitLogged root ["worktree", "remove", "--force", T.pack worktree]
     io (removeFile snapshotPath))
     `catchE` \err -> logStep ("Could not remove the preview worktree. The change has been published. " <> err)
+  pure warnings

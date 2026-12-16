@@ -75,6 +75,7 @@ if [[ $1 == --extra-experimental-features ]]; then
       if [[ -e "$d/access-plan" ]]; then cp "$d/access-plan" .git/evaluated; fi
       if [[ -e "$d/pause-comparison" ]] &&
          mv "$d/pause-comparison" "$d/comparing"; then
+        echo "$PWD" > "$d/comparison-plan"
         while [[ -e "$d/comparing" ]]; do sleep .05; done
       fi
       if [[ -e keys.json ]]; then
@@ -181,7 +182,12 @@ if [[ $1 == --verify-path ]]; then
   test -f "$2/state.json" && echo "$2" >>"$WEBHOOK_TEST_DIR/verified"
   exit $?
 fi
-ln -s "$2" "$4"
+ln -s "$2" "$4" || exit 1
+if [[ $4 == */hostenv-validation*/candidate && -e $WEBHOOK_TEST_DIR/pause-validation ]]; then
+  mv "$WEBHOOK_TEST_DIR/pause-validation" "$WEBHOOK_TEST_DIR/validating"
+  echo "$4" > "$WEBHOOK_TEST_DIR/validation-root"
+  while [[ -e $WEBHOOK_TEST_DIR/validating ]]; do sleep .05; done
+fi
 MOCK
 cat >> "$scratch/bin/nix-env" <<'MOCK'
 set -eu
@@ -1733,6 +1739,23 @@ grep -Fq '<h3>Check the publication</h3><p>Git did not confirm the push' "$scrat
   [[ $(git_origin rev-parse HEAD) == "$key_base" ]] ||
   fail "The rejected push changed the branch or its error was hidden in the log."
 rm "$scratch/reject-push"
+# An independent correction changes the instructions without dismissing
+# the failed push or adding another copy of the restricted key.
+access_plan 2
+key_config "restrict $(cat "$managed_key.pub")" ''
+[[ $(repository_post service projects) == '302 '* ]] && key_page_shows 'Check the publication' &&
+  grep -Fq 'Add the key for node-2.' "$scratch/response" &&
+  grep -Fq 'Find the key list for node-2 in your provider configuration' "$scratch/response" &&
+  grep -Fq 'Key configured with restrictions' "$scratch/response" ||
+  fail "A failed publication hid the partial correction or lost its recovery message."
+key_config "restrict $(cat "$managed_key.pub")" "$(cat "$managed_key.pub")"
+[[ $(repository_post service access) == '302 '* ]] && key_page_shows 'Check the publication' &&
+  grep -Fq 'GitLab already has the key for every server.' "$scratch/response" &&
+  grep -Fq 'Retry reviewed publication' "$scratch/response" &&
+  ! grep -Fq 'Copy public key' "$scratch/response" ||
+  fail "The failed publication offered to duplicate a key already present on every server."
+rm "$scratch/access-plan"
+git_origin reset -q --hard "$key_base"
 [[ $(repository_post service access) == '302 '* ]] && key_page_shows 'Key missing' &&
   grep -Fq 'Check the publication' "$scratch/response" ||
   fail "The repository check lost the unresolved publication error."
@@ -1754,6 +1777,93 @@ grep -Fq 'Historical result.' "$scratch/response" &&
   grep -Fq "$(cut -d' ' -f1,2 "$managed_key.pub")" "$scratch/provider-origin/flake.nix" &&
   grep -Fq 'ssh-ed25519 existing-operator' "$scratch/provider-origin/flake.nix" ||
   fail "Publishing changed the worker baseline or failed to add the deployment key alongside the existing key."
+
+# A later removal supersedes the publication instructions, even if the
+# next lookup fails. Keep the publication log available for diagnosis.
+published_key_commit=$(git_origin rev-parse HEAD)
+git_origin checkout "$key_base" -- flake.nix generated/plan.json
+commit_origin 'Remove the published deployment key.'
+removed_key_commit=$(git_origin rev-parse HEAD)
+[[ $(repository_post service projects) == '302 '* ]] &&
+  key_page_shows 'Add the key for node1.' &&
+  grep -Fq "Published $published_key_commit." "$scratch/response" &&
+  ! grep -Fq 'Pull the change on your workstation' "$scratch/response" ||
+  fail "A new comparison did not replace the publication instructions or lost the publication log."
+touch "$scratch/preview-unavailable"
+[[ $(repository_post service access) == '302 '* ]] && key_page_shows 'Historical result.' &&
+  ! grep -Fq 'Pull the change on your workstation' "$scratch/response" ||
+  fail "The failed lookup restored the superseded publication instructions."
+rm "$scratch/preview-unavailable"
+
+# Preparing again removes the reviewed checkout. If a newer check wins,
+# keep the failed push visible without restoring its retry action.
+prepare_key || fail "Could not prepare the removed key for publication again."
+wait_for key_preview
+discarded_tree=$(preview_tree)
+touch "$scratch/reject-push"
+[[ $(key_action "$admin_session" "$admin_csrf" publish-deployment-key "&tree=$discarded_tree") == 302 ]] ||
+  fail "Could not submit the key for the simulated push rejection."
+wait_for key_page_shows 'Git did not confirm the push'
+rm "$scratch/reject-push"
+touch "$scratch/pause-comparison" "$scratch/omit-deployment-key"
+prepare_key || fail "Could not replace the failed publication preview."
+wait_for test -f "$scratch/comparing"
+[[ $(repository_post service access) == '302 '* ]] || fail "Could not check the branch during the replacement preview."
+rm "$scratch/comparing"
+wait_for preview_finished
+rm "$scratch/omit-deployment-key"
+grep -Fq 'Git did not confirm the push' "$scratch/response" &&
+  grep -Fq 'Pushing the commit to the configured upstream.' "$scratch/response" &&
+  grep -Fq 'Prepare again' "$scratch/response" &&
+  ! grep -Fq 'value="publish-deployment-key"' "$scratch/response" &&
+  [[ $(key_action "$admin_session" "$admin_csrf" publish-deployment-key "&tree=$discarded_tree") == 409 ]] ||
+  fail "The superseded preview lost the publication error or log, or still allowed the discarded tree to be published."
+
+# Reject just the status update after the push. Hostenv must still record
+# its own commit, warn the operator and accept a fresh comparison.
+prepare_key || fail "Could not prepare a fresh preview after discarding the old one."
+wait_for key_preview
+replacement_tree=$(preview_tree)
+[[ $(repository_post service access) == '302 '* ]] && key_page_shows 'Key missing' ||
+  fail "Could not check the branch before publishing the replacement key."
+pause_comparison access
+managed_db <<'SQL'
+CREATE FUNCTION reject_invalidation() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  RAISE EXCEPTION 'Fixture rejected comparison invalidation';
+END $$;
+CREATE TRIGGER reject_invalidation BEFORE UPDATE ON provider_repository_check
+  FOR EACH ROW WHEN (NEW.historical) EXECUTE FUNCTION reject_invalidation();
+SQL
+[[ $(key_action "$admin_session" "$admin_csrf" publish-deployment-key "&tree=$replacement_tree") == 302 ]] ||
+  fail "Could not submit the replacement key."
+wait_for key_page_shows 'GitLab accepted the deployment key change'
+replacement_commit=$(git_origin rev-parse HEAD)
+[[ $(managed_db -c "SELECT count(*) FROM provider_published_push WHERE before_commit='$removed_key_commit' AND after_commit='$replacement_commit'") == 1 ]] &&
+  grep -Fq 'The repository comparison may be out of date.' "$scratch/response" &&
+  grep -Fq 'Historical result.' "$scratch/response" &&
+  ! grep -Fq 'Commit and push deployment key' "$scratch/response" ||
+  fail "A failed status update interrupted push recording or offered another push."
+managed_db -c 'DROP TRIGGER reject_invalidation ON provider_repository_check; DROP FUNCTION reject_invalidation()'
+rm "$scratch/comparing"
+wait "$delayed_pid"
+grep -q '^302 ' "$scratch/delayed-response" &&
+  key_page_shows 'GitLab accepted the deployment key change' &&
+  grep -Fq 'Historical result.' "$scratch/response" &&
+  ! grep -Fq 'Add the key for node1.' "$scratch/response" &&
+  [[ $(http --cookie "hostenv_session=$admin_session" http://localhost/ui) == 200 ]] &&
+  grep -Fq 'Historical result.' "$scratch/response" ||
+  fail "A check of the pre-push revision cleared the publication warning or became current."
+[[ $(repository_post service access) == '302 '* ]] && key_page_shows 'GitLab already has the key for every server.' &&
+  ! grep -Fq 'GitLab accepted the deployment key change' "$scratch/response" ||
+  fail "Checking the published commit did not resolve the status warning."
+grep -Fq 'View deployment instructions' "$scratch/response" &&
+  grep -Fq 'Pull the commit that Hostenv published' "$scratch/response" &&
+  grep -Fq 'plan --dry-run' "$scratch/response" &&
+  grep -Fq 'nix run .#hostenv-provider -- deploy' "$scratch/response" &&
+  ! grep -Eq 'Copy public key|Find the key list for|Which servers need the key' "$scratch/response" ||
+  fail "With SSH sign-in refused, confirming the published key hid the deployment steps or offered to add it again."
+git_origin reset -q --hard "$published_key_commit"
 
 rm "$scratch/ssh-auth-fails"
 # The repository setup tests run before starting the deployment worker.
@@ -2233,6 +2343,8 @@ touch "$scratch/pause-comparison"
 queue_provider_deployment
 wait_for test -f "$scratch/comparing"
 wait_for provider_queue_empty
+[[ -s $scratch/comparison-plan && ! -d $(cat "$scratch/comparison-plan") ]] ||
+  fail "The timed-out comparison left its temporary provider source behind."
 rm "$scratch/comparing"
 [[ $(managed_db -c "SELECT failure->1->>'tag' FROM provider_repository_check") == CheckTimedOut ]] ||
   fail "The worker did not record that the key check timed out."
@@ -2245,14 +2357,28 @@ queue_provider_deployment
 wait_for fleet_attempts 6
 git_origin -c user.name=Fixture -c user.email=fixture@example.test commit --allow-empty -qm 'Advance the branch during deployment.'
 next_fleet=$(git_origin rev-parse main)
+touch "$scratch/pause-validation"
 queue_provider_deployment
 rm "$scratch/hold-fleet"
+wait_for test -s "$scratch/validation-root"
+root=$(cat "$scratch/validation-root")
+[[ -L $root ]] || fail "The comparison did not create the validation root."
+wait_for test ! -L "$root"
+rm "$scratch/validating"
 wait_for branch_seen "$next_fleet"
+check_timeout_visible() {
+  [[ $(http --cookie "hostenv_session=$admin_session" "$1") == 200 ]] &&
+    grep -Fq "The automatic check timed out at commit <code>$next_fleet</code>" "$scratch/response"
+}
+for url in http://localhost/ui "$keys_url"; do
+  wait_for check_timeout_visible "$url"
+done
 [[ $(sed -n '6p' "$scratch/fleet-deployment-commits") == "$first_fleet" &&
    $(sed -n '7p' "$scratch/fleet-deployment-commits") == "$next_fleet" ]] ||
   fail "The worker lost a provider webhook received during a fleet deployment."
 
 check_during_deployment
+check_advisory_failures
 
 # The pending destination belongs to the proposed revision only. Approval
 # must work after a restart and resume that revision without a second push.

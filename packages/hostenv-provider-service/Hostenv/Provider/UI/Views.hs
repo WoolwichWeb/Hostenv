@@ -101,8 +101,12 @@ migrationPage cfg csrf migration =
         mapM_ alertBox problem
         form (Just preview.tree) "Commit and push"
         form Nothing "Prepare again"
+      SupersededPublication reason details -> do
+        alertBox reason
+        showLog details
+        form Nothing "Prepare again"
       Publishing -> p_ "Publishing the reviewed migration."
-      Published warnings details -> do
+      Published warnings details _ -> do
         mapM_ alertBox warnings
         pre_ (toHtml details)
         a_ [class_ "btn", href_ (uiPath cfg "/host-keys")] "Set up deployment access"

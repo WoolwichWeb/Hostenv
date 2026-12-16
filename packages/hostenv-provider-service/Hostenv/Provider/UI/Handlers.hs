@@ -40,7 +40,7 @@ import Hostenv.Provider.UI.Access (AccessNotice(..), hostKeysPage)
 import Hostenv.Provider.Repo (withQueueChanges)
 import Hostenv.Provider.Project (PinnedProject(..), addProjectFlow, loadPinnedProjects, registerPinnedProject, setupProviderWebhook)
 import Hostenv.Provider.Publication (recentProgress, publicationStatus)
-import Hostenv.Provider.RepositoryCheck (CheckMode(Manual), repositoryStatus, checkForUpdates)
+import Hostenv.Provider.RepositoryCheck (CheckMode(Manual), checkForUpdates)
 import Hostenv.Provider.Migration (Change(..), ReviewedChange, reviewedChangeState, reviewedKeyState, prepareChange, publishChange, clearSetupError)
 import Hostenv.Provider.Service (GitlabSecrets(..))
 import Hostenv.Provider.UI.Helpers (respondHtml, respondHtmlWithHeaders, respondRedirect)
@@ -105,7 +105,7 @@ handleMigration cfg job activate req respond = do
       | otherwise -> respond (Wai.responseLBS status404 [] BL.empty)
 
 handleIndex :: AppConfig -> AccessSetup -> Wai.Request -> (Wai.Response -> IO a) -> IO a
-handleIndex cfg (AccessSetup monitor _ _) req respond = do
+handleIndex cfg (AccessSetup monitor _ job) req respond = do
   mSession <- getSessionInfo cfg req
   case mSession of
     Nothing -> respondRedirect respond cfg "/login"
@@ -121,7 +121,7 @@ handleIndex cfg (AccessSetup monitor _ _) req respond = do
           publication <- publicationStatus cfg
           handoff <- sourceHandoffStatus cfg
           webhookUpdates <- pendingWebhookUpdates cfg
-          repository <- deploymentIdentity cfg >>= repositoryStatus cfg
+          (_, repository) <- deploymentIdentity cfg >>= reviewedKeyState cfg job
           (fleet, project, notices, moves) <- withDb cfg $ \conn -> do
             let repo = cfg.appRepository
             fleet <- query conn "SELECT status, COALESCE(attempted_commit, deployed_commit, seen_commit), details, (waiting_for_cleanup OR (retry_at IS NOT NULL AND status IN ('Fleet deployment failed', 'Could not check the provider branch'))) FROM provider_branch_deployment WHERE (provider_url, provider_branch) = (?, ?) AND status <> ''" (repo.url, repo.branch)

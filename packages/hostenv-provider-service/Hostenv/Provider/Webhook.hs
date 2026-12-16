@@ -12,7 +12,7 @@ module Hostenv.Provider.Webhook
   ) where
 
 import Control.Concurrent (threadDelay)
-import Control.Exception (SomeAsyncException, SomeException, fromException, tryJust)
+import Control.Exception (SomeException)
 import Control.Monad (forM_, unless, void, when)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Trans.Except (ExceptT(..), runExceptT)
@@ -29,7 +29,7 @@ import System.IO (stderr)
 import Servant
 
 import Hostenv.Provider.Command (commandErrorText, runProviderGit)
-import Hostenv.Provider.Util (serviceFailure)
+import Hostenv.Provider.Util (serviceFailure, trySynchronous)
 import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..))
 import Hostenv.Provider.DB (WebhookIntake(..), enqueueProjectPush, enqueueProviderPush, finishProjectDelivery, isOwnProviderPush, lockWebhookIntake, queueIsOpen, providerProjectId, providerPushProjectId, withDb)
 import Hostenv.Provider.Handoff (recoverExpiredHandoff)
@@ -370,11 +370,6 @@ runProjectIteration cfg = do
             logOperator message
         pure True
       _ -> pure False
-
-trySynchronous :: IO a -> IO (Either SomeException a)
-trySynchronous = tryJust $ \err -> case fromException err :: Maybe SomeAsyncException of
-  Just _ -> Nothing
-  Nothing -> Just err
 
 failureDetails :: Either SomeException (Either WebhookError a) -> Text
 failureDetails = \case

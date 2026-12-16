@@ -23,13 +23,14 @@ import Control.Exception (mask_, try)
 import Control.Monad (void)
 import Data.Int (Int64)
 import Data.Text (Text)
+import Data.Time (UTCTime, getCurrentTime)
 import Database.PostgreSQL.Simple (Only(..), execute, execute_, query, withTransaction)
 
 import Hostenv.Provider.Util (serviceFailure)
 import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..))
 import Hostenv.Provider.DB (withDb)
 import Hostenv.Provider.HostKeys (DeploymentIdentity(..), deploymentIdentity)
-import Hostenv.Provider.RepositoryCheck (RepositoryStatus(..), repositoryStatus, reserveComparison)
+import Hostenv.Provider.RepositoryCheck (Comparison(..), RepositoryStatus(..), Result(..), correctsKeys, repositoryStatus, reserveComparison)
 import Hostenv.Provider.Migration.Checkout (Change(..), Preview(..), KeyAdvice(..), changeDescription, prepareCheckout, publishCheckout)
 import Hostenv.Provider.Repo (withCheckoutLock, withQueueChanges)
 
@@ -38,8 +39,9 @@ data ChangeState
   | KeySetup KeyAdvice Text
   | Preparing
   | ReadyToPublish Preview Text (Maybe Text)
+  | SupersededPublication Text Text
   | Publishing
-  | Published [Text] Text
+  | Published [Text] Text UTCTime
 
 newtype ReviewedChange = ReviewedChange (MVar ChangeState)
 
@@ -85,21 +87,37 @@ clearSetupError cfg (ReviewedChange state) = modifyMVar_ state $ \current ->
 -- before displaying or accepting a preview, keeping publication failures.
 reviewedKeyState :: AppConfig -> ReviewedChange -> Either Text DeploymentIdentity -> IO (ChangeState, RepositoryStatus)
 reviewedKeyState cfg (ReviewedChange state) identity = modifyMVar state $ \current -> do
-  status <- repositoryStatus cfg identity
-  let next = case current of
-        _ | not status.supersedesPreview -> current
+  saved <- repositoryStatus cfg identity
+  -- If PostgreSQL could not mark the old comparison historical, keep it
+  -- out of both pages' current advice until a fresh check succeeds.
+  let (change, status) = case (current, saved.result) of
+        (Published (_:_) output published, Latest comparison)
+          | comparison.checked <= published ->
+              (current, saved { result = Historical comparison })
+          | otherwise -> (Published [] output published, saved)
+        _ -> (current, saved)
+      keys = case status.result of
+        Latest comparison -> comparison.keys
+        _ -> []
+      next = case change of
+        _ | null keys -> change
+        KeySetup (AlreadyConfigured _) _ -> AwaitingPreview ""
+        KeySetup (Restricted _) _ -> AwaitingPreview ""
+        _ | not (correctsKeys keys) -> change
         KeySetup {} -> AwaitingPreview ""
         AwaitingPreview _ -> AwaitingPreview ""
         ReadyToPublish _ _ Nothing -> AwaitingPreview ""
-        _ -> current
+        _ -> change
   pure (next, (next, status))
 
 -- The comparison and the advice must belong to the same request. Discard
 -- the publish action too if another check started while we prepared it.
 saveKeyPreview :: AppConfig -> Text -> ChangeState -> Int64 -> ChangeState -> IO ChangeState
 saveKeyPreview cfg key previous request next = withDb cfg $ \conn -> withTransaction conn $ do
+  -- A preview can fail before reaching GitLab. Only a repository check
+  -- can replace the previous comparison error.
   accepted <- execute conn
-    "UPDATE provider_repository_check SET historical = true, failure = NULL WHERE request = ?" (Only request)
+    "UPDATE provider_repository_check SET historical = true WHERE request = ?" (Only request)
   if accepted /= 1 then pure fallback else do
     let repo = cfg.appRepository
     case next of
@@ -111,6 +129,9 @@ saveKeyPreview cfg key previous request next = withDb cfg $ \conn -> withTransac
     pure next
   where
     fallback = case previous of
+      -- Preparing a replacement removes the reviewed checkout. Keep the
+      -- failed push for diagnosis, but never offer its tree for retry.
+      ReadyToPublish _ output (Just reason) -> SupersededPublication reason output
       ReadyToPublish _ _ Nothing -> AwaitingPreview ""
       _ -> previous
 
@@ -129,6 +150,8 @@ prepareChange cfg change job =
     start (KeySetup _ _) = Just (Preparing, AwaitingPreview)
     start (AwaitingPreview _) = Just (Preparing, AwaitingPreview)
     start (ReadyToPublish _ _ _) = Just (Preparing, AwaitingPreview)
+    start SupersededPublication{} = Just (Preparing, AwaitingPreview)
+    start Published{} | DeploymentKey _ <- change = Just (Preparing, AwaitingPreview)
     start _ = Nothing
 
 publishChange :: AppConfig -> Change -> ReviewedChange -> IO () -> Text -> IO Bool
@@ -140,13 +163,13 @@ publishChange cfg change job activate reviewedTree =
         let (result, logOutput) = either (\reason -> (Left reason, "")) id guarded
         case result of
           Left reason -> pure (ReadyToPublish preview logOutput (Just reason))
-          Right () -> do
+          Right warnings -> do
             activation <- try activate
             let detail = case activation of
                   Left err -> "\nPublished " <> changeDescription change <> ". Check the provider-service journal and restart the service. " <>
                     serviceFailure err
                   Right () -> ""
-            pure (Published preview.warnings (logOutput <> detail))
+            Published (preview.warnings <> warnings) (logOutput <> detail) <$> getCurrentTime
       _ -> pure current
   where
     start (ReadyToPublish preview _ _)

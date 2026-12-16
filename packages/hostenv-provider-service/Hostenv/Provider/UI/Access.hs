@@ -59,6 +59,10 @@ hostKeysPage cfg csrf sign message result identity change repository =
           unless (T.null outcome) (p_ (toHtml outcome))
       div_ [id_ "progress", role_ "status"] $ do
         forM_ problem $ \title -> h2_ (toHtml title)
+        case change of
+          Published warnings _ _ -> forM_ warnings $ \messageText ->
+            warning "GitLab accepted the deployment key change" (p_ (toHtml messageText))
+          _ -> pure ()
         when complete $ do
           h2_ "Deployment access verified"
           p_ "Hostenv can connect to every server."
@@ -102,9 +106,11 @@ hostKeysPage cfg csrf sign message result identity change repository =
           unless (null refused) $ do
             p_ $ do
               strong_ "Identity verified. Sign-in refused. "
-              if null checked
-                then a_ [href_ "#authorise"] "Authorise Hostenv’s deployment key" >> " on the affected servers."
-                else a_ [href_ "#repository"] "Check which servers have the key on GitLab."
+              if publishedKey
+                then a_ [href_ "#authorise"] "View deployment instructions in step 1."
+                else if null checked
+                  then a_ [href_ "#authorise"] "Authorise Hostenv’s deployment key" >> " on the affected servers."
+                  else a_ [href_ "#repository"] "Check which servers have the key on GitLab."
             let accounts = ul_ $ forM_ refused $ \server -> li_ $ do
                   a_ [href_ ("#" <> serverId server)] $ toHtml server.connection.node
                   " · "
@@ -155,21 +161,39 @@ hostKeysPage cfg csrf sign message result identity change repository =
       | otherwise = "Hostenv can connect to " <> count (length connected)
           <> " of " <> count (length nodes) <> " servers."
           <> if null refused || outstanding > 0 then "" else " Sign-in refused. Check the deployment key in step 1."
-    -- A comparison can replace preview advice, never a publication error.
+    -- Publication recovery and the current key list are independent.
+    publicationFailed = case change of
+      ReadyToPublish _ _ (Just _) -> True
+      SupersededPublication {} -> True
+      _ -> False
     checked = currentKeys repository
     missing = [conn.node | (conn, Missing) <- checked]
     duplicates = [conn.node | (conn, UnrestrictedDuplicate _) <- checked]
     resolved = complete || any ((/= Missing) . snd) checked
     useComparison = not (null checked) && case change of
-      KeySetup (AlreadyConfigured _) _ -> True
-      KeySetup (Restricted _) _ -> True
+      _ | publicationFailed -> True
+      Published {} -> True
+      AwaitingPreview "" -> True
       AwaitingPreview _ -> resolved
       KeySetup {} -> resolved
       _ -> False
+    -- A failed refresh cannot bring back instructions contradicted by
+    -- the last successful comparison.
+    needsRefresh = null checked && case (repository.lastCheckForInputs, change) of
+      (Just observed, ReadyToPublish review _ (Just _)) -> observed > review.prepared
+      (Just _, SupersededPublication {}) -> True
+      (Just _, AwaitingPreview "") -> True
+      (Just observed, Published _ _ published) -> observed > published
+      _ -> False
+    publishedKey = case change of
+      Published {} -> not needsRefresh && null missing && null duplicates
+      _ -> False
     onlyIdentitiesLeft = not (null known) && null refused && not (null pending) && all ((< 2) . priority) pending
     keyDone = case change of
-      _ | useComparison -> null missing && null duplicates
+      _ | publicationFailed -> False
       ReadyToPublish {} -> False
+      _ | useComparison -> null missing && null duplicates
+      _ | needsRefresh -> False
       Publishing -> False
       Preparing -> False
       _ | complete -> True
@@ -183,9 +207,11 @@ hostKeysPage cfg csrf sign message result identity change repository =
       Refused _ -> False
       _ -> server.lastSuccess /= Nothing
     keyStatus
+      | publishedKey && not complete = "Key published · see deployment instructions"
       | useComparison && not (null duplicates) = "Review the unrestricted copy of the key."
       | useComparison && not (null missing) = "Add the key for " <> T.intercalate ", " missing <> "."
       | useComparison = "Key configured on GitLab"
+      | needsRefresh = "Check for updates on GitLab."
       | complete && keyDone = "Access verified"
       | keyDone && onlyIdentitiesLeft = "Hostenv can connect to every server you’ve verified."
       | keyDone = "Configured · check sign-in"
@@ -196,11 +222,11 @@ hostKeysPage cfg csrf sign message result identity change repository =
           _ -> "Check authorisation"
     problem :: Maybe Text
     problem = case change of
+      _ | publicationFailed -> Just "Check whether the deployment key was published."
       _ | useComparison -> Nothing
       KeySetup (Restricted _) _ -> Just "Review the existing SSH restrictions."
       KeySetup (Overridden _) _ -> Just "The plan still omits the deployment key."
       AwaitingPreview err | not (T.null err) -> Just "Hostenv couldn’t prepare the deployment key change."
-      ReadyToPublish _ _ (Just _) -> Just "Check whether the deployment key was published."
       _ -> Nothing
     task :: Text -> Text -> Text -> Bool -> Html () -> Html ()
     task anchor title status done body = details_ ([id_ anchor, class_ "task", name_ "setup", data_ "done" (if done then "yes" else "no")] <> [open_ "" | not done && anchor == firstTask]) $ do
@@ -234,7 +260,32 @@ hostKeysPage cfg csrf sign message result identity change repository =
             body
             manual
       case change of
-        _ | useComparison -> do
+        SupersededPublication reason output -> do
+          warning "Check the publication" $ do
+            p_ "The previous preview is no longer available. Check the branch on GitLab before preparing another change."
+            details_ $ do
+              summary_ "Previous publication error and log"
+              pre_ (toHtml (reason <> "\n" <> output))
+          preview "Prepare again"
+        ReadyToPublish review output failure -> do
+          forM_ failure $ \err -> warning "Check the publication" (p_ (toHtml err))
+          let proposal = do
+                p_ $ do
+                  "Review the configuration and plan changes for "
+                  code_ (toHtml review.target)
+                  "."
+                pre_ (toHtml review.diff)
+                technical output
+          if useComparison || needsRefresh
+            then details_ (summary_ "Review the previous publication attempt" >> proposal)
+            else proposal
+          unless (maybe False (T.isPrefixOf "The upstream branch has moved.") failure) $
+            action "publish-deployment-key" (Just review.tree) $
+              if useComparison || needsRefresh then "Retry reviewed publication" else "Commit and push deployment key"
+          preview "Prepare again"
+        _ -> pure ()
+      case change of
+        _ | useComparison && not publishedKey -> do
           unless (null duplicates) $ p_ $ toHtml $
             "An unrestricted copy of this key can bypass the SSH options on " <> T.intercalate ", " duplicates <> ". Review both entries on GitLab."
           when (null missing && null duplicates) $
@@ -247,6 +298,7 @@ hostKeysPage cfg csrf sign message result identity change repository =
               strong_ (toHtml (T.intercalate ", " missing))
               " only. Keep existing keys and their restrictions."
             manual
+          when (not publicationFailed && length missing == length checked) $ preview "Preview deployment key change"
           p_ $ a_ [href_ "#repository"] "See the key and connection status for each server"
         KeySetup (ManualSetup reason file) output -> do
           section_ [class_ "manual-setup"] $ do
@@ -296,7 +348,7 @@ hostKeysPage cfg csrf sign message result identity change repository =
           manual
           technical output
           preview "Prepare again"
-        AwaitingPreview "" | repository.supersedesPreview -> p_ $ do
+        _ | needsRefresh -> p_ $ do
           "Hostenv couldn’t confirm the current deployment keys. "
           a_ [href_ "#repository"] "Check for updates"
           " before changing any keys."
@@ -308,29 +360,25 @@ hostKeysPage cfg csrf sign message result identity change repository =
           unless complete $ preview (if T.null err then "Preview deployment key change" else "Retry preview")
           manual
         Preparing -> working "Fetching the provider branch and checking the plan. The changes will appear here for review." >> manual
-        ReadyToPublish review output failure -> do
-          p_ $ do
-            "Review the configuration and plan changes for "
-            code_ (toHtml review.target)
-            "."
-          pre_ (toHtml review.diff)
-          forM_ failure $ \err -> warning "Check the publication" (p_ (toHtml err))
-          technical output
-          unless (maybe False (T.isPrefixOf "The upstream branch has moved.") failure) $
-            action "publish-deployment-key" (Just review.tree) "Commit and push deployment key"
-          preview "Prepare again"
-          manual
+        ReadyToPublish {} -> manual
+        SupersededPublication {} -> pure ()
         Publishing -> working "Publishing the reviewed change. Wait for confirmation before deploying." >> manual
-        Published _ output -> do
-          p_ "Hostenv published the key. Pull the change on your workstation and deploy it to your servers."
-          details_ (summary_ "Publication log" >> pre_ (toHtml output))
-          manual
+        Published {} -> do
+          if useComparison
+            then p_ "GitLab already has the key for every server."
+            else p_ "Hostenv published the key."
+          unless complete $ do
+            p_ "Pull the change on your workstation and deploy it to your servers. If you’ve already deployed it, check that SSH permits the deployment account."
+            instructions Nothing
+      case change of
+        Published _ output _ -> details_ (summary_ "Publication log" >> pre_ (toHtml output))
+        _ -> pure ()
     working :: Text -> Html ()
     working msg = p_ [role_ "status"] (toHtml msg)
     configFile file = normalise (cfg.appFlakeRoot </> file)
     instructions :: Maybe Text -> Html ()
     instructions key = details_ [id_ "manual"] $ do
-      summary_ "View manual setup instructions"
+      if publishedKey then summary_ "View deployment instructions" else summary_ "View manual setup instructions"
       p_ $ do
         "On your workstation, update your copy of "
         code_ (toHtml repo.url)
@@ -339,7 +387,7 @@ hostKeysPage cfg csrf sign message result identity change repository =
         "."
       ol_ $ do
         li_ $ case change of
-          _ | useComparison -> do
+          _ | useComparison && not (null missing) -> do
             "Find the key list for " >> toHtml (T.intercalate ", " missing) >> " in your provider configuration. Add this line between the square brackets."
             forM_ key $ \value -> code_ [class_ "key-line"] (toHtml ("\"" <> value <> "\""))
           Published {} -> "Pull the commit that Hostenv published and check that it includes the key."
@@ -376,8 +424,8 @@ hostKeysPage cfg csrf sign message result identity change repository =
           strong_ "all servers"
           "."
           code_ [class_ "command"] "nix run .#hostenv-provider -- plan && nix run .#hostenv-provider -- deploy"
-          "If you edited the configuration, commit and push it with the updated plan so the next deployment keeps the key."
-      details_ $ do
+          unless publishedKey "If you edited the configuration, commit and push it with the updated plan so the next deployment keeps the key."
+      unless publishedKey $ details_ $ do
         summary_ "Which servers need the key?"
         p_ (toHtml (T.intercalate ", " (if useComparison then missing else map (.connection.node) nodes)))
       a_ [href_ "https://gitlab.com/woolwichweb/hostenv/-/blob/main/docs/provider-reference.md#a-plan-or-deployment-failed"] "What to check if deployment fails"

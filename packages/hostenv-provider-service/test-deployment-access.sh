@@ -113,6 +113,12 @@ check_removed_keys() {
     key_page_shows 'Add the key for node-1, node-2.' &&
     ! grep -Eq 'The plan already includes this key|The key has SSH options on' "$scratch/response" ||
     fail "Removing every deployment key left the previous preview advice in step 1."
+  touch "$scratch/preview-unavailable"
+  [[ $(repository_post service projects) == '302 '* ]] &&
+    key_page_shows 'Could not look up the branch on GitLab.' &&
+    ! grep -Eq 'The plan already includes this key|The key has SSH options on|Key configured on GitLab' "$scratch/response" ||
+    fail "A failed refresh restored advice for a key removed from every server."
+  rm "$scratch/preview-unavailable"
 }
 # An effective key from another file must be detected before attempting an edit.
 jq --arg key "$(cut -d' ' -f1,2 "$managed_key.pub")" '.nodes[].provider.deployPublicKeys = [$key]' \

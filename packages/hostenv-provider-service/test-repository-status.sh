@@ -163,7 +163,8 @@ for automation in 'Automatic deployments are off' 'Automatic deployments are ena
         branch)
           git_origin branch alternate
           local_git switch -qc alternate
-          jq --arg dir "$scratch" '.repository.branch="alternate" | .listenSocket=($dir+"/peer.sock")' \
+          jq --arg dir "$scratch" --arg checkout "$(realpath --relative-to="$PWD" "$access_checkout")" \
+            '.dataDir=$checkout | .repository.branch="alternate" | .listenSocket=($dir+"/peer.sock")' \
             "$scratch/config.json" > "$scratch/peer.json"
           # The disposable repository must use the checkout's SHA-1 format.
           GIT_DEFAULT_HASH=sha256 "$service" --config "$scratch/peer.json" >> "$scratch/service.log" 2>&1 &
@@ -231,6 +232,17 @@ for newer in success failure; do
   if [[ $newer == success ]]; then git_origin reset -q --hard "$initial"; else rm "$scratch/preview-unavailable"; fi
 done
 
+# A local preview failure cannot resolve the preceding GitLab lookup error.
+touch "$access_checkout/local-edit"
+prepare_key || fail "Could not start a preview with local edits."
+wait_for key_page_shows 'The provider checkout has local changes.'
+rm "$access_checkout/local-edit"
+for url in http://localhost/ui "$keys_url"; do
+  [[ $(http --cookie "hostenv_session=$admin_session" "$url") == 200 ]] &&
+    grep -Fq 'Could not look up the branch on GitLab.' "$scratch/response" ||
+    fail "The local preview failure dismissed the GitLab lookup error on $url."
+done
+
 # Retain both forms of the key, even when one copy has no restrictions.
 jq -n --arg key "$public" '{"node-1":[("from=\"office\" " + $key),$key],"node-2":[]}' > "$scratch/provider-origin/keys.json"
 git_origin add keys.json
@@ -291,4 +303,57 @@ check_during_deployment() {
     done
   done
   managed_db -c "DELETE FROM webhook_events WHERE project_id IN (SELECT id FROM projects WHERE org='acme' AND project='site')"
+}
+
+# Only writes to the comparison table fail. The verified provider commit
+# must still deploy, even if the worker cannot reserve a comparison.
+check_advisory_failures() {
+  local stage condition tip previous url
+  managed_db <<'SQL'
+CREATE FUNCTION reject_comparison() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  RAISE EXCEPTION 'Fixture rejected comparison update';
+END $$;
+SQL
+  for stage in start save confirm; do
+    case $stage in
+      start) condition='NEW.request <> OLD.request' ;;
+      save) condition='NEW.request = OLD.request' ;;
+      confirm) condition="NEW.request = OLD.request AND NEW.success->'inputs'->>'working' = NEW.success->>'remote'" ;;
+    esac
+    managed_db -c "CREATE TRIGGER reject_comparison BEFORE UPDATE ON provider_repository_check
+      FOR EACH ROW WHEN ($condition) EXECUTE FUNCTION reject_comparison()"
+    git_origin -c user.name=Fixture -c user.email=fixture@example.test commit --allow-empty -qm "Reject the $stage comparison write."
+    tip=$(git_origin rev-parse main)
+    queue_provider_deployment
+    wait_for branch_seen "$tip"
+    wait_for grep -Fq "Could not $stage the automatic repository check." "$scratch/service.log"
+    [[ $(tail -n 1 "$scratch/fleet-deployment-commits") == "$tip" ]] ||
+      fail "Rejecting the $stage comparison write prevented deployment of $tip."
+    managed_db -c 'DROP TRIGGER reject_comparison ON provider_repository_check'
+  done
+
+  # Keep HEAD unchanged so only the new request can retire the old success.
+  [[ $(repository_post service projects) == '302 '* ]] && key_page_shows 'Repository up to date.' ||
+    fail "Could not establish a current comparison before rejecting the failed lookup."
+  previous=$(comparison)
+  managed_db -c 'CREATE TRIGGER reject_comparison BEFORE UPDATE OF failure ON provider_repository_check
+    FOR EACH ROW WHEN (NEW.failure IS NOT NULL) EXECUTE FUNCTION reject_comparison()'
+  touch "$scratch/preview-unavailable"
+  queue_provider_deployment
+  wait_for refresh_will_retry
+  rm "$scratch/preview-unavailable"
+  managed_db -c 'DROP TRIGGER reject_comparison ON provider_repository_check'
+  [[ $(comparison) == "$previous" && $(managed_db -c 'SELECT failure IS NULL FROM provider_repository_check') == t ]] ||
+    fail "The fixture did not preserve the previous success while rejecting the lookup error."
+  for url in http://localhost/ui "$keys_url"; do
+    [[ $(http --cookie "hostenv_session=$admin_session" "$url") == 200 ]] &&
+      grep -Fq 'Historical result.' "$scratch/response" &&
+      ! grep -Fq 'Repository up to date.' "$scratch/response" ||
+      fail "$url treated the previous comparison as current after the worker could not save the lookup error."
+  done
+  queue_provider_deployment
+  wait_for provider_queue_empty
+  key_page_shows 'Repository up to date.' || fail "The successful retry did not restore the current comparison."
+  managed_db -c 'DROP FUNCTION reject_comparison()'
 }
