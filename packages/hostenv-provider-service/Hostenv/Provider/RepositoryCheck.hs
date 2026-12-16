@@ -5,12 +5,13 @@
 {-# LANGUAGE OverloadedStrings #-}
 
 module Hostenv.Provider.RepositoryCheck
-  ( CheckMode(..), CheckedBranch(..), checkForUpdates, repositoryStatus, reserveComparison, invalidateComparison
+  ( CheckMode(..), CheckedBranch(..), checkForUpdates, repositoryStatus, reserveComparison
   , RepositoryStatus(..), Result(..), Comparison(..), Inputs(..), Problem(..)
   , Relationship(..), KeyState(..), ServerKey(..), keyConnection, currentKeys
   ) where
 
-import Control.Exception (tryJust, fromException, SomeAsyncException)
+import Control.Concurrent (threadDelay)
+import Control.Exception (mask, onException, tryJust, fromException, SomeAsyncException)
 import Control.Monad (unless, void, when)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Trans.Except (ExceptT(..), runExceptT, throwE, withExceptT)
@@ -21,15 +22,19 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Time (UTCTime, getCurrentTime)
-import Database.PostgreSQL.Simple (Only(..), execute, query, query_)
+import Database.PostgreSQL.Simple (Only(..), execute, query, query_, withTransaction)
 import GHC.Generics (Generic)
-import System.Directory (canonicalizePath)
+import System.Directory (canonicalizePath, createDirectory)
 import System.Exit (ExitCode(..))
 import System.FilePath ((</>), isAbsolute, makeRelative)
 import System.IO.Temp (withSystemTempDirectory)
+import System.IO.Error (isDoesNotExistError, tryIOError)
+import System.Posix.Process (ProcessStatus(..), createSession, exitImmediately, forkProcess, getProcessStatus)
+import System.Posix.Signals (sigKILL, signalProcess, signalProcessGroup)
+import System.Timeout (timeout)
 import Text.Read (readMaybe)
 
-import Hostenv.Provider.Command (commandErrorText, initialiseSubmodules, runProviderGit, runCommandSpec)
+import Hostenv.Provider.Command (commandErrorText, exactRemoteRef, initialiseSubmodules, runProviderGit, runCommandSpec)
 import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..))
 import Hostenv.Provider.DB (withDb)
 import Hostenv.Provider.HostKeys (Connection(..), DeploymentIdentity(..), deploymentIdentity)
@@ -58,13 +63,14 @@ data Comparison = Comparison
   deriving (Generic, A.ToJSON, A.FromJSON)
 
 data Problem = MissingBranch | LookupFailed Text | FetchFailed Text Text
-  | EvaluationFailed Text Text | LocalFailure Text | InputsChanged
+  | EvaluationFailed Text Text | CheckTimedOut Text | LocalFailure Text | InputsChanged
   deriving (Generic, A.ToJSON, A.FromJSON)
 
 data Result = Unchecked | Historical Comparison | Latest Comparison
 
 data RepositoryStatus = RepositoryStatus
-  { checkout :: Maybe Text, automatic :: Bool, result :: Result, problem :: Maybe Problem }
+  { checkout :: Maybe Text, automatic :: Bool, result :: Result, problem :: Maybe Problem
+  , supersedesPreview :: Bool }
 
 keyConnection :: ServerKey -> Connection
 keyConnection key = Connection key.node key.destination key.sshOpts
@@ -101,10 +107,6 @@ reserveComparison cfg = do
     "INSERT INTO provider_repository_check (request) VALUES (1) ON CONFLICT (singleton) DO UPDATE SET request = provider_repository_check.request + 1 RETURNING request"
   pure request
 
-invalidateComparison :: AppConfig -> Int64 -> IO ()
-invalidateComparison cfg request = withDb cfg $ \db -> void $ execute db
-  "UPDATE provider_repository_check SET historical = true, failure = NULL WHERE request = ?" (Only request)
-
 repositoryStatus :: AppConfig -> Either Text DeploymentIdentity -> IO RepositoryStatus
 repositoryStatus cfg identity = do
   now <- readInputs cfg identity
@@ -127,11 +129,16 @@ repositoryStatus cfg identity = do
                   Just (original,reason) | actual == original -> Just reason
                   Just _ -> Just InputsChanged
                   _ -> Nothing
-          in RepositoryStatus (either (const Nothing) (Just . (.working)) now) automatic result problem
+              -- A failed lookup hides the last result but cannot undo a correction.
+              -- A later preview or publication explicitly invalidates that result.
+              supersedes = case saved of
+                Just success -> not old && Right success.inputs == now && correctsKeys success
+                Nothing -> False
+          in RepositoryStatus (either (const Nothing) (Just . (.working)) now) automatic result problem supersedes
     pure $ case rows of
       [(success, failure, old)] -> case (traverse decode success, traverse decode failure) of
         (Right saved, Right problem) -> showStatus saved problem old
-        _ -> RepositoryStatus Nothing automatic Unchecked (Just (LocalFailure "Could not read the saved comparison. Check for updates again."))
+        _ -> RepositoryStatus Nothing automatic Unchecked (Just (LocalFailure "Could not read the saved comparison. Check for updates again.")) False
       _ -> showStatus Nothing Nothing False
 
 data CheckMode = Manual | Worker
@@ -140,10 +147,19 @@ data CheckMode = Manual | Worker
 -- identical. Keep that confirmation tied to the request that fetched it.
 data CheckedBranch = CheckedBranch Text (IO ())
 
+correctsKeys :: Comparison -> Bool
+correctsKeys comparison = any ((/= Missing) . (.state)) comparison.keys
+
 saveComparison :: AppConfig -> Int64 -> Comparison -> IO ()
-saveComparison cfg request comparison = withDb cfg $ \db -> void $ execute db
-  "UPDATE provider_repository_check SET success = ?::jsonb, failure = NULL, historical = false WHERE request = ?"
-  (TE.decodeUtf8 (BL.toStrict (A.encode comparison)), request)
+saveComparison cfg request comparison = withDb cfg $ \db -> withTransaction db $ do
+  saved <- execute db
+    "UPDATE provider_repository_check SET success = ?::jsonb, failure = NULL, historical = false WHERE request = ?"
+    (TE.decodeUtf8 (BL.toStrict (A.encode comparison)), request)
+  when (saved == 1 && correctsKeys comparison) $ do
+    let inputs = comparison.inputs
+    void $ execute db
+      "DELETE FROM provider_key_advice WHERE provider_url = ? AND branch = ? AND public_key = ?"
+      (inputs.url, inputs.branch, inputs.publicKey)
 
 confirmAdvance :: AppConfig -> Int64 -> Comparison -> IO ()
 confirmAdvance cfg request comparison = do
@@ -166,8 +182,8 @@ checkForUpdates cfg mode = do
     fetched <- runExceptT $ do
       case (mode, start) of
         (Manual, Left reason) -> throwE (LocalFailure reason)
-        _ -> pure ()
-      void $ withExceptT LocalFailure (git cfg tmp ["init", "--quiet"])
+        (Manual, Right _) -> initialiseComparison cfg tmp
+        (Worker, _) -> pure ()
       fetchBranch cfg directory source
     -- A verified fetch is sufficient for the worker. Identity inspection and
     -- the disposable preview supply advice only, even if the key changes.
@@ -179,7 +195,9 @@ checkForUpdates cfg mode = do
       Right original -> do
         attempt <- tryJust synchronous $ runExceptT $ do
           tip <- either throwE pure fetched
-          compareBranch cfg mode original tmp tip
+          case mode of
+            Manual -> compareBranch cfg Manual original tmp tip
+            Worker -> workerComparison cfg original tmp tip
         end <- deploymentIdentity cfg >>= readInputs cfg
         let result | end /= Right original = Left InputsChanged
                    | otherwise = either (Left . LocalFailure . serviceFailure) id attempt
@@ -189,7 +207,7 @@ checkForUpdates cfg mode = do
             pure (confirmAdvance cfg request success)
           Left problem -> do
             withDb cfg $ \db -> void $ execute db
-              "UPDATE provider_repository_check SET failure = ?::jsonb, historical = true WHERE request = ?"
+              "UPDATE provider_repository_check SET failure = ?::jsonb WHERE request = ?"
               (TE.decodeUtf8 (BL.toStrict (A.encode (original,problem))), request)
             pure (pure ())
     pure $ case fetched of
@@ -199,11 +217,51 @@ checkForUpdates cfg mode = do
       Left (FetchFailed _ why) -> Left why
       Left (LocalFailure why) -> Left why
       Left (EvaluationFailed _ why) -> Left why
+      Left (CheckTimedOut _) -> Left "The repository check timed out. Check for updates again."
       Left InputsChanged -> Left "The working copy changed. Check the branch again."
   where
     synchronous err = case fromException err :: Maybe SomeAsyncException of
       Just _ -> Nothing
       Nothing -> Just err
+
+-- Cancelling a Haskell thread can still wait for Git or Nix to exit.
+-- Give the optional check its own process group so the worker can stop
+-- the whole command tree before releasing the disposable directory.
+workerComparison :: AppConfig -> Inputs -> FilePath -> Text -> ExceptT Problem IO Comparison
+workerComparison cfg original tmp tip = ExceptT $ mask $ \restore -> do
+  let directory = tmp </> "checkout"
+      result = tmp </> "result.json"
+  createDirectory directory
+  child <- forkProcess $ do
+    _ <- createSession
+    answer <- restore $ runExceptT $ do
+      initialiseComparison cfg directory
+      compareBranch cfg Worker original directory tip
+    BL.writeFile result (A.encode answer)
+    exitImmediately ExitSuccess
+  let wait = do
+        status <- getProcessStatus False False child
+        maybe (threadDelay 50000 >> wait) pure status
+      stop = do
+        -- Cancellation can arrive before the child creates its group.
+        signalProcess sigKILL child
+        sent <- tryIOError (signalProcessGroup sigKILL child)
+        void $ getProcessStatus True False child
+        case sent of
+          Left err | not (isDoesNotExistError err) -> ioError err
+          _ -> pure ()
+  status <- timeout (10 * 1000000) wait `onException` stop
+  case status of
+    Nothing -> stop >> pure (Left (CheckTimedOut tip))
+    Just (Exited ExitSuccess) -> do
+      decoded <- A.eitherDecodeFileStrict' result
+      pure $ either (Left . LocalFailure . T.pack) id decoded
+    _ -> pure (Left (EvaluationFailed tip "The automatic check stopped. Check the service log and try again."))
+
+initialiseComparison :: AppConfig -> FilePath -> ExceptT Problem IO ()
+initialiseComparison cfg tmp = withExceptT LocalFailure $ do
+  format <- git cfg cfg.appDataDir ["rev-parse","--show-object-format"]
+  void $ git cfg tmp ["init","--quiet","--object-format=" <> format]
 
 fetchBranch :: AppConfig -> FilePath -> Text -> ExceptT Problem IO Text
 fetchBranch cfg directory source = do
@@ -213,9 +271,10 @@ fetchBranch cfg directory source = do
   tip <- case lookupResult of
     Left err | err.errExit == ExitFailure 2 -> throwE MissingBranch
              | otherwise -> throwE (LookupFailed (commandErrorText err))
-    Right out -> case T.words out.outStdout of
-      [sha,name] | name == ref -> pure sha
-      _ -> throwE (LookupFailed "GitLab did not return the requested branch and commit. Check the branch name.")
+    Right out -> case exactRemoteRef ref out.outStdout of
+      Left reason -> throwE (LookupFailed reason)
+      Right Nothing -> throwE MissingBranch
+      Right (Just sha) -> pure sha
   withExceptT (FetchFailed tip) $ do
     void $ git cfg directory ["fetch","--no-tags","--",source,ref]
     actual <- git cfg directory ["rev-parse","--verify","FETCH_HEAD^{commit}"]

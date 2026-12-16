@@ -41,7 +41,7 @@ import Hostenv.Provider.Repo (withQueueChanges)
 import Hostenv.Provider.Project (PinnedProject(..), addProjectFlow, loadPinnedProjects, registerPinnedProject, setupProviderWebhook)
 import Hostenv.Provider.Publication (recentProgress, publicationStatus)
 import Hostenv.Provider.RepositoryCheck (CheckMode(Manual), repositoryStatus, checkForUpdates)
-import Hostenv.Provider.Migration (Change(..), ReviewedChange, reviewedChangeState, prepareChange, publishChange, clearSetupError)
+import Hostenv.Provider.Migration (Change(..), ReviewedChange, reviewedChangeState, reviewedKeyState, prepareChange, publishChange, clearSetupError)
 import Hostenv.Provider.Service (GitlabSecrets(..))
 import Hostenv.Provider.UI.Helpers (respondHtml, respondHtmlWithHeaders, respondRedirect)
 import Hostenv.Provider.UI.Views (accessDeniedPage, addProjectPage, errorPage, indexPage, loginPage, migrationPage, registerProjectPage, repositorySetupPage, successPage)
@@ -137,8 +137,8 @@ handleIndex cfg (AccessSetup monitor _ _) req respond = do
             pure (fleet, project, notices, moves)
           respondHtml respond status200 (indexPage cfg sess projects pins waiting progress publication handoff webhookUpdates repository fleet project notices moves)
 
-handleDeploymentAction :: AppConfig -> Wai.Request -> (Wai.Response -> IO a) -> IO a
-handleDeploymentAction cfg req respond = do
+handleDeploymentAction :: AppConfig -> AccessSetup -> Wai.Request -> (Wai.Response -> IO a) -> IO a
+handleDeploymentAction cfg (AccessSetup _ _ job) req respond = do
   session <- getSessionInfo cfg req
   case session of
     Nothing -> respondRedirect respond cfg "/login"
@@ -151,6 +151,7 @@ handleDeploymentAction cfg req respond = do
             else case lookupParam "action" params of
               Just "check-repository" -> do
                 _ <- checkForUpdates cfg Manual
+                _ <- deploymentIdentity cfg >>= reviewedKeyState cfg job
                 let target = if lookupParam "return" params == Just "access" then "/host-keys?status#repository" else "/"
                 respondRedirect respond cfg target
               Just "retry" -> retry
@@ -244,7 +245,9 @@ handleHostKeys cfg (AccessSetup monitor secret job) req respond = do
         Right (ManagedIdentity key) -> do
           started <- case tree of
             Nothing -> prepareChange cfg (DeploymentKey key) job
-            Just reviewed -> publishChange cfg (DeploymentKey key) job (pure ()) reviewed
+            Just reviewed -> do
+              _ <- reviewedKeyState cfg job identity
+              publishChange cfg (DeploymentKey key) job (pure ()) reviewed
           if started
             then respondRedirect respond cfg "/host-keys"
             else showKeys sess observedAccess status409 (Just (Message "The deployment key preview is no longer ready. Review its current status."))
@@ -255,8 +258,7 @@ handleHostKeys cfg (AccessSetup monitor secret job) req respond = do
         Right result | allConnected result -> clearSetupError cfg job
         _ -> pure ()
       identity <- deploymentIdentity cfg
-      change <- reviewedChangeState job
-      repository <- repositoryStatus cfg identity
+      (change, repository) <- reviewedKeyState cfg job identity
       now <- floor <$> getPOSIXTime
       let sign = reviewToken secret now sess.sessionId
       respondHtmlWithHeaders respond status [("Cache-Control","no-store")]

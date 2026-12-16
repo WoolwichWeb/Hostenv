@@ -54,7 +54,7 @@ import System.IO.Error (isDoesNotExistError, tryIOError)
 import System.Timeout (timeout)
 import qualified System.Process.Typed as Proc
 
-import Hostenv.Provider.Command (commandErrorText, runCommand, runProviderGit)
+import Hostenv.Provider.Command (commandErrorText, exactRemoteRef, runCommand, runProviderGit)
 import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..))
 import Hostenv.Provider.DB
   ( WebhookIntake(..), bindWebhookQueue, enqueueProjectPush, enqueueProviderPush, finishProjectDelivery, isOwnProviderPush, lockWebhookIntake, queueIsOpen, queuePausedMessage
@@ -870,9 +870,8 @@ liveRevision :: AppConfig -> Handoff Text
 liveRevision cfg = do
   let target = branchRef cfg
   output <- git cfg ["ls-remote", "--exit-code", "--refs", "--", cfg.appRepository.url, target]
-  case T.splitOn "\t" output of
-    [revision, ref] | ref == target -> pure revision
-    _ -> throwE "Git could not identify the live provider revision. Check the repository and branch settings."
+  revision <- either throwE pure (exactRemoteRef target output)
+  maybe (throwE "Git could not identify the live provider revision. Check the repository and branch settings.") pure revision
 
 recordPublication :: AppConfig -> Text -> Text -> Text -> IO ()
 recordPublication cfg handoff base reviewed = withDb cfg $ \conn -> withTransaction conn $ do

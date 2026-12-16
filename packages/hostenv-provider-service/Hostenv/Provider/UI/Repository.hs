@@ -140,6 +140,10 @@ problemDetails problem = case problem of
     code_ (toHtml revision)
     ". Check the Git error and try again."
     details reason
+  CheckTimedOut revision -> do
+    "The automatic check timed out at commit "
+    code_ (toHtml revision)
+    ". Select Check for updates to try again. See Deployment status on Projects for the deployment result."
   EvaluationFailed revision reason -> do
     "Could not evaluate the provider configuration at "
     code_ (toHtml revision)

@@ -272,6 +272,11 @@ configuration failed to evaluate, open **Show technical details**, fix
 the reported revision in your own copy and push the correction. Select
 **Check for updates** again.
 
+When a provider push arrives, Hostenv allows ten seconds for the
+automatic repository comparison after fetching the branch. If the check
+times out, the worker continues processing deployments. Select **Check
+for updates** to repeat the comparison without that time limit.
+
 ### Deploy changes to the provider branch
 
 Sign in to Hostenv with a GitLab account that is a Hostenv administrator

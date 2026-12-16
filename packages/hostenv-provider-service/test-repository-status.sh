@@ -75,6 +75,8 @@ key_config() {
    $(http --cookie "hostenv_session=$user_session" --data 'action=check-repository' "$deployment_url") == 403 &&
    -n $(access_queue) ]] || fail "Repository checks need an administrator, a form token and a waiting deployment in this test."
 initial=$(git_origin rev-parse main)
+# ls-remote also returns this suffix match, even when main is absent.
+git_origin branch test/refs/heads/main
 public=$(cat "$managed_key.pub")
 ssh-keygen -q -t ed25519 -N '' -f "$scratch/alternate-key"
 managed_db -c 'CREATE TABLE saved_hook AS WITH removed AS (DELETE FROM webhooks WHERE provider_url IS NOT NULL RETURNING *) SELECT * FROM removed'
@@ -112,11 +114,23 @@ for automation in 'Automatic deployments are off' 'Automatic deployments are ena
       [[ $kind == partial ]] || grep -Fq 'office' "$scratch/response" ||
         fail "The restricted key lost its SSH options."
     done
+    [[ $(managed_db -c 'SELECT count(*) FROM provider_key_advice') == 0 ]] ||
+      fail "The corrected key still has saved setup instructions."
+    previous_success=$(comparison)
+    touch "$scratch/preview-unavailable"
+    compare_branch 'Historical result.' 'Could not look up the branch'
+    rm "$scratch/preview-unavailable"
+    ! grep -Eq 'couldn’t add the key automatically|Could not find a single literal|Copy public key' "$scratch/response" ||
+      fail "A failed lookup restored obsolete setup instructions."
+
     git_origin reset -q --hard "$initial"
     touch "$scratch/allow-node-1.access.test"
     compare_branch 'node-1</strong> · Key missing · SSH sign-in successful.' 'The next deployment could remove access.'
     rm "$scratch/allow-node-1.access.test"
 
+    prepare_key || fail "Could not preview the missing key again."
+    wait_for key_page_shows 'couldn’t add the key automatically'
+    compare_branch 'Repository up to date.' 'Key missing'
     for failure in missing lookup evaluation; do
       previous_success=$(comparison)
       case $failure in
@@ -151,7 +165,8 @@ for automation in 'Automatic deployments are off' 'Automatic deployments are ena
           local_git switch -qc alternate
           jq --arg dir "$scratch" '.repository.branch="alternate" | .listenSocket=($dir+"/peer.sock")' \
             "$scratch/config.json" > "$scratch/peer.json"
-          "$service" --config "$scratch/peer.json" >> "$scratch/service.log" 2>&1 &
+          # The disposable repository must use the checkout's SHA-1 format.
+          GIT_DEFAULT_HASH=sha256 "$service" --config "$scratch/peer.json" >> "$scratch/service.log" 2>&1 &
           peer_pid=$!
           wait_for peer_ready
           [[ $(repository_post peer "$page") == '302 '* && $(comparison | jq -r .inputs.branch) == alternate ]] ||
@@ -211,6 +226,8 @@ for newer in success failure; do
   [[ $(managed_db -c 'SELECT row_to_json(r) FROM provider_repository_check r') == "$latest" ]] &&
     grep -Fq "$expected" "$scratch/response" ||
     fail "An older preview invalidated a newer repository $newer."
+  [[ $(managed_db -c 'SELECT count(*) FROM provider_key_advice') == 0 ]] ||
+    fail "An older preview saved obsolete instructions after a newer $newer."
   if [[ $newer == success ]]; then git_origin reset -q --hard "$initial"; else rm "$scratch/preview-unavailable"; fi
 done
 
@@ -233,6 +250,9 @@ for setting in '.nodeConnections["node-1"].hostname="new.access.test"' '.deployU
 done
 cp "$scratch/provider-origin/generated/plan.json" "$scratch/access-plan"
 git_origin reset -q --hard "$initial"
+git_origin branch -D test/refs/heads/main
+prepare_key || fail "Could not prepare the manual setup instructions for the restart test."
+wait_for key_page_shows 'couldn’t add the key automatically'
 managed_db -c 'DELETE FROM provider_repository_check; DELETE FROM provider_ssh_success'
 
 # Run later, once the worker can deploy. Keep an unrelated delivery on

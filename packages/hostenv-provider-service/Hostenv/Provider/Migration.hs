@@ -12,22 +12,24 @@ module Hostenv.Provider.Migration
   , newReviewedChange
   , newKeyPreview
   , reviewedChangeState
+  , reviewedKeyState
   , prepareChange
   , publishChange
   ) where
 
 import Control.Concurrent (forkFinally)
-import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, readMVar, swapMVar)
+import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, readMVar)
 import Control.Exception (mask_, try)
 import Control.Monad (void)
+import Data.Int (Int64)
 import Data.Text (Text)
-import Database.PostgreSQL.Simple (execute, execute_, query)
+import Database.PostgreSQL.Simple (Only(..), execute, execute_, query, withTransaction)
 
 import Hostenv.Provider.Util (serviceFailure)
 import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..))
 import Hostenv.Provider.DB (withDb)
 import Hostenv.Provider.HostKeys (DeploymentIdentity(..), deploymentIdentity)
-import Hostenv.Provider.RepositoryCheck (reserveComparison, invalidateComparison)
+import Hostenv.Provider.RepositoryCheck (RepositoryStatus(..), repositoryStatus, reserveComparison)
 import Hostenv.Provider.Migration.Checkout (Change(..), Preview(..), KeyAdvice(..), changeDescription, prepareCheckout, publishCheckout)
 import Hostenv.Provider.Repo (withCheckoutLock, withQueueChanges)
 
@@ -79,28 +81,51 @@ clearSetupError cfg (ReviewedChange state) = modifyMVar_ state $ \current ->
     KeySetup (Overridden _) _ -> pure (AwaitingPreview "")
     _ -> pure current
 
+-- The worker can confirm a correction in a different process. Reconcile
+-- before displaying or accepting a preview, keeping publication failures.
+reviewedKeyState :: AppConfig -> ReviewedChange -> Either Text DeploymentIdentity -> IO (ChangeState, RepositoryStatus)
+reviewedKeyState cfg (ReviewedChange state) identity = modifyMVar state $ \current -> do
+  status <- repositoryStatus cfg identity
+  let next = case current of
+        _ | not status.supersedesPreview -> current
+        KeySetup {} -> AwaitingPreview ""
+        AwaitingPreview _ -> AwaitingPreview ""
+        ReadyToPublish _ _ Nothing -> AwaitingPreview ""
+        _ -> current
+  pure (next, (next, status))
+
+-- The comparison and the advice must belong to the same request. Discard
+-- the publish action too if another check started while we prepared it.
+saveKeyPreview :: AppConfig -> Text -> ChangeState -> Int64 -> ChangeState -> IO ChangeState
+saveKeyPreview cfg key previous request next = withDb cfg $ \conn -> withTransaction conn $ do
+  accepted <- execute conn
+    "UPDATE provider_repository_check SET historical = true, failure = NULL WHERE request = ?" (Only request)
+  if accepted /= 1 then pure fallback else do
+    let repo = cfg.appRepository
+    case next of
+      KeySetup (ManualSetup reason file) _ -> void $ execute conn
+        "INSERT INTO provider_key_advice (provider_url, branch, public_key, reason, key_file) VALUES (?, ?, ?, ?, ?) \
+        \ON CONFLICT (provider_url, branch) DO UPDATE SET public_key = EXCLUDED.public_key, reason = EXCLUDED.reason, key_file = EXCLUDED.key_file"
+        (repo.url, repo.branch, key, reason, file)
+      _ -> void $ execute conn "DELETE FROM provider_key_advice WHERE provider_url = ? AND branch = ?" (repo.url, repo.branch)
+    pure next
+  where
+    fallback = case previous of
+      ReadyToPublish _ _ Nothing -> AwaitingPreview ""
+      _ -> previous
+
 prepareChange :: AppConfig -> Change -> ReviewedChange -> IO Bool
 prepareChange cfg change job =
-  launch job start $ \_ -> do
-    invalidate <- case change of
-      DeploymentKey _ -> invalidateComparison cfg <$> reserveComparison cfg
-      TackMigration -> pure (pure ())
+  launch job keyPreview start $ \_ -> do
     (result, logOutput) <- withCheckoutLock cfg (prepareCheckout cfg change)
-    invalidate
-    case (change, result) of
-      (DeploymentKey key, Right (Left (ManualSetup reason file))) -> withDb cfg $ \conn -> do
-        let repo = cfg.appRepository
-        void $ execute conn
-          "INSERT INTO provider_key_advice (provider_url, branch, public_key, reason, key_file) VALUES (?, ?, ?, ?, ?) \
-          \ON CONFLICT (provider_url, branch) DO UPDATE SET public_key = EXCLUDED.public_key, reason = EXCLUDED.reason, key_file = EXCLUDED.key_file"
-          (repo.url, repo.branch, key, reason, file)
-      (DeploymentKey _, _) -> forgetAdvice cfg
-      _ -> pure ()
     pure $ case result of
       Left reason -> AwaitingPreview (logOutput <> "\nCould not complete " <> changeDescription change <> ". " <> reason)
       Right (Left advice) -> KeySetup advice logOutput
       Right (Right preview) -> ReadyToPublish preview logOutput Nothing
   where
+    keyPreview = case change of
+      DeploymentKey key -> Just (cfg, key)
+      TackMigration -> Nothing
     start (KeySetup _ _) = Just (Preparing, AwaitingPreview)
     start (AwaitingPreview _) = Just (Preparing, AwaitingPreview)
     start (ReadyToPublish _ _ _) = Just (Preparing, AwaitingPreview)
@@ -108,7 +133,7 @@ prepareChange cfg change job =
 
 publishChange :: AppConfig -> Change -> ReviewedChange -> IO () -> Text -> IO Bool
 publishChange cfg change job activate reviewedTree =
-  launch job start $ \current ->
+  launch job Nothing start $ \current ->
     case current of
       ReadyToPublish preview _ _ -> do
         guarded <- withQueueChanges cfg (Right <$> publishCheckout cfg change reviewedTree)
@@ -128,14 +153,21 @@ publishChange cfg change job activate reviewedTree =
       | preview.tree == reviewedTree = Just (Publishing, \reason -> ReadyToPublish preview "" (Just reason))
     start _ = Nothing
 
-launch :: ReviewedChange -> (ChangeState -> Maybe (ChangeState, Text -> ChangeState)) -> (ChangeState -> IO ChangeState) -> IO Bool
-launch (ReviewedChange state) begin action = mask_ $ do
+launch :: ReviewedChange -> Maybe (AppConfig, Text)
+       -> (ChangeState -> Maybe (ChangeState, Text -> ChangeState)) -> (ChangeState -> IO ChangeState) -> IO Bool
+launch (ReviewedChange state) keyPreview begin action = mask_ $ do
   job <- modifyMVar state $ \current -> case begin current of
     Nothing -> pure (current, Nothing)
-    Just (running, failed) -> pure (running, Just (current, failed))
+    Just (running, failed) -> do
+      finish <- case keyPreview of
+        Nothing -> pure pure
+        Just (cfg, key) -> saveKeyPreview cfg key current <$> reserveComparison cfg
+      pure (running, Just (current, failed, finish))
   case job of
     Nothing -> pure False
-    Just (previous, failed) -> do
+    Just (previous, failed, finish) -> do
       void $ forkFinally (action previous) $ \result ->
-        void (swapMVar state (either (failed . serviceFailure) id result))
+        modifyMVar_ state $ \_ -> do
+          saved <- try $ finish (either (failed . serviceFailure) id result)
+          pure (either (failed . serviceFailure) id saved)
       pure True

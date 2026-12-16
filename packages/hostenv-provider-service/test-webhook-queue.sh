@@ -1691,6 +1691,22 @@ wait_for key_page_shows 'The deployment key is missing from generated/plan.json 
 ! grep -Fq 'Commit and push deployment key' "$scratch/response" ||
   fail "A deployment plan missing the service key was offered for publication."
 rm "$scratch/omit-deployment-key"
+
+# A newer comparison can supersede a publishable preview while it evaluates.
+editable_base=$(git_origin rev-parse main)
+touch "$scratch/pause-comparison"
+prepare_key || fail "Could not start the editable key preview."
+wait_for test -f "$scratch/comparing"
+sed -i '/"ssh-ed25519 existing-operator"/a\          "'"$(cut -d' ' -f1,2 "$managed_key.pub")"'"' "$scratch/provider-origin/flake.nix"
+commit_origin 'Authorise the key during the preview.'
+[[ $(repository_post service access) == '302 '* ]] || fail "Could not check the independently added key."
+rm "$scratch/comparing"
+wait_for preview_finished
+grep -Fq 'GitLab already has the key for every server.' "$scratch/response" &&
+  ! grep -Fq 'Commit and push deployment key' "$scratch/response" ||
+  fail "A delayed preview offered to publish a key already present on GitLab."
+git_origin reset -q --hard "$editable_base"
+
 prepare_key || fail "Could not prepare the deployment key after fixing the plan."
 wait_for key_preview
 grep -Fq 'diff --git a/flake.nix b/flake.nix' "$scratch/response" &&
@@ -1717,6 +1733,9 @@ grep -Fq '<h3>Check the publication</h3><p>Git did not confirm the push' "$scrat
   [[ $(git_origin rev-parse HEAD) == "$key_base" ]] ||
   fail "The rejected push changed the branch or its error was hidden in the log."
 rm "$scratch/reject-push"
+[[ $(repository_post service access) == '302 '* ]] && key_page_shows 'Key missing' &&
+  grep -Fq 'Check the publication' "$scratch/response" ||
+  fail "The repository check lost the unresolved publication error."
 [[ $(key_action "$admin_session" "$admin_csrf" publish-deployment-key "&tree=$key_tree") == 302 ]] ||
   fail "Could not retry publishing the reviewed deployment key."
 key_published() {
@@ -1726,6 +1745,10 @@ key_published() {
     key_page_shows "Published $published."
 }
 wait_for key_published
+grep -Fq 'Historical result.' "$scratch/response" &&
+  [[ $(http --cookie "hostenv_session=$admin_session" http://localhost/ui) == 200 ]] &&
+  grep -Fq 'Historical result.' "$scratch/response" ||
+  fail "Publishing the key left the pre-push comparison current."
 [[ $(git -C "$scratch/managed-checkout" rev-parse HEAD) == "$key_checkout_base" &&
    $(git -C "$scratch/provider-origin" rev-parse HEAD^) == "$key_base" ]] &&
   grep -Fq "$(cut -d' ' -f1,2 "$managed_key.pub")" "$scratch/provider-origin/flake.nix" &&
@@ -2205,8 +2228,14 @@ mv "$scratch/hidden-key.pub" "$managed_key.pub"
   fail "The worker reported a current comparison despite the missing public key."
 fleet_attempts 5 && [[ $(tail -n 1 "$scratch/fleet-deployment-commits") == "$promotion" ]] ||
   fail "The worker did not deploy the provider change promoted from staging."
+# A stuck advisory evaluation must not prevent the worker from finishing.
+touch "$scratch/pause-comparison"
 queue_provider_deployment
+wait_for test -f "$scratch/comparing"
 wait_for provider_queue_empty
+rm "$scratch/comparing"
+[[ $(managed_db -c "SELECT failure->1->>'tag' FROM provider_repository_check") == CheckTimedOut ]] ||
+  fail "The worker did not record that the key check timed out."
 fleet_attempts 5 || fail "A redelivered provider webhook deployed the same revision again."
 
 touch "$scratch/hold-fleet"

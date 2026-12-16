@@ -17,7 +17,7 @@ import System.FilePath ((</>), normalise)
 import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..), uiPath)
 import Hostenv.Provider.HostKeys
 import Hostenv.Provider.Migration (ChangeState(..), KeyAdvice(..), Preview(..))
-import Hostenv.Provider.RepositoryCheck (RepositoryStatus, KeyState(..), currentKeys)
+import Hostenv.Provider.RepositoryCheck (RepositoryStatus(..), KeyState(..), currentKeys)
 import Hostenv.Provider.UI.Repository (repositoryPanel)
 import Hostenv.Provider.UI.Views (page)
 
@@ -296,6 +296,10 @@ hostKeysPage cfg csrf sign message result identity change repository =
           manual
           technical output
           preview "Prepare again"
+        AwaitingPreview "" | repository.supersedesPreview -> p_ $ do
+          "Hostenv couldn’t confirm the current deployment keys. "
+          a_ [href_ "#repository"] "Check for updates"
+          " before changing any keys."
         AwaitingPreview err -> do
           unless (T.null err) $ warning "Couldn’t prepare the deployment key change" $ do
             p_ "Check the command output below. If GitLab was unavailable, try the preview again."

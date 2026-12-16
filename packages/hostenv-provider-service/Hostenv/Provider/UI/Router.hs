@@ -78,7 +78,7 @@ routeUi cfg active migration deploymentKey segments req respond =
     ["host-keys"] | active, Wai.requestMethod req `elem` [methodGet, methodPost] ->
       handleHostKeys cfg deploymentKey req respond
     ["deployment"] | active, Wai.requestMethod req == methodPost ->
-      handleDeploymentAction cfg req respond
+      handleDeploymentAction cfg deploymentKey req respond
     ["register-project"] | active, Wai.requestMethod req `elem` [methodGet, methodPost] ->
       handleRegisterProject cfg req respond
     ["add-project"] | active ->

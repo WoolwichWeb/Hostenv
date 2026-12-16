@@ -30,14 +30,14 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.Text.IO as TIO
-import Database.PostgreSQL.Simple (SqlError)
+import Database.PostgreSQL.Simple (SqlError, execute_)
 import GHC.Generics (Generic)
 import System.Directory (XdgDirectory(XdgState), canonicalizePath, createDirectoryIfMissing, doesDirectoryExist, getXdgDirectory, pathIsSymbolicLink, removeFile)
 import System.FilePath ((</>), isAbsolute, makeRelative, normalise)
 import System.IO.Error (isDoesNotExistError, tryIOError)
 import System.Posix.Files (setFileMode)
 
-import Hostenv.Provider.Command (commandErrorText, initialiseSubmodules, runCommandSpec, runProviderGit)
+import Hostenv.Provider.Command (commandErrorText, exactRemoteRef, initialiseSubmodules, runCommandSpec, runProviderGit)
 import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..), appWorkDir)
 import Hostenv.Provider.HostKeys (Connection(..), proposalConnections)
 import Hostenv.Provider.DB (recordProviderPush, withDb)
@@ -345,10 +345,8 @@ publishCheckout cfg change reviewedTree = runWork $ do
     throwE "Git rewrites the push destination when reading it. Review the remote URL configuration before preparing the change."
   let readTip = do
         remoteHead <- atPushDestination ["ls-remote", "--refs", "--", pushDestination, upstream.ref]
-        case T.words remoteHead of
-          [commit, ref] | ref == upstream.ref -> pure commit
-          [] -> throwE "The branch is missing from the push destination. Restore or configure the upstream branch before publishing."
-          _ -> throwE ("Git returned an unexpected reference. Check " <> upstream.ref <> " on the push destination.")
+        revisionAtRef <- either throwE pure (exactRemoteRef upstream.ref remoteHead)
+        maybe (throwE "The branch is missing from the push destination. Restore or configure the upstream branch before publishing.") pure revisionAtRef
   verifiedTip <- readTip
   decision <- either throwE pure $
     D.reviewedPublication base headCommit verifiedTip
@@ -356,13 +354,18 @@ publishCheckout cfg change reviewedTree = runWork $ do
   unless (currentUpstream == upstream) $
     throwE "The provider's push destination changed. Prepare a new preview."
   logStep "Pushing the commit to the configured upstream."
-  when (decision == D.Push) $ do
+  let invalidate = forM_ (deploymentKey change) $ \_ -> io $ withDb cfg $ \conn ->
+        execute_ conn "UPDATE provider_repository_check SET request = request + 1, historical = true, failure = NULL"
+  if decision /= D.Push then invalidate else do
     pushed <- remoteGit cfg root ["push", "--no-follow-tags", "--force-with-lease=" <> upstream.ref <> ":" <> verifiedTip,
                                   "--", upstream.remote, headCommit <> ":" <> upstream.ref]
       `catchE` \err -> do
+        invalidate
         logStep err
         throwE ("Git did not confirm the push of " <> headCommit <> " to " <> upstream.ref
           <> ". Check the branch and publication log before retrying. The service checkout has not been updated.")
+    -- GitLab may already have the commit even if confirmation or a local update fails.
+    invalidate
     unless (T.null pushed) (logStep pushed)
     confirmed <- readTip
     either throwE pure (D.confirmPush headCommit (confirmed == headCommit))
