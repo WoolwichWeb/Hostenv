@@ -22,6 +22,7 @@ dependencies and acceptance criteria of each stage.
 | `[x]` 1a | [Extract the shared provider library](#1a-extract-the-shared-provider-library) | `refactor/provider-operations` |
 | `[x]` 1b | [Improve deployment access](#1b-improve-deployment-access) | `feature/provider-service-deployment-access` |
 | `[x]` 1c | [Show provider repository status](#1c-show-provider-repository-status) | `feature/provider-service-repository-status` |
+| `[ ]` 1d | [Repository access](#1d-repository-access) | `feature/provider-service-repository-access` |
 | `[x]` 2 | [Save deployment plans as generations](#2-save-deployment-plans-as-generations) | `feature/provider-plan-generations` |
 | `[x]` 2a | [Simplify the shared provider API](#2a-simplify-the-shared-provider-api) | `refactor/provider-core-api` |
 | `[ ]` 3 | [Deploy locally or through the hosted service](#3-deploy-locally-or-through-the-hosted-service) | `feature/provider-local-and-hosted-cli` |
@@ -78,18 +79,19 @@ what shipped.
 
 ## Dependencies and merge order
 
-Each stage builds on the work listed below. The three parts of stage 1
-can start in parallel. Improvements to deployment access and repository
-status can ship separately.
+Stages 1a, 1b and 1c can start in parallel. Stage 1d uses the shared
+library to identify the repositories needed for a provider check. It
+can ship before the changes to the command line in stage 3.
 
 | Stage | Prerequisites |
 | --- | --- |
 | 1a, 1b, 1c | None |
+| 1d | 1a and 1c |
 | 2 | 1a |
 | 2a | 2 |
 | 3 | 2a |
 | 4 | 3 |
-| 5 | 1b, 1c and 4 |
+| 5 | 1b, 1c, 1d and 4 |
 | 6 | 3 |
 
 Stage 2 establishes how a saved plan behaves during deployment and
@@ -134,12 +136,30 @@ records the results and the administrator’s walkthrough.
 
 Add a [read-only repository check](provider-service-setup.md#stage-1c-repository-status)
 to the access page and **Projects**. With automatic deployments off,
-push a corrected key to a test repository on GitLab. Verify that Hostenv
-recognises it without changing its working copy, registering a webhook
-or starting a deployment. Repeat the [stage 1c checks](provider-service-setup.md#stage-1c-acceptance-criteria)
+add Hostenv's public SSH key to one server's configuration and push the
+change to a test repository on GitLab. Hostenv should identify that
+server without changing its working copy, registering a webhook or
+starting a deployment. Repeat the [stage 1c checks](provider-service-setup.md#stage-1c-acceptance-criteria)
 from both pages, including when a check fails or finishes late.
 The [stage 1c assessment](provider-service-repository-status-assessment.md)
 records the results for the test repository and the deployment worker.
+
+### 1d. Repository access
+
+Let an administrator [approve access to private repositories](provider-service-repository-access.md)
+with one GitLab sign-in and one review. Save a separate permission for
+each approved use. Fetch private sources with the chosen account and
+keep its credentials out of provider evaluation and builds.
+
+List the repositories before evaluating the provider configuration.
+Show which ones Hostenv can read and which have automatic updates
+enabled. Keep the branch comparison visible even when Hostenv cannot
+read a server's list of authorised SSH keys.
+
+The [stage 1d checks](provider-service-repository-access.md#stage-1d-acceptance-criteria)
+cover new and existing providers, unattended renewal and the limits on
+where Hostenv can use each account. Exercise Git, Nix and Tack with
+private repositories and empty download caches.
 
 ### 2. Save deployment plans as generations
 
