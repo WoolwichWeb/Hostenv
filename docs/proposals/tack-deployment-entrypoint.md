@@ -84,9 +84,13 @@ activation paths and invoke deploy-rs.
 
 Nix evaluates the profiles using the saved plan and Tack pins. The
 target server's architecture determines the system and application
-packages, including when deploy-rs builds on the remote server. Nix
-fetches the revisions recorded in the generation's lock and uses the
-deployment account's Nix configuration to access private repositories.
+packages, including when deploy-rs builds on the remote server.
+
+Both routes use the revisions recorded in the generation's lock.
+Local deployments use the operator's Git and Nix settings. With
+[stage 1d repository access](provider-service-repository-access.md#fetch-private-sources-separately-from-evaluation),
+the hosted service fetches private sources with the approved accounts
+and keeps their credentials out of evaluation and builds.
 If evaluation fails, Hostenv reports the selected generation and the
 Nix error before making any changes to servers or DNS.
 

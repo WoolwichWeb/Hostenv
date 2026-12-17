@@ -12,9 +12,10 @@ before the service can sign in. The administrator needs to see which
 servers have received it and which deployments are waiting.
 
 The proposed setup has two screens. On the first, the administrator
-connects the repository and chooses whether pushes to the provider
-branch trigger deployments. On the second, they grant access and
-verify the servers' identities. Once the service is ready, the operator
+connects the provider repository, chooses whether pushes to its branch
+trigger deployments and reviews which other repositories Hostenv needs
+to read. On the second, they grant SSH access and verify the servers'
+identities. Once the service is ready, the operator
 can [choose it to run deployments](provider-operation.md#where-the-work-runs).
 
 An operator using a [temporary local session](provider-operation.md#local-operation)
@@ -75,14 +76,26 @@ for manual repairs. Show only actions available in the installed version.
 Add [Check for updates](#check-for-provider-updates) to **Projects** and
 the access page. Show the branch, the last successful check, how the
 service's copy compares with GitLab and whether automatic deployments
-are enabled. When an administrator pushes a corrected deployment key,
-show which server configurations include it. Report separately whether
-Hostenv can sign in to each server.
+are enabled. When an administrator pushes a change to the provider
+configuration, show which servers list Hostenv's public SSH key in
+that revision. Report separately whether Hostenv can sign in to each
+server.
 
 The check works with or without a webhook. It leaves the working copy,
 deployment records, queue and GitLab settings unchanged. The
 [stage 1c criteria](#stage-1c-acceptance-criteria) cover both pages
 independently of the layout changes in stage 1b.
+
+### Stage 1d. Repository access
+
+Hostenv can fetch the provider branch even when it cannot read a private
+project listed there. [Repository access](provider-service-repository-access.md)
+lets the administrator approve the repositories Hostenv can read with
+their GitLab account. On **Projects**, show access separately from each
+project's automatic update setting.
+
+The [stage 1d criteria](provider-service-repository-access.md#stage-1d-acceptance-criteria)
+extend the checks on both pages to cover missing access and recovery.
 
 ### Completing setup in stage 5
 
@@ -128,10 +141,13 @@ and offers [Check for updates](#check-for-provider-updates). Each
 project's own notifications still control updates for that project.
 Upgrading an existing service preserves these choices.
 
-The next screen, **Set up deployment access**, shows any waiting
-work. Older repositories may first need to switch to Tack, the tool
-Hostenv uses to record project revisions. Setup continues automatically
-once the administrator reviews and publishes the migration.
+After cloning, the connection screen offers a
+[review of repository access](provider-service-repository-access.md#connect-a-provider)
+before Nix evaluates the provider configuration. Older repositories
+may first need to switch to Tack, the tool Hostenv uses to record
+project revisions. Setup continues automatically once the administrator
+reviews and publishes the migration. The next screen, **Set up deployment
+access**, shows any waiting work.
 
 The page shows which [publisher](provider-operation.md#where-the-work-runs)
 the provider has chosen and which branch revision the worker checked.
@@ -479,8 +495,11 @@ For example, after updating the working copy, the page might say
    leaves the working copy, selected generation, webhook and deployment
    queue unchanged.
 
-   During setup, evaluate the fetched configuration in a separate
-   directory to check which servers include Hostenv's deployment key.
+   Show the branch comparison as soon as it succeeds. During setup,
+   evaluate the fetched configuration in a separate directory to see
+   which servers list Hostenv's public SSH key as authorised. If a required
+   repository is unavailable, keep the comparison visible and offer
+   [Review repository access](provider-service-repository-access.md#check-for-updates).
    As soon as Hostenv confirms the key is present for a server, clear
    the failed preview and the instructions to add it for that server.
    Apply the same rule when Hostenv checks the branch automatically.
@@ -491,9 +510,10 @@ For example, after updating the working copy, the page might say
 
    Keep the most recent successful comparison with its time, repository,
    branch, revisions and the key it checked. If a later check fails, show
-   the failure and label the earlier result as historical. Discard a
-   late result if a newer check has finished or the inputs have changed.
-   Keep current warnings visible until a fresh check resolves them.
+   the failure and label the earlier result as historical. A new branch
+   comparison alone cannot confirm an earlier key result. Discard a late
+   result if a newer check has finished or the inputs have changed. Keep
+   current warnings visible until a fresh check resolves them.
 
 2. **Review changes** [prepares a generation](provider-operation.md#review-an-exact-generation)
    from the fetched revision in a separate directory. Compare it with
@@ -681,7 +701,7 @@ Keep a deployment waiting so that a change to the queue is observable.
 
 ### Stage 5 acceptance criteria
 
-Start after stages 1b, 1c and 4. Use a test GitLab project and two
+Start after stages 1b, 1c, 1d and 4. Use a test GitLab project and two
 disposable servers for the complete connection and deployment. Simulate
 failures separately and record which checks used a substitute for GitLab.
 
