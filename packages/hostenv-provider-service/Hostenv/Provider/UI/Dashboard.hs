@@ -57,17 +57,33 @@ loadQueue cfg = withDb cfg $ \conn -> do
     \CASE WHEN isfinite(retry_at) THEN to_char(retry_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS UTC') END \
     \FROM provider_branch_deployment WHERE (provider_url, provider_branch) = (?, ?) AND status <> ''"
     (repo.url, repo.branch)
+  -- A later push can share the active event ID. Show it as queued until
+  -- the worker starts its generation. A failure already describes its job.
   projects <- query_ conn
-    "SELECT status, '', details, false, NULL::text, NULL::text FROM provider_project_deployment AS deployment \
-    \WHERE NOT EXISTS (SELECT FROM webhook_events WHERE id = deployment.event_id AND failure IS NOT NULL) \
-    \UNION ALL SELECT failure, '', COALESCE(failure_details, ''), (waiting_for_cleanup OR (available_at > now() AND NOT waiting_for_host_key)), access_scope, \
-    \CASE WHEN isfinite(available_at) AND NOT (waiting_for_host_key OR waiting_for_cleanup OR waiting_for_access) THEN to_char(available_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS UTC') END \
-    \FROM webhook_events WHERE failure IS NOT NULL"
+    "SELECT status, '', details, retry, scope, scheduled FROM (\
+    \ SELECT e.id, COALESCE(e.failure, 'Project ' || p.org || '/' || p.project || \
+    \   CASE WHEN e.waiting_for_host_key THEN ' is waiting for SSH access.' ELSE ' is queued.' END) AS status, \
+    \ COALESCE(e.failure_details, '') AS details, e.failure IS NOT NULL AND (e.waiting_for_cleanup OR (e.available_at > now() AND NOT e.waiting_for_host_key)) AS retry, \
+    \ e.access_scope AS scope, CASE WHEN e.failure IS NOT NULL AND isfinite(e.available_at) AND NOT (e.waiting_for_host_key OR e.waiting_for_cleanup OR e.waiting_for_access) \
+    \ THEN to_char(e.available_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS UTC') END AS scheduled \
+    \ FROM webhook_events e JOIN projects p ON p.id = e.project_id \
+    \ WHERE e.failure IS NOT NULL OR (e.move_review_generation IS DISTINCT FROM e.generation AND NOT EXISTS \
+    \ (SELECT FROM provider_project_deployment d WHERE d.event_id=e.id AND (d.generation IS NULL OR d.generation=e.generation))) \
+    \ UNION ALL SELECT NULL, status, details, false, NULL, NULL FROM provider_project_deployment AS deployment \
+    \ WHERE NOT EXISTS (SELECT FROM webhook_events WHERE id = deployment.event_id AND failure IS NOT NULL)\
+    \) AS jobs ORDER BY id NULLS LAST"
   notices <- query_ conn "SELECT event_id, generation, details FROM provider_project_manual_notice ORDER BY event_id DESC, generation DESC"
   moves <- query_ conn
     "SELECT e.id, e.generation, p.org || '/' || p.project, e.cancelled_destination FROM webhook_events e \
     \JOIN projects p ON p.id = e.project_id WHERE e.generation = e.move_review_generation AND e.cancelled_destination IS NOT NULL"
-  pure (Queue fleet projects notices moves)
+  pure (Queue fleet (map separateOutput projects) notices moves)
+  where
+    -- A scheduled retry can include the original command output after
+    -- its summary. Keep that output in the deployment details.
+    separateOutput :: Deployment -> Deployment
+    separateOutput d = case T.breakOn "\n" d.status of
+      (_, "") -> d
+      (message, rest) -> d{status=message, output=T.strip (rest <> "\n" <> d.output)}
 
 dashboard :: AppConfig -> SessionInfo -> Monitor -> ReviewedChange -> Destination -> Maybe Text -> IO (Html ())
 dashboard cfg sess monitor job screen receipt = do

@@ -75,7 +75,9 @@ runDownload repo secret tack program args = do
                 `onException` Process.terminateProcess (Proc.unsafeProcessHandle child)
         pure $ case status of
             ExitSuccess -> Right (decode out)
-            ExitFailure code -> Left (T.pack program <> " could not fetch " <> address repo <> " (exit " <> T.pack (show code) <> "). " <> decode err)
+            -- Tack writes the cause for each pin to stdout and a summary to stderr.
+            ExitFailure code -> Left (T.pack program <> " could not fetch " <> address repo <> " (exit " <> T.pack (show code) <> ").\n"
+                <> T.strip (decode out <> "\n" <> decode err))
     pure (either (Left . ("Could not prepare the download. " <>) . T.pack . show) id result)
   where escape = TE.decodeUtf8 . urlEncode False . TE.encodeUtf8
 

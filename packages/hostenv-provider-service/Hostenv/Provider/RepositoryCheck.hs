@@ -12,12 +12,14 @@ module Hostenv.Provider.RepositoryCheck
   ) where
 
 import Control.Concurrent (threadDelay)
-import Control.Exception (mask, onException)
+import Control.Exception (bracket, mask, onException)
 import Control.Monad (forM, unless, void, when)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Trans.Except (ExceptT(..), runExceptT, throwE, withExceptT)
 import qualified Data.Aeson as A
+import qualified Data.ByteString.Char8 as BS
 import qualified Data.ByteString.Lazy as BL
+import qualified Data.ByteString.Lazy.Char8 as BLC
 import Data.Int (Int64)
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -26,23 +28,25 @@ import qualified Data.Text.IO as TIO
 import Data.Time (UTCTime, getCurrentTime)
 import Database.PostgreSQL.Simple (Only(..), execute, query, query_, withTransaction)
 import GHC.Generics (Generic)
+import GHC.Clock (getMonotonicTimeNSec)
 import Network.HTTP.Client (newManager)
 import Network.HTTP.Client.TLS (tlsManagerSettings)
 import System.Directory (canonicalizePath, createDirectory)
 import System.Environment (setEnv)
 import System.Exit (ExitCode(..))
 import System.FilePath ((</>), isAbsolute, makeRelative)
-import System.IO (stderr)
+import System.IO (hClose, hReady, hFlush, stderr)
+import System.Process (createPipe)
 import System.IO.Temp (withSystemTempDirectory)
 import System.IO.Error (isDoesNotExistError, tryIOError)
 import System.Posix.Process (ProcessStatus(..), createSession, exitImmediately, forkProcess, getProcessStatus)
 import System.Posix.Signals (sigKILL, signalProcess, signalProcessGroup)
-import System.Timeout (timeout)
 import Text.Read (readMaybe)
 
 import Hostenv.Provider.Command (commandErrorText, exactRemoteRef, initialiseSubmodules, runProviderGit, runCommandSpec)
 import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..))
 import Hostenv.Provider.DB (withDb)
+import Hostenv.Provider.Gitlab (accessGitlabConnection)
 import Hostenv.Provider.HostKeys (Connection(..), DeploymentIdentity(..), deploymentIdentity, planConnections)
 import Hostenv.Provider.ProjectUpdates (nix)
 import Data.Aeson.Types (parseEither)
@@ -300,7 +304,8 @@ workerComparison cfg original tmp branch@(tip, _) = isolatedCheck cfg tmp (Just 
 
 isolatedCheck :: (A.ToJSON a, A.FromJSON a) => AppConfig -> FilePath -> Maybe Text
   -> (AppConfig -> FilePath -> ExceptT Problem IO a) -> ExceptT Problem IO a
-isolatedCheck cfg tmp tip action = ExceptT $ mask $ \restore -> do
+isolatedCheck cfg tmp tip action = ExceptT $ withPipe $ \(requests,sendRequest) ->
+  withPipe $ \(answers,sendAnswer) -> mask $ \restore -> do
   let directory = tmp </> "checkout"
       result = tmp </> "result.json"
   createDirectory directory
@@ -312,13 +317,31 @@ isolatedCheck cfg tmp tip action = ExceptT $ mask $ \restore -> do
     -- A fork inherits the parent's TLS sockets but cannot share their
     -- connection state. Keep the worker's pool for the deployment.
     manager <- newManager tlsManagerSettings
-    let isolated = cfg{appHttpManager=Just manager}
+    let renew ident = do
+          send sendRequest ident
+          receive answers
+        isolated = cfg{appHttpManager=Just manager,appRequestRenewal=Just renew}
     answer <- restore $ runExceptT (action isolated directory)
     BL.writeFile result (A.encode answer)
     exitImmediately ExitSuccess
-  let wait = do
+  -- Only the connection ID and outcome cross the pipes. Exclude the
+  -- worker's OAuth transaction from the ten seconds allowed for Git,
+  -- Nix and the other checks, even if the child goes away mid-request.
+  let wait deadline = do
         status <- getProcessStatus False False child
-        maybe (threadDelay 50000 >> wait) pure status
+        now <- getMonotonicTimeNSec
+        case status of
+          Just _ -> pure status
+          Nothing | now >= deadline -> pure Nothing
+          Nothing -> do
+            pending <- hReady requests
+            if pending then do
+              ident <- receive requests
+              result <- withDb cfg $ \db -> accessGitlabConnection cfg db ident
+              send sendAnswer (void result)
+              end <- getMonotonicTimeNSec
+              wait (deadline + (end - now))
+            else threadDelay 50000 >> wait deadline
       stop = do
         -- Cancellation can arrive before the child creates its group.
         signalProcess sigKILL child
@@ -327,13 +350,18 @@ isolatedCheck cfg tmp tip action = ExceptT $ mask $ \restore -> do
         case sent of
           Left err | not (isDoesNotExistError err) -> ioError err
           _ -> pure ()
-  status <- timeout (10 * 1000000) wait `onException` stop
+  start <- getMonotonicTimeNSec
+  status <- restore (wait (start + 10 * 1000000000)) `onException` stop
   case status of
     Nothing -> stop >> pure (Left (CheckTimedOut tip))
     Just (Exited ExitSuccess) -> do
       decoded <- A.eitherDecodeFileStrict' result
       pure $ either (Left . LocalFailure . T.pack) id decoded
     _ -> pure (Left (maybe LocalFailure EvaluationFailed tip "The automatic check stopped. Check the service log and try again."))
+  where
+    withPipe = bracket createPipe (\(r,w) -> hClose r >> hClose w)
+    send handle value = BLC.hPutStrLn handle (A.encode value) >> hFlush handle
+    receive handle = BS.hGetLine handle >>= either (ioError . userError) pure . A.eitherDecodeStrict'
 
 initialiseComparison :: AppConfig -> FilePath -> ExceptT Problem IO ()
 initialiseComparison cfg tmp = withExceptT LocalFailure $ do

@@ -337,8 +337,9 @@ runProjectIteration cfg = do
               status " is waiting for SSH access."
               logOperator (describeProject <> " is waiting for SSH access. Open Servers to review access.")
         withDb cfg $ \conn -> void $ execute conn
-          "INSERT INTO provider_project_deployment (singleton, event_id, status) VALUES (TRUE, ?, ?) ON CONFLICT (singleton) DO UPDATE SET event_id = EXCLUDED.event_id, status = EXCLUDED.status, details = ''"
-          (eventId, describeProject <> " is being prepared or deployed.")
+          "INSERT INTO provider_project_deployment (singleton, event_id, generation, status) VALUES (TRUE, ?, ?, ?) \
+          \ON CONFLICT (singleton) DO UPDATE SET event_id = EXCLUDED.event_id, generation = EXCLUDED.generation, status = EXCLUDED.status, details = ''"
+          (eventId, generation, describeProject <> " is being prepared or deployed.")
         outcome <- trySynchronous $ do
           if not pending && onlyPublishedPushes
             then pure (Right (Just (WebhookResult D.PublishOnly [] [] True)))

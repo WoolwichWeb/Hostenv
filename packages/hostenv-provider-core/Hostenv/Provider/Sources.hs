@@ -22,6 +22,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Network.HTTP.Types.URI (parseQueryText, urlDecode)
+import Network.URI (URI(..), URIAuth(..), parseURI)
 import GHC.Generics (Generic)
 import System.Posix.Files (getSymbolicLinkStatus, isDirectory, isRegularFile, isSymbolicLink)
 import System.FilePath ((</>), takeDirectory)
@@ -119,8 +120,17 @@ string key obj = do
     A.String value <- KM.lookup (K.fromText key) obj
     pure value
 
--- Local trees have lock entries but no repository or access decision.
-data Input = RepositoryPin Pin | LocalTree Text Text Text
+-- These inputs all have lock entries. Only repositories need access decisions.
+data Input = RepositoryPin Pin | LocalTree Text Text Text | PublicTarball Text Text
+
+publicArchive :: Text -> Bool
+publicArchive url = case parseURI (T.unpack url) of
+    Just URI{uriScheme="https:",uriAuthority=Just URIAuth{uriUserInfo="",uriRegName=domain}} ->
+        not (null domain)
+    _ -> False
+
+otherNames :: [Input] -> [Text]
+otherNames entries = [name | LocalTree name _ _ <- entries] <> [name | PublicTarball name _ <- entries]
 
 declarations :: Text -> A.Object -> Either Text [Pin]
 declarations manifest plan = fst <$> declarationSet manifest plan
@@ -128,7 +138,7 @@ declarations manifest plan = fst <$> declarationSet manifest plan
 declarationSet :: Text -> A.Object -> Either Text ([Pin],[Text])
 declarationSet manifest plan = do
     entries <- declaredInputs manifest plan
-    pure ([pin | RepositoryPin pin <- entries], [name | LocalTree name _ _ <- entries])
+    pure ([pin | RepositoryPin pin <- entries], otherNames entries)
 
 inputNames :: Text -> Text -> Fields -> Either Text (S.Set Text)
 inputNames location key fields = case M.lookup key fields of
@@ -214,6 +224,10 @@ declaredInputs manifest plan = do
                 when (isProject || pinType /= "fetch" || any (`elem` ["",".",".."]) (T.splitOn "/" relative)) $
                     problem "Use a project-relative path with type = \"fetch\" for local files, or a locked Git repository for a flake."
                 pure [LocalTree n url ("../" <> relative)]
+            Just url | publicArchive url -> do
+                when (isProject || pinType /= "fetch") $
+                    problem "Use type = \"fetch\" for a public HTTPS archive. Use a Git repository for a project."
+                pure [PublicTarball n url]
             Just url -> do
                 (source,repo) <- either problem pure (parseUrl url)
                 let owners = S.fromList [owner | (owner,closure) <- uses, S.member n closure]
@@ -229,23 +243,29 @@ inventory :: Text -> A.Object -> A.Object -> Either Text [Pin]
 inventory manifest plan lock = do
     entries <- declaredInputs manifest plan
     let pins = [p | RepositoryPin p <- entries]
-        names = S.fromList (map (.name) pins <> [n | LocalTree n _ _ <- entries])
+        names = S.fromList (map (.name) pins <> otherNames entries)
         extras = filter (\key -> key /= "$declared" && S.notMember key names) (map K.toText (KM.keys lock))
     unless (null extras) $
         Left ("Extra pins in .tack/pins.lock.json. Compare " <> T.intercalate ", " extras <> " with .tack/pins.toml.")
+    let locked n url = case (KM.lookup "$declared" lock, KM.lookup (K.fromText n) lock) of
+            (Just (A.Object urls),Just (A.Object obj)) | string n urls == Just url -> Right obj
+            _ -> Left ("Check pin " <> n <> " in .tack/pins.toml and update .tack/pins.lock.json.")
     forM_ entries $ \case
         RepositoryPin _ -> pure ()
-        LocalTree n url expected -> case (KM.lookup "$declared" lock, KM.lookup (K.fromText n) lock) of
-            (Just (A.Object urls),Just (A.Object obj))
-                | string n urls == Just url, string "type" obj == Just "path", string "path" obj == Just expected -> pure ()
-            _ -> Left ("Check the local path for " <> n <> " in .tack/pins.toml and update .tack/pins.lock.json.")
+        LocalTree n url expected -> do
+            obj <- locked n url
+            unless (string "type" obj == Just "path" && string "path" obj == Just expected) $
+                Left ("Check the local path for " <> n <> " in .tack/pins.toml and update .tack/pins.lock.json.")
+        PublicTarball n url -> do
+            obj <- locked n url
+            -- Tack can record an immutable download URL after a redirect.
+            -- $declared records the original channel URL.
+            unless (string "type" obj == Just "tarball" && maybe False publicArchive (string "url" obj)
+                    && maybe False validHash (string "narHash" obj)) $
+                Left ("Check the HTTPS archive and SHA-256 content hash for " <> n <> " in .tack/pins.lock.json against .tack/pins.toml.")
     forM pins $ \pin -> do
         let mismatch = Left ("Pin " <> pin.name <> " differs between .tack/pins.toml and .tack/pins.lock.json. Review its URL and update the lock.")
-            key = K.fromText pin.name
-        case KM.lookup "$declared" lock of
-            Just (A.Object recorded) | string pin.name recorded == Just pin.url -> pure ()
-            _ -> mismatch
-        obj <- case KM.lookup key lock of Just (A.Object value) -> pure value; _ -> mismatch
+        obj <- locked pin.name pin.url
         let get k = maybe mismatch pure (string k obj)
         kind <- get "type"
         current <- case kind of
@@ -263,6 +283,11 @@ inventory manifest plan lock = do
         hash <- get "narHash"
         unless (validRevision rev hash) $
             Left (".tack/pins.lock.json needs a revision and SHA-256 content hash for " <> pin.name <> ". Check the lock against the repository history.")
+        let params = parseQueryText (TE.encodeUtf8 (snd (T.breakOn "?" pin.url)))
+        case [v | ("rev",v) <- params] of
+            [] -> pure ()
+            [Just fixed] | T.toLower fixed == T.toLower rev -> pure ()
+            _ -> Left ("Pin " <> pin.name <> " has a conflicting rev in .tack/pins.toml and .tack/pins.lock.json. Check the intended commit, then run tack update for this pin.")
         pure pin{revision = Just rev, hash = Just hash, gitRef = string "ref" obj}
 
 readInput :: FilePath -> ExceptT Text IO BS.ByteString
@@ -387,8 +412,10 @@ readProjectLock pin root = do
     descend root components
 
 validRevision :: Text -> Text -> Bool
-validRevision rev hash =
-    T.length rev `elem` [40,64] && T.all isHexDigit rev && case T.stripPrefix "sha256-" hash of
+validRevision rev hash = T.length rev `elem` [40,64] && T.all isHexDigit rev && validHash hash
+
+validHash :: Text -> Bool
+validHash hash = case T.stripPrefix "sha256-" hash of
         Just encoded | T.length encoded == 44 ->
             case BAE.convertFromBase BAE.Base64 (TE.encodeUtf8 encoded) of
                 Right bytes -> BS.length bytes == 32

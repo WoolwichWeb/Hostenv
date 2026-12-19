@@ -40,6 +40,11 @@ if [[ $* == '--option flake-registry  flake prefetch --json --refresh -- git+htt
   dir=$d/project-inputs/$rev
   mkdir -p "$dir"
   marker=A
+  if [[ -e $d/missing-project-revision && $* == *'/fixture/acme__site.git?'* ]]; then
+    echo "Missing project object $rev <fixture> sign-in-admin"
+    echo 'Cannot inspect the locked tree.' >&2
+    exit 1
+  fi
   if [[ $* == *'/fixture/shop-data.git?'* || $* == *'/fixture/museum-data.git?'* ]]; then
     grep -Fq 'Authorization: Basic ' "$GIT_CONFIG_GLOBAL" || exit 1
     echo "$rev" >> "$d/data-reads"
@@ -298,7 +303,12 @@ if [[ "$*" == 'update -- fixture__new' ]]; then
   mv .tack/update.json .tack/pins.lock.json
 elif [[ "$*" == 'update -- acme__site' || "$*" == 'update -- manual__site' ]]; then
   if [[ -e $d/tack-auth && $3 == manual__site ]]; then
-    echo 'Failed to download the archive: auth: GitLab refused access' >&2; exit 1
+    echo 'Failed to download the archive: auth: GitLab refused access'
+    echo 'tack: 1 pin(s) failed to update' >&2; exit 1
+  fi
+  if [[ -e $d/tack-limited && $3 == manual__site ]]; then
+    echo 'manual__site: rate limited: GitLab'
+    echo 'tack: 1 pin(s) failed to update' >&2; exit 1
   fi
   if [[ -e "$d/plan-failure" && $3 == manual__site ]]; then
     echo 'Could not read the manual project in the fixture.' >&2; exit 1
@@ -477,8 +487,10 @@ const server = https.createServer({
         fs.appendFileSync(dir + '/oauth-refreshes', serial + '\n');
         fs.writeFileSync(refreshPath, refresh);
         fs.writeFileSync(dir + '/oauth-current-access', access);
-        return res.writeHead(200, { 'Content-Type': 'application/json' })
+        const reply = () => res.writeHead(200, { 'Content-Type': 'application/json' })
           .end(JSON.stringify({ access_token: access, refresh_token: refresh, expires_in: 7200 }));
+        if (fs.existsSync(dir + '/slow-renewal')) return setTimeout(reply, 11000);
+        return reply();
       }
       const code = fields.get('code');
       if (!['admin', 'user', 'renewed', 'renamed', 'reused', 'after-expiry', 'renewed-user'].includes(code)) return res.writeHead(400).end();
@@ -928,11 +940,17 @@ touch "$scratch/hold"
 signature=$(printf '%s' '{ "test": 1 }' | openssl dgst -sha256 -hmac db-token -hex)
 delivery 202 "$address" -H 'Content-Type: application/json' -H "X-Hub-Signature-256: sha256=${signature##* }"
 wait_for deployments 1
+[[ $(http --cookie hostenv_session=admin http://localhost/ui/deployments) == 200 ]] &&
+  ! grep -Fq 'Project acme/site is queued.' "$scratch/response" ||
+  fail "The active project appeared a second time as queued."
 [[ $(db -c "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND state = 'idle in transaction'") == 0 ]] ||
   fail "The worker held an open transaction during deployment."
 token_delivery 202 "$address" db-token
 token_delivery 202 "$address" db-token
 [[ $(db -c 'SELECT generation FROM webhook_events') == 3 ]] || fail "Deliveries during deployment did not coalesce."
+[[ $(http --cookie hostenv_session=admin http://localhost/ui/deployments) == 200 &&
+   $(grep -oF 'Project acme/site is queued.' "$scratch/response" | wc -l) == 1 ]] ||
+  fail "The deployment overview lost the newer pushes or counted them twice."
 rm "$scratch/hold"
 wait_for queue_empty
 deployments 2 || fail "The worker should make one follow-up deployment."
@@ -984,6 +1002,13 @@ wait_for queued_for_retry
 [[ $(db -c "SELECT available_at='infinity' AND NOT waiting_for_access AND failure_details LIKE '%pins.lock.json%manual__site%' FROM webhook_events") == t ]] ||
   fail "A malformed project hash should identify the affected lock and wait for correction."
 cp "$scratch/valid-contents" "$scratch/lock-content"
+touch "$scratch/tack-limited"
+db -c 'UPDATE webhook_events SET available_at=now()'
+wait_for queued_for_retry
+[[ $(db -c "SELECT isfinite(available_at) AND NOT waiting_for_access AND
+     failure LIKE '%rate limited: GitLab%tack: 1 pin(s) failed to update%' FROM webhook_events") == t ]] ||
+  fail "The worker missed Tack's rate limit on stdout, discarded stderr or failed to schedule a retry."
+rm "$scratch/tack-limited"
 touch "$scratch/tack-auth"
 db -c 'UPDATE webhook_events SET available_at=now()'
 wait_for queued_for_retry

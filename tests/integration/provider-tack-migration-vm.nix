@@ -203,12 +203,22 @@ let
   gitlabFixture = pkgs.writeText "provider-gitlab-fixture.py" ''
     import base64
     import http.server
+    import json
     import os
     import ssl
     import subprocess
 
     class GitLab(http.server.BaseHTTPRequestHandler):
         def serve_git(self):
+            if self.path == "/api/v4/projects/example%2Ftest-data" and self.headers.get("Authorization") == "Bearer fixture-provider-token":
+                data = json.dumps({"id": 72, "name": "Data", "path_with_namespace": "example/test-data",
+                                   "http_url_to_repo": "https://gitlab.test/example/test-data.git"}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
             declarations = self.path.startswith("/example/declarations.git/")
             expected = None if declarations else "Basic " + base64.b64encode(b"oauth2:fixture-provider-token").decode()
             if self.headers.get("Authorization") != expected:
@@ -322,6 +332,7 @@ pkgs.testers.runNixOSTest {
     };
     systemd.services.provider-fixture = {
       environment.GIT_SSL_CAINFO = "/root/gitlab.crt";
+      environment.SSL_CERT_FILE = "/root/gitlab.crt";
       after = [ "postgresql.service" ];
       path = [
         pkgs.jq
@@ -507,9 +518,42 @@ pkgs.testers.runNixOSTest {
         echo 'The access review treated local files as a repository.' >&2
         exit 1
       fi
+      # The project's main branch names a second environment. Only the
+      # generated environment pin reveals its private data repository.
+      cd /root/projects/site
+      git branch original main
+      echo '{ environments.main.enable = true; environments.testing.enable = true; }' > .hostenv/hostenv.nix
+      git commit -qam 'Declare the testing environment.'
+      git switch -qc testing
+      jq -n '{root:"root",version:7,nodes:{root:{inputs:{testData:"data"}},
+        data:{flake:false,locked:{type:"git",url:"https://gitlab.test/example/test-data.git",
+          rev:("a"*40),narHash:("sha256-"+("A"*43)+"=")}}}}' > .hostenv/flake.lock
+      git add .hostenv/flake.lock
+      git commit -qm 'Use a private input in testing only.'
       curl --fail --silent --unix-socket "$socket" -b hostenv_session=admin -d csrf=fixture-csrf "$url"
     """)
     migration_page = "curl --fail --silent --unix-socket /run/hostenv-provider.sock -b hostenv_session=admin http://localhost/ui/migration"
+    blocked = controller.wait_until_succeeds(
+      migration_page + " | grep -E 'Commit and push|Could not complete the Tack migration'",
+      timeout=timedelta(seconds=210),
+    )
+    if "example/test-data" not in blocked:
+      print(controller.succeed(migration_page))
+      raise Exception("The migration did not identify the private dependency of the testing environment.")
+    controller.succeed("""
+      set -eu
+      socket=/run/hostenv-provider.sock
+      curl --fail --silent --unix-socket "$socket" -b hostenv_session=admin http://localhost/ui/repository-access?migration > /root/retry-review.html
+      grep -Fq 'example/test-data' /root/retry-review.html &&
+        grep -Fq '.testData' /root/retry-review.html &&
+        grep -Fq 'name="use" value=' /root/retry-review.html || { cat /root/retry-review.html; exit 1; }
+      test ! -e /root/provider/.tack
+      # Restore the original branch for the native and Tack plan comparison.
+      cd /root/projects/site
+      git branch -f main original
+      git switch -q main
+      curl --fail --silent --unix-socket "$socket" -b hostenv_session=admin -d csrf=fixture-csrf http://localhost/ui/migration
+    """)
     try:
       preview = controller.wait_until_succeeds(
         migration_page + " | grep -E 'Commit and push|Could not complete the Tack migration'",

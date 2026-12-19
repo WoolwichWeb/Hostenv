@@ -72,6 +72,31 @@ repositoryInventory = do
             KM.insert "$declared" (A.toJSON (Map.fromList (("vendor","path:./vendor") : [(p.name,p.url) | p <- pins]))) lock
     expect "A locked local tree needs no repository permission" (Right parsed) (Sources.inventory local plan (localLock "../vendor"))
     held "vendor" (Sources.inventory local plan (localLock "../other"))
+    let channel = "https://channels.nixos.org/nixos-unstable/nixexprs.tar.xz"
+        archive = "[inputs.infrastructure.channel]\ntype='fetch'\nurl='" <> channel <> "'"
+        archiveLock declared kind url hash = KM.fromList
+            [ ("$declared",A.object ["channel" A..= A.String declared])
+            , ("channel",A.object ["type" A..= A.String kind,"url" A..= A.String url,"narHash" A..= A.String hash]) ]
+        sha = "sha256-" <> T.replicate 43 "A" <> "="
+        checkArchive = Sources.inventory archive KM.empty
+    expect "Tack can update a channel without a read permission" (Right ([],["channel"])) (Sources.declarationSet archive KM.empty)
+    expect "Public channel without a Git revision" (Right []) (checkArchive (archiveLock channel "tarball" channel sha))
+    expect "Public channel with an immutable URL" (Right []) $
+        checkArchive (archiveLock channel "tarball" "https://releases.nixos.org/example/nixexprs.tar.xz" sha)
+    held "channel" (checkArchive (archiveLock "https://example.org/other.tar" "tarball" channel sha))
+    held "channel" (checkArchive (archiveLock channel "git" channel sha))
+    held "channel" (checkArchive (archiveLock channel "tarball" "file:///other" sha))
+    held "channel" (checkArchive (archiveLock channel "tarball" channel "bad hash"))
+    let rev = T.replicate 40 "a"
+        fixed suffix = let url = "github:example/public?" <> suffix
+                           declaration = "[inputs.infrastructure.lib]\nurl='" <> url <> "'"
+                           entry = A.object ["type" A..= A.String "github","owner" A..= A.String "example",
+                                             "repo" A..= A.String "public","narHash" A..= sha,"rev" A..= rev]
+                       in Sources.inventory declaration KM.empty (KM.fromList
+                            [("$declared",A.object ["lib" A..= url]),("lib",entry)])
+    expect "Matching declared and locked revisions" (Right [Just rev]) (map (.revision) <$> fixed ("rev=" <> rev))
+    forM_ ["rev=" <> T.replicate 40 "b","ref=main&rev=" <> T.replicate 40 "b","rev=","rev=" <> rev <> "&rev=" <> rev] $ \query ->
+        held ".tack/pins.toml and .tack/pins.lock.json" (fixed query)
     let extra = T.replace "[inputs.env-two]" "follows.extra='private'\n[inputs.env-two]" manifest
             <> "[inputs.infrastructure.private]\nurl='gitlab:example/testing'\n"
             <> "[inputs.provider.shared]\nurl='gitlab:example/shared'\nfollows.lib='library'\n"

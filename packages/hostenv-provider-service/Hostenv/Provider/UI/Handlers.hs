@@ -26,7 +26,8 @@ import Data.Maybe (isJust)
 import Lucid (h1_, p_, toHtml, a_, href_, class_, div_)
 import qualified Hostenv.Provider.RepositoryAccess as Access
 import Hostenv.Provider.UI.Layout (adminPage)
-import Hostenv.Provider.UI.Permissions (AccessMode(..), accessReview, approvalImpact, needsReview)
+import Hostenv.Provider.UI.Permissions (AccessMode(..), accessReview, approvalImpact, needsReview, diagnostic)
+import Hostenv.Provider.Sources (address)
 import qualified Data.ByteString.Char8 as BSC
 import qualified Data.ByteString.Lazy as BL
 import Data.Time.Clock.POSIX (getPOSIXTime)
@@ -129,6 +130,13 @@ handleRepositoryAccess cfg migration req respond = do
     Nothing -> respondRedirect respond cfg "/login"
     Just sess
       | sess.sessionUser.userRole /= "admin" -> respondHtml respond status403 (accessDeniedPage cfg)
+      | Wai.requestMethod req == methodGet, Just (Just key) <- lookup "saved" (Wai.queryString req) -> do
+          result <- runExceptT (inspect sess)
+          case result of
+            Right review | e:_ <- [entry | entry <- review.entries, isJust entry.grant,
+                                      TE.encodeUtf8 (Access.scope entry.repo entry.use) == key],
+                           Just why <- e.problem -> incomplete (Just (address e.repo)) why
+            _ -> respondRedirect respond cfg ("/repository-access" <> suffix)
       | Wai.requestMethod req == methodGet -> display sess status200 ([] :: [Text])
       | otherwise -> do
           params <- parseForm <$> strictRequestBody req
@@ -141,33 +149,38 @@ handleRepositoryAccess cfg migration req respond = do
               allowed <- liftIO (withDb cfg repositoryChangesAllowed)
               when (not allowed) (throwE queuePausedMessage)
               current <- inspect sess
-              errors <- Access.submit cfg sess current mode (maybe "" id (lookupParam "version" params)) selected remove
+              saved <- Access.submit cfg sess current mode (maybe "" id (lookupParam "version" params)) selected remove
               -- Only a fresh review can authorise newly discovered inputs.
               -- Keep unrelated pending uses out of a single decision.
               let uses Access.Review{Access.entries=entries} =
                     [Access.scope e.repo e.use | e <- entries, not e.anonymous, e.grant == Nothing]
-              more <- liftIO $ runExceptT $ if migrating || remove /= Nothing || not (null errors)
-                then pure []
-                else filter (`notElem` uses current) . uses <$> inspect sess
-              pure (errors,more)
+              let repeatCheck = not migrating && not (null saved.restored)
+              next <- liftIO $ runExceptT $ if not repeatCheck || not (null saved.errors)
+                then pure (afterDecision remove [])
+                else do
+                  updated <- inspect sess
+                  -- An inspection can succeed for the provider but fail to
+                  -- read a project's own lock. Keep the permission in place.
+                  let incompleteUses = [key | e <- updated.entries, isJust e.problem, isJust e.grant,
+                                              let key = Access.scope e.repo e.use, setup || key `elem` saved.restored]
+                  pure $ case incompleteUses of
+                    key:_ -> "/repository-access" <> suffix <> (if T.null suffix then "?" else "&") <> "saved=" <> key
+                    [] -> afterDecision remove (filter (`notElem` uses current) (uses updated))
+              pure (repeatCheck,saved.errors,next)
+            -- A failed selection or a later discovery error does not roll
+            -- back a successful grant. Check outside the checkout lock.
+            when (case result of Right (check,_,_) -> check; _ -> False) $
+              void (checkForUpdates cfg Manual)
             case result of
               Left reason -> display sess status409 [reason]
-              Right (_,Left reason) ->
-                respondHtmlWithHeaders respond status200 [("Cache-Control","no-store")] $
-                  adminPage cfg "/repository-access" "Repository access saved" $ do
-                    h1_ "Repository access saved"
-                    p_ "Waiting deployments may have resumed. Hostenv could not check for further inputs."
-                    p_ [class_ "alert"] (toHtml reason)
-                    p_ "Check the saved permissions before granting any further access."
-                    a_ [href_ (uiPath cfg ("/repository-access" <> overview))] "Review repository access"
-              Right (errors,Right more) -> do
-                when (null errors && remove == Nothing && not migrating) $ void (checkForUpdates cfg Manual)
+              Right (_,_,Left reason) -> incomplete Nothing reason
+              Right (check,errors,Right next) -> do
                 case (errors,migration) of
                   ([],Just (job,_)) | migrating -> do
                     void (prepareChange cfg TackMigration job)
                     respondRedirect respond cfg "/migration"
-                  ([],_) -> respondRedirect respond cfg (afterDecision remove more)
-                  _ -> display sess status409 errors
+                  ([],_) -> respondRedirect respond cfg next
+                  _ -> display sess status409 (["Hostenv saved the permissions it could confirm." | check] <> errors)
   where
     flag key = any ((== key) . fst) (Wai.queryString req)
     migrating = case migration of Just _ -> True; Nothing -> False
@@ -206,11 +219,24 @@ handleRepositoryAccess cfg migration req respond = do
       | otherwise = "/repository-access" <> overview
     inspect sess | branch = reviewBranch cfg (\dir -> Access.review cfg sess dir False)
                  | otherwise = Access.review cfg sess (appWorkDir cfg) migrating
+    incomplete repo reason =
+      respondHtmlWithHeaders respond status200 [("Cache-Control","no-store")] $
+        adminPage cfg "/repository-access" "Repository access saved" $ div_ [class_ "narrow"] $ do
+          h1_ "Repository access saved"
+          case repo of
+            Nothing -> p_ "Hostenv could not check for further inputs."
+            Just name -> p_ $ toHtml ("Hostenv couldn’t check which other repositories " <> name <> " needs." :: Text)
+          p_ [class_ "alert"] (toHtml (T.takeWhile (/= '\n') reason))
+          p_ "After fixing the problem, refresh the review. You don’t need to grant the same access again."
+          a_ [href_ (uiPath cfg ("/repository-access" <> suffix))] "Refresh review"
+          diagnostic reason
     display sess status errors = do
       result <- runExceptT (inspect sess)
       (projects,impact) <- withDb cfg $ \db -> (,) <$> loadProjects db <*> approvalImpact db
       respondHtmlWithHeaders respond status [("Cache-Control","no-store")] $ adminPage cfg "/repository-access" "Repository access" $ do
-        forM_ errors $ \reason -> p_ [class_ "alert"] (toHtml reason)
+        forM_ errors $ \reason -> do
+          p_ [class_ "alert"] (toHtml (T.takeWhile (/= '\n') reason))
+          diagnostic reason
         when (flag "new") $ p_ [class_ "panel"] "The project declares further inputs. Review the additional permissions separately."
         let decision = case (result,target) of
               (Right review,Just key) -> case [e | e <- review.entries, Access.scope e.repo e.use == key] of

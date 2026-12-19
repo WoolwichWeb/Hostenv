@@ -5,6 +5,52 @@ led to a [revised design](provider-service-usability.md). The results
 below distinguish the running service from the
 [interactive mock-up](provider-service-usability.html).
 
+## Review follow-up, 18 December 2026
+
+**1d.10 remains open.** The checks below used the running service with
+test data. An administrator unfamiliar with Hostenv still needs to try
+the [unaided exercise](provider-service-usability.md#acceptance-tests).
+
+The base revision was `9c6ef7d7a839c5e5590e75812adb86b28071ce09`.
+The SHA-256 of `git diff --binary --diff-algorithm=histogram HEAD`,
+excluding this assessment, was
+`10b512c2a246541b17ba41219aa7ea233bf5b7761951d104d99fe8e955326c0b`.
+
+- **1d.01, 1d.08 and 1d.11.** The inventory rejected a fixed `?rev=`
+  that disagreed with Tack's lock. The packaged Tack followed a local
+  HTTPS redirect to a versioned archive. Hostenv accepted the lock and
+  Nix read the contents without a repository permission. A simulated
+  Tack failure reported the affected pin on standard output and a
+  summary on standard error. The worker scheduled a retry for a rate
+  limit and asked for review when access was refused. In the migration
+  VM, only the testing environment used a private input. The next
+  review offered its permission while the checkout was still unchanged.
+- **1d.02, 1d.03 and 1d.04.** Simulated GitLab replaced a public project
+  at the same path. Hostenv showed automatic updates as off and offered
+  a new registration. In a separate test, approving the server settings
+  cleared the blocked check even though GitLab refused another project.
+  Offline copies of provider revisions `d7699ac` and `2d6d662` used the
+  local Hostenv implementation. Both servers went from three keys to
+  four when a sample key was added to the provider settings, with
+  `generated/plan.json` unchanged.
+- **1d.07.** The simulated GitLab server rotated the connection tokens
+  and delayed its response for eleven seconds. The worker saved the
+  replacement once and completed the pending approval.
+- **1d.08 and 1d.10.** Chromium checked the screens at widths of 320,
+  947 and 1,347 CSS pixels. When a project revision was missing, the
+  result confirmed the saved permission and gave a recovery step.
+  The keyboard opened the redacted diagnostic. Reloading the page did
+  not repeat the approval. Deployments showed the queued project and
+  the project waiting for SSH access above the previous success.
+
+Both Cabal suites and the ten selected Nix checks in the
+[earlier review](#review-of-the-revised-criteria-18-december-2026)
+passed on x86_64 Linux. Nix reused some cached results. The webhook
+queue, including Chromium, the Tack migration VM and both service
+handover VMs ran afresh and passed. The provider checkout and its
+Hostenv pin were left alone. These checks did not repeat the live
+GitLab sign-in or deploy to either server.
+
 ## Task screens, 18 December 2026
 
 **1d.10 remains open.** No new administrator took part in this check.

@@ -64,7 +64,7 @@ let
     };
     provider = {
       hostenvHostname = "hosting.example.test";
-      deployPublicKeys = [ "default key" ];
+      deployPublicKeys = [ "new key" ];
       nodeSystems = { one = system; two = system; };
       nodeFor.default = "one";
       nodeSshPorts.two = 2202;
@@ -122,7 +122,7 @@ let
 in
 assert lib.assertMsg (
   keys.nodes.one.provider.deployPublicKeys == [ "restricted key" ]
-  && keys.nodes.two.provider.deployPublicKeys == [ "default key" ]
+  && keys.nodes.two.provider.deployPublicKeys == [ "new key" ]
   && keys.nodeConnections.one.hostname == "special.example.test"
   && keys.nodeConnections.two.sshOpts == [ "-p" "2202" ]
 ) "Check the server key overrides and SSH destinations independently of private projects.";

@@ -243,6 +243,7 @@ prepareSchema cfg initialise = withDb cfg $ \conn -> withTransaction conn $ do
         , "ALTER TABLE provider_branch_deployment ADD COLUMN IF NOT EXISTS waiting_for_cleanup BOOLEAN NOT NULL DEFAULT false;"
         , "ALTER TABLE webhook_events ADD COLUMN IF NOT EXISTS failure TEXT, ADD COLUMN IF NOT EXISTS failure_details TEXT;"
         , "CREATE TABLE IF NOT EXISTS provider_project_deployment (singleton BOOLEAN PRIMARY KEY CHECK (singleton), event_id BIGINT NOT NULL, status TEXT NOT NULL, details TEXT NOT NULL DEFAULT '');"
+        , "ALTER TABLE provider_project_deployment ADD COLUMN IF NOT EXISTS generation BIGINT;"
         , "CREATE TABLE IF NOT EXISTS provider_project_manual_notice (event_id BIGINT NOT NULL, generation BIGINT NOT NULL, project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE, details TEXT NOT NULL, PRIMARY KEY (event_id, generation));"
         ]
   forM_ migrations (execute_ conn)

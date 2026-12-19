@@ -625,7 +625,14 @@ in
       };
     deploymentKeys =
       let
-        plan = builtins.fromJSON (builtins.readFile (inputs.self.outPath + "/generated/plan.json"));
+        saved = builtins.fromJSON (builtins.readFile (inputs.self.outPath + "/generated/plan.json"));
+        # The provider may have changed its keys since the last plan.
+        # Keep the planned users and environments for node overrides.
+        plan = saved // {
+          nodes = lib.mapAttrs (_: node: node // {
+            provider = (node.provider or { }) // { inherit (config.provider) deployPublicKeys; };
+          }) saved.nodes;
+        };
         settings = config.flake.lib.provider.nodeSettings plan;
         inherit (inputs) nixpkgs;
         systems = lib.unique (builtins.attrValues settings.nodeSystems);

@@ -41,7 +41,8 @@ import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..), appWorkDi
 import Hostenv.Provider.HostKeys (Connection(..), proposalConnections)
 import Hostenv.Provider.DB (recordProviderPush, withDb)
 import Hostenv.Provider.Repo (providerContext)
-import Hostenv.Provider.RepositoryAccess (migrateSources)
+import Hostenv.Provider.RepositoryAccess (migrateSources, prepareSources)
+import Hostenv.Provider.ProjectUpdates (UpdatePins)
 import Hostenv.Provider.Util (serviceFailure, trySynchronous)
 import qualified Hostenv.Provider.Operation as Core
 import qualified Hostenv.Provider.Decision as D
@@ -279,8 +280,8 @@ prepareCheckout cfg change = runWork $ do
   provider <- io (providerContext cfg)
   result <- case change of
     TackMigration -> do
-      warnings <- migrateToTack cfg candidate
-      _ <- generatePlan provider candidate
+      (warnings,update) <- migrateToTack cfg candidate
+      _ <- generatePlan (Core.withSources (prepareSources cfg) update provider) candidate
       pure (Right warnings)
     DeploymentKey key -> do
       worktreeRoot <- io (canonicalizePath worktree)
@@ -298,7 +299,7 @@ prepareCheckout cfg change = runWork $ do
       prepared <- io getCurrentTime
       pure (Right (Preview tree diff (upstream.remote <> " " <> upstream.ref) warnings prepared))
 
-migrateToTack :: AppConfig -> FilePath -> Work [Text]
+migrateToTack :: AppConfig -> FilePath -> Work ([Text], UpdatePins)
 migrateToTack cfg candidate = do
   (result, messages) <- io (Migration.migrate False False candidate)
   mapM_ logStep messages
@@ -306,10 +307,10 @@ migrateToTack cfg candidate = do
   let warnings = imported.migrationWarnings
   mapM_ (logStep . ("Warning. " <>)) warnings
   logStep "Locking the Tack pins."
-  io (runExceptT (migrateSources cfg candidate)) >>= either throwE pure
+  update <- io (runExceptT (migrateSources cfg candidate)) >>= either throwE pure
   gitLogged candidate ["rm", "--ignore-unmatch", "--", "flake.lock"]
   gitLogged candidate ["add", "-A", "--", "flake.nix", ".tack"]
-  pure warnings
+  pure (warnings,update)
 
 publishCheckout :: AppConfig -> Change -> Text -> IO (Either Text [Text], Text)
 publishCheckout cfg change reviewedTree = runWork $ do

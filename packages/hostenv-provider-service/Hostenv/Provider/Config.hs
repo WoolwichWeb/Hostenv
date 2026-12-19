@@ -53,6 +53,7 @@ data AppConfig = AppConfig
   , appGitConfigPath :: FilePath
   , appGitCredentialsPath :: FilePath
   , appHttpManager :: Maybe Manager
+  , appRequestRenewal :: Maybe (Int -> IO (Either (Bool,Text) ()))
   , appWorkerGenerationFile :: Maybe FilePath
   , appHandoffReservationFile :: Maybe FilePath
   , appHandoffTicketFile :: Maybe FilePath
@@ -235,6 +236,7 @@ loadServiceConfig loadSecrets configPath = runExceptT $ do
       , appGitConfigPath = gitConfigPath
       , appGitCredentialsPath = gitCredentialsPath
       , appHttpManager = manager
+      , appRequestRenewal = Nothing
       , appWorkerGenerationFile = providerCfg.workerGenerationFile
       , appHandoffReservationFile = providerCfg.handoffReservationFile
       , appHandoffTicketFile = providerCfg.handoffTicketFile

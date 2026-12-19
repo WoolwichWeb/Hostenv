@@ -43,6 +43,7 @@ library
     hnix,
     memory,
     http-types,
+    network-uri,
     process,
     regex-tdfa >= 1.3.2,
     text,

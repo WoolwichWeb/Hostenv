@@ -209,6 +209,24 @@ userGitlabConnection cfg conn user host = do
 -- GitLab replaces both tokens on refresh. Lock the connection so concurrent
 -- requests reuse the replacement, and share the queue lock with the handoff.
 accessGitlabConnection :: AppConfig -> Connection -> Int -> IO (Either (Bool, Text) Text)
+-- A disposable check may be killed at any time. Ask the worker to renew
+-- an expiring connection, then read the committed replacement from the DB.
+accessGitlabConnection cfg conn ident | Just renew <- cfg.appRequestRenewal = do
+  let current = query conn
+        "SELECT token FROM gitlab_tokens WHERE id=? AND project_id IS NULL \
+        \AND (expires_at IS NULL OR expires_at > clock_timestamp() + interval '30 seconds')" (Only ident)
+  rows <- current
+  case rows of
+    [Only token] -> pure (Right token)
+    _ -> do
+      result <- renew ident
+      case result of
+        Left problem -> pure (Left problem)
+        Right () -> do
+          updated <- current
+          pure $ case updated of
+            [Only token] -> Right token
+            _ -> Left (True,"The GitLab connection changed during renewal. Try the check again.")
 accessGitlabConnection cfg conn ident = withTransaction conn $ do
   _ <- lockQueueState conn
   rows <- query conn

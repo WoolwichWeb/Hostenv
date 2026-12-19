@@ -162,6 +162,10 @@ supports grouping related information. A [study of disclosure designs](https://a
 found that layout changes did not consistently improve understanding.
 [Research on permission awareness](https://florian-alt.org/papers/winterhalter2026soups/)
 supports making current permissions easy to inspect.
+[Department for Education research on task visibility](https://design-histories.education.gov.uk/trs-console/iterating-task-visibility-and-management-designs)
+informs the distinction between queued work, work on hold and past results.
+The [GOV.UK guidance on details](https://design-system.service.gov.uk/components/details/)
+supports keeping recovery steps visible and offering command output on request.
 [GOV.UK guidance on notifications](https://design-system.service.gov.uk/components/notification-banner/)
 and [W3C guidance on status messages](https://www.w3.org/WAI/WCAG22/Understanding/status-messages.html)
 inform the warning and progress requirements. The Hostenv exercise tests

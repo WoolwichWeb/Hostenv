@@ -1,7 +1,7 @@
 {-# LANGUAGE OverloadedRecordDot, OverloadedStrings, NoFieldSelectors, PackageImports #-}
 
 module Hostenv.Provider.RepositoryAccess
-  ( SourceFailure(..), Review(..), Entry(..), Grant(..), review, summary, submit, label, identifier, scope
+  ( SourceFailure(..), Review(..), Entry(..), Grant(..), Submission(..), review, summary, submit, label, identifier, scope
   , approveNewProject, registrationUpdate, deliveryUpdate, prepareSources, claimRetry, retryDue, retryMigration, fetchSources, fetchKeys, updateSources, migrateSources, migrationPins
   ) where
 
@@ -113,12 +113,12 @@ type ReadAccess = ExceptT (Bool,Text) IO
 denied :: Text -> ReadAccess a
 denied reason = throwE (False,reason)
 
--- Git and Nix report transport errors on stderr. A missing object, a
+-- Classify the combined Git, Nix or Tack diagnostic. A missing object, a
 -- rejected credential or an unknown failure needs review.
 classify :: Text -> (Bool,Text)
 classify detail = (any (`T.isInfixOf` detail) transient,detail)
   where
-    transient = ["Could not resolve host","Failed to connect","Connection timed out","Connection refused"]
+    transient = ["Could not resolve host","Failed to connect","Connection timed out","Connection refused","rate limited:"]
       <> [prefix <> status | prefix <- ["HTTP ","HTTP error ","error: ","HTTP status "],
                              status <- ["429","500","502","503","504"]]
 
@@ -232,13 +232,24 @@ reviewInputs inspect cfg sess directory migration = do
                            else pure (filter isProjectSource base)
   discovered <- forM projects $ \pin -> do
     cached <- readDescriptions cfg (digest pin)
+    let problemKey = "discovery:" <> digest pin
     case cached of
       Just deps -> pure (pin,Right deps)
-      Nothing | not inspect -> pure (pin,Right [])
+      -- Projects can report an unfinished check without downloading the
+      -- source again. A successful inspection takes precedence above.
+      Nothing | not inspect -> do
+        failed <- readDescriptions cfg problemKey
+        pure (pin,case failed of
+          Just temporary -> Left (if temporary then Temporary else IncorrectPin,"")
+          Nothing -> Right [])
       Nothing -> do
         result <- liftIO $ runExceptT $ do
           downloads <- resolve cfg base [pin]
           fmap concat $ forM downloads $ \(p,token) -> inspectProject cfg p token
+        case result of
+          Left (Temporary,_) -> liftIO (saveDescriptions cfg problemKey True)
+          Left (IncorrectPin,_) -> liftIO (saveDescriptions cfg problemKey False)
+          _ -> pure ()
         pure (pin,result)
   -- A project push may introduce a new input before the provider lock
   -- has been published. Include it only while that delivery is waiting.
@@ -269,22 +280,27 @@ reviewInputs inspect cfg sess directory migration = do
         outage = case probe of Left msg | fst (classify msg) -> Just msg; _ -> Nothing
     -- GitLab metadata identifies the proposed target. A successful metadata
     -- request alone never confirms that the connection can fetch it.
-    let metadata = "identity:" <> digest (repo,account)
-    proposed <- if public || isNothing account || null unapproved then pure (Right Nothing)
+    -- A public project's webhook still belongs to a specific GitLab ID.
+    -- Check it without borrowing a signed-in account for a public read.
+    let identityAccount = if public then Nothing else account
+        checkIdentity = supported && if public then any (.project) unapproved
+                                              else isJust account && not (null unapproved)
+        metadata = "identity:" <> digest (repo,identityAccount)
+    proposed <- if not checkIdentity then pure (Right Nothing)
       else if not inspect then fromMaybe (Right Nothing) <$> readDescriptions cfg metadata
       else liftIO $ do
-        result <- runExceptT (Just . fst <$> lookupProject cfg repo account)
+        result <- runExceptT (Just . fst <$> lookupProject cfg repo identityAccount)
         saveDescriptions cfg metadata result
         pure result
     let problem grant
           | probe == Right Nothing && isNothing grant = Just "Not checked yet"
           | Just msg <- outage = Just ("Could not check public access. Try again when the service recovers.\n" <> msg)
           | not (supported || public) = Just ("Hostenv cannot sign in to " <> host repo <> ". Check that the repository is public.")
-          | Left (_,reason) <- proposed = Just reason
+          | not public, Left (_,reason) <- proposed = Just reason
           | otherwise = Nothing
     pure [Entry repo use refs account grant (public && isNothing grant) (problem grant) (ownerOf pins use)
           (maybe (either (const Nothing) id proposed) (Just . (.projectId)) grant) Nothing (lookup (consumer use,ownerPath use) [((c,o),d) | (c,o,d) <- approvals])
-          (isJust outage || either fst (const False) proposed)
+          (isJust outage || (not public && either fst (const False) proposed))
           [(event,generation) | (event,generation,target) <- waiting, target == scope repo use ||
             any (\pin -> elem ((event,generation),pin) pendingPins) refs]
          | (use,refs) <- M.toList uses, let grant = known repo use]
@@ -307,9 +323,11 @@ reviewInputs inspect cfg sess directory migration = do
                       Right oid -> e{consumerId=oid}
                  | otherwise = e
       report :: Entry -> Entry
-      report e = case [(kind,why) | (pin,Left (kind,why)) <- discovered, elem pin e.pins,
-                                   case kind of NeedsPermission _ -> False; _ -> True] of
-        (kind,why):_ -> e{problem=Just why,retryDiscovery=case kind of Temporary -> True; _ -> False}
+      report e = case [(pin,kind,why) | (pin,Left (kind,why)) <- discovered,
+                                       pin.repo == e.repo, S.member e.use pin.uses,
+                                       e.anonymous || isJust e.grant, isNothing e.problem] of
+        (pin,IncorrectPin,why):_ -> e{problem=Just ("Check the pinned commit and flake.lock for " <> pin.name <> ".\n" <> why)}
+        (pin,Temporary,why):_ -> e{problem=Just ("Hostenv couldn’t read " <> pin.name <> ". Try again when the repository is available.\n" <> why),retryDiscovery=True}
         _ -> e
       entries = map (report . identify) raw
       version = digest (cfg.appRepository.url,cfg.appRepository.branch,revision,sess.sessionId,waiting,
@@ -329,7 +347,9 @@ decide entry remove = case (remove,entry.grant,entry.account) of
 stale :: Text
 stale = "Repository access has changed. Review the provider revision, repositories and account again."
 
-submit :: AppConfig -> SessionInfo -> Review -> Text -> Text -> [Text] -> Maybe Text -> Planning [Text]
+data Submission = Submission { restored :: [Text], errors :: [Text] }
+
+submit :: AppConfig -> SessionInfo -> Review -> Text -> Text -> [Text] -> Maybe Text -> Planning Submission
 submit cfg sess current mode = submitWithIdentity mode cfg sess current
 
 -- A new private project has no pin yet. The Add project form includes a
@@ -353,10 +373,10 @@ approveNewProject cfg sess version input gitHost project = do
           [Only value] -> pure value
           _ -> throwE "Sign in to GitLab again and review the new project."
         let entry = Entry repo use [] (Just key) Nothing False Nothing (Just repo) (Just project.glProjectId) (Just project.glProjectId) Nothing False []
-        errors <- submitWithIdentity "registration" cfg sess current{entries=[entry]} version [identifier entry] Nothing
-        unless (null errors) (throwE (T.unlines errors))
+        result <- submitWithIdentity "registration" cfg sess current{entries=[entry]} version [identifier entry] Nothing
+        unless (null result.errors) (throwE (T.unlines result.errors))
 
-submitWithIdentity :: Text -> AppConfig -> SessionInfo -> Review -> Text -> [Text] -> Maybe Text -> Planning [Text]
+submitWithIdentity :: Text -> AppConfig -> SessionInfo -> Review -> Text -> [Text] -> Maybe Text -> Planning Submission
 submitWithIdentity mode cfg sess current version selected remove = do
   let assignment :: Grant -> (Int,Int64,Text,Maybe Int64)
       assignment g = (g.connection,g.projectId,g.ownerAddress,g.ownerId)
@@ -382,6 +402,8 @@ submitWithIdentity mode cfg sess current version selected remove = do
             throwE (entry.retryDiscovery,fromMaybe "The consuming project has changed. Review access again." entry.problem)
         pure (Just (key,project))
     pure (old,result)
+  let restored = [scope e.repo e.use | (e,Right _) <- results, isNothing remove]
+      errors = [address e.repo <> " · " <> label e.use <> ". " <> reason | (e,Left (_,reason)) <- results]
   -- Recheck the session and every assignment after the network requests.
   ExceptT $ withDb cfg $ \db -> withTransaction db $ runExceptT $ do
     allowed <- liftIO (repositoryChangesAllowed db)
@@ -414,8 +436,8 @@ submitWithIdentity mode cfg sess current version selected remove = do
         Right (Just (key,project)) -> void $ execute db
           "INSERT INTO repository_permissions (provider_url,consumer,git_host,repo_path,consumer_repo,consumer_id,connection_id,repo_id,checked_at) VALUES (?,?,?,?,?,?,?,?,now())"
           (fields :. (key,project))
-    when (isNothing remove && any (either (const False) (const True) . snd) results) (liftIO (resume cfg db))
-  pure [address e.repo <> " · " <> label e.use <> ". " <> reason | (e,Left (_,reason)) <- results]
+    unless (null restored) (liftIO (resume cfg db))
+  pure (Submission restored errors)
 
 -- A grant remains bound to its original account during a recheck.
 checkGrant :: AppConfig -> Repository -> Use -> Maybe Repository -> Grant -> ReadAccess Text
@@ -492,7 +514,7 @@ retryDue cfg branchReview (Approval sid choice revision mode) = do
             [e] <- [e | e <- current.entries, isJust (reviewed e choice)], isNothing e.grant, not e.anonymous -> do
           completed <- runExceptT $ submit cfg sess current mode current.version [choice] Nothing
           case completed of
-            Right [] -> pure (isJust branchReview || all (ready e) current.entries)
+            Right (Submission _ []) -> pure (isJust branchReview || all (ready e) current.entries)
               where ready selected entry = entry.anonymous || isJust entry.grant || identifier selected == identifier entry
             Right _ -> pure False
             Left _ -> cancel
@@ -564,7 +586,7 @@ downloadFailure pin msg
       let target = case S.toList pin.uses of [use] -> scope pin.repo use; _ -> ""
       in (NeedsPermission target,detail <> "Review access to " <> address pin.repo <> ".\n" <> msg)
   | otherwise = (IncorrectPin,detail <> "Check the lock against the repository history.\n" <> msg)
-  where detail = pin.name <> " at " <> fromMaybe "" pin.revision <> ". "
+  where detail = pin.name <> maybe "" (" at " <>) pin.revision <> ". "
 
 inspectProject :: AppConfig -> Pin -> Maybe Text -> Download [Pin]
 inspectProject cfg pin token = do
@@ -635,8 +657,12 @@ registrationUpdate cfg sess input = do
     withExceptT sourceProblem (preparePins cfg locked `catchE` remember)
 
 updateSources :: AppConfig -> UpdatePins
-updateSources cfg directory candidate names = do
+updateSources cfg = updateWith cfg (const (pure ()))
+
+updateWith :: AppConfig -> ([Pin] -> IO ()) -> UpdatePins
+updateWith cfg remember directory candidate names = do
   locked <- refreshPins cfg directory candidate names
+  liftIO (remember locked)
   withExceptT sourceProblem (preparePins cfg locked)
 
 deliveryUpdate :: AppConfig -> Int64 -> Int64 -> Text -> UpdatePins
@@ -653,13 +679,13 @@ refreshPins cfg directory candidate names = do
   let invalid = E.Failure E.SourcePin
   (manifest,previous) <- withExceptT invalid (readDeclarations directory)
   let plan = if KM.null candidate then previous else candidate
-  (pins,local) <- either (throwE . invalid) pure (declarationSet manifest plan)
+  (pins,other) <- either (throwE . invalid) pure (declarationSet manifest plan)
   let selected = [p | p <- pins, elem p.name names]
-      trees = filter (`elem` names) local
-  unless (length selected + length trees == length names) $ throwE (invalid "Check the requested pins in .tack/pins.toml.")
+      remaining = filter (`elem` names) other
+  unless (length selected + length remaining == length names) $ throwE (invalid "Check the requested pins in .tack/pins.toml.")
   downloads <- withExceptT sourceProblem (resolve cfg pins selected)
   forM_ downloads $ \(pin,token) -> withExceptT (sourceProblem . downloadFailure pin) (Fetch.update directory pin token)
-  forM_ trees $ \name -> withExceptT invalid $ void (run directory "tack" ["update","--",T.unpack name])
+  forM_ remaining $ \name -> withExceptT invalid $ void (run directory "tack" ["update","--",T.unpack name])
   lock <- liftIO (A.eitherDecodeFileStrict' (directory </> ".tack/pins.lock.json"))
   parsed <- either (throwE . invalid . ("Could not read .tack/pins.lock.json. " <>) . T.pack) pure lock
   either (throwE . invalid) pure (inventory manifest plan parsed)
@@ -667,11 +693,14 @@ refreshPins cfg directory candidate names = do
 migrationKey :: Text -> [Pin] -> Text
 migrationKey revision pins = "migration:" <> digest (revision,pins)
 
-migrateSources :: AppConfig -> FilePath -> Planning ()
+migrateSources :: AppConfig -> FilePath -> Planning UpdatePins
 migrateSources cfg directory = do
   (manifest,plan) <- readDeclarations directory
-  (pins,local) <- either throwE pure (declarationSet manifest plan)
+  (pins,other) <- either throwE pure (declarationSet manifest plan)
   revision <- T.strip <$> run directory "git" ["rev-parse","HEAD"]
-  locked <- withExceptT E.problemText (refreshPins cfg directory plan (map (.name) pins <> local))
-  liftIO (saveDescriptions cfg (migrationKey revision pins) (filter isProjectSource locked))
-  withExceptT (E.problemText . sourceProblem) (preparePins cfg locked)
+  -- Planning may add environment pins before it stops for a permission.
+  -- The next review still starts from the original, unmigrated checkout.
+  let remember = saveDescriptions cfg (migrationKey revision pins) . filter isProjectSource
+      update = updateWith cfg remember
+  withExceptT E.problemText (update directory plan (map (.name) pins <> other))
+  pure update

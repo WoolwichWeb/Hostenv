@@ -32,6 +32,7 @@ in
           "bytestring"
           "hnix"
           "http-types"
+          "network-uri"
           "optparse-applicative"
           "regex-tdfa"
           "temporary"

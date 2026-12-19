@@ -159,7 +159,9 @@ To approve several uses together, choose **Review all repositories**.
    **Show repositories** lists all the repositories,
    including shared libraries and server settings. It shows which
    projects use each repository and the revisions recorded in their
-   lock files. Public repositories need no approval.
+   lock files. Public repositories need no approval. Public HTTPS
+   archives with `type = "fetch"` have lock entries but no repository
+   permission to review.
 2. Leave the new uses selected or clear the ones you want to exclude.
    Select **Allow access**. Hostenv checks each selection with GitLab
    and saves the successful permissions, even if another check fails.
@@ -167,13 +169,19 @@ To approve several uses together, choose **Review all repositories**.
    inputs. Review these with the same account. For example, the shop
    may need `example/shop-data` for `myProjectDep` in both production
    and test. Approve the shop's use once for both revisions.
+   If Hostenv saves access but cannot check the project's inputs,
+   open **Show technical details** for the revision and the original
+   error. Check the commit and the project's `flake.lock`, then choose
+   **Refresh review**. The permission you granted still applies.
 4. **Projects** shows the last recorded read access for each project.
    Open **Repository access** for a fresh review. Check **Automatic
    updates** separately. Select **Set up automatic updates** if you
    want GitLab pushes to trigger updates.
 
 If a GitLab project replaces another at the same path, the new project
-has a different ID. Hostenv shows **Off** for the replacement even if
+has a different ID. This also applies to public projects. If automatic
+updates show **Unconfirmed**, open **Repository access** to check the
+ID again. Hostenv shows **Off** for the replacement even if
 the previous project had a webhook. Choose **Set up updates for this
 project** and compare the new ID with the project ID in GitLab.
 **Create GitLab webhook** gives the new project its own address and
@@ -1173,3 +1181,11 @@ follows = { hostenv = "hostenv", nixpkgs = "app-nixpkgs", flake-parts = "flake-p
 Remove the migrated settings from `provider.generatedFlake`. Run
 `tack update` and the plan as described above, then check that the
 project and its environment pins use the expected dependencies.
+
+In this example, `?rev=COMMIT` fixes `app-nixpkgs` to one commit.
+When you run `tack update`, Tack records that commit in the `rev` field
+of `app-nixpkgs` in `.tack/pins.lock.json`. If the two values disagree,
+check the intended commit in `.tack/pins.toml`, run
+`tack update -- app-nixpkgs` and review the lock file changes.
+The website uses `?ref=main`, so its locked commit can stay the same
+while the branch moves on.

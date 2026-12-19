@@ -64,26 +64,46 @@ wait_for test ! -e "$(head -n1 "$scratch/probe-files")"
 [[ $(managed_db -c 'SELECT retry_at > now() FROM repository_approvals') == t ]] ||
   fail "The timed-out approval stayed at the front of the queue."
 rm "$scratch/probing" "$scratch/probe-files"
+# GitLab rotates the credential immediately but takes longer to reply
+# than a disposable check is allowed to run.
+printf 'fixture-refresh-0' > "$scratch/oauth-current-refresh"
+touch "$scratch/slow-renewal"
+managed_db -c "UPDATE gitlab_tokens SET expires_at=now() WHERE token='sign-in-admin'"
 managed_db -c 'UPDATE repository_approvals SET retry_at=now()'
 approval_saved() { [[ $(managed_db -c 'SELECT repo_id FROM repository_permissions') == 709 ]]; }
+wait_for test -s "$scratch/oauth-refreshes"
 wait_for approval_saved
 printf 'approval-checked\n' > "$scratch/worker-generation.next"
 mv "$scratch/worker-generation.next" "$scratch/worker-generation"
 wait "$worker_pid" || fail "The approval worker did not stop after the generation changed."
 worker_pid=
+[[ $(cat "$scratch/oauth-refreshes") == 1 &&
+   $(managed_db -c "SELECT refresh_token FROM gitlab_tokens WHERE token='fixture-access-1'") == fixture-refresh-1 ]] ||
+  fail "The slow response lost the replacement connection or renewed it twice."
+managed_db -c "UPDATE gitlab_tokens SET token='sign-in-admin',refresh_token='fixture-refresh-0' WHERE token='fixture-access-1'"
+rm "$scratch/slow-renewal" "$scratch/oauth-current-refresh" "$scratch/oauth-current-access" "$scratch/oauth-refreshes"
 read_access
 [[ $(managed_db -c 'SELECT count(*) FROM repository_approvals') == 0 &&
    $(review_access --data "$access_form&remove=${use_ids[0]}") == 302 ]] ||
   fail "The worker did not finish the original approval after GitLab recovered."
+touch "$scratch/private-settings"
+jq '.nodes[].provider.deployPublicKeys = ["ssh-ed25519 existing-operator"]' \
+  "$scratch/provider-origin/generated/plan.json" > "$scratch/access-plan"
+[[ $(http --cookie "hostenv_session=$admin_session" --data "csrf=$admin_csrf&action=check-repository&return=projects" http://localhost/ui/deployment) == 302 &&
+   $(managed_db -c "SELECT failure::text LIKE '%PermissionRequired%' FROM provider_repository_check") == t ]] ||
+  fail "The server configuration check did not stop for the settings permission."
 read_access
-selection="$access_form&use=${use_ids[0]}&use=${use_ids[1]}"
+settings_id=$(grep -o 'name="use" value="[^"]*\.727\."' "$scratch/response" | cut -d'"' -f4)
+selection="$access_form&use=${use_ids[0]}&use=${use_ids[1]}&use=$settings_id"
 touch "$scratch/hide-manual"
 [[ $(review_access --data "$selection") == 409 ]] && grep -Fq 'HTTP 404' "$scratch/response" &&
-  [[ $(managed_db -c "SELECT consumer || '/' || repo_id FROM repository_permissions") == acme__site/709 &&
+  [[ $(managed_db -c 'SELECT failure IS NULL AND success IS NOT NULL FROM provider_repository_check') == t &&
+     $(managed_db -c "SELECT string_agg(consumer || '/' || repo_id,',' ORDER BY repo_id) FROM repository_permissions") == acme__site/709,/727 &&
      $(managed_db -c 'SELECT count(*) FROM webhooks') == 0 &&
      $(review_access --data "$selection") == 409 ]] && grep -Fq 'Repository access has changed' "$scratch/response" ||
   fail "Check partial approval, the hidden repository and the stale approval form."
-rm "$scratch/hide-manual"
+rm "$scratch/hide-manual" "$scratch/private-settings" "$scratch/access-plan"
+managed_db -c 'DELETE FROM repository_permissions WHERE repo_id=727'
 read_access
 use_id=${use_ids[0]}
 touch "$scratch/access-outage"
@@ -172,6 +192,22 @@ write_declarations shop
 read_access
 ! grep -Fq 'fixture/shop · client__site' "$scratch/response" ||
   fail "The only shop should use its short repository name."
+managed_db -v host="$gitlab_host" <<'SQL'
+INSERT INTO projects (org,project,git_host,repo_id,repo_url,repo_path,flake_input,webhook_address)
+VALUES ('client','site',:'host',720,'https://'||:'host'||'/fixture/shop.git','fixture/shop','client__site','project-'||repeat('2',48));
+INSERT INTO webhooks(project_id,secret,webhook_id) SELECT id,'previous','820' FROM projects WHERE repo_id=720;
+SQL
+touch "$scratch/replace-shop"
+read_access
+[[ $(http --cookie "hostenv_session=$admin_session" http://localhost/ui) == 200 ]] &&
+  grep -Fq 'Set up updates for this project' "$scratch/response" &&
+  [[ $(http --cookie "hostenv_session=$admin_session" 'http://localhost/ui/register-project?pin=client__site') == 200 ]] &&
+  grep -Fq 'name="previous" value="720"' "$scratch/response" &&
+  grep -Fq 'name="replacement" value="721"' "$scratch/response" &&
+  [[ $(managed_db -c 'SELECT count(*) FROM repository_permissions') == 0 ]] ||
+  fail "The public replacement inherited its predecessor’s webhook or needed a read grant."
+rm "$scratch/replace-shop"
+managed_db -c 'DELETE FROM projects WHERE repo_id=720'
 cat >> "$manifest" <<EOF
 [inputs.projects.another__site]
 url = "git+https://$gitlab_host/fixture/shop.git"
@@ -275,6 +311,35 @@ publish_inputs() {
 }
 publish_inputs "Include both shop revisions."
 : > "$scratch/data-reads"
+(
+review_url=http://localhost/ui/repository-access?setup
+read_access
+choice=$(grep -o 'name="use" value="[^"]*"' "$scratch/response" | cut -d'"' -f4)
+touch "$scratch/missing-project-revision"
+check_diagnostic() {
+  grep -Fq '<details><summary>Show technical details</summary><pre>' "$scratch/response" &&
+    grep -Fq '&lt;fixture&gt; [redacted]' "$scratch/response" &&
+    grep -Fq 'Cannot inspect the locked tree.' "$scratch/response" &&
+    ! grep -Fq 'sign-in-admin' "$scratch/response"
+}
+saved_url=$(curl --silent --unix-socket "$scratch/service.sock" --output /dev/null --write-out '%{redirect_url}' \
+  --cookie "hostenv_session=$admin_session" --data "$access_form&use=$choice" "$review_url")
+[[ $saved_url == "$review_url&saved="* &&
+   $(http --cookie "hostenv_session=$admin_session" "$saved_url") == 200 &&
+   $(managed_db -c 'SELECT repo_id FROM repository_permissions') == 709 ]] &&
+  grep -Fq 'Repository access saved' "$scratch/response" &&
+  grep -Fq 'Refresh review' "$scratch/response" && check_diagnostic ||
+  fail "Setup skipped a missing revision after saving access or lost the redacted command output."
+[[ $(http --cookie "hostenv_session=$admin_session" http://localhost/ui) == 200 ]] &&
+  grep -Fq 'Check the pinned commit and flake.lock' "$scratch/response" &&
+  ! grep -Fq 'Missing project object' "$scratch/response" ||
+  fail "Projects lost the incomplete discovery check or exposed the command output."
+read_access
+check_diagnostic ||
+  fail "The detailed access review hid the original project discovery failure."
+rm "$scratch/missing-project-revision"
+managed_db -c 'DELETE FROM repository_permissions WHERE repo_id=709'
+)
 read_access
 choice=$(grep -o 'name="use" value="[^"]*"' "$scratch/response" | cut -d'"' -f4)
 ! grep -Fq 'shop-data' "$scratch/response" &&

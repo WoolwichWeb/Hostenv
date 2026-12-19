@@ -1,7 +1,7 @@
 {-# LANGUAGE OverloadedStrings, OverloadedRecordDot, NoFieldSelectors #-}
 
 module Hostenv.Provider.UI.Permissions
-  ( accessReview, AccessMode(..), approvalImpact, needsReview, needsSignIn, projectSummary
+  ( accessReview, AccessMode(..), approvalImpact, needsReview, needsSignIn, projectSummary, diagnostic
   ) where
 
 import Control.Monad (when, forM_, unless)
@@ -22,6 +22,10 @@ import Hostenv.Provider.Sources (Pin(..), Use(..), Repository, host, path, addre
 
 needsReview :: Review -> Bool
 needsReview r = any (\e -> missing e || isJust e.problem) r.entries
+
+diagnostic :: Text -> Html ()
+diagnostic reason = when (T.any (== '\n') (T.stripEnd reason)) $
+  details_ $ summary_ "Show technical details" >> pre_ (toHtml reason)
 
 missing :: Entry -> Bool
 missing e = isNothing e.grant && not e.anonymous
@@ -44,13 +48,14 @@ readable e = isNothing e.problem && (e.anonymous || case e.grant of
 selectable :: Entry -> Bool
 selectable e = missing e && isJust e.account && isJust e.sourceId && isNothing e.problem && isNothing e.pending
 
-data Updates = Enabled | PreviousProject | Off deriving Eq
+data Updates = Enabled | PreviousProject | UnknownProject | Off deriving Eq
 
 updates :: [(ProjectRow,Bool)] -> Entry -> Updates
 updates projects e = case [ (p.projectRepoId,active) | (p,active) <- projects,
     Project p.projectFlakeInput == e.use, p.projectRepoPath == path e.repo, p.projectGitHost == host e.repo ] of
   [(registered,active)]
     | Just current <- e.sourceId, current /= registered -> PreviousProject
+    | active && e.anonymous && isNothing e.sourceId -> UnknownProject
     | active -> Enabled
   _ -> Off
 
@@ -59,6 +64,9 @@ automaticUpdates cfg projects e
   | state == Enabled = do
       strong_ "Enabled"
       unless (readable e) $ span_ [class_ "note"] "GitLab can notify Hostenv. Updates will wait for read access."
+  | state == UnknownProject = do
+      strong_ "Unconfirmed"
+      span_ [class_ "note"] "Review repository access to check which GitLab project sends updates."
   | notElem (host e.repo) cfg.appGitlabHosts = "Unavailable"
   | otherwise = do
       strong_ "Off"
@@ -287,8 +295,10 @@ accessReview cfg sess suffix projects impact mode review = do
         forM_ pin.revision $ \rev -> " · " >> code_ (toHtml rev)
     problems :: Entry -> Html ()
     problems e = do
-      forM_ e.problem $ \why -> when (not (signInFailure e.problem) && status e /= T.takeWhile (/= '\n') why) $
-        p_ [class_ "alert"] (toHtml (T.takeWhile (/= '\n') why))
+      forM_ e.problem $ \why -> do
+        when (not (signInFailure e.problem) && status e /= T.takeWhile (/= '\n') why) $
+          p_ [class_ "alert"] (toHtml (T.takeWhile (/= '\n') why))
+        when (Just why /= (e.grant >>= (.failure))) (diagnostic why)
       forM_ e.pending $ \date -> p_ (toHtml ("Access pending. Hostenv will retry at " <> date))
       forM_ e.grant $ \g -> do
         forM_ g.checked $ \date -> p_ (toHtml ("Last successful check · " <> date))
