@@ -6,49 +6,53 @@
 
 module Hostenv.Provider.RepositoryCheck
   ( CheckMode(..), CheckedBranch(..), checkForUpdates, repositoryStatus, reserveComparison
-  , runKeyEvaluation
+  , reviewBranch, retryChecks
   , RepositoryStatus(..), Result(..), Comparison(..), Inputs(..), Problem(..)
   , Relationship(..), KeyState(..), ServerKey(..), keyConnection, currentKeys, correctsKeys
   ) where
 
 import Control.Concurrent (threadDelay)
-import Control.Exception (mask, onException)
-import Control.Monad (unless, void, when)
+import Control.Exception (bracket, mask, onException)
+import Control.Monad (forM, unless, void, when)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Trans.Except (ExceptT(..), runExceptT, throwE, withExceptT)
 import qualified Data.Aeson as A
+import qualified Data.ByteString.Char8 as BS
 import qualified Data.ByteString.Lazy as BL
+import qualified Data.ByteString.Lazy.Char8 as BLC
 import Data.Int (Int64)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
-import Data.Text.Encoding.Error (lenientDecode)
 import qualified Data.Text.IO as TIO
 import Data.Time (UTCTime, getCurrentTime)
 import Database.PostgreSQL.Simple (Only(..), execute, query, query_, withTransaction)
 import GHC.Generics (Generic)
+import GHC.Clock (getMonotonicTimeNSec)
+import Network.HTTP.Client (newManager)
+import Network.HTTP.Client.TLS (tlsManagerSettings)
 import System.Directory (canonicalizePath, createDirectory)
-import System.Environment (getExecutablePath, setEnv)
+import System.Environment (setEnv)
 import System.Exit (ExitCode(..))
 import System.FilePath ((</>), isAbsolute, makeRelative)
-import System.IO (stderr)
+import System.IO (hClose, hReady, hFlush, stderr)
+import System.Process (createPipe)
 import System.IO.Temp (withSystemTempDirectory)
 import System.IO.Error (isDoesNotExistError, tryIOError)
 import System.Posix.Process (ProcessStatus(..), createSession, exitImmediately, forkProcess, getProcessStatus)
 import System.Posix.Signals (sigKILL, signalProcess, signalProcessGroup)
-import qualified System.Process.Typed as Proc
-import System.Timeout (timeout)
 import Text.Read (readMaybe)
 
 import Hostenv.Provider.Command (commandErrorText, exactRemoteRef, initialiseSubmodules, runProviderGit, runCommandSpec)
 import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..))
 import Hostenv.Provider.DB (withDb)
-import qualified Hostenv.Provider.Decision as D
-import Hostenv.Provider.HostKeys (Connection(..), DeploymentIdentity(..), deploymentIdentity)
-import Hostenv.Provider.Migration.Checkout (evaluateKeys)
+import Hostenv.Provider.Gitlab (accessGitlabConnection)
+import Hostenv.Provider.HostKeys (Connection(..), DeploymentIdentity(..), deploymentIdentity, planConnections)
+import Hostenv.Provider.ProjectUpdates (nix)
+import Data.Aeson.Types (parseEither)
+import qualified Data.Aeson.Key as K
 import Hostenv.Provider.Migration.DeploymentKey (deploymentKeyOptions, hasDeploymentKey)
-import qualified Hostenv.Provider.Operation as Core
-import Hostenv.Provider.Repo (checkoutIdentity, providerContext, writeGitConfig, writeGitCredentials)
+import Hostenv.Provider.RepositoryAccess (SourceFailure(..),fetchKeys,claimRetry,retryDue)
 import Hostenv.Provider.Service (CommandError(..), CommandSpec(..), CommandOutput(..))
 import Hostenv.Provider.Util (serviceFailure, trySynchronous)
 
@@ -71,15 +75,15 @@ data Comparison = Comparison
   , relationship :: Relationship, keys :: [ServerKey] }
   deriving (Generic, A.ToJSON, A.FromJSON)
 
-data Problem = MissingBranch | LookupFailed Text | FetchFailed Text Text
-  | EvaluationFailed Text Text | CheckTimedOut Text | LocalFailure Text | InputsChanged
+data Problem = ConfigurationFailed Comparison Text | PermissionRequired Comparison Text Text | RetryConfiguration Comparison Text | MissingBranch | LookupFailed Text | FetchFailed Text Text
+  | EvaluationFailed Text Text | CheckTimedOut (Maybe Text) | LocalFailure Text | InputsChanged
   deriving (Generic, A.ToJSON, A.FromJSON)
 
 data Result = Unchecked | Historical Comparison | Latest Comparison
 
 data RepositoryStatus = RepositoryStatus
   { checkout :: Maybe Text, automatic :: Bool, result :: Result, problem :: Maybe Problem
-  , lastCheckForInputs :: Maybe UTCTime }
+  , lastCheckForInputs :: Maybe UTCTime, retryAt :: Maybe Text }
 
 keyConnection :: ServerKey -> Connection
 keyConnection key = Connection key.node key.destination key.sshOpts
@@ -115,7 +119,7 @@ reserveComparison :: AppConfig -> IO Int64
 reserveComparison cfg = do
   [Only request] <- withDb cfg $ \db -> query_ db
     "INSERT INTO provider_repository_check (request, historical) VALUES (1, true) \
-    \ON CONFLICT (singleton) DO UPDATE SET request = provider_repository_check.request + 1, historical = true RETURNING request"
+    \ON CONFLICT (singleton) DO UPDATE SET request = provider_repository_check.request + 1, historical = true, retry_at = NULL RETURNING request"
   pure request
 
 repositoryStatus :: AppConfig -> Either Text DeploymentIdentity -> IO RepositoryStatus
@@ -125,11 +129,11 @@ repositoryStatus cfg identity = do
     let repo = cfg.appRepository
     hooks <- query db "SELECT webhook_id IS NOT NULL FROM webhooks WHERE (provider_host, provider_url) = (?, ?)"
       (repo.identityHost, repo.url)
-    rows <- query_ db "SELECT success::text, failure::text, historical FROM provider_repository_check"
+    rows <- query_ db "SELECT success::text, failure::text, historical, to_char(retry_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS UTC') FROM provider_repository_check"
     let automatic = hooks == [Only True]
         decode value = A.eitherDecodeStrict' (TE.encodeUtf8 value)
-        showStatus :: Maybe Comparison -> Maybe (Inputs,Problem) -> Bool -> RepositoryStatus
-        showStatus saved failure old =
+        showStatus :: Maybe Comparison -> Maybe (Inputs,Problem) -> Bool -> Maybe Text -> RepositoryStatus
+        showStatus saved failure old retry =
           let result = case saved of
                 Nothing -> Unchecked
                 Just success | not old, Nothing <- failure, Right actual <- now, actual == success.inputs -> Latest success
@@ -145,12 +149,12 @@ repositoryStatus cfg identity = do
               lastCheck = case saved of
                 Just success | Right success.inputs == now -> Just success.checked
                 _ -> Nothing
-          in RepositoryStatus (either (const Nothing) (Just . (.working)) now) automatic result problem lastCheck
+          in RepositoryStatus (either (const Nothing) (Just . (.working)) now) automatic result problem lastCheck retry
     pure $ case rows of
-      [(success, failure, old)] -> case (traverse decode success, traverse decode failure) of
-        (Right saved, Right problem) -> showStatus saved problem old
-        _ -> RepositoryStatus Nothing automatic Unchecked (Just (LocalFailure "Could not read the saved comparison. Check for updates again.")) Nothing
-      _ -> showStatus Nothing Nothing False
+      [(success, failure, old, retry)] -> case (traverse decode success, traverse decode failure) of
+        (Right saved, Right problem) -> showStatus saved problem old retry
+        _ -> RepositoryStatus Nothing automatic Unchecked (Just (LocalFailure "Could not read the saved comparison. Check for updates again.")) Nothing Nothing
+      _ -> showStatus Nothing Nothing False Nothing
 
 data CheckMode = Manual | Worker
 
@@ -164,7 +168,7 @@ correctsKeys = any ((/= Missing) . (.state))
 saveComparison :: AppConfig -> Int64 -> Comparison -> IO ()
 saveComparison cfg request comparison = withDb cfg $ \db -> withTransaction db $ do
   saved <- execute db
-    "UPDATE provider_repository_check SET success = ?::jsonb, failure = NULL, historical = false WHERE request = ?"
+    "UPDATE provider_repository_check SET success = ?::jsonb, failure = NULL, historical = false, retry_at = NULL WHERE request = ?"
     (TE.decodeUtf8 (BL.toStrict (A.encode comparison)), request)
   when (saved == 1 && correctsKeys comparison.keys) $ do
     let inputs = comparison.inputs
@@ -174,8 +178,9 @@ saveComparison cfg request comparison = withDb cfg $ \db -> withTransaction db $
 
 saveFailure :: AppConfig -> Int64 -> Inputs -> Problem -> IO ()
 saveFailure cfg request inputs problem = withDb cfg $ \db -> void $ execute db
-  "UPDATE provider_repository_check SET failure = ?::jsonb WHERE request = ?"
-  (TE.decodeUtf8 (BL.toStrict (A.encode (inputs,problem))), request)
+  "UPDATE provider_repository_check SET failure = ?::jsonb, retry_at=CASE WHEN ? THEN clock_timestamp()+interval '1 minute' END WHERE request = ?"
+  (TE.decodeUtf8 (BL.toStrict (A.encode (inputs,problem))), temporary, request)
+  where temporary = case problem of RetryConfiguration {} -> True; _ -> False
 
 -- The deployment can succeed even when its advisory check failed. Only
 -- the working revision changes, and a newer request still takes priority.
@@ -184,6 +189,12 @@ confirmAdvance cfg request original tip result = do
   actual <- deploymentIdentity cfg >>= readInputs cfg
   let advanced = original { working = tip }
   when (actual == Right advanced) $ case result of
+    Left (RetryConfiguration comparison reason) ->
+      saveFailure cfg request advanced (RetryConfiguration comparison{inputs=advanced, relationship=Current} reason)
+    Left (PermissionRequired comparison target reason) ->
+      saveFailure cfg request advanced (PermissionRequired comparison{inputs=advanced, relationship=Current} target reason)
+    Left (ConfigurationFailed comparison reason) ->
+      saveFailure cfg request advanced (ConfigurationFailed comparison{inputs=advanced, relationship=Current} reason)
     Left problem -> saveFailure cfg request advanced problem
     Right success -> saveComparison cfg request success { inputs = advanced, relationship = Current }
 
@@ -238,19 +249,63 @@ checkForUpdates cfg mode = case mode of
 
     checkedBranch fetched confirm = case fetched of
       Right (tip, _) -> Right (CheckedBranch tip confirm)
-      Left MissingBranch -> Left ("GitLab has no branch named " <> cfg.appRepository.branch <> ". Check the configured branch.")
-      Left (LookupFailed why) -> Left why
-      Left (FetchFailed _ why) -> Left why
-      Left (LocalFailure why) -> Left why
-      Left (EvaluationFailed _ why) -> Left why
-      Left (CheckTimedOut _) -> Left "The repository check timed out. Check for updates again."
-      Left InputsChanged -> Left "The working copy changed. Check the branch again."
+      Left problem -> Left (branchFailure cfg problem)
+
+branchFailure :: AppConfig -> Problem -> Text
+branchFailure cfg problem = case problem of
+  MissingBranch -> "GitLab has no branch named " <> cfg.appRepository.branch <> ". Check the configured branch."
+  LookupFailed why -> "Could not look up " <> cfg.appRepository.branch <> " on GitLab. Check the connection and repository access.\n" <> why
+  FetchFailed tip why -> "Could not fetch GitLab commit " <> tip <> ". Check the Git error and try again.\n" <> why
+  LocalFailure why -> "Could not prepare the repository check. Check the service configuration.\n" <> why
+  EvaluationFailed _ why -> why
+  ConfigurationFailed _ why -> why
+  PermissionRequired _ _ why -> why
+  RetryConfiguration _ why -> why
+  CheckTimedOut _ -> "The repository check timed out. Check for updates again."
+  InputsChanged -> "The working copy changed. Check the branch again."
+
+-- A retry has no deployment fetch to reuse. Bound the lookup and fetch
+-- as well as the evaluation, and keep the managed Git refs untouched.
+retryChecks :: AppConfig -> IO ()
+retryChecks cfg = advisory "retry" () $ do
+  [Only scheduled] <- withDb cfg $ \db -> query_ db "SELECT EXISTS (SELECT FROM provider_repository_check WHERE retry_at<=now())"
+  retry <- claimRetry cfg False
+  restored <- case retry of
+    Nothing -> pure False
+    Just permission -> withSystemTempDirectory "hostenv-permission" $ \tmp -> do
+      outcome <- runExceptT $ isolatedCheck cfg tmp Nothing $ \isolated _ ->
+        liftIO (retryDue isolated (Just (reviewBranch isolated)) permission)
+      case outcome of
+        Right ok -> pure ok
+        Left problem -> do
+          TIO.hPutStrLn stderr (branchFailure cfg problem)
+          pure False
+  when (restored || scheduled) $ withSystemTempDirectory "hostenv-repository" $ \tmp -> do
+    request <- reserveComparison cfg
+    start <- deploymentIdentity cfg >>= readInputs cfg
+    case start of
+      Left _ -> pure ()
+      Right original -> do
+        result <- runExceptT $ isolatedCheck cfg tmp Nothing $ \isolated directory -> do
+          initialiseComparison isolated directory
+          branch <- fetchBranch isolated directory isolated.appRepository.url
+          compareBranch isolated Manual original directory branch
+        end <- deploymentIdentity cfg >>= readInputs cfg
+        either (saveFailure cfg request original) (saveComparison cfg request)
+          (if end == start then result else Left InputsChanged)
 
 -- Cancelling a Haskell thread can still wait for Git or Nix to exit.
 -- Give the optional check its own process group so the worker can stop
 -- the whole command tree before releasing the disposable directory.
 workerComparison :: AppConfig -> Inputs -> FilePath -> (Text, UTCTime) -> ExceptT Problem IO Comparison
-workerComparison cfg original tmp branch@(tip, _) = ExceptT $ mask $ \restore -> do
+workerComparison cfg original tmp branch@(tip, _) = isolatedCheck cfg tmp (Just tip) $ \isolated directory -> do
+  initialiseComparison isolated directory
+  compareBranch isolated Worker original directory branch
+
+isolatedCheck :: (A.ToJSON a, A.FromJSON a) => AppConfig -> FilePath -> Maybe Text
+  -> (AppConfig -> FilePath -> ExceptT Problem IO a) -> ExceptT Problem IO a
+isolatedCheck cfg tmp tip action = ExceptT $ withPipe $ \(requests,sendRequest) ->
+  withPipe $ \(answers,sendAnswer) -> mask $ \restore -> do
   let directory = tmp </> "checkout"
       result = tmp </> "result.json"
   createDirectory directory
@@ -259,14 +314,34 @@ workerComparison cfg original tmp branch@(tip, _) = ExceptT $ mask $ \restore ->
     -- The parent must also remove nested plan copies and validation roots
     -- if the child is killed before their cleanup handlers can run.
     setEnv "TMPDIR" tmp
-    answer <- restore $ runExceptT $ do
-      initialiseComparison cfg directory
-      compareBranch cfg Worker original directory branch
+    -- A fork inherits the parent's TLS sockets but cannot share their
+    -- connection state. Keep the worker's pool for the deployment.
+    manager <- newManager tlsManagerSettings
+    let renew ident = do
+          send sendRequest ident
+          receive answers
+        isolated = cfg{appHttpManager=Just manager,appRequestRenewal=Just renew}
+    answer <- restore $ runExceptT (action isolated directory)
     BL.writeFile result (A.encode answer)
     exitImmediately ExitSuccess
-  let wait = do
+  -- Only the connection ID and outcome cross the pipes. Exclude the
+  -- worker's OAuth transaction from the ten seconds allowed for Git,
+  -- Nix and the other checks, even if the child goes away mid-request.
+  let wait deadline = do
         status <- getProcessStatus False False child
-        maybe (threadDelay 50000 >> wait) pure status
+        now <- getMonotonicTimeNSec
+        case status of
+          Just _ -> pure status
+          Nothing | now >= deadline -> pure Nothing
+          Nothing -> do
+            pending <- hReady requests
+            if pending then do
+              ident <- receive requests
+              result <- withDb cfg $ \db -> accessGitlabConnection cfg db ident
+              send sendAnswer (void result)
+              end <- getMonotonicTimeNSec
+              wait (deadline + (end - now))
+            else threadDelay 50000 >> wait deadline
       stop = do
         -- Cancellation can arrive before the child creates its group.
         signalProcess sigKILL child
@@ -275,13 +350,18 @@ workerComparison cfg original tmp branch@(tip, _) = ExceptT $ mask $ \restore ->
         case sent of
           Left err | not (isDoesNotExistError err) -> ioError err
           _ -> pure ()
-  status <- timeout (10 * 1000000) wait `onException` stop
+  start <- getMonotonicTimeNSec
+  status <- restore (wait (start + 10 * 1000000000)) `onException` stop
   case status of
     Nothing -> stop >> pure (Left (CheckTimedOut tip))
     Just (Exited ExitSuccess) -> do
       decoded <- A.eitherDecodeFileStrict' result
       pure $ either (Left . LocalFailure . T.pack) id decoded
-    _ -> pure (Left (EvaluationFailed tip "The automatic check stopped. Check the service log and try again."))
+    _ -> pure (Left (maybe LocalFailure EvaluationFailed tip "The automatic check stopped. Check the service log and try again."))
+  where
+    withPipe = bracket createPipe (\(r,w) -> hClose r >> hClose w)
+    send handle value = BLC.hPutStrLn handle (A.encode value) >> hFlush handle
+    receive handle = BS.hGetLine handle >>= either (ioError . userError) pure . A.eitherDecodeStrict'
 
 initialiseComparison :: AppConfig -> FilePath -> ExceptT Problem IO ()
 initialiseComparison cfg tmp = withExceptT LocalFailure $ do
@@ -330,59 +410,62 @@ compareBranch cfg mode original tmp (tip, observed) = do
       _ -> throwE "Git could not count the commits on each branch. Check the repository history."
     subject <- local ["log","-1","--format=%s",tip]
     pure (relationship,subject)
-  keys <- withExceptT (EvaluationFailed tip) $ case original.publicKey of
+  let branch = Comparison original observed tip subject relationship []
+  keys <- case original.publicKey of
     Nothing -> pure []
     Just key -> do
-      void $ local ["checkout","--quiet","--detach",tip]
-      -- Resolve relative submodule URLs against the same origin as a deployment.
-      void $ local ["remote","add","origin",original.url]
-      withExceptT commandErrorText (ExceptT (initialiseSubmodules cfg tmp))
-      root <- liftIO (canonicalizePath tmp)
-      candidate <- liftIO (canonicalizePath (root </> original.root))
-      let relative = makeRelative root candidate
-      when (isAbsolute relative) $ throwE "Check flakeRoot. It points outside the fetched repository."
-      case mode of
-        Manual -> manualKeys cfg candidate key
-        Worker -> liftIO (providerContext cfg) >>= \provider -> serverKeys provider candidate key
-  pure (Comparison original observed tip subject relationship keys)
+      let failed = ConfigurationFailed branch
+          sourceIssue (NeedsPermission target,why) = PermissionRequired branch target why
+          sourceIssue (Temporary,why) = RetryConfiguration branch why
+          sourceIssue (IncorrectPin,why) = failed why
+      candidate <- withExceptT failed $ do
+        void $ local ["checkout","--quiet","--detach",tip]
+        -- Resolve relative submodule URLs against the same origin as a deployment.
+        void $ local ["remote","add","origin",original.url]
+        withExceptT commandErrorText (ExceptT (initialiseSubmodules cfg tmp))
+        root <- liftIO (canonicalizePath tmp)
+        candidate <- liftIO (canonicalizePath (root </> original.root))
+        let relative = makeRelative root candidate
+        when (isAbsolute relative) $ throwE "Check flakeRoot. It points outside the fetched repository."
+        pure candidate
+      withExceptT sourceIssue (fetchKeys cfg candidate)
+      withExceptT failed (serverKeys candidate key)
+  pure branch{keys=keys}
 
-serverKeys :: Core.Provider -> FilePath -> Text -> Git [ServerKey]
-serverKeys provider candidate key = do
-  nodes <- ExceptT (evaluateKeys provider candidate)
-  pure [ServerKey conn.node conn.destination conn.sshOpts (keyState key entries) | (conn,entries) <- nodes]
-
--- Nix and Tack inherit Git settings from the process evaluating the plan.
--- Start a fresh process without the HTTP service's sockets or checkout locks.
--- Keep the credentials outside the source tree and out of the arguments.
-manualKeys :: AppConfig -> FilePath -> Text -> Git [ServerKey]
-manualKeys cfg candidate key = ExceptT $ withSystemTempDirectory "hostenv-project-git" $ \tmp -> runExceptT $ do
-  let private = cfg { appGitCredentialsPath = tmp </> "git-credentials", appGitConfigPath = tmp </> "gitconfig" }
-  liftIO (writeGitCredentials private)
-  writeGitConfig private
-  identity <- liftIO (checkoutIdentity cfg)
-  executable <- liftIO getExecutablePath
+-- Review the same fetched revision. Repeat the lookup on submission so a
+-- branch change requires a new decision. Keep the managed refs untouched.
+reviewBranch :: AppConfig -> (FilePath -> Git a) -> Git a
+reviewBranch cfg action = ExceptT $ withSystemTempDirectory "hostenv-review" $ \tmp -> runExceptT $ do
   let repo = cfg.appRepository
-      input = A.encode (identity, cfg.appServiceProfile, repo.url, repo.branch, candidate, key)
-      command = Proc.setCloseFds True $ Proc.setStdin (Proc.byteStringInput input) $
-        Proc.proc executable ["--evaluate-deployment-keys", private.appGitConfigPath]
-  (status, out, err) <- liftIO (Proc.readProcess command)
-  unless (status == ExitSuccess) $
-    throwE ("Could not evaluate the deployment keys. " <> TE.decodeUtf8With lenientDecode (BL.toStrict err))
-  case A.eitherDecode out of
-    Left why -> throwE ("Could not read the deployment key check. Check the service log and retry. " <> T.pack why)
-    Right answer -> either throwE pure answer
+  (tip,_) <- withExceptT (branchFailure cfg) $ do
+    initialiseComparison cfg tmp
+    fetchBranch cfg tmp repo.url
+  void $ git cfg tmp ["checkout","--quiet","--detach",tip]
+  root <- liftIO (canonicalizePath tmp)
+  candidate <- liftIO (canonicalizePath (root </> cfg.appFlakeRoot))
+  when (isAbsolute (makeRelative root candidate)) $ throwE "Check flakeRoot. It points outside the fetched repository."
+  action candidate
 
-runKeyEvaluation :: FilePath -> IO ()
-runKeyEvaluation config = do
-  setEnv "GIT_CONFIG_GLOBAL" config
-  setEnv "GIT_TERMINAL_PROMPT" "0"
-  input <- BL.getContents
-  answer <- case A.eitherDecode input of
-    Left why -> pure (Left ("Could not read the deployment key request. " <> T.pack why))
-    Right (identity, profile, url, branch, candidate, key) -> do
-      let provider = Core.hosted identity ((\name -> D.Service name url branch) <$> profile)
-      runExceptT (serverKeys provider candidate key)
-  BL.putStr (A.encode answer)
+serverKeys :: FilePath -> Text -> Git [ServerKey]
+serverKeys candidate key = do
+  let explain why
+        | (_,missing) <- T.breakOn "Missing provider declaration for " why, not (T.null missing) =
+            T.takeWhile (/= '\n') missing <> "\n" <> why
+        | "does not provide attribute" `T.isInfixOf` why && "lib.provider.deploymentKeys" `T.isInfixOf` why =
+            "The pinned Hostenv version lacks the deployment key check. Update the hostenv pin in the provider repository, review the plan and push the change.\n" <> why
+        | otherwise = "Check the provider configuration at this revision. If an input is missing, declare it in .tack/pins.toml and review its use.\n" <> why
+  output <- withExceptT explain $ nix candidate ["eval","--json","--no-update-lock-file","--no-write-lock-file",".#lib.provider.deploymentKeys"]
+  let parse value = do
+        connections <- planConnections Nothing value
+        when (null connections) $ fail "Configure at least one deployment node and check again."
+        nodes <- A.withObject "server configuration" (A..: "nodes") value
+        forM connections $ \conn -> do
+          node <- nodes A..: K.fromText conn.node
+          provider <- node A..: "provider"
+          entries <- provider A..: "deployPublicKeys"
+          pure (ServerKey conn.node conn.destination conn.sshOpts (keyState key entries))
+  either (throwE . ("Could not read the servers’ deployment keys. " <>) . T.pack) pure
+    (A.eitherDecodeStrict' (TE.encodeUtf8 output) >>= parseEither parse)
 
 keyState :: Text -> [Text] -> KeyState
 keyState key entries =

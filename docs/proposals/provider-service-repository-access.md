@@ -4,7 +4,8 @@ A hosting provider keeps its server configuration in a Git repository.
 That configuration can refer to other repositories, including private
 projects. When connecting an existing provider to Hostenv, the operator
 should be able to sign in to GitLab once and approve all the repositories
-they need in one step.
+listed by the provider in one step. A private project may reveal further
+dependencies once Hostenv can read it.
 
 Suppose the provider repository, `example/hosting`, lists a private
 project, `example/shop`. Hostenv can fetch the latest provider branch
@@ -27,10 +28,11 @@ continue to use the operator's own Git and Nix settings.
 ## Connect a provider
 
 After cloning the [provider repository](provider-service-setup.md#connect-the-provider-repository),
-Hostenv lists the repositories that need approval on the connection
-screen. Existing installations offer the same review on **Projects**.
+Hostenv offers a review of the repositories that need approval. On an
+existing installation, **Review all repositories** under **Repository
+access** opens the same review.
 
-> **Repository access**
+> **Review all repositories**
 >
 > Hostenv will read these repositories as **alex** on **gitlab.com**
 > and renew access automatically.
@@ -91,30 +93,51 @@ Hostenv offers the access review for those declarations before Tack
 fetches the sources, then checks the resulting lock against the review.
 The operator still reviews the migration before publishing it.
 
+### Private dependencies declared by a project
+
+A customer can declare a private GitLab input in their project's
+`.hostenv/flake.nix` and commit the corresponding `.hostenv/flake.lock`.
+The provider need not repeat the declaration in Tack.
+
+Once Hostenv can read the project, it inspects the lock file beside
+the project's `flake.nix` at each selected revision, including production
+and test. A `follows` setting can redirect an input to another pin.
+Hostenv checks the repository and revision the project will actually use.
+
+If this reveals further private dependencies, Hostenv lists the new
+uses together for approval with the same GitLab sign-in. It names each
+project, input and repository. The first approval still stands and
+covers only the uses shown in that review. Hostenv checks access before
+fetching a private dependency or using a cached copy.
+
 ## Manage access on Projects
 
-Each row shows a repository used by the provider. For example, the
+Each row shows a project used by the provider. For example, the
 shop can be deployed at its recorded revision while automatic updates
 are off.
 
-| Repository | Repository access | Automatic updates |
+| Project | Hostenv read access | Automatic updates |
 | --- | --- | --- |
-| example/shop | Available | Off · **Set up** |
+| example/shop | Available | Off · **Set up automatic updates** |
 | example/library | Available | Enabled |
-| example/museum | Access required · **Review** | Off · **Set up** |
+| example/museum | Access required · **Review access** | Off · **Set up automatic updates** |
 | example/catalogue | Private Bitbucket repositories aren't supported yet | Unavailable |
 
-Expanding a row shows the host, account, last check, projects,
-environments, pins and revisions. If two hosts have the same path,
-show the host beside the path. If only one of two projects has access,
-show **Access granted for 1 of 2 projects** and identify which one needs
-attention. List shared dependencies under **Other repositories** with
-the same access controls.
+If two hosts have the same path, show the host beside the path.
+**Review access** opens a [single decision](provider-service-usability.md#usability-requirements)
+for that project. It identifies the host, account and last check.
+Keep the pins and revisions available on request.
 
-**Review** opens the permissions for that repository. The administrator
-can grant access or **Remove access** for a selected project. **Set up**
-opens a separate review for creating a project webhook, which tells
-GitLab where to send push notifications. Changing read access leaves
+**Repository access** groups repositories by the provider or project
+that needs them. The administrator can inspect a shared dependency,
+grant access or **Remove access** for one project. In the full review,
+list shared dependencies under **Other repositories**. If only one of
+two projects has access, show **Access granted for 1 of 2 projects**
+and identify which one needs attention.
+
+**Set up automatic updates** opens a separate review for creating a
+project webhook, which tells GitLab where to send push notifications.
+Changing read access leaves
 the webhook setting alone. A project with updates enabled can therefore
 show an update waiting for access.
 
@@ -126,7 +149,7 @@ removed.
 
 | What happened | What the operator sees or can do |
 | --- | --- |
-| Hostenv needs permission for a new repository or project | **Access required** · **Review** the proposed use. |
+| Hostenv needs permission for a new repository or project | **Access required** · **Review access** for the proposed use. |
 | There is no connection to the configured GitLab host | **Sign in to GitLab** on the indicated host. |
 | GitLab has revoked the authorisation or refused renewal | **Sign in again** with the named account on that host. |
 | GitLab refused access or returned 404 | **Repository unavailable** · Check the path and the account's permissions in GitLab, then **Check again**. A private repository can return 404. |
@@ -141,8 +164,8 @@ as historical.
 
 ### Check for updates
 
-**Check for updates** shows its results under **Provider repository**
-on both **Projects** and **Set up deployment access**. It first compares
+**Check for updates** shows its results under **Server configuration**
+on both **Projects** and **Servers**. It first compares
 the provider branch on GitLab with Hostenv's working copy.
 
 The provider service uses an SSH key, called its **deployment key**,
@@ -160,17 +183,21 @@ private repository called `example/server-settings`. A new commit in
 `example/hosting` selects a newer version of that list. Hostenv can
 compare the commits even if it cannot read the list.
 
-> **Provider repository**
->
-> GitLab has three newer commits on `main` in **example/hosting**.
-> The latest is `a1b2c3d`.
->
-> **Hostenv couldn't check the server configuration**
+> **Server configuration check blocked**
 >
 > Hostenv needs to read **example/server-settings** to see which
 > servers list its public SSH key in the new configuration.
 >
 > **Review repository access**
+
+The comparison remains available separately.
+
+> **Server configuration**
+>
+> GitLab has three newer commits on `main` in **example/hosting**.
+> The latest is `a1b2c3d`.
+>
+> **Comparison details** · **Check for updates**
 
 Hostenv currently generates a full deployment plan to read each server's
 list of authorised keys. Generating the plan can require Nix to fetch
@@ -378,6 +405,7 @@ on both pages with a missed webhook notification.
 | 1d.08 | Report the failed input and revision. | — | Identify the cause and next action. |
 | 1d.09 | Limit credentials to the intended commands. | — | Protect credentials throughout the operation. |
 | 1d.10 | — | — | Verify the setup with an unfamiliar operator. |
+| 1d.11 | Resolve a project's own locked inputs, including `follows`. | — | Review newly discovered uses and enforce access for each project. |
 
 - **1d.01** Make the first Nix evaluation depend on a private source.
   On connection and restart, the review opens before evaluation. Each
@@ -429,6 +457,12 @@ on both pages with a missed webhook notification.
   check, a late result cannot replace a newer one. Both checks leave
   the managed checkout, accepted plan, reservations, webhooks and queue
   unchanged.
+
+  Now have the provider read the key list from a pin declared only for
+  the shop. With an empty cache and again after the shop has fetched
+  the pin, Hostenv identifies the same missing provider declaration
+  and explains how to correct it. Once declared, the provider use
+  requires its own approval.
 - **1d.05** The packaged Git, Nix and Tack fetch private `git+https:`
   and `gitlab:` inputs with the approved accounts. A preview and a worker
   deployment use the locked revisions and hashes without a personal
@@ -478,6 +512,46 @@ on both pages with a missed webhook notification.
   ask the operator to identify which projects the provider uses, which
   Hostenv can read and which receive automatic updates. They can resolve
   a blocked check without enabling updates or opening a technical log.
+  Apply the [administrator interface acceptance tests](provider-service-usability.md#acceptance-tests)
+  to the running service. Compare each overview and the decisions it
+  opens with the [interactive design](provider-service-usability.html).
+  The operator can explain what changed, which problems remain separate
+  and when to stop. Record the unaided exercise separately from the
+  automated checks.
+- **1d.11** In the shop's `.hostenv/flake.nix`, declare `myProjectDep`
+  as a private `gitlab:example/shop-data` input with `flake = false`.
+  Pin production and test to different revisions of the data repository,
+  each with distinct sample data in `client-list.json`. Commit the
+  corresponding lock files.
+  Leave the data repository out of the provider's Tack pins.
+  Have the shop read the file with
+  `builtins.readFile (inputs.myProjectDep + "/client-list.json")`.
+
+  After the operator approves the shop, Hostenv identifies the shop,
+  `myProjectDep` and `example/shop-data` in **Review repository access**.
+  It waits for approval before fetching either revision. One further
+  approval using the same sign-in lets the preview and the deployment
+  worker read the expected data for both environments. Repeat with
+  empty and populated caches. The results are identical.
+
+  Neither the museum nor the provider configuration inherits the
+  shop's access. Once the operator withdraws it, the next preview
+  requests access even if the file is cached. Hostenv can still check
+  server keys defined in the provider repository without reading the
+  shop or its dependency.
+
+  Restore access and update the shop to use a new revision of
+  `example/shop-data`. The worker uses the existing permission without
+  prompting. Keep the name `myProjectDep` and point it at a private
+  repository approved only for the museum. Repeat with a replacement
+  repository at `example/shop-data` with a different GitLab project ID.
+  In both cases, the administrator must approve the shop's use of the
+  new repository before the worker downloads it or uses a cached copy.
+
+  Repeat with `myProjectDep` following a Tack pin for a different
+  repository already approved for the shop. The shop reads the file
+  from that pin. Hostenv neither fetches `example/shop-data` nor asks
+  for permission to read it.
 
 Record the [evidence for each criterion](README.md#assessing-a-stage).
 Distinguish tests with a simulated GitLab API from a real OAuth sign-in

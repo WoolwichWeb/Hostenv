@@ -86,6 +86,11 @@ grep -Fq 'Could not find a single literal provider.deployPublicKeys' "$scratch/r
   grep -Fq 'keys.nix' "$scratch/response" &&
   [[ $(managed_db -c 'SELECT count(*) FROM provider_key_advice') == 1 ]] ||
   fail "Restart or partial repair cleared the failed preview before both servers allowed sign-in."
+[[ $(http --cookie "hostenv_session=$admin_session" http://localhost/ui/deployments) == 200 ]] &&
+  grep -Fq 'Project example/single is queued.' "$scratch/response" &&
+  grep -Fq 'Project example/both is waiting for SSH access.' "$scratch/response" &&
+  ! grep -Eq 'No deployment result|Retry deployment…' "$scratch/response" ||
+  fail "Deployments did not distinguish queued work from the project still waiting for server access."
 touch "$scratch/allow-node-2.access.test"
 wait_for success_count "$((baseline+2))"
 checks_before=$(wc -l < "$scratch/checks")
@@ -139,6 +144,9 @@ if [[ -n ${PLAYWRIGHT_CORE:-} ]]; then
   stop_service
   start_service
   node "$(dirname "${BASH_SOURCE[0]}")/test-deployment-access.cjs" "$scratch" "$admin_session" "$first"
+  [[ $(managed_db -c "SELECT consumer || '/' || repo_id FROM repository_permissions") == /727 ]] ||
+    fail "Reviewing the server settings should grant just the provider permission, with no project approvals."
+  managed_db -c 'DELETE FROM repository_permissions WHERE repo_id=727'
 fi
 cp "$scratch/before-trust" "$HOME/.ssh/known_hosts"
 cp "$scratch/before-access" "$scratch/provider-origin/generated/plan.json"

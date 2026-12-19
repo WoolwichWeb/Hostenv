@@ -17,9 +17,9 @@ import System.FilePath ((</>), normalise)
 import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..), uiPath)
 import Hostenv.Provider.HostKeys
 import Hostenv.Provider.Migration (ChangeState(..), KeyAdvice(..), Preview(..))
-import Hostenv.Provider.RepositoryCheck (RepositoryStatus(..), KeyState(..), currentKeys)
-import Hostenv.Provider.UI.Repository (repositoryPanel)
-import Hostenv.Provider.UI.Views (page)
+import Hostenv.Provider.RepositoryCheck (RepositoryStatus(..), Problem(..), KeyState(..), currentKeys)
+import Hostenv.Provider.UI.Layout (adminPage)
+import Hostenv.Provider.UI.Repository (RepositoryView(..), configurationAction, repositoryPanel)
 
 priority :: Server -> Int
 priority server = case server.trust of
@@ -33,59 +33,91 @@ priority server = case server.trust of
 count :: Int -> Text
 count = T.pack . show
 
-data AccessNotice = Message Text | KeySaved Text Text
+data AccessNotice = Message Text | KeySaved Text Bool
 
 hostKeysPage :: AppConfig -> Text -> (Text -> Text) -> Maybe AccessNotice -> Either Text Access
   -> Either Text DeploymentIdentity -> ChangeState -> RepositoryStatus -> Html ()
 hostKeysPage cfg csrf sign message result identity change repository =
-  page cfg "Set up deployment access" $ do
+  adminPage cfg "/host-keys" "Servers" $ do
     style_ accessStyles
-    div_ [class_ "header"] $ do
-      h1_ "Set up deployment access"
-      a_ [href_ (uiPath cfg "/")] "Back to projects"
     div_ [id_ "access", data_ "path" path] $ do
-      div_ [id_ "notice", role_ "status"] $ forM_ message $ \notice -> case notice of
-        Message text -> p_ (toHtml text)
-        KeySaved name outcome -> do
-          p_ [class_ "saved"] $ do
-            strong_ (toHtml ("Hostenv saved the host key for " <> name <> "."))
-            case pending of
-              next:_ | firstTask == "identities" && priority next < 2 -> do
-                " Next, "
-                a_ [href_ ("#" <> serverId next)] $
-                  toHtml ((if priority next == 0 then "review the changed key for " else "verify ") <> next.connection.node)
+      div_ [id_ "refresh-message", role_ "status"] mempty
+      div_ [id_ "overview"] $ do
+        h1_ [tabindex_ "-1"] "Servers"
+        div_ [id_ "notice", role_ "status"] $ forM_ message $ \notice -> case notice of
+          Message text -> p_ (toHtml text)
+          KeySaved name queued -> do
+            div_ [class_ "saved"] $ do
+              strong_ (toHtml ("Hostenv saved the host key for " <> name <> "."))
+              case pending of
+                next:_ | keyDone && priority next < 2 -> do
+                  " Next, "
+                  a_ [href_ ("#" <> serverId next)] $
+                    toHtml ((if priority next == 0 then "review the changed key for " else "verify ") <> next.connection.node)
+                  "."
+                _ -> pure ()
+            when queued $ p_ "Hostenv queued the ready deployments for retry."
+        div_ [id_ "progress", role_ "status"] $ do
+          unless (openQueue && null changedKeys && permission == Nothing && problem == Nothing) $
+            section_ [class_ "panel warning attention"] $ do
+              h2_ "Needs attention"
+              unless openQueue $ issue "Deployments are paused"
+                "You can investigate changed server identities. Hostenv cannot save new keys during the move."
+                (a_ [href_ (uiPath cfg "/deployments")] "Review the move")
+              unless (null changedKeys) $ do
+                let links = forM_ changedKeys $ \server ->
+                      a_ [href_ ("#" <> serverId server)] (toHtml ("Review key for " <> serverName server))
+                issue (case changedKeys of
+                        [server] -> "Server sign-in paused for " <> server.connection.node
+                        _ -> "Server sign-in paused after key changes")
+                      "Check why the server’s SSH key changed before reconnecting." $
+                  if length changedKeys == 1 then links else details_ $ do
+                    summary_ (toHtml ("Review " <> count (length changedKeys) <> " servers"))
+                    div_ [class_ "actions"] links
+              forM_ permission $ \(target,why) -> div_ [id_ "configuration-issue", class_ "row configuration-warning"] $
+                configurationAction cfg True target why
+              forM_ problem $ \title -> issue title "" (a_ [href_ "#authorise"] "Review deployment key")
+          case change of
+            Published warnings _ _ -> forM_ warnings $ \messageText ->
+              warning "GitLab accepted the deployment key change" (p_ (toHtml messageText))
+            _ -> pure ()
+          forM_ (either Just (const Nothing) result) $ \err -> warning "Could not check deployment access" (technical err)
+        repositoryPanel cfg csrf ServerOverview result repository
+        section_ [id_ "sign-in", class_ "panel"] $ do
+          h2_ "Server sign-in"
+          when complete $ do
+            h3_ "Deployment access verified"
+            p_ "Hostenv can connect to every server."
+            when (null jobs) $
+              a_ [href_ (uiPath cfg "/deployments")] "View deployment status"
+          unless complete $ p_ (toHtml accessCount)
+          forM_ jobs $ \job -> p_ $ do
+            strong_ (toHtml (jobName job))
+            if ready job
+              then do
+                " is ready. "
+                a_ [href_ "#checks"] "Review and retry"
+              else if not openQueue then " is on hold during the move."
+              else do
+                " is on hold until Hostenv can connect to "
+                a_ [href_ "#checks"] $ toHtml $ case job.required of
+                  [] -> "the required servers"
+                  names | length names > 3 -> "all " <> count (length names) <> " required servers"
+                  names -> T.intercalate ", " (map (.node) names)
                 "."
-              _ -> pure ()
-          unless (T.null outcome) (p_ (toHtml outcome))
-      div_ [id_ "progress", role_ "status"] $ do
-        forM_ problem $ \title -> h2_ (toHtml title)
-        case change of
-          Published warnings _ _ -> forM_ warnings $ \messageText ->
-            warning "GitLab accepted the deployment key change" (p_ (toHtml messageText))
-          _ -> pure ()
-        when complete $ do
-          h2_ "Deployment access verified"
-          p_ "Hostenv can connect to every server."
-          when (null jobs) $
-            a_ [class_ "btn", href_ (uiPath cfg "/")] "View deployment status on Projects"
-        unless openQueue $ p_ "Deployments are paused. Check the move on Projects before retrying."
-        forM_ jobs $ \job -> p_ $ do
-          strong_ (toHtml (jobName job))
-          if ready job
-            then do
-              " is ready. "
-              a_ [href_ "#checks"] "Review and retry"
-            else if not openQueue then " is on hold during the move."
-            else do
-              " is on hold until Hostenv can connect to "
-              a_ [href_ "#checks"] $ toHtml $ case job.required of
-                [] -> "the required servers"
-                names | length names > 3 -> "all " <> count (length names) <> " required servers"
-                names -> T.intercalate ", " (map (.node) names)
-              "."
-      forM_ (either Just (const Nothing) result) $ \err -> warning "Could not check deployment access" (technical err)
-      task "authorise" "1. Authorise Hostenv’s deployment key" keyStatus keyDone $ do
-        div_ [id_ "key-setup"] $
+          div_ [class_ "row"] $ do
+            a_ [href_ "#authorise"] $ case identity of
+              Right GenerateIdentity -> "Set up deployment key"
+              _ | keyDone || permission /= Nothing -> "View deployment key"
+                | otherwise -> "Authorise Hostenv’s deployment key"
+            span_ [class_ "note"] (toHtml keyStatus)
+          div_ [class_ "row"] $ do
+            a_ [href_ "#identities"] (if outstanding == 0 then "View server identities" else "Verify server identities")
+            span_ [class_ "note"] (toHtml verified)
+          div_ [class_ "row"] $ a_ [href_ "#checks"] "Check deployment access"
+      task "authorise" "Hostenv’s deployment key" $ do
+        div_ [id_ "key-setup"] $ do
+          p_ $ strong_ (toHtml keyStatus)
           case identity of
             Left reason -> warning "Check the service account’s SSH identity" (technical reason)
             Right ExistingIdentity -> do
@@ -95,19 +127,22 @@ hostKeysPage cfg csrf sign message result identity change repository =
               p_ "Generate a public key to give Hostenv permission to sign in to your servers."
               action "generate-identity" Nothing "Generate deployment key"
             Right (ManagedIdentity key) -> keySetup key
-      task "identities" "2. Verify server identities" verified (outstanding == 0 && not (null nodes)) $ do
-        div_ [id_ "servers"] $ forM_ (zip [0 :: Int ..] pending) $ \(index, server) ->
-          renderServer (index == 0) server
-        details_ ([id_ "verified-servers"] <> [hidden_ "" | null known]) $ do
-          summary_ $ toHtml ("Verified identities (" <> count (length known) <> ")")
-          div_ [id_ "verified-list"] $ mapM_ (renderServer False) known
-      task "checks" "3. Check deployment access" accessCount (complete && null jobs) $ do
+      task "identities" "Server identities" $ do
+        div_ [id_ "server-list"] $ do
+          p_ (toHtml verified)
+          mapM_ serverLink pending
+          unless (null known) $ details_ [id_ "verified-servers"] $ do
+            summary_ (toHtml ("Verified identities (" <> count (length known) <> ")"))
+            mapM_ serverLink known
+      div_ [id_ "server-reviews"] $ mapM_ renderServer nodes
+      task "checks" "Check deployment access" $ do
         div_ [id_ "retries"] $ do
+          p_ (toHtml accessCount)
           unless (null refused) $ do
             p_ $ do
               strong_ "Identity verified. Sign-in refused. "
               if publishedKey
-                then a_ [href_ "#authorise"] "View deployment instructions in step 1."
+                then a_ [href_ "#authorise"] "View deployment instructions."
                 else if null checked
                   then a_ [href_ "#authorise"] "Authorise Hostenv’s deployment key" >> " on the affected servers."
                   else a_ [href_ "#repository"] "Check which servers have the key on GitLab."
@@ -134,12 +169,15 @@ hostKeysPage cfg csrf sign message result identity change repository =
           when (any ready jobs) $ action "retry" Nothing "Retry ready deployments"
           p_ "Hostenv checks each connection automatically. You can check again now without starting a deployment."
           action "check" Nothing "Check deployment access"
-      repositoryPanel cfg csrf "access" result repository
     script_ accessScript
   where
     path = uiPath cfg "/host-keys"
     repo = cfg.appRepository
+    permission = case repository.problem of
+      Just (PermissionRequired _ target why) -> Just (target,why)
+      _ -> Nothing
     nodes = sortOn priority (either (const []) (.servers) result)
+    changedKeys = takeWhile ((== 0) . priority) nodes
     (pending, known) = span ((< 3) . priority) nodes
     refused = [server | server <- nodes, Refused _ <- [server.trust]]
     jobs = either (const []) (.waiting) result
@@ -160,7 +198,7 @@ hostKeysPage cfg csrf sign message result identity change repository =
       | complete = "Access verified"
       | otherwise = "Hostenv can connect to " <> count (length connected)
           <> " of " <> count (length nodes) <> " servers."
-          <> if null refused || outstanding > 0 then "" else " Sign-in refused. Check the deployment key in step 1."
+          <> if null refused || outstanding > 0 then "" else " Sign-in refused. Check the deployment key."
     -- Publication recovery and the current key list are independent.
     publicationFailed = case change of
       ReadyToPublish _ _ (Just _) -> True
@@ -209,8 +247,10 @@ hostKeysPage cfg csrf sign message result identity change repository =
     keyStatus
       | publishedKey && not complete = "Key published · see deployment instructions"
       | useComparison && not (null duplicates) = "Review the unrestricted copy of the key."
+      | useComparison && length missing > 3 = "Key missing on " <> count (length missing) <> " servers."
       | useComparison && not (null missing) = "Add the key for " <> T.intercalate ", " missing <> "."
       | useComparison = "Key configured on GitLab"
+      | Just _ <- permission, AwaitingPreview "" <- change = "Waiting for the configuration check"
       | needsRefresh = "Check for updates on GitLab."
       | complete && keyDone = "Access verified"
       | keyDone && onlyIdentitiesLeft = "Hostenv can connect to every server you’ve verified."
@@ -219,6 +259,7 @@ hostKeysPage cfg csrf sign message result identity change repository =
           Preparing -> "Preparing preview…"
           Publishing -> "Publishing…"
           KeySetup ManualSetup{} _ -> "Hostenv couldn’t add the key automatically."
+          _ | Just PermissionRequired {} <- repository.problem -> "Waiting for the configuration check"
           _ -> "Check authorisation"
     problem :: Maybe Text
     problem = case change of
@@ -228,32 +269,38 @@ hostKeysPage cfg csrf sign message result identity change repository =
       KeySetup (Overridden _) _ -> Just "The plan still omits the deployment key."
       AwaitingPreview err | not (T.null err) -> Just "Hostenv couldn’t prepare the deployment key change."
       _ -> Nothing
-    task :: Text -> Text -> Text -> Bool -> Html () -> Html ()
-    task anchor title status done body = details_ ([id_ anchor, class_ "task", name_ "setup", data_ "done" (if done then "yes" else "no")] <> [open_ "" | not done && anchor == firstTask]) $ do
-      summary_ $ do
-        h2_ (toHtml title)
-        span_ (toHtml status)
-      body
-    firstTask
-      | not keyDone = "authorise"
-      | outstanding > 0 = "identities"
-      | otherwise = "checks"
+    issue :: Text -> Text -> Html () -> Html ()
+    issue title explanation link = div_ [class_ "row"] $ do
+      div_ $ do
+        h3_ (toHtml title)
+        unless (T.null explanation) $ p_ (toHtml explanation)
+      link
+    task :: Text -> Text -> Html () -> Html ()
+    task anchor title body = section_ [id_ anchor, class_ "task narrow", hidden_ ""] $ do
+      p_ [class_ "eyebrow"] "Servers"
+      h1_ [tabindex_ "-1"] (toHtml title)
+      div_ [class_ "panel"] body
+      a_ [href_ "#overview"] "Back to servers"
     action :: Text -> Maybe Text -> Text -> Html ()
-    action name tree label = form_ [method_ "post", action_ path] $ do
-      hidden "csrf" csrf
-      hidden "action" name
-      mapM_ (hidden "tree") tree
-      button_ [class_ "btn", type_ "submit"] (toHtml label)
+    action name tree label
+      | not openQueue && name `elem` ["generate-identity", "publish-deployment-key"] =
+          p_ "You can make this change once the move is complete."
+      | otherwise = form_ [method_ "post", action_ path] $ do
+          hidden "csrf" csrf
+          hidden "action" name
+          mapM_ (hidden "tree") tree
+          button_ [class_ "btn", type_ "submit"] (toHtml label)
     preview = action "prepare-deployment-key" Nothing
     keySetup :: Text -> Html ()
     keySetup key = do
-      let manual = do
+      let showKey = details_ [id_ "show-key"] $ do
+            summary_ "Show public key"
+            code_ [id_ "public-key", tabindex_ "0"] (toHtml key)
+          manual = do
             div_ [class_ "key-actions"] $ do
               button_ [type_ "button", class_ "btn", data_ "copy" "public-key"] "Copy public key"
               span_ [role_ "status"] mempty
-              details_ [id_ "show-key"] $ do
-                summary_ "Show public key"
-                code_ [id_ "public-key", tabindex_ "0"] (toHtml key)
+              showKey
             instructions (Just key)
           details :: Text -> Html () -> Html ()
           details title body = warning title $ do
@@ -290,6 +337,7 @@ hostKeysPage cfg csrf sign message result identity change repository =
             "An unrestricted copy of this key can bypass the SSH options on " <> T.intercalate ", " duplicates <> ". Review both entries on GitLab."
           when (null missing && null duplicates) $
             p_ "GitLab already has the key for every server. If sign-in fails, check that you deployed this configuration and that SSH permits the deployment account."
+          when (null missing) showKey
           unless (null missing) $ do
             p_ $ do
               "On your workstation, add the public key to "
@@ -301,7 +349,7 @@ hostKeysPage cfg csrf sign message result identity change repository =
           when (not publicationFailed && length missing == length checked) $ preview "Preview deployment key change"
           p_ $ a_ [href_ "#repository"] "See the key and connection status for each server"
         KeySetup (ManualSetup reason file) output -> do
-          section_ [class_ "manual-setup"] $ do
+          section_ [class_ "manual-setup alert"] $ do
             h3_ "Add the key from your workstation"
             p_ $ case file of
               Just source -> do
@@ -323,8 +371,8 @@ hostKeysPage cfg csrf sign message result identity change repository =
           p_ $ do
             when (outstanding > 0) $ do
               "After deploying, "
-              a_ [href_ "#identities"] "open step 2"
-              " to verify the servers. "
+              a_ [href_ "#identities"] "verify the server identities"
+              ". "
             "After pushing your changes, "
             a_ [href_ "#repository"] "check for updates"
             " to see which servers have the key on GitLab."
@@ -344,21 +392,29 @@ hostKeysPage cfg csrf sign message result identity change repository =
           technical output
           preview "Prepare again"
         KeySetup (AlreadyConfigured names) output -> do
-          p_ (toHtml ("The plan already includes this key for " <> names <> ". Check sign-in below."))
+          p_ $ do
+            toHtml ("The plan already includes this key for " <> names <> ". ")
+            a_ [href_ "#checks"] "Check deployment access"
           manual
           technical output
           preview "Prepare again"
-        _ | needsRefresh -> p_ $ do
-          "Hostenv couldn’t confirm the current deployment keys. "
-          a_ [href_ "#repository"] "Check for updates"
-          " before changing any keys."
+        AwaitingPreview "" | Just _ <- permission -> do
+          p_ "Hostenv needs to read the server settings before it can tell you which servers already list this key."
+          p_ $ a_ [href_ "#configuration-issue"] "Review the blocked configuration check"
+          showKey
+        _ | needsRefresh -> do
+          p_ $ do
+            "Hostenv couldn’t confirm the current deployment keys. "
+            a_ [href_ "#repository"] "Check for updates"
+            " before changing any keys."
+          showKey
         AwaitingPreview err -> do
           unless (T.null err) $ warning "Couldn’t prepare the deployment key change" $ do
             p_ "Check the command output below. If GitLab was unavailable, try the preview again."
             technical err
-          when (T.null err) $ p_ "Hostenv needs permission to sign in to your servers. Preview how it would add its public key to your provider configuration."
+          when (T.null err && not complete) $ p_ "Preview how Hostenv would add its public key to your provider configuration so it can sign in to your servers."
           unless complete $ preview (if T.null err then "Preview deployment key change" else "Retry preview")
-          manual
+          if complete then showKey else manual
         Preparing -> working "Fetching the provider branch and checking the plan. The changes will appear here for review." >> manual
         ReadyToPublish {} -> manual
         SupersededPublication {} -> pure ()
@@ -367,6 +423,7 @@ hostKeysPage cfg csrf sign message result identity change repository =
           if useComparison
             then p_ "GitLab already has the key for every server."
             else p_ "Hostenv published the key."
+          showKey
           unless complete $ do
             p_ "Pull the change on your workstation and deploy it to your servers. If you’ve already deployed it, check that SSH permits the deployment account."
             instructions Nothing
@@ -429,23 +486,33 @@ hostKeysPage cfg csrf sign message result identity change repository =
         summary_ "Which servers need the key?"
         p_ (toHtml (T.intercalate ", " (if useComparison then missing else map (.connection.node) nodes)))
       a_ [href_ "https://gitlab.com/woolwichweb/hostenv/-/blob/main/docs/provider-reference.md#a-plan-or-deployment-failed"] "What to check if deployment fails"
-    renderServer :: Bool -> Server -> Html ()
-    renderServer expanded server = do
+    serverName :: Server -> Text
+    serverName server
+      | length (filter (\s -> s.connection.node == server.connection.node) nodes) > 1 =
+          server.connection.node <> " · " <> server.address
+      | otherwise = server.connection.node
+    serverStatus :: Server -> Text
+    serverStatus server = case server.trust of
+      NeedsReview changed -> if changed then "Host key changed" else "Awaiting verification"
+      Connected -> "Access verified"
+      Refused _ -> "Identity verified. Sign-in refused"
+      ConnectionProblem _ -> "Server unreachable"
+      ReviewKey _ [] _ -> "Awaiting verification"
+      ReviewKey {} -> "Host key changed"
+    serverLink :: Server -> Html ()
+    serverLink server = div_ [class_ "row"] $ do
+      a_ [href_ ("#" <> serverId server)] (toHtml (serverName server))
+      span_ (toHtml (serverStatus server))
+    renderServer :: Server -> Html ()
+    renderServer server = do
       let conn = server.connection
           name = conn.node
           affected = [job | job <- jobs, conn `elem` job.required]
-          label = case server.trust of
-            NeedsReview changed -> if changed then "Host key changed" else "Awaiting verification"
-            Connected -> "Access verified"
-            Refused _ -> "Identity verified. Sign-in refused"
-            ConnectionProblem _ -> "Server unreachable"
-            ReviewKey _ [] _ -> "Awaiting verification"
-            ReviewKey {} -> "Host key changed"
-          actionLabel :: Text
-          actionLabel = case priority server of
-            0 -> "Review changed key"
-            1 -> "Verify identity"
-            _ -> "View details"
+          label = serverStatus server
+          title = case priority server of
+            0 -> "Check why the server identity changed"
+            1 -> "Verify the server identity"
+            _ -> label
           state = lookup conn checked
           changed = state == Nothing && any ((== name) . (.node) . fst) checked
           configured = maybe False (/= Missing) state
@@ -454,45 +521,66 @@ hostKeysPage cfg csrf sign message result identity change repository =
             Refused _ | configured -> label <> " · configured"
             ReviewKey _ _ (preferred :| others) -> T.concat (map (reviewId jobs server) (preferred:others))
             _ -> label
-      details_ ([id_ (serverId server), class_ "server", name_ "server", data_ "version" version] <> [open_ "" | expanded]) $ do
-        summary_ $ do
-          span_ $ strong_ (toHtml name) >> " · " >> toHtml server.address
-          strong_ (toHtml label)
-          span_ [class_ "row-action"] (toHtml actionLabel)
-        case server.trust of
-          NeedsReview _ -> p_ "Open the access page again to compare this server’s keys."
-          Connected -> p_ (toHtml (name <> " · SSH access verified"))
-          Refused reason -> do
-            p_ $ do
-              "Hostenv verified the server but could not sign in as "
-              code_ (toHtml (T.takeWhile (/= '@') conn.destination))
-              ". "
-              case state of
-                Nothing | changed -> "GitLab lists a different SSH connection for this server. Check the address, account and SSH options before changing the key."
-                Just value | value /= Missing -> "Check that the configuration on GitLab has been deployed and that SSH permits this account."
-                _ -> a_ [href_ "#authorise"] "Authorise Hostenv’s deployment key" >> " in step 1."
-            technical reason
-          ConnectionProblem reason -> do
-            p_ (toHtml ("Check the address and SSH service on " <> server.address <> "."))
-            action "check" Nothing "Check deployment access"
-            technical reason
-          ReviewKey _ old (preferred :| others) -> do
-            unless (null old) $ warning "Host key changed" $ do
+      section_ [id_ (serverId server), class_ "task server narrow", hidden_ "", data_ "version" version] $ do
+        p_ [class_ "eyebrow"] (toHtml ("Servers / " <> name))
+        h1_ [tabindex_ "-1"] (toHtml title)
+        div_ [class_ "panel"] $ do
+          p_ $ strong_ (toHtml name) >> " · " >> toHtml server.address
+          case server.trust of
+            NeedsReview _ -> p_ "Open the access page again to compare this server’s keys."
+            Connected -> p_ (toHtml (name <> " · SSH access verified"))
+            Refused reason -> do
               p_ $ do
-                strong_ "Check why the key changed before continuing. "
-                toHtml ("Another machine could be posing as " <> name <> ". If you can’t confirm a change such as a server rebuild, stop here.")
-              forM_ old $ \key -> fingerprintBlock "Saved fingerprint" key.fingerprint
-              fingerprintBlock "New fingerprint" preferred.fingerprint
-            compareForm server old affected True preferred
-            unless (null others) $ details_ $ do
-              summary_ "Other host keys"
-              mapM_ (compareForm server old affected False) others
-        when (priority server >= 2) $ div_ [class_ "waiting"] $ forM_ affected $ \job -> p_ $ do
-          toHtml (jobName job <> " needs this server.")
-          when (length job.required > 1) $ do
-            " "
-            a_ [href_ "#checks"] "View all required servers."
-        p_ (lastSignIn server)
+                "Hostenv verified the server but could not sign in as "
+                code_ (toHtml (T.takeWhile (/= '@') conn.destination))
+                ". "
+                case state of
+                  Nothing | changed -> "GitLab lists a different SSH connection for this server. Check the address, account and SSH options before changing the key."
+                  Just value | value /= Missing -> "Check that the configuration on GitLab has been deployed and that SSH permits this account."
+                  _ -> a_ [href_ "#authorise"] "Authorise Hostenv’s deployment key" >> "."
+              technical reason
+            ConnectionProblem reason -> do
+              p_ (toHtml ("Check the address and SSH service on " <> server.address <> "."))
+              action "check" Nothing "Check deployment access"
+              technical reason
+            ReviewKey _ old (preferred :| others) -> do
+              div_ [class_ "waiting"] $ do
+                unless openQueue $ p_ "Hostenv cannot save a new key while the provider service is moving."
+                case repository.problem of
+                  Just PermissionRequired {} -> p_ $ do
+                    "This key is for server sign-in. You can "
+                    a_ [href_ "#configuration-issue"] "check the server configuration"
+                    " without trusting a new key."
+                  _ -> pure ()
+                forM_ affected $ \job -> p_ $ toHtml (jobName job <> " is waiting for this server.")
+              unless (null old) $ div_ [class_ "key-change"] $ do
+                p_ $ do
+                  toHtml ("Hostenv stopped connecting to " <> name <> ". Another machine could be using its address. ")
+                  strong_ "If you can’t confirm why the key changed, stop here."
+                p_ "Confirm the change with the server owner. Compare the new fingerprint with the one on the server console."
+                forM_ old $ \key -> fingerprintBlock "Saved fingerprint" key.fingerprint
+                fingerprintBlock "New fingerprint" preferred.fingerprint
+              let comparisons = do
+                    compareForm server old affected True preferred
+                    unless (null others) $ details_ $ do
+                      summary_ "Other host keys"
+                      mapM_ (compareForm server old affected False) others
+              if null old then do
+                comparisons
+                p_ $ a_ [href_ (uiPath cfg "/")] "Go back to Projects without changes"
+              else do
+                p_ $ a_ [href_ (uiPath cfg "/")] "Leave the key unchanged and return to Projects"
+                details_ $ do
+                  summary_ "I know why the key changed. Compare it with the server console"
+                  p_ "Use the result from the server console. Copying the new fingerprint from this page cannot verify the server."
+                  comparisons
+          when (priority server >= 2) $ div_ [class_ "waiting"] $ forM_ affected $ \job -> p_ $ do
+            toHtml (jobName job <> " needs this server.")
+            when (length job.required > 1) $ do
+              " "
+              a_ [href_ "#checks"] "View all required servers."
+          p_ [class_ "note"] (lastSignIn server)
+        a_ [href_ "#identities"] "Back to server identities"
     -- Approval can only release work for which the other servers already
     -- allow access. Keep the full list of waiting deployments in the summary.
     readyAfter :: Connection -> Waiting -> Bool
@@ -544,18 +632,22 @@ hostKeysPage cfg csrf sign message result identity change repository =
               when (not (null old)) "new "
               "fingerprint with the server console and every character matches."
         p_ [class_ "match", role_ "status", tabindex_ "-1"] mempty
-        div_ [class_ "approval", hidden_ ""] $ do
-          p_ $ toHtml $ if null old
+        div_ [class_ "approval", hidden_ ""] $ div_ [class_ "waiting"] $ do
+          when openQueue $ p_ $ toHtml $ if null old
             then "Once you trust " <> name <> ", Hostenv will save its key and try to connect."
             else "Hostenv will save the new key and try to connect to " <> name <> "."
-          div_ [class_ "waiting"] $ forM_ (filter (readyAfter server.connection) affected) $ \job ->
+          forM_ (filter (readyAfter server.connection) affected) $ \job ->
             p_ $ do
               "If all connections work, Hostenv will retry "
               toHtml (case job.event of
                 Nothing -> "the deployment from " <> repo.branch
                 Just _ -> job.description)
               "."
-          button_ [class_ "btn", type_ "submit", name_ "action", value_ "approve", disabled_ ""] (toHtml approve)
+          if openQueue
+            then button_ [class_ "btn", type_ "submit", name_ "action", value_ "approve", disabled_ ""] (toHtml approve)
+            else p_ $ do
+              "Hostenv cannot save this key during the move. "
+              a_ [href_ (uiPath cfg "/deployments")] "Review the move"
 
 hidden :: Text -> Text -> Html ()
 hidden name value = input_ [type_ "hidden", name_ name, value_ value]
@@ -580,89 +672,94 @@ copyable target label value = div_ [class_ "copy"] $ do
 accessStyles :: Text
 accessStyles = """
   #access [hidden] { display:none }
-  #access a, .header a { color:#254b73; font-weight:600 }
-  #access a.btn { color:white; margin-bottom:16px }
-  .shell:has(#progress a.btn) .header a { display:none }
-  #access .saved { background:#edf6ef; border-left:4px solid #16593f; padding:12px 16px }
-  #access h2, #access h3 { margin:.5em 0 }
-  #access h2 { font-size:1.2rem }
-  #access p { margin:.65em 0 }
-  #access pre { color:#20232b; background:#f4f4f0; overflow:auto; padding:12px }
-  #access summary { padding:12px 0; cursor:pointer; font-weight:600 }
-  .task { border-top:1px solid #d6d5cf; padding:4px 0 10px }
-  .task > summary h2 { display:inline }
-  .task > summary span { display:block; margin:4px 0 0 20px; font-weight:400 }
-  #access .server { background:white; padding:0 14px; border:1px solid #deded9; border-radius:10px; margin:6px 0 }
-  #access .server > summary { display:grid; gap:12px; grid-template-columns: 1.2fr 1fr auto; align-items:center; font-weight:400 }
-  .server > summary .row-action { color:#254b73; font-weight:600; text-decoration:underline }
-  #access .server[open] > summary { display:flex; align-items:baseline; border-bottom:1px solid #deded9 }
-  .server[open] > summary::before { content:"▾" }
-  .server[open] > summary > strong, .server[open] > summary .row-action { display:none }
-  #access .btn { max-width:100%; margin:4px 0; font-family:inherit; font-size:1rem; white-space:normal; overflow-wrap:anywhere }
-  #access code, .comparison textarea { font:400 1rem/1.5 ui-monospace,monospace; color:#1e1d1a }
-  #access code { font-size:.9375rem }
-  .copy code, #public-key, .fingerprint { display:block; white-space:pre-wrap; padding:10px; user-select:all }
-  .copy { display:flex; gap:8px; flex-wrap:wrap; align-items:center }
+  #access .saved { background:#f6fffa; border-left:5px solid #197151; padding:.8rem 1rem }
+  #notice:not(:empty), #progress:not(:empty) { margin-bottom:1rem }
+  #sign-in > p { max-width:none }
+  #refresh-message:not(:empty) { margin-bottom:1rem; font-weight:600 }
+  .task p { margin:.65em 0 }
+  .task summary { padding:.75rem 0 }
+  .task details { margin-top:.25rem }
+  .task .eyebrow { text-transform:none }
+  .task .panel > p:first-child { margin-top:0 }
+  .key-change { padding:.35rem 0; margin-top:1rem; border-block:1px solid var(--line) }
+  .server .waiting:not(:empty) { margin-top:.9rem }
+  .server .waiting > p { max-width:none }
+  .task .btn { margin:.25rem 0 }
+  .task code, .comparison textarea { font:400 1rem/1.5 ui-monospace,monospace; color:var(--ink) }
+  .task code { font-size:.9375rem }
+  .copy code, #public-key, .fingerprint { display:block; white-space:pre-wrap; padding:.6rem; user-select:all; background:#f0f4f4 }
+  .copy { display:flex; gap:.5rem; flex-wrap:wrap; align-items:center }
   .copy code { flex:1 1 34rem; min-width:0 }
   .copy span:empty { display:none }
-  #access .manual-setup { padding:8px 18px; background:#fcf7e9; border-left:4px solid #b47a25; border-radius:8px }
-  #access .manual-setup p { line-height:1.5 }
-  .key-actions { display:flex; align-items:center; gap:0 12px; flex-wrap:wrap }
+  .key-actions { display:flex; align-items:center; gap:0 .75rem; flex-wrap:wrap }
   #show-key[open] { width:100% }
-  #manual > summary, #show-key > summary { color:#254b73 }
-  #access #manual[open] > summary { padding-bottom:0 }
-  #manual .key-line, #manual .command { display:block; margin:8px 0; padding:8px; background:white; user-select:all }
+  #manual[open] > summary { padding-bottom:0 }
+  #manual .key-line, #manual .command { display:block; margin:.5rem 0; padding:.5rem; background:white; user-select:all }
   .key-actions [role=status] { font-weight:bold }
-  #access .alert { padding:12px 16px; border-left:4px solid #9b1c1c }
-  #access .alert p:has(.fingerprint) { display:flex; gap:4px 12px; align-items:center; flex-wrap:wrap; color:#1e1d1a }
-  #access .alert p:has(.fingerprint) strong { flex:0 1 10rem }
-  #access .alert .fingerprint { padding:4px 8px; min-width:0 }
-  #key-setup .alert + form .btn { background:#e8e1d6; color:#2c2a25 }
-  .comparison { margin:12px 0 }
-  .comparison .key-type { margin-top:6px }
+  .task .alert { margin:.85rem 0; padding:.8rem 1rem }
+  .key-change p:has(.fingerprint) { display:flex; gap:.25rem .75rem; align-items:center; flex-wrap:wrap }
+  .key-change p:has(.fingerprint) strong { flex:0 1 9rem }
+  .key-change .fingerprint { padding:.25rem .5rem; min-width:0 }
+  #key-setup .alert + form .btn { background:#e6eeee; color:var(--link) }
+  .comparison { margin:.75rem 0 }
+  .comparison .key-type { margin-top:.4rem }
   .comparison li::marker { font-weight:bold }
-  .comparison .manual { display:inline-block; background:none; border:none; text-align:left; padding:10px; color:#254b73; text-decoration:underline; font:inherit; cursor:pointer }
+  .comparison .manual { background:none; padding:.6rem; color:var(--link); text-decoration:underline; font-weight:500 }
   .comparison:has(.approval:not([hidden])) :is(.verify, .paste p, .paste:not([hidden]) ~ .manual) { display:none }
-  #access .match:not(:empty) { padding:10px; background:#f4f4f0; border-left:4px solid }
+  #access .match:not(:empty) { padding:.6rem; background:#f0f4f4; border-left:4px solid }
   .comparison:has(.approval:not([hidden])) .match { color:#16593f }
-  .comparison textarea { display:block; width:100%; resize:vertical; padding:10px; margin:8px 0 }
+  .comparison textarea { display:block; width:100%; resize:vertical; margin:.5rem 0 }
   .comparison textarea::placeholder { color:#666; opacity:1 }
   .comparison [role=status] { font-weight:bold }
-  .comparison .confirm { display:block; padding:12px 0 }
-  #access ol { padding-left:1.4em; line-height:1.65 }
-  #access li { margin-bottom:10px }
-  :focus-visible { outline:3px solid #2256ac; outline-offset:2px }
-  @media(max-width:650px) {
-    #access .server > summary { display:flex; flex-direction:column; align-items:start; gap:4px }
-    #access .server[open] > summary { flex-direction:row }
-    .copy code, #access .fingerprint { padding:6px }
-    .comparison textarea { min-height:9em; padding:6px }
+  .comparison .confirm { display:block; padding:.75rem 0 }
+  .task ol { padding-left:1.4em; line-height:1.65 }
+  .task li { margin-bottom:.6rem }
+  @media(max-width:725px) {
+    .copy code, #access .fingerprint { padding:.4rem }
+    .comparison textarea { min-height:9em; padding:.4rem }
+    .task .alert { padding:.65rem }
   }
   """
 
 accessScript :: Text
 accessScript = """
   const root = document.getElementById('access');
-  function showTarget() {
-    const target = document.getElementById(location.hash.substring(1));
-    if (!target || !root.contains(target)) return;
-    if (target.closest('.server')) document.getElementById('identities').open = true;
-    if (target.closest('#verified-servers')) document.getElementById('verified-servers').open = true;
-    target.open = true;
-    target.scrollIntoView();
+  // Use bookmarkable views of the same observation. Opening a review
+  // must not start another SSH check or select a different pending key.
+  const overview = document.getElementById('overview');
+  const notice = document.getElementById('refresh-message');
+  function showTarget(focus) {
+    const id = location.hash.slice(1);
+    const target = document.getElementById(id);
+    const screen = target?.matches('#access .task') ? target : overview;
+    overview.hidden = screen !== overview;
+    for (const task of root.querySelectorAll('.task')) task.hidden = task !== screen;
+    const heading = screen.querySelector('h1');
+    document.title = heading.textContent + ' · Hostenv';
+    if (id.startsWith('server-') && !target) {
+      notice.textContent = 'This server or its address has changed. Open Server identities to check the current list.';
+      history.replaceState(null, '', '#overview');
+    }
+    if (focus || id) {
+      heading.focus({preventScroll:true});
+      window.scrollTo(0, 0);
+      if (target && screen === overview && target !== overview && overview.contains(target)) {
+        const action = target.querySelector('a, button');
+        action?.focus({preventScroll:true});
+        target.scrollIntoView({block:'nearest'});
+      }
+    }
   }
-  window.addEventListener('hashchange', showTarget);
-  root.addEventListener('click', event => {
-    if (event.target.closest('a[href^="#"]')?.hash === location.hash) showTarget();
-  });
-  showTarget();
+  window.addEventListener('hashchange', () => showTarget(true));
+  showTarget(false);
 
   function comparison(form, match, message = '') {
     const reference = form.querySelector('.reference');
     if (reference) reference.hidden = !form.elements.namedItem('console').disabled && !message;
     form.querySelector('.match').textContent = message;
     form.querySelector('.approval').hidden = !match;
-    form.querySelector('[type=submit]').disabled = !match;
+    const approve = form.querySelector('[type=submit]');
+    if (approve) approve.disabled = !match;
   }
   root.addEventListener('input', event => {
     const form = event.target.closest('.comparison');
@@ -721,13 +818,23 @@ accessScript = """
   let lastSetup = document.getElementById('key-setup').innerHTML;
   function update(next) {
     function replace(old, fresh) {
-      if (old.outerHTML !== fresh.outerHTML) old.replaceWith(fresh);
+      if (old.outerHTML === fresh.outerHTML) return;
+      const focus = document.activeElement;
+      let restore;
+      if (focus === old) restore = fresh;
+      else if (old.contains(focus)) {
+        restore = [...fresh.querySelectorAll('button, a, summary')].find(item =>
+          item.tagName === focus.tagName && item.getAttribute('href') === focus.getAttribute('href') &&
+          (item.textContent === focus.textContent || (old.id === 'repository' && focus.tagName === 'BUTTON')));
+      }
+      old.replaceWith(fresh);
+      restore?.focus({preventScroll:true});
     }
-    for (const id of ['progress', 'key-setup', 'retries', 'repository']) {
+    for (const id of ['progress', 'sign-in', 'key-setup', 'retries', 'repository', 'server-list']) {
       const old = document.getElementById(id);
       const fresh = next.getElementById(id);
       if (!fresh) continue;
-      if (id === 'repository') {
+      if (id !== 'key-setup') {
         const previous = old.querySelectorAll('details');
         fresh.querySelectorAll('details').forEach((item, i) => {
           if (previous[i]?.querySelector('summary').textContent === item.querySelector('summary').textContent) item.open = previous[i].open;
@@ -744,56 +851,29 @@ accessScript = """
       }
       replace(old, fresh);
     }
-    let changedTask = false;
-    for (const task of root.querySelectorAll('.task')) {
-      const fresh = next.getElementById(task.id);
-      replace(task.querySelector('summary'), fresh.querySelector('summary'));
-      if (task.dataset.done !== fresh.dataset.done) {
-        changedTask = true;
-        task.dataset.done = fresh.dataset.done;
-        if (task.dataset.done === 'yes' && !task.contains(document.activeElement)) task.open = false;
+    const reviews = document.getElementById('server-reviews');
+    let changed = false;
+    for (const old of reviews.querySelectorAll('.server')) {
+      if (next.getElementById(old.id)) continue;
+      if (!old.hidden) changed = true;
+      old.remove();
+    }
+    for (const row of [...next.getElementById('server-reviews').children]) {
+      const old = document.getElementById(row.id);
+      if (!old) reviews.append(row);
+      else if (old.dataset.version !== row.dataset.version) {
+        if (!old.hidden) changed = true;
+        old.replaceWith(row);
+      } else {
+        const messages = row.querySelectorAll('.waiting');
+        old.querySelectorAll('.waiting').forEach((message, i) => {
+          const approve = messages[i].querySelector('[type=submit]');
+          if (approve) approve.disabled = message.closest('.approval').hidden;
+          replace(message, messages[i]);
+        });
       }
     }
-    if (changedTask && !root.querySelector('.task[open]')) {
-      const nextTask = next.querySelector('.task[open]');
-      if (nextTask) document.getElementById(nextTask.id).open = true;
-    }
-    const verified = document.getElementById('verified-servers');
-    const fresh = next.getElementById('verified-servers');
-    verified.hidden = fresh.hidden;
-    replace(verified.querySelector('summary'), fresh.querySelector('summary'));
-    for (const old of root.querySelectorAll('.server')) {
-      if (!next.getElementById(old.id)) {
-        if (old.querySelector('.comparison') && old.open) {
-          document.getElementById('notice').textContent = 'The list of servers or a destination changed. Compare the new address and fingerprint before approving.';
-        }
-        old.remove();
-      }
-    }
-    for (const id of ['servers', 'verified-list']) {
-      const servers = document.getElementById(id);
-      let cursor = servers.firstElementChild;
-      for (const row of [...next.getElementById(id).children]) {
-        let old = document.getElementById(row.id);
-        if (old && old.dataset.version === row.dataset.version) {
-          const messages = row.querySelectorAll('.waiting');
-          old.querySelectorAll('.waiting').forEach((message, i) => replace(message, messages[i]));
-        } else {
-          const selected = root.querySelector('.server[open]');
-          if (selected) row.open = selected === old && id === 'servers';
-          if (old) {
-            old.replaceWith(row);
-            if (cursor === old) cursor = row;
-          }
-          old = row;
-        }
-        if (old !== cursor) {
-          if (old.parentNode === servers && servers.moveBefore) servers.moveBefore(old, cursor);
-          else servers.insertBefore(old, cursor);
-        }
-        cursor = old.nextElementSibling;
-      }
-    }
+    if (changed) showTarget(true);
   }
   let timer;
   let request = 0;
@@ -806,7 +886,6 @@ accessScript = """
   });
   async function refresh(body, repository) {
     const current = ++request;
-    const notice = document.getElementById('notice');
     if (repository) document.querySelector('#repository button').textContent = 'Checking GitLab…';
     else if (body) notice.textContent = 'Checking deployment access…';
     try {
@@ -817,10 +896,13 @@ accessScript = """
       const next = new DOMParser().parseFromString(await response.text(), 'text/html');
       if (!response.ok || !next.getElementById('access')) throw Error();
       if (current !== request) return;
-      update(next);
-      if (body && !repository) notice.textContent = next.getElementById('notice').textContent;
-      else if (notice.dataset.offline) notice.textContent = '';
+      if (notice.dataset.offline) notice.textContent = '';
       delete notice.dataset.offline;
+      if (body && !repository) notice.textContent = next.getElementById('notice').textContent;
+      update(next);
+      if (repository && document.getElementById('configuration-issue')) {
+        location.hash = 'configuration-issue';
+      }
     } catch {
       if (current !== request) return;
       notice.dataset.offline = 'yes';

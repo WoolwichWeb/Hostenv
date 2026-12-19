@@ -13,7 +13,7 @@ import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (link, withAsync)
 import Control.Concurrent.MVar (modifyMVar, newEmptyMVar, newMVar, readMVar, tryPutMVar, tryReadMVar)
 import Control.Exception (bracket)
-import Control.Monad (unless, void)
+import Control.Monad (unless, void, when)
 import qualified Data.ByteString.Lazy as BL
 import qualified Data.Text.Encoding as TE
 import Data.Text (Text)
@@ -32,8 +32,10 @@ import Hostenv.Provider.Config (AppConfig(..), ProviderRepository)
 import Hostenv.Provider.DB (WebhookIntake(..), lockWebhookIntake, withDb)
 import Database.PostgreSQL.Simple (withTransaction)
 import Hostenv.Provider.HostKeys (ensureDeploymentIdentity, newMonitor, monitorAccess)
-import Hostenv.Provider.Migration (ReviewedChange, newKeyPreview, clearSetupError)
-import Hostenv.Provider.Repo (openUnixSocket, withCheckoutLock)
+import Hostenv.Provider.RepositoryAccess (retryMigration)
+import Hostenv.Provider.Util (serviceFailure, trySynchronous)
+import Hostenv.Provider.Migration (Change(TackMigration), prepareChange, ReviewedChange, newKeyPreview, clearSetupError)
+import Hostenv.Provider.Repo (openUnixSocket, tryWithCheckoutLock, withCheckoutLock)
 import Hostenv.Provider.UI.Router (uiApp)
 import Hostenv.Provider.UI.Handlers (handleRepositorySetup, AccessSetup(..))
 import Hostenv.Provider.Util (randomToken)
@@ -111,6 +113,22 @@ serveProvider cfg initial = do
         Nothing -> withAsync (readMVar ready >> runWebhookWorker cfg) $ \worker -> do
           link worker
           serveSocket
+      -- Both deployment workers wait for Tack. The web service owns
+      -- the migration preview and can retry its approvals before then.
+      waitForApprovals = do
+        active <- isJust <$> tryReadMVar ready
+        unless active $ do
+          current <- tryReadMVar connection
+          case current of
+            Just (Right (Just (migration,_))) -> do
+              result <- trySynchronous (tryWithCheckoutLock cfg (retryMigration cfg))
+              case result of
+                Right (Just True) -> void (prepareChange cfg TackMigration migration)
+                Left err -> TIO.hPutStrLn stderr ("Could not retry the migration approval. " <> serviceFailure err)
+                _ -> pure ()
+            _ -> pure ()
+          threadDelay 1000000
+          waitForApprovals
       waitForImport = do
         imported <- doesDirectoryExist cfg.appDataDir
         if imported
@@ -123,9 +141,11 @@ serveProvider cfg initial = do
       retryImport = threadDelay 1000000 >> waitForImport
   withAsync (readMVar ready >> monitorAccess cfg monitor (clearSetupError cfg job)) $ \checks -> do
     link checks
-    case initial of
-      Left _ | reserved -> withAsync waitForImport $ \setup -> link setup >> runWithWorker
-      _ -> runWithWorker
+    withAsync waitForApprovals $ \approvals -> do
+      link approvals
+      case initial of
+        Left _ | reserved -> withAsync waitForImport $ \setup -> link setup >> runWithWorker
+        _ -> runWithWorker
   where
     AppConfig { appListenSocket = listenSocket } = cfg
     -- Stop accepting requests on SIGTERM. A slow client must not hold up

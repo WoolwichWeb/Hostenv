@@ -165,13 +165,13 @@ in
         gitCredentialsFile = lib.mkOption {
           type = lib.types.str;
           default = "${config.hostenv.stateDir}/hostenv-provider/git-credentials";
-          description = "Path where Hostenv writes the Git credentials. Keep this file outside the provider repository.";
+          description = "Former service credential file. Hostenv clears this file on upgrade. Keep it outside the provider repository.";
         };
 
         gitConfigFile = lib.mkOption {
           type = lib.types.str;
           default = "${config.hostenv.stateDir}/hostenv-provider/gitconfig";
-          description = "Path to the Git configuration file used by the provider service.";
+          description = "Hostenv stores its deployment keys and repository setup lock in the parent directory. It leaves the Git configuration file untouched.";
         };
 
         flakeRoot = lib.mkOption {
@@ -217,7 +217,7 @@ in
 
         systemd.services.hostenv-provider = {
           description = "Hostenv provider service";
-          environment.TACK_NIX_CONF_TOKENS = lib.mkDefault "1";
+          environment.TACK_NIX_CONF_TOKENS = "0";
           wantedBy = [ "default.target" ];
           after = [ "network.target" ] ++ databaseUnits;
           requires = databaseUnits;

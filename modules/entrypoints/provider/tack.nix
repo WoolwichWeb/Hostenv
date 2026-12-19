@@ -7,8 +7,8 @@ let
       modules,
     }:
     let
-      pins = import tackDir;
-      inherit (pins.nixpkgs) lib;
+      allPins = import tackDir;
+      inherit (allPins.nixpkgs) lib;
       manifest = builtins.fromTOML (builtins.readFile (tackDir + "/pins.toml"));
       declarations = lib.foldlAttrs (
         acc: name: pin:
@@ -24,11 +24,65 @@ let
           group = groupFor name;
         in
         if group == null then { } else (manifest.groups or { }).${group} or { };
-      projectNames = builtins.filter (name: groupFor name == "projects") (
-        builtins.attrNames declarations
-      );
+      names = builtins.attrNames declarations;
+      projectNames = builtins.filter (name: groupFor name == "projects") names;
       environmentGroup = "hostenv-environments";
       environmentPinName = name: "env-${name}";
+      # Match the provider roots in Hostenv.Provider.Sources. Following a
+      # shared pin from a project does not grant the server configuration
+      # access to it, even if the project has already downloaded it.
+      closure =
+        roots:
+        let
+          entry = key: { inherit key; };
+        in
+        map (item: item.key) (
+          builtins.genericClosure {
+            startSet = map entry roots;
+            operator =
+              { key }:
+              let
+                follows = (pinSettings key).follows or { };
+                targets = if builtins.isString follows then [ follows ] else builtins.attrValues follows;
+              in
+              map (target: entry (builtins.head (lib.splitString "/" target))) targets;
+          }
+        );
+      projectPin =
+        name:
+        builtins.elem (groupFor name) [
+          "projects"
+          environmentGroup
+        ];
+      projectPins = closure (builtins.filter projectPin names);
+      infrastructure = [
+        "hostenv"
+        "nixpkgs"
+        "flake-parts"
+        "deploy-rs"
+        "sops-nix"
+      ];
+      providerRoot =
+        name:
+        groupFor name == "provider"
+        || (!projectPin name && (!(builtins.elem name projectPins) || builtins.elem name infrastructure));
+      providerPins = closure (builtins.filter providerRoot names);
+      # Override at the resolver boundary so that aliases and transitive
+      # inputs cannot reopen a restricted pin through another input.
+      pins = allPins {
+        overrides = lib.genAttrs (lib.subtractLists providerPins names) (
+          name:
+          let
+            source = builtins.head (lib.splitString "?" ((pinSettings name).url or name));
+            fix =
+              if projectPin name then
+                "Declare a separate provider pin in .tack/pins.toml and use it in the server configuration."
+              else
+                "Move its existing declaration to [inputs.provider.${name}] in .tack/pins.toml.";
+          in
+          throw "Missing provider declaration for ${name} (${source}). ${fix} Review the change and approve provider access."
+        );
+      };
       inputSet = {
         inherit self;
       }
@@ -41,7 +95,7 @@ let
       projectSources = lib.genAttrs projectNames (
         name:
         let
-          meta = pins._meta.${name};
+          meta = allPins._meta.${name};
           settings = pinSettings name;
           inherit (meta) type;
         in
@@ -97,6 +151,7 @@ let
         imports = [ pins.hostenv.flakeModules.provider ] ++ modules;
         provider.pinSource = {
           backend = "tack";
+          projectInputs = lib.getAttrs projectNames allPins;
           projectSource =
             name:
             projectSources.${name} or (throw ''
@@ -159,17 +214,7 @@ let
           let
             localSystem = builtins.head config.systems;
             deployment = plan.deploymentSettings;
-            cloudflare = plan.cloudflare;
-            parent = config.flake // {
-              inherit (self) outPath;
-              inputs = inputSet;
-            };
-            envInputs = lib.mapAttrs (name: _: pins.${environmentPinName name}) plan.environments;
-            # The previous generator also exposed Cloudflare's token file to node modules.
-            cfInputs =
-              lib.optionalAttrs
-                (cloudflare.enable && cloudflare.apiTokenFile != null && cloudflare.zoneId != null)
-                (lib.mapAttrs' (name: _: lib.nameValuePair "${name}-cf" cloudflare.apiTokenFile) plan.environments);
+            envInputs = lib.mapAttrs (name: _: allPins.${environmentPinName name}) plan.environments;
           in
           assert lib.assertMsg
             (
@@ -178,21 +223,12 @@ let
             )
             "The Tack pins differ from the accepted deployment plan. Review the pins and run hostenv-provider plan before deploying.";
           config.flake.lib.provider.deployOutputs (
-            deployment
+            config.flake.lib.provider.nodeSettings plan
             // {
-              config = removeAttrs plan [
-                "_description"
-                "deploymentSettings"
-                "_tackLock"
-                "_tackManifest"
-              ];
-              inputs = inputSet // envInputs // cfInputs // { inherit parent; };
+              environmentInputs = envInputs;
               inherit (pins) nixpkgs deploy-rs;
               systems = lib.unique (config.systems ++ builtins.attrValues deployment.nodeSystems);
               inherit localSystem;
-              secretsPath = self.outPath + "/${deployment.secretsFile}";
-              nodesPath = self.outPath + "/nodes";
-              nodeModules = map (path: self.outPath + "/${path}") deployment.nodeModules;
             }
           );
       }

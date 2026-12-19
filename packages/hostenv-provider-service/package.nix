@@ -44,7 +44,13 @@ let
     };
   };
   raw = haskell.callCabal2nix "hostenv-provider-service" sourceRoot { };
-  service = pkgs.haskell.lib.justStaticExecutables raw;
+  prefetch = pkgs.callPackage ./prefetch.nix { };
+  service = (pkgs.haskell.lib.justStaticExecutables raw).overrideAttrs (old: {
+    nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ pkgs.makeWrapper ];
+    postFixup = (old.postFixup or "") + ''
+      wrapProgram "$out/bin/hostenv-provider-service" --prefix PATH : ${prefetch}/bin
+    '';
+  });
 in
 service.overrideAttrs (old: {
   passthru = (old.passthru or { }) // {

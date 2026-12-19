@@ -14,10 +14,12 @@ import Network.Wai (Application, responseLBS)
 
 import Hostenv.Provider.Config (AppConfig(..), normalizeBasePath)
 import Hostenv.Provider.Migration (ReviewedChange)
+import Hostenv.Provider.UI.Dashboard (Destination(..))
 import Hostenv.Provider.UI.Helpers (respondRedirect)
 import Hostenv.Provider.UI.Handlers
   ( handleAddProjectGet
   , handleAddProjectPost
+  , handleRepositoryAccess
   , handleIndex
   , handleDeploymentAction
   , handleHostKeys
@@ -55,15 +57,17 @@ routeUi cfg active migration deploymentKey segments req respond =
     [] ->
       case Wai.requestMethod req of
         m | m == methodGet ->
-          if active then handleIndex cfg deploymentKey req respond else respondRedirect respond cfg "/migration"
+          if active then handleIndex cfg deploymentKey Projects req respond else respondRedirect respond cfg "/migration"
         _ -> respond (responseLBS status404 [] "")
+    ["repository-access"] | Wai.requestMethod req `elem` [methodGet, methodPost] ->
+      handleRepositoryAccess cfg (if active then Nothing else migration) req respond
     ["login"] ->
       case Wai.requestMethod req of
         m | m == methodGet -> handleLogin cfg req respond
         _ -> respond (responseLBS status404 [] "")
     ["logout"] ->
       case Wai.requestMethod req of
-        m | m == methodGet -> handleLogout cfg respond
+        m | m == methodGet -> handleLogout cfg req respond
         _ -> respond (responseLBS status404 [] "")
     ["oauth", "gitlab", "start"] ->
       case Wai.requestMethod req of
@@ -77,6 +81,8 @@ routeUi cfg active migration deploymentKey segments req respond =
       handleMigration cfg job activate req respond
     ["host-keys"] | active, Wai.requestMethod req `elem` [methodGet, methodPost] ->
       handleHostKeys cfg deploymentKey req respond
+    ["deployments"] | active, Wai.requestMethod req == methodGet ->
+      handleIndex cfg deploymentKey Deployments req respond
     ["deployment"] | active, Wai.requestMethod req == methodPost ->
       handleDeploymentAction cfg deploymentKey req respond
     ["register-project"] | active, Wai.requestMethod req `elem` [methodGet, methodPost] ->

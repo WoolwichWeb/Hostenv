@@ -3,7 +3,7 @@ module Hostenv.Provider.Registration (ensureProjectPin, renderProjectPin) where
 import Control.Exception (onException)
 import Control.Monad (unless, when)
 import Control.Monad.Trans.Class (lift)
-import Control.Monad.Trans.Except (runExceptT, throwE)
+import Control.Monad.Trans.Except (runExceptT, throwE, withExceptT)
 import Data.Aeson qualified as A
 import Data.Aeson.Key qualified as K
 import Data.Aeson.KeyMap qualified as KM
@@ -13,6 +13,7 @@ import Data.Maybe (fromMaybe, isJust, listToMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
+import Hostenv.Provider.Events qualified as E
 import Hostenv.Provider.ProjectUpdates qualified as Updates
 import System.FilePath ((</>))
 
@@ -27,8 +28,8 @@ renderProjectPin name url = T.unlines
   ]
   where quote = TE.decodeUtf8 . BL.toStrict . A.encode
 
-ensureProjectPin :: FilePath -> Text -> Text -> Text -> Text -> Maybe Text -> A.Object -> Updates.Planning ()
-ensureProjectPin workDir name host cloneUrl projectPath branch projects = ensure
+ensureProjectPin :: Updates.UpdatePins -> FilePath -> Text -> Text -> Text -> Text -> Maybe Text -> A.Object -> Updates.Planning ()
+ensureProjectPin update workDir name host cloneUrl projectPath branch projects = ensure
   where
     manifest = workDir </> ".tack/pins.toml"
     lock = workDir </> ".tack/pins.lock.json"
@@ -93,10 +94,10 @@ ensureProjectPin workDir name host cloneUrl projectPath branch projects = ensure
         let restore = BS.writeFile manifest manifestBefore >> BS.writeFile lock lockBefore
         prepared <- lift $ flip onException restore $ runExceptT $ do
           lift (BS.writeFile manifest declarations)
-          diagnostics <- run "tack" ["update", "--", name]
+          withExceptT E.problemText (update workDir KM.empty [name])
           new <- lift (BL.readFile lock) >>= decode ".tack/pins.lock.json"
           unless (locked new) $
-            throwE ("Tack did not lock " <> name <> ". Check access to the repository and retry.\n" <> diagnostics)
+            throwE ("Tack did not lock " <> name <> ". Check access to the repository and retry.")
           currentDeclarations <- lift (BS.readFile manifest)
           unless (unrelated old == unrelated new && currentDeclarations == declarations) $
             throwE "Tack changed another pin or edited its declarations. Review .tack/pins.toml before registering the project."

@@ -6,6 +6,7 @@ module Hostenv.Provider.Project
   ( addProjectFlow
   , PinnedProject(..)
   , loadPinnedProjects
+  , replacementFor
   , registerPinnedProject
   , ensureWebhook
   , setupProviderWebhook
@@ -28,21 +29,23 @@ import Database.PostgreSQL.Simple.Types (PGArray(..))
 import Database.PostgreSQL.Simple (Connection, Only (..), (:.) (..), execute, query, withTransaction)
 
 import qualified Hostenv.Provider.Operation as Core
+import qualified Hostenv.Provider.Sources as Sources
+import qualified Hostenv.Provider.RepositoryAccess as Access
 import qualified Hostenv.Provider.Decision as D
 import Hostenv.Provider.Command (commandErrorText, runCommand)
 import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..), appWorkDir)
 import Hostenv.Provider.DB (ProjectRow(..), SessionInfo(..), User(..), enqueueProviderPush, withDb)
 import Hostenv.Provider.Gitlab (GitlabHook(..), GitlabProject(..), ensureGitlabWebhook, fetchGitlabProject, fetchGitlabProjectByPath, userGitlabConnection)
 import Hostenv.Provider.Publication (prepareRegistration, queueRegistration, releaseProposal)
-import Hostenv.Provider.Repo (providerContext, projectGitCredentials, withQueueChanges, writeCredentials, writeGitCredentials)
+import Hostenv.Provider.Repo (providerContext, withQueueChanges)
 import Hostenv.Provider.Service (CommandOutput(..), CommandSpec(..), projectIdentityForPin)
 import Hostenv.Provider.Util (randomToken, sanitizeName, splitNamespace)
 import Hostenv.Provider.Webhook (loadPlan)
 import Hostenv.Provider.WebhookHost (rememberWebhookAddress)
 
 
-addProjectFlow :: AppConfig -> SessionInfo -> Int64 -> Maybe Text -> Maybe Text -> Maybe Text -> IO (Either Text Text)
-addProjectFlow cfg sess repoId orgInput projectInput branchInput = withQueueChanges cfg $ withDb cfg $ \conn -> do
+addProjectFlow :: AppConfig -> SessionInfo -> Int64 -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> IO (Either Text Text)
+addProjectFlow cfg sess repoId orgInput projectInput branchInput approval = withQueueChanges cfg $ withDb cfg $ \conn -> do
   let SessionInfo { sessionUser = User { userId = userIdVal } } = sess
   credential <- userGitlabConnection cfg conn userIdVal Nothing
   case credential of
@@ -59,15 +62,18 @@ addProjectFlow cfg sess repoId orgInput projectInput branchInput = withQueueChan
           let proj = if T.strip projCandidate == "" then sanitizeName defaultProject else sanitizeName projCandidate
           if org == "" || proj == ""
             then pure (Left "Hostenv could not determine a valid organisation and project name. Enter both values and try again.")
-            else if not (("https://" <> host <> "/") `T.isPrefixOf` repo.glProjectHttpUrl)
+            else if repo.glProjectId /= repoId || not (("https://" <> host <> "/") `T.isPrefixOf` repo.glProjectHttpUrl)
               then pure (Left "GitLab returned a clone URL outside the sign-in host. Check the GitLab host and try registering the project again.")
               else do
                 let input = org <> "__" <> proj
                     branch = branchInput >>= nonempty . T.strip
                     planRegistration candidate = do
+                      forM_ approval $ \version -> Access.approveNewProject cfg sess version input host repo
                       projects <- ExceptT (loadTackProjects candidate)
-                      provider <- lift (providerContext cfg)
-                      let registration = Core.Registration input host repo.glProjectHttpUrl repo.glProjectPath (branch <|> repo.glDefaultBranch) projects
+                      context <- lift (providerContext cfg)
+                      update <- Access.registrationUpdate cfg sess input
+                      let provider = Core.withSources (Access.prepareSources cfg) update context
+                          registration = Core.Registration input host repo.glProjectHttpUrl repo.glProjectPath (branch <|> repo.glDefaultBranch) projects
                       result <- lift (Core.proposal provider (appWorkDir candidate) registration)
                       either throwE (pure . (.targets)) (Core.describe result)
                 registerProject cfg conn userIdVal host token repo org proj input (Just planRegistration)
@@ -83,40 +89,40 @@ data PinnedProject = PinnedProject
 
 loadTackProjects :: AppConfig -> IO (Either Text A.Object)
 loadTackProjects cfg = runExceptT $ do
+  Access.fetchSources cfg (appWorkDir cfg)
   output <- ExceptT $ fmap (either (Left . commandErrorText) (Right . outStdout)) $
     runCommand cfg (CommandSpec "nix" ["eval", "--json", "--no-update-lock-file", ".#lib.provider.tackProjects"] (appWorkDir cfg))
   either (throwE . ("Could not read the provider's Tack project group. " <>) . T.pack) pure $
     A.eitherDecodeStrict' (TE.encodeUtf8 output)
 
 loadPinnedProjects :: AppConfig -> IO (Either Text [PinnedProject])
-loadPinnedProjects cfg = fmap (map toProject . KM.toList) <$> loadTackProjects cfg
+loadPinnedProjects cfg = runExceptT $ do
+  pins <- Sources.readInventory (appWorkDir cfg)
+  pure [PinnedProject pin.name (configured pin.repo) | pin <- pins, pin.project]
   where
-    toProject (name, A.Object pin) = PinnedProject (K.toText name) (gitlabRepository cfg pin)
-    toProject (name, _) = PinnedProject (K.toText name) Nothing
+    configured repo
+      | Sources.host repo `elem` cfg.appGitlabHosts = Just (Sources.host repo, Sources.path repo)
+      | otherwise = Nothing
 
-gitlabRepository :: AppConfig -> A.Object -> Maybe (Text, Text)
-gitlabRepository cfg pin = do
-  (host, path) <- case KM.lookup "source" pin of
-    Just (A.Object source) | KM.lookup "type" source == Just (A.String "gitlab") -> do
-      owner <- textField "owner" source
-      repo <- textField "repo" source
-      pure (fromMaybe "gitlab.com" (textField "host" source), owner <> "/" <> repo)
-    _ -> do
-      url <- textField "url" pin
-      address <- T.stripPrefix "git+https://" url
-      let (host, suffix) = T.breakOn "/" address
-          path = T.dropWhileEnd (== '/') (T.takeWhile (\c -> c /= '?' && c /= '#') (T.drop 1 suffix))
-      pure (host, fromMaybe path (T.stripSuffix ".git" path))
-  if host `elem` cfg.appGitlabHosts && length (T.splitOn "/" path) >= 2 && all (not . T.null) (T.splitOn "/" path)
-    then Just (host, path)
-    else Nothing
-  where
-    textField key obj = case KM.lookup key obj of
-      Just (A.String value) -> Just value
-      _ -> Nothing
+-- Use the same identity shown on Projects, including a project whose
+-- webhook is being set up before it has a read permission.
+replacementFor :: AppConfig -> SessionInfo -> Text -> (Text, Text) -> IO (Maybe (Int64, Int64))
+replacementFor cfg sess name (host,path) = do
+  rows <- withDb cfg $ \conn -> query conn
+    "SELECT repo_id FROM projects WHERE (flake_input,git_host,repo_path)=(?,?,?)" (name,host,path)
+  case rows of
+    [Only previous] -> do
+      review <- runExceptT (Access.summary cfg sess (appWorkDir cfg))
+      pure $ case review of
+        Right current -> case [ident | e <- current.entries, e.use == Sources.Project name,
+            Sources.host e.repo == host, Sources.path e.repo == path, Just ident <- [e.sourceId]] of
+          [ident] | ident /= previous -> Just (previous,ident)
+          _ -> Nothing
+        Left _ -> Nothing
+    _ -> pure Nothing
 
-registerPinnedProject :: AppConfig -> SessionInfo -> Text -> (Text, Text) -> IO (Either Text Text)
-registerPinnedProject cfg sess name (host, path) = withQueueChanges cfg $ runExceptT $ do
+registerPinnedProject :: AppConfig -> SessionInfo -> Text -> (Text, Text) -> Maybe (Int64, Int64) -> IO (Either Text Text)
+registerPinnedProject cfg sess name (host, path) replacement = withQueueChanges cfg $ runExceptT $ do
   pins <- ExceptT (loadPinnedProjects cfg)
   unless (any (\pin -> pin.pinName == name && pin.pinGitlabRepository == Just (host, path)) pins) $
     throwE "This Tack pin has changed. Open the projects page and review it again."
@@ -128,14 +134,45 @@ registerPinnedProject cfg sess name (host, path) = withQueueChanges cfg $ runExc
     repo <- ExceptT (fetchGitlabProjectByPath cfg host token path)
     unless (repo.glProjectPath == path && ("https://" <> host <> "/") `T.isPrefixOf` repo.glProjectHttpUrl) $
       throwE "GitLab returned a different repository. Check the Tack pin and try again."
-    ExceptT (registerProject cfg conn user host token repo org project name Nothing)
+    expected <- lift (replacementFor cfg sess name (host,path))
+    unless (expected == replacement) (throwE changed)
+    case replacement of
+      Nothing -> ExceptT (registerProject cfg conn user host token repo org project name Nothing)
+      Just (previous,current) -> do
+        address <- lift (("project-" <>) <$> randomToken 24)
+        row <- ExceptT $ withTransaction conn $ runExceptT $ do
+          registered <- lift $ query conn
+            "SELECT repo_id FROM projects WHERE (flake_input,git_host,repo_path)=(?,?,?) FOR UPDATE" (name,host,path)
+          unless (registered == [Only previous] && current == repo.glProjectId) (throwE changed)
+          -- Incoming deliveries hold a shared lock on the project. Check
+          -- for pending work after taking the exclusive lock above.
+          rows <- lift $ query conn
+            "UPDATE projects p SET repo_id=?,repo_url=?,webhook_address=?,updated_at=now() \
+            \WHERE (git_host,repo_id,repo_path,flake_input)=(?,?,?,?) \
+            \AND NOT EXISTS (SELECT FROM webhook_events WHERE project_id=p.id) \
+            \AND NOT EXISTS (SELECT FROM provider_delivery_buffer WHERE project_id=p.id) \
+            \AND NOT EXISTS (SELECT FROM projects WHERE (git_host,repo_id)=(?,?)) \
+            \RETURNING id,org,project,git_host,repo_id,repo_url,repo_path,flake_input"
+            (current,repo.glProjectHttpUrl,address,host,previous,path,name,host,current)
+          case rows of
+            [row] -> lift $ do
+              _ <- execute conn "DELETE FROM webhooks WHERE project_id=?" (Only row.projectId)
+              saveWebhookOwner conn user row.projectId host
+              pure row
+            _ -> throwE "Finish pending deployments for the previous project and check that the new project is not registered under another name."
+        result <- lift (ensureWebhook cfg conn host token current row address)
+        case result of
+          Left reason -> throwE ("Hostenv saved the new registration and stopped accepting the previous webhook. Check Settings → Webhooks in the new GitLab project, then retry setup from Projects.\n" <> reason)
+          Right () -> pure "Automatic updates are enabled for the new GitLab project. You can remove the previous webhook in GitLab."
+
+  where changed = "The GitLab project or its permission has changed. Review repository access and set up updates again."
 
 registerProject :: AppConfig -> Connection -> Int -> Text -> Text -> GitlabProject -> Text -> Text -> Text -> Maybe (AppConfig -> ExceptT Text IO D.Targets) -> IO (Either Text Text)
-registerProject cfg conn userIdVal host token repo org proj flakeInput plan = flip finally (writeGitCredentials cfg) $ runExceptT $ do
+registerProject cfg conn userIdVal host token repo org proj flakeInput plan = runExceptT $ do
   existing <- lift (query conn
-    "SELECT id, flake_input FROM projects WHERE git_host = ? AND repo_id = ?"
+    "SELECT flake_input FROM projects WHERE git_host = ? AND repo_id = ?"
     (host, repo.glProjectId))
-  forM_ existing $ \(_, oldInput) ->
+  forM_ existing $ \(Only oldInput) ->
     unless (oldInput == flakeInput) $
       throwE ("This repository is already registered as " <> oldInput <> ". Use that name to update its registration.")
   collisions <- lift (query conn
@@ -148,26 +185,19 @@ registerProject cfg conn userIdVal host token repo org proj flakeInput plan = fl
       conflicts <- query conn "SELECT EXISTS (SELECT FROM provider_publication AS p JOIN webhook_events AS e ON p.event_id = e.id JOIN projects AS r ON e.project_id = r.id WHERE r.flake_input <> ? OR p.generation <> 0 OR p.deploy_commit IS NOT NULL)" (Only flakeInput)
       pure (conflicts == [Only True])
     _ -> pure False
-  case (blocked, existing) of
-    (True, [(projectIdVal, _)]) -> do
-      lift (withTransaction conn (saveProjectToken conn userIdVal projectIdVal host token))
-      pure "The GitLab credential was renewed. The pending provider update or deployment can continue."
-    (True, _) ->
-      throwE "Another provider update is awaiting publication or deployment. Finish it before adding this project."
-    (False, _) ->
-      completeRegistration cfg conn userIdVal host token repo org proj flakeInput plan
+  when blocked $
+    throwE "A provider update is awaiting publication or deployment. Registration and read access have not changed. Check Repository access for missing permissions, then finish the update before adding this project."
+  completeRegistration cfg conn userIdVal host token repo org proj flakeInput plan
 
-saveProjectToken :: Connection -> Int -> Int -> Text -> Text -> IO ()
-saveProjectToken conn userIdVal projectIdVal host token = do
+saveWebhookOwner :: Connection -> Int -> Int -> Text -> IO ()
+saveWebhookOwner conn userIdVal projectIdVal host = do
   _ <- execute conn "DELETE FROM gitlab_tokens WHERE project_id = ?" (Only projectIdVal)
-  _ <- execute conn "INSERT INTO gitlab_tokens (user_id, project_id, git_host, token, scopes) VALUES (?, ?, ?, ?, ?)" (userIdVal, projectIdVal, host, token, ("api read_repository" :: Text))
+  _ <- execute conn "INSERT INTO gitlab_tokens (user_id, project_id, git_host, token, scopes) VALUES (?, ?, ?, ?, ?)" (userIdVal, projectIdVal, host, ("" :: Text), ("api read_repository" :: Text))
   pure ()
 
 completeRegistration :: AppConfig -> Connection -> Int -> Text -> Text -> GitlabProject -> Text -> Text -> Text -> Maybe (AppConfig -> ExceptT Text IO D.Targets) -> ExceptT Text IO Text
 completeRegistration cfg conn userIdVal host token repo org proj flakeInput plan = do
   let url = repo.glProjectHttpUrl
-  entries <- lift (projectGitCredentials cfg conn)
-  lift (writeCredentials cfg ((url, token) : filter ((/= url) . fst) entries))
   publication <- case plan of
     Nothing -> pure Nothing
     Just prepare -> do
@@ -182,7 +212,7 @@ completeRegistration cfg conn userIdVal host token repo org proj flakeInput plan
     case rows of
       [projectRow :. Only address] -> do
         let ProjectRow { projectId = projectIdVal } = projectRow
-        saveProjectToken conn userIdVal projectIdVal host token
+        saveWebhookOwner conn userIdVal projectIdVal host
         pure (Right (projectRow, address))
       _ -> pure (Left "Could not save the project registration. Check the service log and retry.")
   webhook <- lift (ensureWebhook cfg conn host token repo.glProjectId projectRow address)

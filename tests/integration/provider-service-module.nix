@@ -74,9 +74,6 @@ let
   tackOnPath = lib.any (pkg: (pkg.pname or "") == "tack") servicePath;
   providerOnPath = lib.any (pkg: lib.getName pkg == "hostenv-provider") servicePath;
   worker = env.config.systemd.services.hostenv-provider-worker;
-  withoutTackCredentials = env.extendModules {
-    modules = [ { systemd.services.hostenv-provider.environment.TACK_NIX_CONF_TOKENS = "0"; } ];
-  };
   tackCredentialsMatch = evaluatedEnv: expected:
     let units = evaluatedEnv.config.systemd.services;
     in lib.all (unit: unit.environment.TACK_NIX_CONF_TOKENS == expected)
@@ -140,8 +137,8 @@ let
     && lib.hasInfix "--worker --config" worker.serviceConfig.ExecStart
     && lib.hasInfix "try-restart hostenv-provider.service" env.config.activate;
 in
-assert lib.assertMsg (tackCredentialsMatch env "1" && tackCredentialsMatch withoutTackCredentials "0")
-  "The provider web service and worker should both use Nix credentials for Tack unless the operator disables them.";
+assert lib.assertMsg (tackCredentialsMatch env "0")
+  "The provider web service and worker should disable host-wide Nix credentials for Tack.";
 assert lib.assertMsg ok "Check the provider service's nginx routes, OAuth file, PostgreSQL defaults and systemd units.";
 pkgs.runCommand "provider-service-module-eval" { } ''
   if ${pkgs.strace}/bin/strace -f -e execve -o trace ${handoff}/bin/hostenv-provider-handoff --invalid >output 2>&1; then

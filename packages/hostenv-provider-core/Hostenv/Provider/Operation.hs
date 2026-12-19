@@ -3,7 +3,7 @@
 
 module Hostenv.Provider.Operation
     ( Step(..), Problem(..), Outcome(..), Progress(..), Report(..)
-    , Provider, hosted, bindProvider, captureBaseline, checkAuthority, repairProfile, reconcileSelection, acceptedRevision, reviewPlacement, reassess
+    , Provider, hosted, withSources, bindProvider, captureBaseline, checkAuthority, repairProfile, reconcileSelection, acceptedRevision, reviewPlacement, reassess
     , Change(..), proposal, apply, applyGeneration, Handoff(..), handoff, reopen, restore
     , runLocal, runLocalWith, observe, withOutput, reopenWith, describe, problemText, commandFailure, validProfileName, validNodeName
     ) where
@@ -101,16 +101,6 @@ perform output history action = do
     (result, run) <- runStateT (runExceptT action) initial
     events <- reverse <$> readIORef received
     pure (Report (either Held id result) run.details{events = events})
-
-problemText :: Problem -> Text
-problemText (Failure step reason) = T.pack (show step) <> " failed. " <> reason
-problemText (ProjectsRejected published rejected) =
-    (if null published then "" else "Published updates for " <> T.intercalate ", " published <> ". ") <>
-    "Kept the previous revisions for " <> T.intercalate ", " rejected <>
-    ". See 'Update project revisions' in docs/provider-reference.md."
-problemText (Review reason) = reason
-problemText (Unavailable reason) = reason
-problemText (Cancelled reason) = reason
 
 fileFailure :: IOException -> Text
 fileFailure err =
@@ -838,11 +828,12 @@ checkCandidate output previous reservations proposed = do
         throwE (T.unlines errors <> "Plan rejected before publishing generated files. See 'Fix a rejected health check' in docs/provider-reference.md.")
     PlanTransition.validatePlanTransition (planTransitionOps output) previous reservations proposed
 
-preparePlan :: Gen.Context -> Maybe ProjectUpdates.UpdateRequest -> Action D.Targets
-preparePlan ctx request = do
+preparePlan :: ProjectUpdates.UpdatePins -> Gen.Context -> Maybe ProjectUpdates.UpdateRequest -> Action D.Targets
+preparePlan updatePins ctx request = do
     output <- lift (gets (.output))
     let ops = ProjectUpdates.Ops
-            { checkout = ctx.checkout
+            { updatePins = updatePins
+            , checkout = ctx.checkout
             , checkHealth = healthDiagnostics
             , startingFiles = ctx.starting
             , finish = Gen.finish ctx{Gen.output = output} (checkCandidate output) (printUnifiedDiff output)
@@ -850,10 +841,7 @@ preparePlan ctx request = do
             , report = printProviderLine output
             , reportError = printProviderErrLine output
             }
-        checked action = attempt Planning action >>= \case
-            Left (ProjectUpdates.UpdateFailed reason) -> stop Validation reason
-            Left (ProjectUpdates.WebhookProjectUnavailable reason) -> throwE (Unavailable reason)
-            Right value -> pure value
+        checked action = attempt Planning action >>= either throwE pure
     backend <- checked (ProjectUpdates.readPinBackend ctx.checkout)
     starting <- case backend of
         ProjectUpdates.NativePins -> planning Planning (Gen.nativeInputs ctx)
@@ -3317,7 +3305,9 @@ quoteDeployTarget node profile = quoteDeployToken node <> "." <> quoteDeployToke
 -- A temporary worktree supplies source files. Only the persistent checkout
 -- bound to the queue supplies authority, reservations and accepted results.
 data Provider = Provider
-    { publisher :: FilePath
+    { fetchSources :: FilePath -> ExceptT Problem IO ()
+    , updateSources :: ProjectUpdates.UpdatePins
+    , publisher :: FilePath
     , identity :: Text
     , running :: Maybe D.Service
     , history :: History
@@ -3325,10 +3315,17 @@ data Provider = Provider
     }
 
 hosted :: (Text, Text) -> Maybe D.Service -> Provider
-hosted (identifier, checkout) running = Provider (T.unpack checkout) identifier running emptyHistory quiet
+hosted (identifier, checkout) running = Provider (const (pure ())) ProjectUpdates.localPins (T.unpack checkout) identifier running emptyHistory quiet
+
+withSources :: (FilePath -> ExceptT Problem IO ()) -> ProjectUpdates.UpdatePins -> Provider -> Provider
+withSources fetch update provider = provider{fetchSources = fetch, updateSources = update}
+
+prepareSources :: Provider -> FilePath -> Action ()
+prepareSources provider checkout =
+    attempt RepositoryAccess (runExceptT (provider.fetchSources checkout)) >>= either throwE pure
 
 observe :: History -> Output -> Provider -> Provider
-observe history output (Provider path identity running _ _) = Provider path identity running history output
+observe history output provider = provider{history = history, output = output}
 
 withOutput :: Output -> Provider -> Provider
 withOutput output provider = observe provider.history output provider
@@ -3406,15 +3403,16 @@ proposal provider checkout change = hostedOperation provider $ locked checkout $
     when (directory == owner) $ stop Authority "Prepare the proposal in a separate checkout."
     managed <- liftIO $ Dir.doesDirectoryExist (directory FP.</> Gen.localRoot)
     when managed $ stop Authority "Use a disposable checkout without a provider profile for the preview."
+    prepareSources provider checkout
     case change of
         Registration input host url path branch projects ->
-            planning Planning (ensureProjectPin checkout input host url path branch projects)
+            planning Planning (ensureProjectPin provider.updateSources checkout input host url path branch projects)
         _ -> pure ()
     ctx <- planning Planning (Gen.beginAt provider.output provider.history checkout (records provider) provider.identity True provider.running Gen.Export)
     let update = case change of
             ProjectPush input -> Just (ProjectUpdates.WebhookUpdate input)
             _ -> Nothing
-    targets <- preparePlan ctx update
+    targets <- preparePlan provider.updateSources ctx update
     plan <- readPlanAt checkout
     case change of
         Registration input _ _ _ _ _ | KM.null (D.project input plan) ->
@@ -3461,11 +3459,11 @@ withTemp :: (FilePath -> Action a) -> Action a
 withTemp action = ExceptT $ StateT $ \initial ->
     withSystemTempDirectory "hostenv-deploy" $ \temp -> runStateT (runExceptT (action temp)) initial
 
-select :: Gen.Context -> FilePath -> Bool -> Action Gen.Deployment
-select ctx temp reuse = do
+select :: ProjectUpdates.UpdatePins -> Gen.Context -> FilePath -> Bool -> Action Gen.Deployment
+select update ctx temp reuse = do
     output <- lift (gets (.output))
     selected <- if reuse then planning Validation (Gen.acceptedRequest ctx (checkCandidate output)) else pure Nothing
-    when (isNothing selected) (void (preparePlan ctx Nothing))
+    when (isNothing selected) (void (preparePlan update ctx Nothing))
     store <- planning Publication (Gen.current ctx.root) >>= maybe (stop Publication "Check the selected generation before deploying.") pure
     planning Publication (Gen.pinGeneration temp ctx store)
 
@@ -3482,13 +3480,14 @@ applyFrom provider checkout expected publication access = hostedOperation provid
         R.PublishPlan -> pure Nothing
         R.PublishAndDeploy request -> validateRequest request >> pure (Just request.scope)
     authoriseSource provider checkout
+    prepareSources provider checkout
     when (isNothing expected) (planning Publication (Gen.rememberBaseline provider.output (records provider)))
     base <- planning Planning (Gen.beginAt output provider.history checkout (records provider) provider.identity True provider.running Gen.Publish)
     forM_ (selectionOutcome base.selected provider.history) emit
     lift (modify' (\runtime -> runtime{prior = base.history}))
     let ctx = base{Gen.requested = scope}
     deployment <- case expected of
-        Nothing -> select ctx temp True
+        Nothing -> select provider.updateSources ctx temp True
         Just store -> do
             let held = stop Validation ("The requested generation " <> T.pack store <>
                     " is no longer selected at this provider revision. Review the selection and the saved request before retrying.")
@@ -3560,6 +3559,7 @@ handoff provider checkout request = hostedOperation provider $ withTemp $ \temp 
         ticket path = attempt Validation (readProviderHandoff path) >>= either (stop Validation) pure
     case request of
         Prepare path key -> do
+            prepareSources provider checkout
             move <- ticket path
             deployment <- freeze
             provision deployment R.defaultAccess{R.signingKey = key} R.ConfiguredBuild R.Execute move
@@ -3585,7 +3585,7 @@ runLocalWith output op = perform output emptyHistory $ case op of
             R.UpdateProjects inputs -> pure (Just (ProjectUpdates.ManualUpdate dryRun inputs))
             R.CurrentInputs -> pure Nothing
         ctx <- planning Authority (Gen.begin output (if dryRun then Gen.Preview else Gen.Publish))
-        void (preparePlan ctx update)
+        void (preparePlan ProjectUpdates.localPins ctx update)
         pure (if dryRun then Previewed else Published)
     R.Initialise -> locked "." (planning Authority (Gen.initialise output False)) >> pure Completed
     R.Adopt -> locked "." (planning Authority (Gen.initialise output True)) >> pure Completed
@@ -3597,7 +3597,7 @@ runLocalWith output op = perform output emptyHistory $ case op of
         pure (if selected then Published else Previewed)
     R.PrepareGeneration -> locked "." $ do
         ctx <- planning Authority (Gen.begin output Gen.Prepare)
-        void (preparePlan ctx Nothing)
+        void (preparePlan ProjectUpdates.localPins ctx Nothing)
         pure Previewed
     R.Deploy source access request -> runRequest source access request R.Execute
     R.PreviewDeployment access request -> runRequest R.WorkingTree access request R.Preview
@@ -3661,8 +3661,8 @@ runRequest source access request intent = do
             let ctx = base{Gen.requested = Just request.scope}
             case source of
                 R.SavedGeneration name -> Just <$> planning Publication (Gen.accept ctx (checkCandidate output) name >>= Gen.pinGeneration temp ctx)
-                R.WorkingTree | dry -> preparePlan ctx Nothing >> pure Nothing
-                              | otherwise -> Just <$> select ctx temp False
+                R.WorkingTree | dry -> preparePlan ProjectUpdates.localPins ctx Nothing >> pure Nothing
+                              | otherwise -> Just <$> select ProjectUpdates.localPins ctx temp False
         case selection of
             Nothing -> pure Previewed
             Just deployment -> runDeploy deployment access request intent

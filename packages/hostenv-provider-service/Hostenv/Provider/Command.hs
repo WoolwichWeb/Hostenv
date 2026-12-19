@@ -88,8 +88,8 @@ runProviderGit cfg directory args
     signIn = "Sign in to Hostenv again with the GitLab administrator account that connected the provider repository. Check that the account can push to " <> cfg.appRepository.branch <> "."
     providerEnvironment auth env =
       auth <> [("GIT_TERMINAL_PROMPT", "0")]
-      <> [("GIT_CONFIG_GLOBAL", path) | Just path <- [cfg.appProviderGitConfig]]
-      <> filter (\(key, _) -> key `notElem` ["GIT_CONFIG_GLOBAL", "GIT_TERMINAL_PROMPT", authVariable]) env
+      <> [("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1")]
+      <> filter (\(key, _) -> key `notElem` ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GIT_TERMINAL_PROMPT", authVariable]) env
 
 -- Use Git's configured access to each submodule, without passing on the
 -- provider repository's credentials. Always check out the recorded commits.

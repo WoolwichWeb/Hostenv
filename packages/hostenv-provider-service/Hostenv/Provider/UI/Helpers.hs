@@ -7,6 +7,7 @@ module Hostenv.Provider.UI.Helpers
   ) where
 
 import Data.Text (Text)
+import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Lucid (Html, renderBS)
 import Network.HTTP.Types (Status, hLocation, status302)
@@ -26,4 +27,5 @@ respondHtmlWithHeaders respond status headers body =
 
 respondRedirect :: (Wai.Response -> IO a) -> AppConfig -> Text -> IO a
 respondRedirect respond cfg path =
-  respondHtmlWithHeaders respond status302 [(hLocation, TE.encodeUtf8 (uiPath cfg path))] mempty
+  let (route, fragment) = T.breakOn "#" path
+  in respondHtmlWithHeaders respond status302 [(hLocation, TE.encodeUtf8 (uiPath cfg route <> fragment))] mempty

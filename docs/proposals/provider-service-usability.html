@@ -1,0 +1,269 @@
+<!doctype html>
+<html lang="en-GB">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; form-action 'none'">
+<title>Projects · Hostenv design preview</title>
+<style>
+*{box-sizing:border-box}
+:root{font:106.25%/1.5 system-ui,sans-serif;color:#142f38;background:#f6f8f8;--ink:#142f38;--link:#005b62;--muted:#475f66;--line:#cedbdd}
+body,h1,h2,h3,p,dl,dd{margin:0}
+body{overflow-wrap:anywhere}
+.wrap{width:min(63rem,92%);margin:auto}
+header{background:white;border-bottom:1px solid var(--line)}
+.top,nav,.tools,.row,.actions,.split,.brand,.state{display:flex;align-items:center;gap:1rem;flex-wrap:wrap}
+.brand{gap:.45rem;font-size:1.48rem;font-weight:800;letter-spacing:-.06em}
+.top{gap:3rem;min-height:4.7rem}
+nav{gap:1.5rem}
+nav a{display:inline-block;color:var(--muted);padding:1.6rem 0 1.38rem;text-decoration:none;border-bottom:4px solid transparent}
+nav a[aria-current]{color:var(--ink);border-color:var(--link)}
+nav a:hover{border-color:currentColor}
+a,button.link{color:var(--link);font-weight:620;text-decoration:underline;text-decoration-thickness:1px;text-underline-offset:.19em}
+a:hover,button.link:hover{text-decoration-thickness:2px}
+button,select{font:inherit;letter-spacing:inherit;max-width:100%;padding:.6rem .9rem;border:1px solid transparent;background:var(--link);border-radius:6px;color:white;font-weight:640;cursor:pointer;overflow-wrap:anywhere;text-align:left}
+button:hover{background:#003b41}
+button.link{background:transparent;padding:.5rem 0}
+:focus-visible{outline:3px solid #1747b5;outline-offset:4px}
+.tools{font-size:.86rem;gap:.65rem;min-height:3.2rem;padding:.45rem 0}
+.tools b{letter-spacing:.09em;text-transform:uppercase;font-size:.75rem}
+.tools select,.tools button{color:var(--ink);background:#fff;border:1px solid #a7bdbd;font-weight:550;padding:.3rem .58rem}
+.tools select{width:min(19rem,100%)}
+.tools span{margin-left:auto}
+.preview{background:#e2ebeb;color:#29474c}
+main{padding:2rem 0 4rem}
+h1{font-size:clamp(1.7rem,4vw,2.23rem);letter-spacing:-.04em;line-height:1.13;margin:.1rem 0 1.55rem}
+h1:focus{outline:none}
+h2{font-size:1.15rem;letter-spacing:-.016em}
+h3{font-size:1rem}
+h2 + p,h3 + p,p + p{margin-top:.38rem}
+small,.note,.eyebrow,.summary{font-size:.9rem;color:var(--muted)}
+p{max-width:63ch}
+.eyebrow{text-transform:uppercase;letter-spacing:.07em;font-size:.77rem;font-weight:740;margin-bottom:.75rem}
+.panel,.sheet{background:white;border:1px solid var(--line);border-radius:10px;margin-bottom:1.55rem}
+.panel{padding:1.15rem 1.4rem}
+.warning{border-color:#dccba8;border-left:5px solid #9e4a0b;background:#fffaf0}
+.warning h2{color:#713505}
+.success{border-left:5px solid #197151;background:#f6fffa}
+.state{align-items:center;gap:.55rem}
+.row,.split{justify-content:space-between}
+.row{padding:.95rem 0;border-bottom:1px solid #d7dedd}
+.row:last-child{border:0;padding-bottom:.15rem}
+.row>div,.split>div{flex:1 1 25rem;min-width:0}
+.row p,.split p{font-size:.94rem;margin-top:.18rem}
+.row a{font-size:.94rem}
+.sheet{overflow:clip}
+table{width:100%;border-collapse:collapse;text-align:left}
+th,td{padding:1.08rem 1.4rem;vertical-align:top}
+thead th{background:#ecf1f2;font-size:.9rem;color:#365055;padding-block:.72rem}
+tbody tr{border-top:1px solid var(--line)}
+td{width:34%}
+td .note,td a{display:block;margin-top:.3rem;font-size:.9rem}
+details{margin-top:1rem}
+summary{font-weight:620;color:var(--link);cursor:pointer}
+details p{margin-top:.6rem}
+.narrow{max-width:42rem;margin:auto}
+.narrow .panel{padding:1.45rem}
+.actions{gap:1.4rem;margin-top:1.3rem}
+dl{margin:1.3rem 0}
+dl div{display:grid;grid-template-columns:9rem 1fr;padding:.7rem 0;border-top:1px solid var(--line);gap:1rem}
+dl div:last-child{border-bottom:1px solid var(--line)}
+dt{font-weight:650}
+code{font-size:.93em;white-space:normal;overflow-wrap:anywhere}
+.inset{background:#f0f4f4;border-radius:6px;padding:1rem}
+.after{padding-block:1.1rem;border-top:1px solid var(--line);margin-top:1.6rem}
+.after p{margin-top:.4rem}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+@media(max-width:960px){
+.top{display:block;padding-top:.7rem}nav{gap:1.3rem;font-size:.96rem}nav a{padding:.7rem 0 .6rem}
+.tools span{display:none}.row,.split{gap:.5rem}
+}
+@media(max-width:725px){
+:root{font-size:100%}main{padding-top:1.35rem}nav{display:grid;grid-template-columns:1fr 1.35fr;gap:0 .65rem}nav a{width:fit-content;font-size:.95rem;padding:.54rem 0 .41rem}
+.tools{gap:.48rem}.tools b{flex:1}.tools select{order:2;width:100%}
+h1{margin-bottom:1rem}
+.panel,.narrow .panel{padding:1rem}
+table,tbody,tr,td,th{display:block}thead{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
+th,td{width:auto;padding:.5rem 1rem}
+tbody th{font-size:1.13rem;padding-top:1rem}
+td:last-child{padding-bottom:1rem}
+td:before{content:attr(data-label);font-size:.88rem;color:var(--muted);font-weight:600;display:block}
+dl div{grid-template-columns:1fr;gap:.25rem}
+.actions{gap:.45rem 1rem}
+}
+</style>
+<div class="preview"><div class="wrap tools">
+<b>Design preview</b><label for="case">Scenario</label>
+<select id="case">
+<option value="two">Two independent problems</option>
+<option value="check">Only the check is blocked</option>
+<option value="ready">Approval may start a deployment</option>
+<option value="account">One account affects three projects</option>
+<option value="retry">GitLab is temporarily unavailable</option>
+<option value="move">Stalled move and changed key</option>
+<option value="clear">No outstanding issues</option>
+</select>
+<button id="reset">Reset</button><span>Sample data · No live changes</span>
+</div></div>
+<header><div class="wrap top"><div class="brand"><svg width="32" height="32" viewBox="0 0 32 32" aria-hidden="true"><rect fill="#005b62" width="32" height="32" rx="8"/><path d="M8 7v18m16-18v18M8 16h16" fill="none" stroke="#fff" stroke-width="3.2"/></svg>hostenv</div><nav aria-label="Main"></nav></div></header>
+<main class="wrap" id="view"></main>
+<div id="live" class="sr" role="status"></div>
+<script>
+const get=id=>document.getElementById(id), picker=get('case'), main=get('view')
+const menu={projects:'Projects',deployments:'Deployments',servers:'Servers',access:'Repository access'}
+const sub={key:'servers',review:'access',account:'access',finished:'servers',move:'deployments',cafe:'access',reconnected:'access',allowed:'access'}
+let state
+function initial(mode){
+  return {mode,need:['two','check','ready'].includes(mode),key:['two','move'].includes(mode),
+    waiting:mode==='ready',account:mode==='account',cafe:!['two','check','ready'].includes(mode),retry:mode==='retry',move:mode==='move'}
+}
+function save(){
+  try{sessionStorage.setItem('hostenvDemo',JSON.stringify(state))}catch{}
+}
+function reset(){
+  previous='projects';state=initial(picker.value)
+  save();history.replaceState(null,'','#projects');render()
+}
+picker.onchange=reset;get('reset').onclick=reset
+try{const x=JSON.parse(sessionStorage.getItem('hostenvDemo'));if(x&&[...picker.options].some(o=>o.value===x.mode))state=x}catch{}
+state=state||initial('two');picker.value=state.mode
+const link=(dest,label)=>'<a href="#'+dest+'">'+label+'</a>'
+const button=(id,label)=>'<button data-do="'+id+'">'+label+'</button>'
+const row=(title,body,action='')=>'<div class="row"><div><h3>'+title+'</h3><p>'+body+'</p></div>'+action+'</div>'
+const panel=(title,body,kind='')=>'<section class="panel '+kind+'"><h2>'+title+'</h2>'+body+'</section>'
+const heading=title=>'<h1 tabindex="-1">'+title+'</h1>'
+const intro=(area,title)=>'<div class="eyebrow">'+area+'</div>'+heading(title)
+const facts=items=>'<dl>'+items.map(([a,b])=>'<div><dt>'+a+'</dt><dd>'+b+'</dd></div>').join('')+'</dl>'
+let previous='projects'
+const primary=(action,title,back=previous)=>'<div class="actions">'+button(action,title)+link(back,'Go back without changes')+'</div>'
+function keyRow(){
+  return row('Hostenv no longer recognises web-07',state.move?'Check the new SSH key before deploying to this server.':'One deployment is on hold. Check why the server’s SSH key changed.',link('key','Review web-07'))
+}
+function checkRow(){
+  return row('Hostenv couldn’t check the server configuration','Hostenv needs permission to read <b>example/server-settings</b>.'+(state.waiting?' One deployment is waiting for access.':''),link('review','Review permission'))
+}
+const accountRow=()=>row('Sign in again to GitLab','Three projects use the @hosting account. Two deployments are waiting.',link('account','Review connection'))
+const moveRow=()=>row('The move to web-12 has stalled','All deployments are paused. Hostenv must finish the move before it can process changes.',link('move','Review the move'))
+function attention(){
+  const issues=[state.move&&moveRow(),state.key&&keyRow(),state.need&&checkRow(),state.account&&accountRow()].filter(Boolean)
+  return issues.length?panel(issues.length===1?'One issue needs your attention':issues.length+' issues need your attention',issues.join(''),'warning'):''
+}
+const latest=()=>state.retry?'Last comparison at 14:05 · GitLab had one newer commit on main (a1b2c3d).':state.mode==='clear'?'Hostenv and GitLab have the same commit on main (a1b2c3d).':'GitLab has one newer commit on main (a1b2c3d).'
+const checked='All 20 servers list Hostenv’s deployment key in the latest settings.'
+function comparison(){
+  const detail=state.retry?'GitLab is unavailable. Hostenv will try again at 14:32. You don’t need to do anything.':state.need?'':checked
+  return '<section class="panel split"><div><h2>Server configuration</h2>'+(detail?'<p>'+detail+'</p>':'')+'<p class="note">example/hosting · '+latest()+'</p></div><div style="flex:0 1 auto">'+(state.retry?'': '<button class="link" data-do="refresh">Check for updates</button>')+'</div><p class="note" id="checkNote" hidden style="flex-basis:100%"></p></section>'
+}
+function inventory(){
+  const items=state.mode==='account'?['cafe','studio','library']:['cafe','studio']
+  return '<div class="sheet"><table aria-label="Website projects"><thead><tr><th scope="col">Project</th><th scope="col">Hostenv read access</th><th scope="col">Automatic updates</th></tr></thead><tbody>'+items.map(name=>{
+    const missing=name==='cafe'&&!state.cafe, enabled=name!=='studio'
+    const access=state.account?'Waiting for GitLab sign-in':missing?'Access required '+link('cafe','Review café access'):'Available'
+    const updates=!enabled?'Off':'Enabled'+(missing||state.account?'<span class="note">GitLab can notify Hostenv. Updates will wait for read access.</span>':'')
+    return '<tr><th scope="row">example/'+name+'</th><td data-label="Hostenv read access">'+access+'</td><td data-label="Automatic updates">'+updates+'</td></tr>'
+  }).join('')+'</tbody></table></div>'
+}
+function projects(){return heading('Projects')+attention()+inventory()+comparison()}
+function deployment(){
+  const pending=state.move?moveRow()+keyRow():state.account?accountRow():state.key?keyRow():state.waiting?checkRow():''
+  const queue=state.resumed?'<p>Hostenv is checking '+(state.mode==='account'?'the two waiting deployments':'the waiting deployment')+' again. Work can start automatically once the checks pass.</p>':'<p>No deployments are waiting.</p>'
+  return heading('Deployments')+panel(pending?'On hold':'Queue',pending||queue,pending?'warning':'')+panel('Last completed deployment','<p>example/hosting · 13:50 · All 20 servers updated.</p>')
+}
+function servers(){
+  return heading('Servers')+(state.key||state.need?panel('Needs attention',(state.key?keyRow():'')+(state.need?checkRow():''),'warning'):'')+comparison()+panel('Server sign-in','<p>'+(state.key?'Hostenv signed in to 19 servers. It paused the connection to web-07.':'Hostenv last signed in to all 20 servers at 13:50.')+'</p>')
+}
+function access(){
+  const pending=(state.account?accountRow():'')+(state.need?checkRow():'')
+  return heading('Repository access')+(pending?panel('Needs attention',pending,'warning'):'')+panel('GitLab account','<p>@hosting · gitlab.example.org · '+(state.account?'Sign in again':'Connected')+'</p>')+panel('Provider configuration',row('example/server-settings',state.need?'Permission required':'Hostenv can read this repository for example/hosting.'))+inventory()
+}
+
+function review(){
+  if(!state.need)return finished()
+  const impact=state.waiting?'One deployment is waiting for this permission. It may start automatically once the other checks pass.':state.key?'The deployment to web-07 will stay on hold. Its identity still needs checking.':'No deployment is waiting. This check won’t deploy anything.'
+  return intro('Server configuration','Allow access to the server settings?')+
+    '<section class="panel"><p>Hostenv needs to see which servers list its deployment key in the latest settings. This check won’t sign in to any server.</p>'+
+    facts([['Repository','example/server-settings'],['For','The hosting provider (example/hosting) only'],['GitLab account','@hosting on gitlab.example.org'],['Duration','Until you remove access under Repository access']])+
+    '<div class="inset"><h2>What happens next</h2><p>Hostenv will repeat the check automatically. Project permissions and automatic updates stay the same.</p><p><b>'+impact+'</b></p></div>'+
+    primary('grant','Allow read access to server-settings')+'</section>'
+}
+function finished(){
+  if(state.need)return review()
+  return intro('Server configuration','Server configuration checked')+
+    panel('This check is complete','<p>'+checked+'</p><p>Hostenv can now read <b>example/server-settings</b> for the provider. No further action is needed for this check.</p>','success')+
+    (state.key?panel('One separate issue remains',keyRow(),'warning'):state.resumed?panel('Deployment status','<p>Hostenv is checking the waiting deployment again. It may start automatically.</p><p>'+link('deployments','View deployment')+'</p>'):'<p>No deployment was waiting. Nothing was deployed.</p>')+
+    '<div class="actions">'+link('projects','Back to projects')+'</div>'
+}
+function key(){
+  if(!state.key)return servers()
+  return intro('Servers / web-07','Check why the server identity changed')+
+    '<section class="panel"><p>Hostenv stopped connecting to web-07. Ask the server owner to confirm why the key changed and provide the current fingerprint through a trusted channel.</p>'+
+    '<p>Compare their fingerprint with the new one below. If they differ, leave the server on hold.</p>'+
+    facts([['Previous key','<code>SHA256:kpjFEySmdvdm3dKrIG6MGgc+4AK4PXr0ay9CA1bqRaU</code>'],['New key','<code>SHA256:dknf8bduTQJpyXsMy4oQSylmZKT0j6Rj+2j1T4HqwGg</code>']])+
+    '<p>'+(state.move?'You can investigate now. Hostenv cannot save a new key while the move is stalled.':'Approving a replacement key could allow the waiting deployment to start automatically.')+'</p>'+
+    '<p class="note">This preview ends before key approval. Both fingerprints are examples.</p><div class="actions">'+link('projects','Leave on hold and return')+'</div></section>'+
+    (state.move?panel('Also blocking deployments',moveRow()):'')
+}
+function move(){
+  if(!state.move)return deployment()
+  return intro('Deployments','The move to web-12 has stalled')+
+    panel('Deployments are paused','<p>Hostenv hasn’t confirmed that web-12 took over from web-04. It can’t process queued changes until the move finishes.</p><p>Ask the server administrator to check which server is running the provider service and follow the move recovery guide.</p><details><summary>Information for the administrator</summary><p>Move from web-04 to web-12 · Last update at 14:02 · Waiting for web-12 to confirm it has taken over.</p></details>','warning')+
+    panel('A separate issue to investigate',keyRow())+link('projects','Back to projects')
+}
+function account(){
+  if(!state.account)return reconnected()
+  return intro('Repository access','Reconnect @hosting to GitLab?')+
+    '<section class="panel"><p>Hostenv needs you to sign in again with <b>@hosting</b> on <b>gitlab.example.org</b>. Existing permissions will apply to these projects.</p>'+
+    facts([['example/cafe','Deployment waiting'],['example/library','Deployment waiting'],['example/studio','Read access interrupted']])+
+    '<p class="inset">Two waiting deployments may start automatically once their other checks pass. Signing in won’t grant any new permissions.</p>'+
+    primary('reconnect','Simulate GitLab sign-in')+'</section>'
+}
+function reconnected(){
+  if(state.account)return account()
+  return intro('Repository access','GitLab reconnected')+panel('Hostenv can read all three projects again','<p>Hostenv is checking the two waiting deployments. They may start automatically.</p>','success')+
+    '<div class="actions">'+link('deployments','View deployments')+link('projects','Back to projects')+'</div>'
+}
+function cafe(){
+  if(state.cafe)return access()
+  return intro('Project / example/cafe','Allow Hostenv to read the café project?')+
+    '<section class="panel"><p>GitLab can already tell Hostenv about new changes. Hostenv needs read access to download them.</p>'+
+    facts([['Repository','example/cafe'],['For','The café project only'],['GitLab account','@hosting on gitlab.example.org'],['Duration','Until you remove access under Repository access']])+
+    '<p class="inset">Automatic updates are enabled. Hostenv can apply future changes automatically. No café update is waiting.</p>'+
+    primary('allow','Allow read access to cafe')+'</section>'
+}
+function allowed(){
+  if(!state.cafe)return cafe()
+  return intro('Project / example/cafe','Hostenv can now read the café project')+
+    '<p>Automatic updates are still enabled.</p><div class="actions">'+link('projects','Back to projects')+'</div>'
+}
+function render(focus=true){
+  const pages={projects,deployments:deployment,servers,access,review,finished,key,move,account,reconnected,cafe,allowed}
+  const path=location.hash.slice(1)
+  const current=Object.hasOwn(pages,path)?path:'projects'
+  document.querySelector('nav').innerHTML=Object.entries(menu).map(([k,v])=>'<a href="#'+k+'" '+(k===(sub[current]||current)?'aria-current="page"':'')+'>'+v+'</a>').join('')
+  main.innerHTML=Object.hasOwn(menu,current)?pages[current]():'<div class="narrow">'+pages[current]()+'</div>'
+  const title=main.querySelector('h1')
+  document.title=title.textContent+' · Hostenv design preview'
+  get('live').textContent=''
+  if(focus){window.scrollTo(0,0);title.focus({preventScroll:true})}
+}
+main.onclick=e=>{
+  if(e.target.matches('a')&&['#review','#account','#cafe'].includes(e.target.hash)){
+    previous=Object.hasOwn(menu,location.hash.slice(1))?location.hash.slice(1):'projects'
+  }
+  const act=e.target.dataset.do
+  if(!act)return
+  if(act==='refresh'){
+    const msg=latest()+' '+(state.need?'The server configuration check still needs permission to read example/server-settings.':'Hostenv checked the settings again. No changes found.')
+    get('live').textContent=msg
+    get('checkNote').textContent=msg
+    get('checkNote').hidden=false
+    return
+  }
+  let target='projects'
+  if(act==='grant'&&state.need){state.need=false;state.resumed=state.waiting;state.waiting=false;target='finished'}
+  if(act==='allow'){state.cafe=true;target='allowed'}
+  if(act==='reconnect'){state.account=false;state.resumed=true;target='reconnected'}
+  save();history.replaceState(null,'','#'+target);render()
+}
+window.onhashchange=()=>render()
+render(false)
+</script></html>

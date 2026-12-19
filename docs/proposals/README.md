@@ -22,7 +22,7 @@ dependencies and acceptance criteria of each stage.
 | `[x]` 1a | [Extract the shared provider library](#1a-extract-the-shared-provider-library) | `refactor/provider-operations` |
 | `[x]` 1b | [Improve deployment access](#1b-improve-deployment-access) | `feature/provider-service-deployment-access` |
 | `[x]` 1c | [Show provider repository status](#1c-show-provider-repository-status) | `feature/provider-service-repository-status` |
-| `[ ]` 1d | [Repository access](#1d-repository-access) | `feature/provider-service-repository-access` |
+| `[~]` 1d | [Repository access](#1d-repository-access) | `feature/provider-service-repository-access` |
 | `[x]` 2 | [Save deployment plans as generations](#2-save-deployment-plans-as-generations) | `feature/provider-plan-generations` |
 | `[x]` 2a | [Simplify the shared provider API](#2a-simplify-the-shared-provider-api) | `refactor/provider-core-api` |
 | `[ ]` 3 | [Deploy locally or through the hosted service](#3-deploy-locally-or-through-the-hosted-service) | `feature/provider-local-and-hosted-cli` |
@@ -146,10 +146,16 @@ records the results for the test repository and the deployment worker.
 
 ### 1d. Repository access
 
+Follow the [provider service usability requirements](provider-service-usability.md)
+and [interactive design](provider-service-usability.html) for the administrator
+screens and recovery flows.
+
 Let an administrator [approve access to private repositories](provider-service-repository-access.md)
-with one GitLab sign-in and one review. Save a separate permission for
-each approved use. Fetch private sources with the chosen account and
-keep its credentials out of provider evaluation and builds.
+with one GitLab sign-in. Review all the provider's pins together.
+If a [project's own lock file](provider-service-repository-access.md#private-dependencies-declared-by-a-project)
+reveals further private dependencies, ask only about the new uses.
+Save a separate permission for each approved use. Fetch private sources
+with the chosen account and keep its credentials out of evaluation and builds.
 
 List the repositories before evaluating the provider configuration.
 Show which ones Hostenv can read and which have automatic updates
@@ -160,6 +166,8 @@ The [stage 1d checks](provider-service-repository-access.md#stage-1d-acceptance-
 cover new and existing providers, unattended renewal and the limits on
 where Hostenv can use each account. Exercise Git, Nix and Tack with
 private repositories and empty download caches.
+The [stage 1d assessment](provider-service-repository-access-assessment.md)
+records the results for each criterion.
 
 ### 2. Save deployment plans as generations
 

@@ -1,7 +1,8 @@
-{ pkgs, documentationEnabled }:
+{ pkgs, hostenv, documentationEnabled }:
 let
   service = pkgs.callPackage ../../packages/hostenv-provider-service/package.nix { };
   inherit (service) src;
+  prefetch = pkgs.callPackage ../../packages/hostenv-provider-service/prefetch.nix { };
   operations = import ../../packages/hostenv-provider-core/test/fixture.nix { inherit pkgs; };
   haskellPackages = import ../../lib/haskell-packages.nix pkgs;
   core = pkgs.callPackage ../../packages/hostenv-provider-core/package.nix { };
@@ -12,13 +13,86 @@ in
 {
   hostenv-provider-core = core;
   hostenv-provider-service-build = service;
+  provider-project-inputs = pkgs.runCommand "provider-project-inputs" {
+    nativeBuildInputs = [
+      (hostenv.lib.hostenv.tackPackage pkgs.stdenv.hostPlatform.system)
+      pkgs.git pkgs.nix pkgs.openssl pkgs.python3
+    ];
+  } ''
+    set -eu
+    export HOME=$PWD XDG_CACHE_HOME=$PWD/cache
+    export NIX_STORE_DIR=$PWD/store
+    export NIX_REMOTE="local?store=$PWD/store&real=$PWD/store&state=$PWD/state&log=$PWD/log"
+    export NIX_CONFIG='extra-experimental-features = nix-command flakes
+    flake-registry =
+    access-tokens ='
+    cat > ProjectInputs.hs <<'HS'
+    {-# LANGUAGE OverloadedStrings, OverloadedRecordDot #-}
+    import Control.Monad (forM_, unless, when)
+    import Control.Monad.Trans.Except (runExceptT, throwE)
+    import qualified Data.Map.Strict as Map
+    import qualified Data.Text as T
+    import Hostenv.Provider.Fetch
+    import Hostenv.Provider.Sources
+    import System.Environment (getArgs)
+    import System.Exit (die)
+    main = do
+      [mode] <- getArgs
+      result <- runExceptT $ do
+        pins <- readInventory "."
+        deps <- concat <$> mapM (\p -> projectInputs p Nothing) (filter isProjectSource pins)
+        let uses = [(path r,Map.keys entries) | (r,entries) <- Map.toList (repositories deps)]
+            expected | mode == "provider" = [("example/shop-data",[Provider])]
+                     | mode `elem` ["local","override"] = []
+                     | otherwise = [("example/shop-data",[Project "shop"])]
+        unless (uses == expected) (throwE ("Unexpected project dependencies " <> T.pack (show deps)))
+        when (mode `notElem` ["inspect","provider"]) $
+          forM_ (filter (not . isProjectSource) pins <> deps) $ \p -> fetch p (Just "fixture")
+      either (die . T.unpack) pure result
+    HS
+    ${ghc}/bin/ghc -o inputs ProjectInputs.hs
+    tack init
+    python3 ${../integration/provider-project-inputs.py} ${prefetch}/bin/hostenv-prefetch
+    touch "$out"
+  '';
   hostenv-provider-service-tests = pkgs.runCommand "hostenv-provider-service-tests" { } ''
     set -euo pipefail
     ${ghc}/bin/ghc -fno-code -i${src} ${src}/Main.hs
     ${ghc}/bin/runghc -i${src} ${src}/Test.hs
+    # Ask the packaged helper which credentials it would use, without
+    # contacting a remote repository. The caller and system both disagree.
+    mkdir -p bin system
+    echo 'access-tokens = gitlab.example.test/fixture/site=OAuth2:SYSTEM gitlab.example.test=OAuth2:GLOBAL' > system/nix.conf
+    cat >bin/hostenv-prefetch <<'SH'
+    #!${pkgs.runtimeShell}
+    set -eu
+    export NIX_CONF_DIR="$testSystem"
+    effective=$(${prefetch}/bin/hostenv-prefetch config show access-tokens)
+    if [[ ''${effective// /} != gitlab.example.test/fixture/site=OAuth2:APPROVED ]]; then
+      echo 'Nix did not select only the approved account.' >&2
+      exit 1
+    fi
+    echo '{"hash":"fixture","locked":{"rev":"revision"},"storePath":"/fixture/site"}'
+    SH
+    substituteInPlace bin/hostenv-prefetch --replace-fail '$testSystem' "$PWD/system"
+    chmod +x bin/hostenv-prefetch
+    cat > TestFetch.hs <<'HS'
+    {-# LANGUAGE OverloadedStrings #-}
+    import Control.Monad.Trans.Except (runExceptT)
+    import Hostenv.Provider.Fetch
+    import Hostenv.Provider.Sources
+    main = do
+      Right repo <- pure (repository "gitlab.example.test" "fixture/site")
+      let pin = Pin "site" "" GitLab repo Nothing True mempty (Just "revision") (Just "fixture") Nothing
+      result <- runExceptT (fetch pin (Just "APPROVED"))
+      either (fail . show) pure result
+    HS
+    PATH="$PWD/bin:$PATH" NIX_CONFIG='access-tokens = gitlab.example.test=OAuth2:USER' \
+      NIX_USER_CONF_FILES="$PWD/system/nix.conf" ${ghc}/bin/runghc TestFetch.hs
     echo ok > $out
   '';
   provider-webhook-queue = pkgs.runCommand "provider-webhook-queue" ({
+    HOSTENV_TEST_NIX = "${pkgs.nix}/bin/nix";
     nativeBuildInputs = with pkgs; [ curl git jq nodejs openssh openssl postgresql util-linux ];
   } // pkgs.lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
     PLAYWRIGHT_CORE = pkgs.playwright-driver;
@@ -35,7 +109,7 @@ in
     # The process library closes each possible descriptor before starting
     # the evaluator. Under strace a million close calls can stall the fixture.
     limit=$(ulimit -Sn)
-    if [ "$limit" = unlimited ] || [ "$limit" -gt 4096 ]; then ulimit -Sn 4096; fi
+    if [ "$limit" = unlimited ] || [ "$limit" -gt 512 ]; then ulimit -Sn 512; fi
     ${pkgs.strace}/bin/strace -f --seccomp-bpf -e execve -s 512 -o trace bash ${src}/test-webhook-queue.sh ${service}/bin/hostenv-provider-service ${operations}
     grep -E 'execve\("${service}/bin/hostenv-provider-service".*"--worker"' trace
     if grep -E 'execve\("[^"]*/(ghc|runghc|hostenv-provider)"|#hostenv-provider"' trace; then

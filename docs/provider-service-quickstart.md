@@ -161,25 +161,50 @@ The branch needs the `state.json` and `generated/plan.json`
 files from step 2. For an existing provider, use the files from the last
 deployment so Hostenv keeps the existing environment accounts.
 
-Continue to **Set up deployment access**. If Hostenv asks you to move the
-project revisions from Nix flake inputs to Tack, finish the migration first.
+If **Review all repositories** opens, check the GitLab account and
+the names of the selected repositories. Choose **Allow access** to approve
+them together. To leave out a repository or one of the projects using it,
+expand **Show repositories** first. Hostenv saves each successful approval
+and renews access automatically.
+
+Once Hostenv can read a project, it checks the project's own lock file.
+If this reveals more private repositories, check which project needs
+each one and approve the new uses with the same GitLab sign-in.
+To finish later, open **Repository access**. Choose **Review all
+repositories** to review several permissions together.
+
+On **Projects**, check **Hostenv read access** and **Automatic updates**
+for each project. GitLab can notify Hostenv of a push even if Hostenv
+still needs permission to read the project. Select **Review access**
+beside that project to inspect the request. Check the account and any
+waiting deployments before approving it. **Back without changes** leaves
+the request open.
+[Manage private repositories](provider-service-reference.md#private-gitlab-repositories)
+
+If Hostenv asks you to move the project revisions from Nix flake inputs
+to Tack, finish the migration before setting up deployment access.
 
 ## 5. Set up deployment access
 
-You can complete the first two tasks in either order.
+Open **Servers**. **Server configuration** shows which servers list
+Hostenv’s deployment key in GitLab. **Server sign-in** shows whether
+Hostenv can connect now.
+Choose either of these tasks under **Server sign-in** to begin.
 
 - **Authorise Hostenv’s deployment key.** Each server needs the public key
   for the service account to sign in. Hostenv uses an existing SSH identity
-  or generates a key during setup. For a generated key, select **Preview
-  deployment key change**. Check the branch and the changes to both the
-  configuration and the plan before selecting **Commit and push deployment
-  key**. If the branch changes, select **Prepare again** and review the new
-  preview.
-- **Verify server identities.** On each server’s trusted console, run the
-  command shown for the preferred host key. Paste the fingerprint or the
-  full output line and select **Verify fingerprint**. Only approve the
-  key if the complete fingerprints match. If a key has changed, establish
-  why before replacing it.
+  or generates a key during setup. If you see **View deployment key**,
+  check whether the servers already list it. If the configuration check
+  is blocked, review access to the server settings first. To add a
+  generated key, select **Preview deployment key change**. Check the
+  branch and the changes to both the configuration and the plan before
+  selecting **Commit and push deployment key**. If the branch changes,
+  select **Prepare again** and review the new preview.
+- **Verify server identities.** Select a server. On its trusted console,
+  run the command shown for the preferred host key. Paste the fingerprint
+  or the full output line and select **Verify fingerprint**. Only approve
+  the key if the complete fingerprints match. If a key has changed,
+  establish why before replacing it.
   [Compare a server’s fingerprint](provider-service-reference.md#approve-a-deployment-nodes-ssh-host-key)
 
 If Hostenv cannot edit the key list, select **Copy public key** and look
@@ -222,39 +247,48 @@ Commit and push any manual changes with the updated plan and locks.
 If you already have a provider webhook for automatic deployments, a push
 can deploy all servers.
 
-On **Set up deployment access** or **Projects**, select **Check for updates**
-under **Provider repository**. Check that GitLab has the key for each
-server. You can do this before setting up a webhook. The check leaves
-the working copy and waiting deployments alone.
+On **Servers** or **Projects**, select **Check for updates** under
+**Server configuration**. On **Servers**, open **View server checks**
+to see which servers include the key. You can do this before setting
+up a webhook. The check leaves the working copy and waiting deployments
+alone.
 [Check the provider branch](provider-service-reference.md#check-the-provider-branch)
 
 Hostenv tries to connect over SSH to each server whose identity you’ve
 verified, even after you close the page. **Deployment access verified**
-means it can connect to every server. **Check deployment access** runs
-the check immediately. Approving a host key can retry the deployments
-shown beside it. If any are still waiting, review the listed servers
-and select **Retry ready deployments** when available.
+means it can connect to every server. Open **Check deployment access**
+to see which connections still need attention. You can run the check
+again there. Approving a host key can retry the deployments listed in
+its review. If any are still waiting, review the required servers and
+select **Retry ready deployments** when available.
 
-Once setup is complete, select **View deployment status on Projects**
+Once setup is complete, select **View deployment status** on **Servers**
 to see which deployments have finished and which still need attention.
 
 ## 6. Check your first automatic deployment
 
-To deploy all servers when the provider branch changes, open **Projects**
-and select **Set up provider webhook** under **Deployment status**. Use a
-GitLab account that can manage webhooks for the provider repository.
+To deploy all servers when the provider branch changes, open **Deployments**
+and select **Manage automatic deployments**. Check the repository and
+branch. Setting up or refreshing this webhook can deploy outstanding
+changes to all servers. When you are ready, select **Set up provider
+webhook** with a GitLab account that can manage the repository’s webhooks.
 [Deploy changes to the provider branch](provider-service-reference.md#deploy-changes-to-the-provider-branch)
 
-On the **Projects** page, select **Add project from GitLab** and choose a
-repository you can manage webhooks for. In **Hostenv configuration branch**,
+If the project already appears on **Projects**, find its
+**Automatic updates** setting. If it is **Off**, select **Set up
+automatic updates** and review the webhook.
+
+For a new project, open **Projects**, select **Add project from GitLab**
+and choose a repository you can manage webhooks for. In **Hostenv
+configuration branch**,
 enter the branch whose `.hostenv/` directory defines the environments you
 want to host, or leave the field blank to use that repository's default
-branch. Select **Add project** to save your choice and set up GitLab to
-notify Hostenv of pushes.
+branch. For a new private repository, tick **Allow Hostenv to read this
+repository**. Select **Add project** to save your choice and set up
+GitLab to notify Hostenv of pushes.
 
 To check that deployment works, push a small application change to the
 branch used by one of the project's environments. For example, if its test
-site runs from `testing`, push to `testing`. Open **Projects** and look
-under **Deployment status** for the result. If no deployment appears,
-check whether GitLab sent the webhook.
+site runs from `testing`, push to `testing`. Open **Deployments** to see
+the result. If no deployment appears, check whether GitLab sent the webhook.
 [Check a webhook deployment](provider-service-reference.md#check-a-webhook-deployment)

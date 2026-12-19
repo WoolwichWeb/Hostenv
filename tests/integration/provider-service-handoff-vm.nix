@@ -394,6 +394,8 @@ pkgs.testers.runNixOSTest {
       INSERT INTO gitlab_tokens (user_id, git_host, token, scopes, refresh_token, expires_at, oauth_redirect_uri)
       VALUES (1, 'source', 'fixture-provider-token', 'api read_repository', 'fixture-refresh-0', now() + interval '1 hour',
               'https://provider.hosting.test/ui/oauth/gitlab/callback');
+      INSERT INTO repository_permissions (provider_url,consumer,git_host,repo_path,repo_id,connection_id)
+      VALUES ('${remote}', 'fixture__site', 'source', 'example/site', 2, 1);
       INSERT INTO projects (org, project, git_host, repo_id, repo_url, repo_path, flake_input, webhook_address)
       VALUES ('fixture', 'site', 'source', 2, 'https://source/example/site.git', 'example/site', 'fixture__site', '${webhook}');
       INSERT INTO webhooks (project_id, secret, webhook_url) VALUES (1, 'fixture-webhook', 'https://${oldHostname}/webhook/${webhook}');
@@ -409,7 +411,7 @@ pkgs.testers.runNixOSTest {
         fields = [dict(re.findall(r'type="hidden" name="(\w+)" value="([^"]*)"', form)) for form in forms]
         [reviewed_key] = [fields_for_key for fields_for_key in fields if fields_for_key["fingerprint"] == fingerprint]
         reviewed_key.update(action="approve", console=output)
-        result = source.succeed(access + " --data " + shlex.quote(urlencode(reviewed_key)))
+        result = source.succeed(access + " --location --max-redirs 1 --data " + shlex.quote(urlencode(reviewed_key)))
         assert "Hostenv saved the host key" in result and "Sign-in refused" in result, result
     source.succeed("systemctl --user --machine=provider@.host restart provider-web.service")
     source.wait_until_succeeds("curl --fail --silent http://source:8080/ui/login")
@@ -508,6 +510,7 @@ pkgs.testers.runNixOSTest {
     ''}
     ticket = "${stateDir}/handoff-reservation.json.source"
     destination.succeed(as_provider("hostenv-provider-handoff --take-over-handoff ${runtime}/hostenv-provider-handoff.json"))
+    destination.succeed(as_provider("psql -h /run/postgresql -Atc 'SELECT consumer, repo_path, repo_id, connection_id FROM repository_permissions' | grep -Fx 'fixture__site|example/site|2|1'"))
     destination.succeed(as_provider("psql -h /run/postgresql -Atc 'SELECT refresh_token FROM gitlab_tokens ORDER BY id DESC LIMIT 1' | grep -Fx fixture-refresh-1"))
     destination.succeed(as_provider("psql -h /run/postgresql -c 'UPDATE gitlab_tokens SET expires_at = now()'"))
     destination.wait_until_succeeds("curl --fail --silent http://destination:8080/ui/login")

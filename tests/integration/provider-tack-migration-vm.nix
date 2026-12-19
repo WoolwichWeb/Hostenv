@@ -203,18 +203,30 @@ let
   gitlabFixture = pkgs.writeText "provider-gitlab-fixture.py" ''
     import base64
     import http.server
+    import json
     import os
     import ssl
     import subprocess
 
     class GitLab(http.server.BaseHTTPRequestHandler):
         def serve_git(self):
-            expected = "Basic " + base64.b64encode(b"oauth2:fixture-provider-token").decode()
+            if self.path == "/api/v4/projects/example%2Ftest-data" and self.headers.get("Authorization") == "Bearer fixture-provider-token":
+                data = json.dumps({"id": 72, "name": "Data", "path_with_namespace": "example/test-data",
+                                   "http_url_to_repo": "https://gitlab.test/example/test-data.git"}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
+            declarations = self.path.startswith("/example/declarations.git/")
+            expected = None if declarations else "Basic " + base64.b64encode(b"oauth2:fixture-provider-token").decode()
             if self.headers.get("Authorization") != expected:
                 self.send_error(401)
                 return
             path, _, query = self.path.partition("?")
-            prefix = "/example/provider.git/"
+            prefix = "/example/declarations.git/" if declarations else "/example/provider.git/"
+            root = "/declarations/" if declarations else "/provider-origin/"
             if not path.startswith(prefix):
                 self.send_error(404)
                 return
@@ -222,7 +234,7 @@ let
             result = subprocess.run(
                 ["${pkgs.git}/bin/git", "http-backend"], input=body, stdout=subprocess.PIPE,
                 env={**os.environ, "GIT_PROJECT_ROOT": "/root", "GIT_HTTP_EXPORT_ALL": "1",
-                     "PATH_INFO": "/provider-origin/" + path[len(prefix):],
+                     "PATH_INFO": root + path[len(prefix):],
                      "QUERY_STRING": query, "REQUEST_METHOD": self.command,
                      "CONTENT_TYPE": self.headers.get("Content-Type", ""),
                      "CONTENT_LENGTH": str(len(body)), "REMOTE_USER": "oauth2"},
@@ -320,6 +332,7 @@ pkgs.testers.runNixOSTest {
     };
     systemd.services.provider-fixture = {
       environment.GIT_SSL_CAINFO = "/root/gitlab.crt";
+      environment.SSL_CERT_FILE = "/root/gitlab.crt";
       after = [ "postgresql.service" ];
       path = [
         pkgs.jq
@@ -459,6 +472,15 @@ pkgs.testers.runNixOSTest {
       hostenv-provider plan
       jq -e '.projectInputs == ["fixture__other", "fixture__site"]' generated/plan.json
       cp generated/plan.json /root/native-plan.json
+      git init -qb main /root/declarations
+      echo '{ url = "path:./vendor"; flake = false; }' > /root/declarations/vendor.nix
+      git -C /root/declarations add vendor.nix
+      git -C /root/declarations commit -qm 'Declare a local input.'
+      git -c protocol.file.allow=always submodule add /root/declarations declarations
+      git config -f .gitmodules submodule.declarations.url ../declarations.git
+      mkdir vendor
+      echo local > vendor/data
+      sed -i '/^ *inputs = {$/a vendor = import ./declarations/vendor.nix;' flake.nix
       git add .
       git commit -qm 'Prepare the native provider.'
       git init --bare -qb main /root/provider-origin
@@ -490,9 +512,48 @@ pkgs.testers.runNixOSTest {
       test "$(curl -s -o /dev/null -w '%{http_code}' --unix-socket "$socket" -b hostenv_session=viewer "$url")" = 403
       test "$(curl -s -o /dev/null -w '%{http_code}' --unix-socket "$socket" -b hostenv_session=admin -d csrf=wrong "$url")" = 403
       test "$(curl -s -o /dev/null -w '%{http_code}' --unix-socket "$socket" -X POST http://localhost/webhook/fixture)" = 503
+      curl --fail --silent --unix-socket "$socket" -b hostenv_session=admin http://localhost/ui/repository-access > /root/import-review.html
+      grep -Fq 'id="permissions-form"' /root/import-review.html || { cat /root/import-review.html; exit 1; }
+      if grep -Fq vendor /root/import-review.html; then
+        echo 'The access review treated local files as a repository.' >&2
+        exit 1
+      fi
+      # The project's main branch names a second environment. Only the
+      # generated environment pin reveals its private data repository.
+      cd /root/projects/site
+      git branch original main
+      echo '{ environments.main.enable = true; environments.testing.enable = true; }' > .hostenv/hostenv.nix
+      git commit -qam 'Declare the testing environment.'
+      git switch -qc testing
+      jq -n '{root:"root",version:7,nodes:{root:{inputs:{testData:"data"}},
+        data:{flake:false,locked:{type:"git",url:"https://gitlab.test/example/test-data.git",
+          rev:("a"*40),narHash:("sha256-"+("A"*43)+"=")}}}}' > .hostenv/flake.lock
+      git add .hostenv/flake.lock
+      git commit -qm 'Use a private input in testing only.'
       curl --fail --silent --unix-socket "$socket" -b hostenv_session=admin -d csrf=fixture-csrf "$url"
     """)
     migration_page = "curl --fail --silent --unix-socket /run/hostenv-provider.sock -b hostenv_session=admin http://localhost/ui/migration"
+    blocked = controller.wait_until_succeeds(
+      migration_page + " | grep -E 'Commit and push|Could not complete the Tack migration'",
+      timeout=timedelta(seconds=210),
+    )
+    if "example/test-data" not in blocked:
+      print(controller.succeed(migration_page))
+      raise Exception("The migration did not identify the private dependency of the testing environment.")
+    controller.succeed("""
+      set -eu
+      socket=/run/hostenv-provider.sock
+      curl --fail --silent --unix-socket "$socket" -b hostenv_session=admin http://localhost/ui/repository-access?migration > /root/retry-review.html
+      grep -Fq 'example/test-data' /root/retry-review.html &&
+        grep -Fq '.testData' /root/retry-review.html &&
+        grep -Fq 'name="use" value=' /root/retry-review.html || { cat /root/retry-review.html; exit 1; }
+      test ! -e /root/provider/.tack
+      # Restore the original branch for the native and Tack plan comparison.
+      cd /root/projects/site
+      git branch -f main original
+      git switch -q main
+      curl --fail --silent --unix-socket "$socket" -b hostenv_session=admin -d csrf=fixture-csrf http://localhost/ui/migration
+    """)
     try:
       preview = controller.wait_until_succeeds(
         migration_page + " | grep -E 'Commit and push|Could not complete the Tack migration'",
@@ -540,6 +601,11 @@ pkgs.testers.runNixOSTest {
     controller.wait_until_succeeds(migration_page + " | grep -F 'Set up deployment access'")
     controller.succeed("""
       set -eu
+      for path in repository-access repository-access?branch; do
+        curl --fail --silent --unix-socket /run/hostenv-provider.sock -b hostenv_session=admin "http://localhost/ui/$path" > /root/review.html
+        grep -Fq 'id="permissions-form"' /root/review.html || { cat /root/review.html; exit 1; }
+        grep -Fq fixture__site /root/review.html
+      done
       key=/root/provider-state/deployment-ssh/id_ed25519
       test "$(readlink /root/.ssh/id_ed25519)" = "$key"
       test "$(stat -c %a "$key")" = 600
@@ -548,17 +614,19 @@ pkgs.testers.runNixOSTest {
     """)
     controller.succeed("""
       curl --fail --silent --unix-socket /run/hostenv-provider.sock -b hostenv_session=admin http://localhost/ui > /root/projects.html
-      grep -Fq fixture__site /root/projects.html
-      grep -Fq fixture__other /root/projects.html
-      grep -Fq 'Not registered' /root/projects.html
+      grep -Fq /root/projects/site /root/projects.html
+      grep -Fq /root/projects/other /root/projects.html
+      grep -Fq 'Unavailable' /root/projects.html
     """)
     controller.succeed(migration_page + " | grep -F 'hostenv.inputs.nixpkgs.url'")
+    controller.succeed("bash ${./provider-tack-access.sh}")
     controller.succeed("""
       set -eu
       cd /root/provider
       test "$(git rev-parse HEAD)" = "$(git -C /root/provider-origin rev-parse main)"
       test "$(git rev-parse HEAD^)" = "$(cat /root/native-revision)"
       jq -e '.fixture__site.rev and .fixture__other.rev' .tack/pins.lock.json
+      jq -e '.vendor.type == "path" and .vendor.path == "../vendor"' .tack/pins.lock.json
       nix eval --impure --json --expr '(builtins.fromTOML (builtins.readFile /root/provider/.tack/pins.toml)).inputs.fixture__other.follows' |
         jq -e '. == {hostenv: "hostenv", nixpkgs: "nixpkgs", "flake-parts": "flake-parts", phps: "phps"}'
       jq -S 'del(._tackLock, ._tackManifest)' generated/plan.json > /root/tack-plan.json
@@ -586,6 +654,8 @@ pkgs.testers.runNixOSTest {
       mv provider hosted
       git clone hosted provider
       cd provider
+      git config submodule.declarations.url /root/declarations
+      git -c protocol.file.allow=always submodule update --init --recursive
       hostenv-provider adopt
       cp .tack/pins.lock.json /root/initial-pins.json
       sha256sum flake.nix .tack/pins.toml .tack/pins.lock.json generated/* > /root/accepted.sha256
@@ -627,6 +697,15 @@ pkgs.testers.runNixOSTest {
       grep -Fx "path:$selected?dir=generated#\\"node-a\\".\\"$PROFILE\\"" /root/activated
       grep -Fx "Confirmed node-a.$PROFILE." /root/deployment
       test ! -e .hostenv-provider/results
+
+      # The next plan must edit the manifest. Accept the earlier fixture edit first.
+      git add .tack/pins.toml
+      printf '{ environments.main.enable = false; }\n' > /root/projects/site/.hostenv/hostenv.nix
+      git -C /root/projects/site commit -qam 'Disable the last site environment.'
+      hostenv-provider plan --update-projects fixture__site --webhook-project fixture__site
+      jq -e --arg app "$app" 'has($app) == false and (."$declared" | has($app) == false)' .tack/pins.lock.json
+      jq -e 'all(.environments[]; .providerInput != "fixture__site")' generated/plan.json
+      nix eval --offline --json --no-update-lock-file ./generated#deploy.nodes --apply builtins.attrNames
     """)
   '';
 }
