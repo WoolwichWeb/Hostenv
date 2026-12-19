@@ -139,6 +139,9 @@ if [[ -n ${PLAYWRIGHT_CORE:-} ]]; then
   stop_service
   start_service
   node "$(dirname "${BASH_SOURCE[0]}")/test-deployment-access.cjs" "$scratch" "$admin_session" "$first"
+  [[ $(managed_db -c "SELECT consumer || '/' || repo_id FROM repository_permissions") == /727 ]] ||
+    fail "Reviewing the server settings should grant just the provider permission, with no project approvals."
+  managed_db -c 'DELETE FROM repository_permissions WHERE repo_id=727'
 fi
 cp "$scratch/before-trust" "$HOME/.ssh/known_hosts"
 cp "$scratch/before-access" "$scratch/provider-origin/generated/plan.json"

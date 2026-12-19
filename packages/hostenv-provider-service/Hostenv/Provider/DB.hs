@@ -18,6 +18,7 @@ module Hostenv.Provider.DB
   , lockWebhookIntake
   , queueIsOpen
   , withQueueSettings
+  , repositoryChangesAllowed
   , lockQueueState
   , queuePausedMessage
   , enqueueProviderPush
@@ -258,6 +259,45 @@ prepareSchema cfg initialise = withDb cfg $ \conn -> withTransaction conn $ do
     pure ()
   _ <- execute_ conn "CREATE TABLE IF NOT EXISTS initial_admin_claim (singleton BOOLEAN PRIMARY KEY CHECK (singleton), claimed_at TIMESTAMPTZ NOT NULL DEFAULT now())"
   _ <- execute_ conn "INSERT INTO initial_admin_claim (singleton) SELECT TRUE WHERE EXISTS (SELECT FROM users WHERE role = 'admin') ON CONFLICT DO NOTHING"
+  -- Before per-use approval the project token row also assigned the
+  -- webhook owner. Import that assignment once. A restart after removal
+  -- must never restore a grant from the webhook.
+  [Only upgrade] <- query_ conn "SELECT to_regclass('repository_permissions') IS NULL"
+  when upgrade $ do
+    void $ execute_ conn "DELETE FROM gitlab_tokens AS older USING gitlab_tokens AS newer \
+      \WHERE older.project_id IS NULL AND newer.project_id IS NULL AND older.id < newer.id \
+      \AND (older.user_id, older.git_host) = (newer.user_id, newer.git_host)"
+    void $ execute_ conn "CREATE UNIQUE INDEX gitlab_connection ON gitlab_tokens(user_id,git_host) WHERE project_id IS NULL"
+    void $ execute_ conn "CREATE TABLE repository_permissions (provider_url text NOT NULL, consumer text NOT NULL, \
+      \git_host text NOT NULL, repo_path text NOT NULL, repo_id bigint NOT NULL, connection_id integer NOT NULL REFERENCES gitlab_tokens(id) ON DELETE CASCADE, \
+      \consumer_repo text NOT NULL DEFAULT '', consumer_id bigint, checked_at timestamptz, PRIMARY KEY(provider_url, consumer, git_host, repo_path))"
+    void $ execute conn "INSERT INTO repository_permissions(provider_url,consumer,git_host,repo_path,repo_id,connection_id,consumer_repo,consumer_id) \
+      \SELECT DISTINCT ON (p.id) ?,p.flake_input,p.git_host,p.repo_path,p.repo_id,personal.id,p.git_host||'/'||p.repo_path,p.repo_id FROM projects p \
+      \JOIN gitlab_tokens a ON a.project_id=p.id AND a.git_host=p.git_host \
+      \JOIN gitlab_tokens personal ON personal.user_id=a.user_id AND personal.git_host=p.git_host AND personal.project_id IS NULL \
+      \ORDER BY p.id, a.id DESC" (Only cfg.appRepository.url)
+    void $ execute_ conn "UPDATE gitlab_tokens SET token='' WHERE project_id IS NOT NULL"
+  void $ execute_ conn "ALTER TABLE repository_permissions ADD COLUMN IF NOT EXISTS problem text, ADD COLUMN IF NOT EXISTS retry_at timestamptz, \
+    \ADD COLUMN IF NOT EXISTS consumer_repo text NOT NULL DEFAULT '', ADD COLUMN IF NOT EXISTS consumer_id bigint"
+  -- Pending decisions confer no access. Signing out cancels unfinished approvals.
+  void $ execute_ conn "CREATE TABLE IF NOT EXISTS repository_approvals (provider_url text NOT NULL, consumer text NOT NULL, git_host text NOT NULL, \
+    \repo_path text NOT NULL, session_id text NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, selection text NOT NULL, \
+    \revision text NOT NULL, mode text NOT NULL, retry_at timestamptz NOT NULL, PRIMARY KEY(provider_url,consumer,git_host,repo_path))"
+  void $ execute_ conn "ALTER TABLE provider_repository_check ADD COLUMN IF NOT EXISTS retry_at timestamptz"
+  -- The working and fetched revisions can use the same pin for different
+  -- projects. Zero represents a use without a GitLab consumer ID.
+  void $ execute_ conn "ALTER TABLE repository_approvals ADD COLUMN IF NOT EXISTS consumer_repo text NOT NULL DEFAULT '', ADD COLUMN IF NOT EXISTS consumer_id bigint NOT NULL DEFAULT 0"
+  [Only oldKey] <- query_ conn "SELECT EXISTS (SELECT FROM pg_constraint WHERE conrelid='repository_permissions'::regclass AND contype='p' AND cardinality(conkey)=4)"
+  when oldKey $ do
+    void $ execute_ conn "UPDATE repository_permissions SET consumer_id=0 WHERE consumer_id IS NULL"
+    void $ execute_ conn "ALTER TABLE repository_permissions ALTER COLUMN consumer_id SET DEFAULT 0, ALTER COLUMN consumer_id SET NOT NULL, \
+      \DROP CONSTRAINT repository_permissions_pkey, ADD PRIMARY KEY(provider_url,consumer,git_host,repo_path,consumer_repo,consumer_id)"
+    void $ execute_ conn "ALTER TABLE repository_approvals DROP CONSTRAINT repository_approvals_pkey, ADD PRIMARY KEY(provider_url,consumer,git_host,repo_path,consumer_repo,consumer_id)"
+  void $ execute_ conn "ALTER TABLE webhook_events ADD COLUMN IF NOT EXISTS waiting_for_access boolean NOT NULL DEFAULT false, ADD COLUMN IF NOT EXISTS access_scope text"
+  void $ execute_ conn "ALTER TABLE provider_branch_deployment ADD COLUMN IF NOT EXISTS access_scope text"
+  -- These are descriptions for the review, never authority to fetch.
+  void $ execute_ conn "CREATE TABLE IF NOT EXISTS repository_inputs (provider_url text NOT NULL, source_key text NOT NULL, inputs jsonb NOT NULL, \
+    \PRIMARY KEY(provider_url,source_key))"
   initialise conn
 
 -- Call inside a transaction. Startup and handoff snapshots share this lock
@@ -310,6 +350,16 @@ withQueueSettings cfg change = withDb cfg $ \conn -> withTransaction conn $ do
     [Only "open"] -> Right <$> change conn
     _ -> pure (Left queuePausedMessage)
 
+-- The destination must be able to read both the reviewed commit and
+-- the current branch before it can retire the source and open the queue.
+repositoryChangesAllowed :: Connection -> IO Bool
+repositoryChangesAllowed conn = do
+  rows <- query_ conn
+    "SELECT state='open' OR (state='receiving' AND EXISTS \
+    \(SELECT FROM provider_handoff_destination WHERE restored AND owned AND NOT retired)) \
+    \FROM provider_queue_state WHERE singleton FOR SHARE"
+  pure (rows == [Only True])
+
 -- Call while holding the checkout lock, which also serialises transitions
 -- away from normal intake with outstanding deployments and settings changes.
 queueIsOpen :: AppConfig -> IO Bool
@@ -329,8 +379,17 @@ enqueueProviderPush conn repo = do
 
 enqueueProjectPush :: Connection -> Int64 -> (Text, Text, Text) -> IO ()
 enqueueProjectPush conn pid (ref, before, after) =
+  -- A new push can remove an unapproved input. Recheck its own lock,
+  -- leaving published work and unrelated deployment holds in place.
   void $ execute conn
-    "WITH queued AS (INSERT INTO webhook_events (project_id) VALUES (?) ON CONFLICT (project_id) DO UPDATE SET generation = webhook_events.generation + 1 RETURNING id, generation) \
+    "WITH queued AS (INSERT INTO webhook_events AS event (project_id) VALUES (?) ON CONFLICT (project_id) DO UPDATE SET generation = event.generation + 1, \
+    \(available_at,waiting_for_access,access_scope,failure,failure_details) = \
+    \(SELECT CASE WHEN recheck THEN now() ELSE event.available_at END, event.waiting_for_access AND NOT recheck, \
+    \CASE WHEN NOT recheck THEN event.access_scope END, CASE WHEN NOT recheck THEN event.failure END, \
+    \CASE WHEN NOT recheck THEN event.failure_details END FROM \
+    \(SELECT event.available_at='infinity' AND NOT (event.waiting_for_host_key OR event.waiting_for_cleanup) \
+    \AND NOT EXISTS (SELECT FROM provider_publication WHERE event_id=event.id AND (deploy_commit IS NOT NULL OR generation=0)) AS recheck) AS state) \
+    \RETURNING id, generation) \
     \INSERT INTO webhook_event_push (event_id, ref, before_commit, after_commit, generation) SELECT id, ?, ?, ?, generation FROM queued \
     \ON CONFLICT (event_id, ref, before_commit, after_commit) DO UPDATE SET generation = EXCLUDED.generation"
     (pid, ref, before, after)
@@ -341,7 +400,7 @@ finishProjectDelivery conn eventId generation = do
   deleted <- execute conn "DELETE FROM webhook_events WHERE id = ? AND generation = ?" (eventId, generation)
   -- A newer delivery goes behind the other ready projects.
   when (deleted == 0) $ do
-    _ <- execute conn "UPDATE webhook_events SET available_at = clock_timestamp(), failure = NULL, failure_details = NULL, waiting_for_host_key = false, pending_ssh = NULL WHERE id = ?" (Only eventId)
+    _ <- execute conn "UPDATE webhook_events SET available_at = clock_timestamp(), failure = NULL, failure_details = NULL, waiting_for_host_key = false, pending_ssh = NULL, waiting_for_access = false, access_scope = NULL WHERE id = ?" (Only eventId)
     _ <- execute conn "DELETE FROM webhook_event_push WHERE event_id = ? AND generation <= ?" (eventId, generation)
     pure ()
   pure proposals

@@ -51,7 +51,6 @@ data AppConfig = AppConfig
   , appGitlabOAuthSecretsFile :: Maybe FilePath
   , appGitlabHosts :: [Text]
   , appGitConfigPath :: FilePath
-  , appProviderGitConfig :: Maybe FilePath
   , appGitCredentialsPath :: FilePath
   , appHttpManager :: Maybe Manager
   , appWorkerGenerationFile :: Maybe FilePath
@@ -190,6 +189,7 @@ uiPath cfg path =
         ("/", "/") -> "/"
         ("/", _) -> path
         (_, "/") -> base
+        _ | Just query <- T.stripPrefix "/?" path -> base <> "?" <> query
         _ -> base <> path
 
 normalizeBasePath :: Text -> Text
@@ -213,7 +213,6 @@ loadServiceConfig loadSecrets configPath = runExceptT $ do
 
   manager <- liftIO $ Just <$> newManager tlsManagerSettings
   gitConfigPath <- liftIO $ makeAbsolute providerCfg.gitConfigFile
-  providerGitConfig <- liftIO $ lookupEnv "GIT_CONFIG_GLOBAL"
   gitCredentialsPath <- liftIO $ makeAbsolute providerCfg.gitCredentialsFile
 
   let workDir = providerCfg.dataDir </> providerCfg.flakeRoot
@@ -234,7 +233,6 @@ loadServiceConfig loadSecrets configPath = runExceptT $ do
       , appGitlabOAuthSecretsFile = providerCfg.gitlabOAuthSecretsFile
       , appGitlabHosts = providerCfg.gitlabHosts
       , appGitConfigPath = gitConfigPath
-      , appProviderGitConfig = providerGitConfig
       , appGitCredentialsPath = gitCredentialsPath
       , appHttpManager = manager
       , appWorkerGenerationFile = providerCfg.workerGenerationFile

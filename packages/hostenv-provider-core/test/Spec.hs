@@ -12,6 +12,10 @@ import Hostenv.Provider.Operation qualified as Core
 import Hostenv.Provider.Events qualified as E
 import Hostenv.Provider.Request qualified as R
 import Hostenv.Provider.Generation qualified as Gen
+import Hostenv.Provider.Sources qualified as Sources
+import Hostenv.Provider.Fetch qualified as Fetch
+import Data.Map.Strict qualified as Map
+import Data.Set qualified as Set
 import System.Directory (getCurrentDirectory)
 import System.Environment (getArgs, lookupEnv)
 import Data.IORef (newIORef, modifyIORef', readIORef)
@@ -32,8 +36,130 @@ failedCheck :: E.ProgressEvent -> Bool
 failedCheck (E.VerificationFinished (E.Target "a" "first") (E.ChecksFailed _)) = True
 failedCheck _ = False
 
+repositoryInventory :: IO ()
+repositoryInventory = do
+    let manifest = T.unlines
+            [ "[inputs.projects.shop]", "url='gitlab:example/shop'", "follows.lib='library'"
+            , "[inputs.projects.museum]", "url='gitlab:example/museum'", "follows.lib='library'"
+            , "[inputs.infrastructure.library]", "url='gitlab:example/library'"
+            , "[inputs.infrastructure.settings]", "url='gitlab:example/server-settings'"
+            , "[inputs.infrastructure.public]", "url='github:example/public'"
+            , "[inputs.env-one]", "group='hostenv-environments'", "url='git+https://gitlab.com/example/shop.git?ref=main'"
+            , "[inputs.env-two]", "group='hostenv-environments'", "url='gitlab:example/shop/test'" ]
+        env = A.object ["providerInput" A..= ("shop" :: T.Text)]
+        plan = KM.singleton "environments" (A.object ["one" A..= env,"two" A..= env])
+        locked :: Sources.Pin -> A.Value
+        locked pin = A.object $
+            ["rev" A..= T.replicate 40 "a", "narHash" A..= ("sha256-" <> T.replicate 43 "A" <> "=")] <>
+            case pin.source of
+                Sources.Git -> ["type" A..= ("git" :: T.Text),"url" A..= ("https://gitlab.com/example/shop.git" :: T.Text)]
+                kind -> ["type" A..= (case kind of Sources.Public k -> k; _ -> "gitlab"),
+                         "owner" A..= ("example" :: T.Text),"repo" A..= T.drop 8 (Sources.path pin.repo)]
+    pins <- either (die . T.unpack) pure (Sources.declarations manifest plan)
+    let lock = KM.insert "$declared" (A.toJSON (Map.fromList [(p.name,p.url) | p <- pins])) $
+            KM.fromMapText (Map.fromList [(p.name,locked p) | p <- pins])
+    parsed <- either (die . T.unpack) pure (Sources.inventory manifest plan lock)
+    let grouped = Sources.repositories parsed
+        uses repo = [(owner,length ps) | (r,entries) <- Map.toList grouped,Sources.path r == repo,(owner,ps) <- Map.toList entries]
+    expect "One row per repository" 5 (Map.size grouped)
+    expect "All shop revisions" [(Sources.Project "shop",3)] (uses "example/shop")
+    expect "Separate library permissions" [(Sources.Project "museum",1),(Sources.Project "shop",1)] (uses "example/library")
+    expect "Infrastructure" [(Sources.Provider,1)] (uses "example/server-settings")
+    held "all_follow" (Sources.declarations ("[all_follow]\nlib='library'\n" <> manifest) plan)
+    held "all_follow" (Sources.declarations ("[all_follow]\nlibrary=['lib']\n[groups.projects]\nexclude_follow=['flake:lib']\n" <> manifest) plan)
+    let local = manifest <> "[inputs.infrastructure.vendor]\nurl='path:./vendor'\nflake=false\n"
+        localLock location = KM.insert "vendor" (A.object ["type" A..= A.String "path","path" A..= A.String location]) $
+            KM.insert "$declared" (A.toJSON (Map.fromList (("vendor","path:./vendor") : [(p.name,p.url) | p <- pins]))) lock
+    expect "A locked local tree needs no repository permission" (Right parsed) (Sources.inventory local plan (localLock "../vendor"))
+    held "vendor" (Sources.inventory local plan (localLock "../other"))
+    let extra = T.replace "[inputs.env-two]" "follows.extra='private'\n[inputs.env-two]" manifest
+            <> "[inputs.infrastructure.private]\nurl='gitlab:example/testing'\n"
+            <> "[inputs.provider.shared]\nurl='gitlab:example/shared'\nfollows.lib='library'\n"
+    traced <- either (die . T.unpack) pure (Sources.declarations extra plan)
+    let owners n = [use | (repo,entries) <- Map.toList (Sources.repositories traced),
+                          Sources.path repo == n,use <- Map.keys entries]
+    expect "Environment-only library" [Sources.Project "shop"] (owners "example/testing")
+    expect "Provider and both projects" [Sources.Provider,Sources.Project "museum",Sources.Project "shop"] (owners "example/library")
+    held "missing" (Sources.declarations (manifest <> "[inputs.alias]\nfollows='missing'\n") plan)
+    held "env-one" (Sources.declarations manifest KM.empty)
+    held "shop" (Sources.inventory (T.replace "example/shop'" "example/other'" manifest) plan lock)
+    held "pins.lock.json" (Sources.inventory manifest plan (KM.delete "library" lock))
+    held "pins.toml" (Sources.inventory (T.replace "gitlab.com/" "user@gitlab.com/" manifest) plan lock)
+    let badHash = KM.mapWithKey (\key obj -> case obj of
+            A.Object value | key == "shop" -> A.Object (KM.insert "narHash" (A.String ("sha256-" <> T.replicate 44 "?")) value)
+            _ -> obj) lock
+    held "content hash" (Sources.inventory manifest plan badHash)
+    forM_ ["localhost:7443","localhost%3A7443"] $ \domain ->
+        held "git+https://localhost:7443/example/shop.git" $
+            Sources.declarations ("[inputs.projects.shop]\nurl='gitlab:example/shop?host=" <> domain <> "'") KM.empty
+    [clone] <- either (die . T.unpack) pure $
+        Sources.declarations "[inputs.projects.shop]\nurl='git+https://localhost:7443/example/shop.git'" KM.empty
+    expect "HTTPS clone accepts the GitLab port" "localhost:7443" (Sources.host clone.repo)
+    let projectLock source = KM.fromList
+            [ ("root",A.String "root")
+            , ("nodes",A.object
+                [ "root" A..= A.object ["inputs" A..= A.object
+                    [ "myProjectDep" A..= A.String "data"
+                    , "alias" A..= [A.String "myProjectDep"]
+                    , "lib" A..= A.String "superseded" ]]
+                , "data" A..= A.object ["flake" A..= False, "locked" A..= source]
+                , "superseded" A..= A.object ["locked" A..= A.object ["type" A..= A.String "gitlab"]]
+                , "unused" A..= A.object [] ]) ]
+        archive rev = A.object
+            [ "type" A..= A.String "gitlab", "owner" A..= A.String "example", "repo" A..= A.String "shop-data"
+            , "rev" A..= A.String rev, "narHash" A..= A.String ("sha256-" <> T.replicate 43 "A" <> "=") ]
+        envFollows = T.replace "group='hostenv-environments'" "group='hostenv-environments'\nfollows.lib='library'"
+    envs <- either (die . T.unpack) pure (Sources.inventory (envFollows manifest) plan lock)
+    let [prod,test] = [p | p <- envs, p.name `elem` ["env-one","env-two"], Sources.isProjectSource p]
+        rev1 = T.replicate 40 "b"
+        rev2 = T.replicate 40 "c"
+        inspect p rev = Sources.projectDependencies p (projectLock (archive rev))
+    [[one],[two]] <- either (die . T.unpack) pure (sequence [inspect prod rev1,inspect test rev2])
+    expect "Project locks preserve each environment's selected data"
+        [("env-one.myProjectDep",Just rev1),("env-two.myProjectDep",Just rev2)]
+        [(p.name,p.revision) | p <- [one,two]]
+    expect "One shop permission covers both locked revisions"
+        [("example/shop-data",[Sources.Project "shop"])]
+        [(Sources.path r,Map.keys uses') | (r,uses') <- Map.toList (Sources.repositories [one,two])]
+    expect "A pending review keeps the original pin identities" (Right [prod,one,two])
+        (A.eitherDecode (A.encode [prod,one,two]))
+    held "myProjectDep" (inspect prod "bad-revision")
+    let override = T.replace "follows.lib='library'" "follows={lib='library', myProjectDep='library'}" (envFollows manifest)
+    replaced <- either (die . T.unpack) pure (Sources.inventory override plan lock)
+    forM_ [p | p <- replaced, p.name /= "library", Set.member (Sources.Project "shop") p.uses, Sources.isProjectSource p] $ \p ->
+        expect "Tack overrides the project input and its aliases" (Right []) (inspect p rev1)
+    let [library] = [p | p <- replaced, p.name == "library"]
+        libraryLock = KM.fromList [("root",A.String "root"),("nodes",A.object
+            ["root" A..= A.object ["inputs" A..= A.object ["data" A..= A.String "data"]]
+            ,"data" A..= A.object ["locked" A..= archive rev1]])]
+    [libraryData] <- either (die . T.unpack) pure (Sources.projectDependencies library libraryLock)
+    expect "The followed flake's private input belongs to both consumers"
+        ("library.data", Set.fromList [Sources.Project "shop",Sources.Project "museum"]) (libraryData.name,libraryData.uses)
+    let [settings] = [p | p <- parsed, p.name == "settings"]
+    [config] <- either (die . T.unpack) pure (Sources.projectDependencies settings libraryLock)
+    expect "An independent provider flake owns its locked input" (Set.singleton Sources.Provider) config.uses
+    let discovery policy = do
+            candidates <- Sources.declarations (policy <> envFollows manifest) plan
+            mapM (\pin -> inspect pin rev1) [pin | pin <- candidates, pin.name == "env-one"]
+    expect "Scoped omission" (Right [[]]) (discovery "[groups.hostenv-environments]\nomit_inputs=['flake:myProjectDep']\n")
+    expect "Local keep takes precedence" (Right [[one]])
+        (discovery "[omit_inputs]\nnames=['*']\n[groups.hostenv-environments]\nkeep_inputs=['myProjectDep']\n")
+    expect "Tack omissions leave flake inputs alone" (Right [[one]]) (discovery "[omit_inputs]\nnames=['tack:*']\n")
+    held "keep_inputs" (discovery "[groups.hostenv-environments]\nkeep_inputs=true\n")
+    expect "A Git URL without a suffix keeps its clone address"
+        ["https://gitlab.com/example/shop"] (Fetch.probeAddresses prod.repo [prod{Sources.url="git+https://gitlab.com/example/shop?ref=main"}])
+    let raw = T.replace "url='gitlab:example/library'" "url='gitlab:example/library'\ntype='fetch'" manifest
+    fetched <- either (die . T.unpack) pure (Sources.inventory raw plan lock)
+    expect "A raw library has no flake inputs" [False] [Sources.isProjectSource p | p <- fetched, p.name == "library"]
+    let https = A.object
+            [ "type" A..= A.String "git", "url" A..= A.String "https://localhost:7443/example/archive.git"
+            , "rev" A..= A.String rev1, "narHash" A..= A.String ("sha256-" <> T.replicate 43 "A" <> "=") ]
+    [dep] <- either (die . T.unpack) pure (Sources.projectDependencies prod (projectLock https))
+    expect "Customer clone source" (Sources.Git,"localhost:7443/example/archive") (dep.source,Sources.address dep.repo)
+
 decisions :: IO ()
 decisions = do
+    repositoryInventory
     let intent = E.advance E.emptyHistory (E.DeploymentPlanned "new" Nothing [E.Target "a" "system"])
     expect "Selection took effect" (Just E.DeploymentStarted) (E.selectionOutcome (Just "new") intent)
     expect "Selection did not take effect" (Just E.SelectionNotMade) (E.selectionOutcome (Just "old") intent)

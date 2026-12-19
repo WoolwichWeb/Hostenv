@@ -11,6 +11,8 @@ unset SSH_AUTH_SOCK
 export WEBHOOK_TEST_DIR="$scratch"
 export WEBHOOK_TEST_SERVICE="$service"
 export XDG_STATE_HOME="$scratch/local-state"
+mkdir "$scratch/nix-system"
+echo 'access-tokens = gitlab.example.test/fixture/site=OAuth2:SYSTEM gitlab.example.test=OAuth2:GLOBAL' > "$scratch/nix-system/nix.conf"
 
 fail() {
   printf '%s\n' "$*" >&2
@@ -27,10 +29,25 @@ wait_for() {
   fail "Timed out waiting for $*."
 }
 
-printf '#!%s\n' "$BASH" > "$scratch/bin/nix"
+printf '#!%s\nd=%q\n' "$BASH" "$scratch" > "$scratch/bin/nix"
 cat >> "$scratch/bin/nix" <<'MOCK'
 set -euo pipefail
-d=$WEBHOOK_TEST_DIR
+if [[ $* == '--option flake-registry  flake prefetch --json --refresh -- git+https://'* ]]; then
+  rev=${!#}
+  rev=${rev#*rev=}
+  rev=${rev%%&*}
+  [[ $rev =~ ^[a-f0-9]{40}$ ]] || exit 1
+  dir=$d/project-inputs/$rev
+  mkdir -p "$dir"
+  marker=A
+  if [[ $* == *'/fixture/shop-data.git?'* || $* == *'/fixture/museum-data.git?'* ]]; then
+    grep -Fq 'Authorization: Basic ' "$GIT_CONFIG_GLOBAL" || exit 1
+    echo "$rev" >> "$d/data-reads"
+  fi
+  if [[ -e $d/bad-download-hash && $* == *'/fixture/acme__site.git?'* ]]; then marker=B; fi
+  jq -nc --arg rev "$rev" --arg dir "$dir" --arg marker "$marker" '{hash:("sha256-"+($marker*43)+"="),locked:{rev:$rev},storePath:$dir}'
+  exit
+fi
 printf '%s\n' "$*" >> "$d/nix.log"
 if [[ $* == 'eval --json --no-update-lock-file .#lib.provider.tackProjects' ]]; then
   if [[ -e "$d/tack-evaluation-failed" ]]; then
@@ -69,7 +86,16 @@ if [[ $1 == --extra-experimental-features ]]; then
       jq --slurpfile plan generated/plan.json -f "$d/reservations.jq" state.json >.git/reservations
       echo "$PWD/.git/reservations" ;;
     *'.flake') echo "$PWD/flake.nix" ;;
-    *'.plan')
+    *'.plan'|*'#lib.provider.deploymentKeys')
+      if [[ ! -e "$d/checked-evaluator-settings" && -n ${HOSTENV_TEST_NIX:-} ]]; then
+        effective=$(NIX_CONF_DIR="$d/nix-system" "$HOSTENV_TEST_NIX" --extra-experimental-features nix-command config show access-tokens)
+        [[ -z ${effective// /} ]] || { echo 'The evaluator retained a system access token.' >&2; exit 1; }
+        touch "$d/checked-evaluator-settings"
+      fi
+      if [[ -e "$d/old-hostenv" && $* == *'#lib.provider.deploymentKeys' ]]; then
+        echo "The flake does not provide attribute 'lib.provider.deploymentKeys'." >&2
+        exit 1
+      fi
       if [[ ! -f .git/base-plan ]]; then cp generated/plan.json .git/base-plan; fi
       cp .git/base-plan .git/evaluated
       if [[ -e "$d/access-plan" ]]; then cp "$d/access-plan" .git/evaluated; fi
@@ -107,18 +133,12 @@ if [[ $1 == --extra-experimental-features ]]; then
       fi
       jq -f "$d/complete.jq" .git/evaluated >.git/output
       if [[ -e $d/truncate ]]; then printf '{"nodes":' >.git/output; fi
-      echo "$PWD/.git/output" ;;
+      if [[ $* == *'#lib.provider.deploymentKeys' ]]; then cat .git/output; else echo "$PWD/.git/output"; fi ;;
     *) echo "Unexpected Nix operation $*" >&2; exit 9 ;;
   esac
   exit
 fi
 case "$*" in
-  *'flake prefetch --refresh -- gitlab:fixture/private?host=gitlab.example.test')
-    [[ "$PWD" == "$d/imported-checkout" && -d "$XDG_CACHE_HOME" ]]
-    if [[ ! -e "$d/allow-private-pin" ]]; then
-      printf '%s\n' 'Private repository returned HTTP 403 in the fixture.' >&2
-      exit 1
-    fi ;;
   'eval '*'.drvPath'|'eval '*'#deploy.nodes --apply '*) echo checked ;;
   'run path:'*'#deploy-rs '*)
     path=${2#path:}; store=${path%%\?*}
@@ -184,11 +204,6 @@ if [[ $1 == --verify-path ]]; then
   exit $?
 fi
 ln -s "$2" "$4" || exit 1
-if [[ $4 == */hostenv-validation*/candidate && -e $WEBHOOK_TEST_DIR/pause-validation ]]; then
-  mv "$WEBHOOK_TEST_DIR/pause-validation" "$WEBHOOK_TEST_DIR/validating"
-  echo "$4" > "$WEBHOOK_TEST_DIR/validation-root"
-  while [[ -e $WEBHOOK_TEST_DIR/validating ]]; do sleep .05; done
-fi
 MOCK
 cat >> "$scratch/bin/nix-env" <<'MOCK'
 set -eu
@@ -273,26 +288,29 @@ export PATH="$scratch/bin:$PATH"
 printf '{}\n' > "$scratch/repository/flake.nix"
 mkdir "$scratch/repository/.tack"
 printf '{}\n' > "$scratch/repository/.tack/default.nix"
-printf '[inputs]\n' > "$scratch/repository/.tack/pins.toml"
-printf '{"imported__alias":{"rev":"initial"},"env-main":{"rev":"initial"},"env-manual":{"rev":"initial"},"env-imported":{"rev":"initial"},"env-foreign":{"rev":"initial"},"manual__site":{"rev":"initial"},"acme__site":{"rev":"initial"}}\n' > "$scratch/repository/.tack/pins.lock.json"
-printf '#!%s\n' "$BASH" > "$scratch/bin/tack"
+printf '#!%s\nd=%q\n' "$BASH" "$scratch" > "$scratch/bin/tack"
 cat >> "$scratch/bin/tack" <<'MOCK'
 set -euo pipefail
+if [[ $1 == update ]]; then cd "$TACK_DIR/.."; fi
 if [[ "$*" == 'update -- fixture__new' ]]; then
-  jq '.fixture__new = {rev:"abc"}' .tack/pins.lock.json > .tack/update.json
+  url=$(sed -n '/fixture\/new.git/{s/.*url = "//;s/"$//;p;}' .tack/pins.toml)
+  jq --arg url "$url" '.fixture__new = (.acme__site | .rev=("f"*40) | .url=($url|split("?")[0]|ltrimstr("git+"))) | ."$declared".fixture__new=$url' .tack/pins.lock.json > .tack/update.json
   mv .tack/update.json .tack/pins.lock.json
 elif [[ "$*" == 'update -- acme__site' || "$*" == 'update -- manual__site' ]]; then
-  d=$WEBHOOK_TEST_DIR
+  if [[ -e $d/tack-auth && $3 == manual__site ]]; then
+    echo 'Failed to download the archive: auth: GitLab refused access' >&2; exit 1
+  fi
   if [[ -e "$d/plan-failure" && $3 == manual__site ]]; then
     echo 'Could not read the manual project in the fixture.' >&2; exit 1
   fi
+  if [[ -f "$d/after-update" ]]; then mv "$d/after-update" "$d/post-update-status"; fi
   echo "$3" > .git/project
-  jq --arg key "$3" --slurpfile change "$d/lock-content" '.[$key] = $change[0]' .tack/pins.lock.json > .git/new-lock
+  jq --arg key "$3" --slurpfile change "$d/lock-content" '.[$key] = ((.[$key] | {type,url,rev,narHash}) + $change[0])' .tack/pins.lock.json > .git/new-lock
   mv .git/new-lock .tack/pins.lock.json
 elif [[ "$*" == 'update -- env-'* ]]; then
   shift 2
   for name in "$@"; do
-    jq --arg key "$name" '.[$key] //= {rev:"initial"}' .tack/pins.lock.json > .git/new-lock
+    jq --arg key "$name" '.[$key] //= .acme__site' .tack/pins.lock.json > .git/new-lock
     mv .git/new-lock .tack/pins.lock.json
   done
 else
@@ -353,6 +371,7 @@ trap 'rm -f "$scratch/hold" "$scratch/comparing" "$scratch/pause-before" "$scrat
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \
   -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1' -keyout "$scratch/gitlab.key" -out "$scratch/gitlab.crt" >/dev/null 2>&1
 export SSL_CERT_FILE="$scratch/gitlab.crt"
+export GIT_SSL_CAINFO="$scratch/gitlab.crt"
 node - "$scratch" >"$scratch/gitlab.log" 2>&1 <<'JS' &
 const fs = require('node:fs');
 const https = require('node:https');
@@ -372,10 +391,13 @@ const server = https.createServer({
     'GET /api/v4/projects/1': { id: 1, path_with_namespace: 'acme/site', name: 'Site' },
     'GET /api/v4/projects/700': original,
     'GET /api/v4/projects/fixture%2Fsubgroup%2Fimported': imported,
+    'GET /api/v4/projects/fixture%2Fenv-extra': { id: 727, path_with_namespace: 'fixture/env-extra', name: 'Settings' },
     'POST /api/v4/projects/701/hooks': { id: 801, url: 'https://hosting.test/webhook/fixture' },
+    'POST /api/v4/projects/710/hooks': { id: 810, url: 'https://hosting.test/webhook/replacement' },
     'GET /api/v4/projects/702/hooks?per_page=100&page=1': [],
     'GET /api/v4/projects/1/hooks?per_page=100&page=1': [{ id: 803, url: 'https://hosting.test/webhook/provider' }],
     'GET /api/v4/projects/702': { id: 702, path_with_namespace: 'fixture/new', name: 'New' },
+    'GET /api/v4/projects/fixture%2Fnew': { id: 702, path_with_namespace: 'fixture/new', name: 'New' },
     'POST /api/v4/projects/702/hooks': { id: 802, url: 'https://hosting.test/webhook/new' },
   };
   const request = req.method + ' ' + req.url;
@@ -501,6 +523,13 @@ const server = https.createServer({
       }
       res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ id: providerHook ? 803 : 805, url: hookUrl }));
     });
+  } else if (/^GET \/api\/v4\/projects\/fixture%2F(shop|museum)$/.test(request)) {
+    const path = decodeURIComponent(request.split('/projects/')[1]);
+    res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({
+      id: path.endsWith('/shop') ? (fs.existsSync(dir + '/replace-shop') ? 721 : 720) : 722,
+      path_with_namespace: path, name: 'Project',
+      http_url_to_repo: 'https://localhost:' + server.address().port + '/' + path + '.git'
+    }));
   } else if (!['Bearer fixture-token', 'Bearer sign-in-admin'].includes(req.headers.authorization) &&
       !(fs.existsSync(dir + '/oauth-current-access') &&
         req.headers.authorization === 'Bearer ' + fs.readFileSync(dir + '/oauth-current-access', 'utf8'))) {
@@ -537,6 +566,29 @@ const server = https.createServer({
     }]));
   } else if (request === 'GET /api/v4/projects/example%2Fprovider' && fs.existsSync(dir + '/reject-provider-lookup')) {
     res.writeHead(404).end();
+  } else if (request === 'GET /api/v4/projects/fixture%2Fmuseum-data') {
+    res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({
+      id: 726, path_with_namespace: 'fixture/museum-data', name: 'Catalogue',
+      http_url_to_repo: 'https://localhost:' + server.address().port + '/fixture/museum-data.git'
+    }));
+  } else if (request === 'GET /api/v4/projects/fixture%2Fshop-data') {
+    res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({
+      id: fs.existsSync(dir + '/replace-data') ? 725 : 724, path_with_namespace: 'fixture/shop-data', name: 'Data',
+      http_url_to_repo: 'https://localhost:' + server.address().port + '/fixture/shop-data.git'
+    }));
+  } else if (request === 'GET /api/v4/projects/fixture%2Fmanual__site') {
+    if (fs.existsSync(dir + '/hide-manual')) return res.writeHead(404).end();
+    res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({
+      id: 723, path_with_namespace: 'fixture/manual__site', name: 'Manual',
+      http_url_to_repo: 'https://localhost:' + server.address().port + '/fixture/manual__site.git'
+    }));
+  } else if (request === 'GET /api/v4/projects/fixture%2Facme__site') {
+    if (fs.existsSync(dir + '/access-outage')) return res.writeHead(503).end();
+    res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({
+      id: fs.existsSync(dir + '/access-replaced') ? 710 : 709,
+      path_with_namespace: 'fixture/acme__site', name: 'Shop',
+      http_url_to_repo: 'https://localhost:' + server.address().port + '/fixture/acme__site.git'
+    }));
   } else if (result) {
     if (result.path_with_namespace) {
       result.default_branch = 'main';
@@ -557,6 +609,69 @@ gitlab_listening() {
 wait_for gitlab_listening
 gitlab_host="localhost:$gitlab_port"
 fixture_remote="https://$gitlab_host/example/fixture.git"
+# The queue fixture simulates source repositories. Provider Git still
+# goes over HTTPS. Use complete locks so the service can read the pins
+# before the first evaluation.
+real_git=$(command -v git)
+printf '#!%s\nd=%q\nreal_git=%q\n' "$BASH" "$scratch" "$real_git" > "$scratch/bin/git"
+cat >> "$scratch/bin/git" <<'MOCK'
+if [[ $* == 'ls-remote -- https://'*'/fixture/'*'.git HEAD' ]]; then
+  if [[ -e $d/watch-probes ]]; then echo "$3" >> "$d/observed-probes"; fi
+  if [[ -e $d/pause-probe && $* == *'/fixture/env-extra.git HEAD' ]]; then
+    mv "$d/pause-probe" "$d/probing"
+    printf '%s\n' "$GIT_CONFIG_GLOBAL" "$NIX_USER_CONF_FILES" > "$d/probe-files"
+    while [[ -e $d/probing ]]; do sleep .05; done
+  fi
+  if [[ -e $d/private-settings && $* == *'/fixture/env-extra.git HEAD' ]]; then
+    grep -Fq "http \"$3\"" "$GIT_CONFIG_GLOBAL" && grep -Fq 'Authorization: Basic ' "$GIT_CONFIG_GLOBAL" || exit 1
+  fi
+  if [[ -e $d/temporary-source && $* == *'/fixture/env-extra.git HEAD' ]]; then
+    echo 'HTTP error 503' >&2
+    exit 1
+  fi
+  if [[ $* == *'/fixture/shop-data.git HEAD' || $* == *'/fixture/museum-data.git HEAD' || ( -e $d/private-shop && $* == *'/fixture/acme__site.git HEAD' ) || ( -e $d/private-registration && $* == *'/fixture/new.git HEAD' ) ]]; then
+    grep -Fq 'Authorization: Basic ' "$GIT_CONFIG_GLOBAL" || exit 1
+  fi
+  if [[ -e $d/private-imported && $* == *'/fixture/subgroup/imported.git HEAD' ]]; then exit 1; fi
+  if [[ -e $d/access-review && $* =~ /fixture/(acme__site|manual__site|subgroup/imported)\.git ]]; then
+    grep -Fq "http \"$3\"" "$GIT_CONFIG_GLOBAL" && grep -Fq "Authorization: Basic " "$GIT_CONFIG_GLOBAL" || exit 1
+    [[ $TACK_NIX_CONF_TOKENS == 0 && ! -v GITLAB_TOKEN ]] || exit 2
+    [[ $("$real_git" config --get-urlmatch http.extraHeader "${3%.git}") == 'Authorization: Basic '* ]] || exit 3
+    if "$real_git" config --get-urlmatch http.extraHeader "${3%.git}-copy" >/dev/null; then exit 4; fi
+    grep -Fxq 'access-tokens = ' "$NIX_USER_CONF_FILES" || exit 5
+    echo "$GIT_CONFIG_GLOBAL" >> "$d/download-configs"
+    if [[ -e $d/fail-after-approval ]]; then touch "$d/preview-unavailable"; fi
+  fi
+  if [[ -f $d/post-update-status && $* == *'/fixture/manual__site.git HEAD' ]]; then
+    echo "HTTP error $(cat "$d/post-update-status")" >&2
+    exit 1
+  fi
+  if [[ -e $d/deny-private-pin && ! -e $d/allow-private-pin && $* == *'/fixture/acme__site.git HEAD' ]]; then
+    echo 'Private repository returned HTTP 403 in the fixture.' >&2
+    exit 1
+  fi
+  echo 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa HEAD'
+  exit
+fi
+exec "$real_git" "$@"
+MOCK
+chmod +x "$scratch/bin/git"
+manifest=$checkout/.tack/pins.toml
+lock=$checkout/.tack/pins.lock.json
+echo '{}' > "$lock"
+# New projects follow the four standard inputs written by Registration.hs.
+for pin in hostenv nixpkgs flake-parts phps imported__alias manual__site acme__site env-main env-manual env-imported env-foreign env-registration env-extra env-move env-skipped env-preview; do
+  url="https://$gitlab_host/fixture/$pin.git"
+  if [[ $pin == imported__alias ]]; then url="https://$gitlab_host/fixture/subgroup/imported.git"; fi
+  group=infrastructure
+  if [[ $pin == *__* ]]; then group=projects; fi
+  printf '[inputs.%s.%s]\nurl = "git+%s"\n' "$group" "$pin" "$url" >> "$manifest"
+  jq --arg name "$pin" --arg url "$url" '.[$name]={type:"git",url:$url,rev:("a"*40),narHash:("sha256-"+("A"*43)+"=")} | ."$declared"[$name]=("git+"+$url)' "$lock" > "$lock.tmp"
+  mv "$lock.tmp" "$lock"
+done
+git -C "$checkout" add .tack
+git -C "$checkout" -c user.name=Fixture -c user.email=fixture@example.test commit -qm 'Declare the fixture pins.'
+git -C "$checkout" push -q origin main
 git -C "$checkout" remote set-url origin "$fixture_remote"
 git config --global "http.https://$gitlab_host/.sslCAInfo" "$scratch/gitlab.crt"
 git -C "$scratch/repository" config http.receivepack true
@@ -600,7 +715,7 @@ jq -n --arg dir "$scratch" --arg gitlab "$gitlab_host" --arg remote "$fixture_re
   initialAdmin: {issuer:("https://" + $gitlab), username:"Admin"},
   gitConfigFile: ($dir + "/private files/gitconfig"), gitCredentialsFile: ($dir + "/private files/git-credentials")
 }' > "$scratch/config.json"
-http() { curl --silent --max-time 3 --unix-socket "$scratch/service.sock" --output "$scratch/response" --write-out '%{http_code}' "$@"; }
+http() { curl --silent --max-time 15 --unix-socket "$scratch/service.sock" --output "$scratch/response" --write-out '%{http_code}' "$@"; }
 start_service() {
   "$service" --config "$scratch/config.json" >> "$scratch/service.log" 2>&1 &
   service_pid=$!
@@ -662,11 +777,6 @@ cp "$scratch/candidate-plan.json" "$checkout/generated/plan.json"
 expect_startup_error "$scratch/config.json" 'missing state.json' "$scratch/missing-state.log"
 printf '%s\n' '{"main":{"userName":"main","uid":2000,"virtualHosts":["main.hosting.test"]},"retired":{"userName":"retired","uid":2100,"virtualHosts":["retired.test"]}}' > "$checkout/state.json"
 save_fixture_plan "Save the fixture plan."
-
-touch "$scratch/tack-evaluation-failed"
-expect_startup_error "$scratch/config.json" 'Fixture Tack evaluation failed.' "$scratch/tack-evaluation.log"
-[[ ! -e "$scratch/service.sock" ]] || fail "A failed Tack evaluation opened the migration UI."
-rm "$scratch/tack-evaluation-failed"
 
 ln -s "$checkout" "$scratch/unsafe-credentials"
 jq --arg dir "$scratch" '.gitCredentialsFile = ($dir + "/unsafe-credentials/git-credentials")' \
@@ -764,7 +874,7 @@ db -c 'DELETE FROM projects WHERE repo_id = 700'
 # A migrated project is visible and can be registered using its actual pin.
 [[ $(http --cookie hostenv_session=admin http://localhost/ui) == 200 ]] &&
   grep -Fq 'imported__alias' "$scratch/response" &&
-  grep -Fq 'Not registered' "$scratch/response" ||
+  grep -Fq 'data-label="Automatic updates"><strong>Off</strong>' "$scratch/response" ||
   fail "The imported project was missing from the project list."
 register_url=http://localhost/ui/register-project
 [[ $(http --cookie hostenv_session=user "$register_url?pin=imported__alias") == 403 ]] ||
@@ -794,10 +904,19 @@ cmp "$checkout/.tack/pins.toml" "$scratch/imported-manifest" &&
   cmp "$checkout/.tack/pins.lock.json" "$scratch/imported-lock" &&
   cmp "$checkout/generated/plan.json" "$scratch/imported-plan.json" ||
   fail "Registration changed the accepted plan or Tack pins."
+touch "$scratch/private-imported"
+[[ $(http --cookie hostenv_session=admin http://localhost/ui/repository-access) == 200 ]] ||
+  fail "Could not refresh the imported repository's access status."
+touch "$scratch/watch-probes"
 [[ $(http --cookie hostenv_session=admin http://localhost/ui) == 200 ]] &&
-  grep -Fq '<td>Enabled</td>' "$scratch/response" &&
-  [[ $(grep -o '<code>imported__alias</code>' "$scratch/response" | wc -l) == 1 ]] ||
-  fail "The registered project was duplicated or did not show automatic updates as enabled."
+  grep -Fq 'data-label="Automatic updates"><strong>Enabled</strong>' "$scratch/response" &&
+  grep -Fq 'Updates will wait for read access' "$scratch/response" &&
+  grep -Fq 'data-label="Hostenv read access">Available' "$scratch/response" &&
+  grep -Fq 'data-label="Automatic updates"><strong>Off</strong>' "$scratch/response" &&
+  ! grep -Fq 'imported__alias' "$scratch/response" &&
+  [[ ! -s $scratch/observed-probes ]] ||
+  fail "Projects did not distinguish read access from automatic updates on the registered and unregistered projects."
+rm "$scratch/private-imported" "$scratch/watch-probes"
 
 token_delivery 401 "$address" wrong-token
 token_delivery 404 current-env db-token
@@ -853,11 +972,47 @@ deployments 5 || fail "The worker did not retry the saved delivery after restart
 credential_file="$scratch/private files/git-credentials"
 [[ $(stat -c %a "$credential_file") == 600 && $(stat -c %a "$credential_file.config") == 600 && ! -e "$checkout/git-credentials" ]] ||
   fail "The generated Git credentials were missing, exposed or inside the checkout."
-if ! printf 'protocol=https\nhost=gitlab.test\npath=acme/site\n\n' |
-  GIT_CONFIG_GLOBAL="$scratch/private files/gitconfig" GIT_TERMINAL_PROMPT=0 git credential fill |
-  grep -Fxq 'password=fixture-oauth-token'; then
-  fail "Git could not read the generated OAuth credential outside the checkout."
-fi
+[[ ! -s "$credential_file" && ! -s "$credential_file.config" ]] ||
+  fail "The service left a project credential available to evaluation."
+
+# The baseline is valid. Only the newly updated project fails.
+cp "$checkout/.tack/pins.lock.json" "$scratch/before-update.lock"
+cp "$scratch/lock-content" "$scratch/valid-contents"
+jq '.narHash = "invalid-content-hash"' "$scratch/valid-contents" > "$scratch/lock-content"
+token_delivery 202 "$retry_address" db-token
+wait_for queued_for_retry
+[[ $(db -c "SELECT available_at='infinity' AND NOT waiting_for_access AND failure_details LIKE '%pins.lock.json%manual__site%' FROM webhook_events") == t ]] ||
+  fail "A malformed project hash should identify the affected lock and wait for correction."
+cp "$scratch/valid-contents" "$scratch/lock-content"
+touch "$scratch/tack-auth"
+db -c 'UPDATE webhook_events SET available_at=now()'
+wait_for queued_for_retry
+[[ $(db -c "SELECT available_at='infinity' AND waiting_for_access AND failure_details LIKE '%auth: GitLab refused access%' FROM webhook_events") == t ]] ||
+  fail "Tack's archive authentication error did not hold the delivery for repository access."
+rm "$scratch/tack-auth"
+for code in 403 503; do
+  echo "$code" > "$scratch/after-update"
+  if [[ $code == 403 ]]; then
+    token_delivery 202 "$retry_address" db-token
+  else
+    db -c 'UPDATE webhook_events SET available_at=now()'
+  fi
+  wait_for queued_for_retry
+  [[ $(db -c "SELECT failure LIKE '%HTTP error $code%' OR failure_details LIKE '%HTTP error $code%' FROM webhook_events") == t ]] ||
+    fail "The failed project update omitted HTTP error $code."
+  if [[ $code == 403 ]]; then
+    [[ $(db -c "SELECT available_at='infinity' AND waiting_for_access AND access_scope IS NOT NULL FROM webhook_events") == t ]] ||
+      fail "The worker should wait for access to the updated project."
+  else
+    [[ $(db -c 'SELECT isfinite(available_at) AND NOT waiting_for_access AND access_scope IS NULL FROM webhook_events') == t ]] ||
+      fail "The updated project's temporary outage needs a timed retry."
+  fi
+  rm "$scratch/post-update-status"
+done
+cmp "$scratch/before-update.lock" "$checkout/.tack/pins.lock.json" && deployments 5 ||
+  fail "A rejected update published new pins or reached activation."
+db -c 'UPDATE webhook_events SET available_at=now()'
+wait_for queue_empty
 
 # An external deployment failure (including status 3) never widens scope.
 touch "$scratch/fail"
@@ -867,9 +1022,44 @@ wait_for queued_for_retry
 [[ $(cat "$scratch/activated") == '"node1"."main"' ]] ||
   fail "The failed profile request ran another deployment."
 rm "$scratch/fail"
-db -c 'UPDATE webhook_events SET available_at = now()'
+# A second push advances the event while the published revision still
+# needs deployment. Pause the old revision without losing either push.
+token_delivery 202 "$address" db-token
+touch "$scratch/deny-private-pin"
+before_block=$(wc -l < "$scratch/deployments")
+db -c 'UPDATE webhook_events SET available_at=now()'
+wait_for queued_for_retry
+[[ $(db -c "SELECT e.available_at='infinity' AND e.waiting_for_access AND e.generation>p.generation AND p.deploy_commit IS NOT NULL FROM webhook_events e JOIN provider_publication p ON p.event_id=e.id") == t ]] ||
+  fail "A denied published revision did not pause with the newer delivery queued."
+blocked_scope=$(db -c 'SELECT access_scope FROM webhook_events')
+[[ -n $blocked_scope && $(http --cookie hostenv_session=admin http://localhost/ui/deployments) == 200 ]] &&
+  grep -Fq "/repository-access?branch&amp;scope=$blocked_scope" "$scratch/response" ||
+  fail "The deployment status did not link to the affected repository use."
+[[ $(http --cookie hostenv_session=admin "http://localhost/ui/repository-access?branch&scope=$blocked_scope") == 200 ]] &&
+  grep -Fq 'fixture/acme__site' "$scratch/response" &&
+  grep -Fq 'Deployments may start automatically' "$scratch/response" &&
+  grep -Fq 'Allow read access to acme__site' "$scratch/response" &&
+  ! grep -Fq 'fixture/manual__site' "$scratch/response" ||
+  fail "The deployment link opened an unrelated use or lost the blocked project."
+denied_attempts=$(db -c 'SELECT count(*) FROM provider_attempt')
+sleep 2
+[[ $(db -c 'SELECT count(*) FROM provider_attempt') == "$denied_attempts" ]] && deployments "$before_block" ||
+  fail "The worker kept retrying a published revision while waiting for permission."
+rm "$scratch/deny-private-pin"
+touch "$scratch/bad-download-hash"
+db -c 'UPDATE webhook_events SET available_at=now()'
+wait_for queued_for_retry
+[[ $(db -c "SELECT e.available_at='infinity' AND NOT e.waiting_for_access AND e.access_scope IS NULL AND e.failure_details LIKE '%content hash%' AND e.generation>p.generation FROM webhook_events e JOIN provider_publication p ON p.event_id=e.id") == t ]] &&
+  deployments "$before_block" ||
+  fail "A published source with an incorrect hash did not wait for correction with both deliveries intact."
+rm "$scratch/bad-download-hash"
+[[ $(http --cookie hostenv_session=admin --data 'csrf=csrf&action=retry&scope=projects' http://localhost/ui/deployment) == 302 ]] ||
+  fail "Could not retry the published deployment after restoring access."
 wait_for queue_empty
+deployments "$((before_block + 2))" ||
+  fail "The worker did not finish the published deployment and process the newer push."
 
+source "$(dirname "${BASH_SOURCE[0]}")/test-project-inputs.sh"
 cp "$checkout/.tack/pins.lock.json" "$scratch/accepted.lock"
 touch "$scratch/missing-input"
 : > "$scratch/nix.log"
@@ -890,12 +1080,21 @@ other_project_finished() {
      $(db -c 'SELECT count(*) FROM webhook_events') == 1 ]]
 }
 wait_for other_project_finished
-[[ $(http --cookie hostenv_session=admin http://localhost/ui) == 200 ]] &&
+[[ $(http --cookie hostenv_session=admin http://localhost/ui/deployments) == 200 ]] &&
   grep -Fq 'Could not read the manual project in the fixture.' "$scratch/response" &&
   grep -Fq 'Retry deployment' "$scratch/response" ||
   fail "A later project hid the pending planning failure or its retry action."
+[[ $(http --cookie hostenv_session=admin 'http://localhost/ui/deployments?retry') == 200 ]] &&
+  grep -Fq 'name="scope" value="projects"' "$scratch/response" &&
+  grep -Fq 'Back without changes' "$scratch/response" &&
+  ! grep -Fq 'setup-provider-webhook' "$scratch/response" &&
+  [[ $(http --cookie hostenv_session=admin --data 'csrf=csrf&action=retry' http://localhost/ui/deployment) == 400 ]] &&
+  [[ $(http --cookie hostenv_session=admin --data 'csrf=csrf&action=retry&scope=projects&scope=provider' http://localhost/ui/deployment) == 400 ]] &&
+  [[ $(http --cookie hostenv_session=admin --data 'csrf=csrf&action=retry&scope=provider' http://localhost/ui/deployment) == 409 ]] &&
+  queued_for_retry ||
+  fail "Reviewing a project retry or submitting an obsolete provider retry changed the project queue."
 rm "$scratch/plan-failure"
-[[ $(http --cookie hostenv_session=admin --data 'csrf=csrf&action=retry' http://localhost/ui/deployment) == 302 ]] ||
+[[ $(http --cookie hostenv_session=admin --data 'csrf=csrf&action=retry&scope=projects' http://localhost/ui/deployment) == 302 ]] ||
   fail "The administrator could not retry the earlier project failure."
 wait_for queue_empty
 
@@ -910,13 +1109,13 @@ mv "$saved" "$saved.offline"
 token_delivery 202 "$address" db-token
 profile_held() { [[ $(db -c 'SELECT waiting_for_cleanup FROM webhook_events') == t ]]; }
 wait_for profile_held
-[[ $(http --cookie hostenv_session=admin http://localhost/ui) == 200 &&
+[[ $(http --cookie hostenv_session=admin http://localhost/ui/deployments) == 200 &&
    ! -s "$scratch/activated" ]] &&
    grep -Fq "$saved" "$scratch/response" && grep -Fq 'Retry deployment' "$scratch/response" ||
   fail "The worker did not hold the delivery and show the lost profile to the administrator."
 mv "$saved.offline" "$saved"
 rm "$selected"
-[[ $(http --cookie hostenv_session=admin --data 'csrf=csrf&action=retry' http://localhost/ui/deployment) == 302 ]] ||
+[[ $(http --cookie hostenv_session=admin --data 'csrf=csrf&action=retry&scope=projects' http://localhost/ui/deployment) == 302 ]] ||
   fail "The administrator could not resume the delivery after restoring the store path."
 wait_for queue_empty
 grep -Fxq "$saved" "$scratch/verified" || fail "The worker did not verify the restored generation before relinking it."
@@ -1292,7 +1491,7 @@ JS
 }
 approve() {
   local session=$1 csrf=$2 proposed=$3
-  http --cookie "hostenv_session=$session" --data-urlencode "csrf=$csrf" \
+  http --location --max-redirs 1 --cookie "hostenv_session=$session" --data-urlencode "csrf=$csrf" \
     --data "action=approve&server=$server&review=$review" \
     --data-urlencode "fingerprint=$proposed" --data-urlencode "${4-console=$proposed}" "$keys_url"
 }
@@ -1459,7 +1658,7 @@ cp "$checkout/generated/plan.json" "$scratch/plan-before-self-move"
 : > "$scratch/nix.log"
 token_delivery 202 "$address" db-token
 wait_for queue_empty
-[[ $(http --cookie hostenv_session=admin http://localhost/ui) == 200 ]] &&
+[[ $(http --cookie hostenv_session=admin http://localhost/ui/deployments) == 200 ]] &&
   grep -Fq "Deploy this change from another machine" "$scratch/response" &&
   grep -Fq "moves the environment from node1 to node2" "$scratch/response" &&
   ! grep -Fq "#deploy-rs" "$scratch/nix.log" &&
@@ -1468,14 +1667,14 @@ wait_for queue_empty
 cp "$scratch/plan-before-self-move" "$scratch/candidate-plan.json"
 token_delivery 202 "project-$(printf '%048d' 2)" db-token
 wait_for queue_empty
-[[ $(http --cookie hostenv_session=admin http://localhost/ui) == 200 ]] &&
+[[ $(http --cookie hostenv_session=admin http://localhost/ui/deployments) == 200 ]] &&
   grep -Fq "moves the environment from node1 to node2" "$scratch/response" ||
   fail "An unrelated project delivery erased the manual deployment notice."
 IFS='|' read -r notice_event notice_generation < <(db -c 'SELECT event_id, generation FROM provider_project_manual_notice')
 jq '.environments.main.node = "node3"' "$scratch/self-plan.json" > "$scratch/candidate-plan.json"
 token_delivery 202 "$address" db-token
 wait_for queue_empty
-[[ $(http --cookie hostenv_session=admin http://localhost/ui) == 200 ]] &&
+[[ $(http --cookie hostenv_session=admin http://localhost/ui/deployments) == 200 ]] &&
   grep -Fq "moves the environment from node1 to node2" "$scratch/response" &&
   grep -Fq "moves the environment from node1 to node3" "$scratch/response" ||
   fail "The newer manual deployment notice replaced an earlier notice for the same project."
@@ -1505,6 +1704,9 @@ jq --arg dir "$scratch" --arg gitlab "$gitlab_host" --arg other "127.0.0.1:$gitl
   .initialAdmin = {username:"Admin"}
 ' "$scratch/config.json" > "$scratch/managed.json"
 mv "$scratch/managed.json" "$scratch/config.json"
+mkdir -p "$scratch/managed-state"
+printf '[user]\n  name = Fixture\n[credential]\n  helper = unrelated\n' > "$scratch/managed-state/gitconfig"
+cp "$scratch/managed-state/gitconfig" "$scratch/original-gitconfig"
 for repository_filter in 'del(.repository)' '.repository = null'; do
   jq "$repository_filter" "$scratch/config.json" > "$scratch/missing-repository.json"
   expect_startup_error "$scratch/missing-repository.json" 'Set repository to the provider Git URL' "$scratch/missing-repository.log"
@@ -1634,7 +1836,9 @@ managed_key="$scratch/managed-state/deployment-ssh/id_ed25519"
   [[ $(readlink "$HOME/.ssh/id_ed25519") == "$managed_key" ]] &&
   [[ $(http --cookie "hostenv_session=$admin_session" "$keys_url") == 200 ]] &&
   grep -Fq "$(cut -d' ' -f1,2 "$managed_key.pub")" "$scratch/response" ||
-  fail "Repository setup did not clone the provider, generate a deployment key and open Set up deployment access."
+  fail "Repository setup did not clone the provider, generate a deployment key and open Servers."
+
+source "$(dirname "${BASH_SOURCE[0]}")/test-repository-access.sh"
 
 deployment_url=http://localhost/ui/deployment
 setup_provider_webhook() {
@@ -1651,7 +1855,7 @@ rm "$scratch/reject-provider-lookup"
 touch "$scratch/lose-provider-hook"
 [[ $(setup_provider_webhook "$admin_csrf") == 409 &&
    $(managed_db -c "SELECT webhook_id IS NULL AND 'https://hosting.test/webhook/provider' = ANY(possible_webhook_urls) FROM webhooks WHERE provider_repo_id = '1'") == t ]] &&
-  [[ $(http --cookie "hostenv_session=$admin_session" http://localhost/ui) == 200 ]] &&
+  [[ $(http --cookie "hostenv_session=$admin_session" http://localhost/ui/deployments) == 200 ]] &&
   grep -Fq 'https://hosting.test/webhook/provider' "$scratch/response" ||
   fail "The service lost the possible provider webhook address after GitLab dropped its reply."
 rm "$scratch/lose-provider-hook"
@@ -2031,18 +2235,21 @@ renewal_state=$(new_oauth_state)
   fail "The GitLab account could not sign in to renew its deployment credential."
 resume_managed
 wait_for managed_retry
-grep -Fxq "https://oauth2:sign-in-renewed@$gitlab_host/example/provider.git" "$scratch/managed-state/git-credentials" ||
-  fail "The deployment retry did not use the credential from the project owner's latest sign-in."
-
+[[ ! -s "$scratch/managed-state/git-credentials" &&
+   $(managed_db -c "SELECT count(*) FROM gitlab_tokens WHERE project_id IS NULL AND token='sign-in-renewed'") == 1 ]] ||
+  fail "The deployment retry lost the renewed connection or exposed its credential."
 manual_state=$(new_oauth_state)
 [[ $(http "$callback?code=admin&state=$manual_state") == 302 ]] ||
-  fail "The administrator could not sign in before renewing the existing registration."
+  fail "The administrator could not sign in before checking the existing registration."
 publication_before=$(managed_db -c 'SELECT row_to_json(p) FROM provider_publication AS p')
-[[ $(http --cookie "hostenv_session=$admin_session" --data "csrf=$admin_csrf&repo_id=1&org=acme&project=site" http://localhost/ui/add-project) == 200 ]] &&
-  grep -Fq 'The GitLab credential was renewed' "$scratch/response" &&
-  [[ $(managed_db -c "SELECT token FROM gitlab_tokens JOIN projects ON project_id=projects.id WHERE repo_id=1") == sign-in-admin &&
+registration_owner='SELECT t.id,t.user_id FROM gitlab_tokens t JOIN projects p ON t.project_id=p.id WHERE p.repo_id=1'
+owner_before=$(managed_db -c "$registration_owner")
+[[ $(http --cookie "hostenv_session=$admin_session" --data "csrf=$admin_csrf&repo_id=1&org=acme&project=site" http://localhost/ui/add-project) == 500 ]] &&
+  grep -Fq 'Registration and read access have not changed' "$scratch/response" &&
+  grep -Fq 'Review repository access' "$scratch/response" &&
+  [[ -n $owner_before && $(managed_db -c "$registration_owner") == "$owner_before" &&
      $(managed_db -c 'SELECT row_to_json(p) FROM provider_publication AS p') == "$publication_before" ]] ||
-  fail "Adding an existing project during deployment did not renew its stored credential or changed the saved deployment."
+  fail "Adding an existing project during deployment should explain the hold and leave the saved deployment alone."
 
 stop_service
 advanced=$proposal
@@ -2140,6 +2347,31 @@ jq --arg url "git+https://$gitlab_host/fixture/new.git" \
   managed_empty ||
   fail "Registration accepted an implicit Tack branch or omitted the selected branch from the recovery instructions."
 mv "$scratch/tack-projects-before-pin" "$scratch/tack-projects.json"
+new_source="$scratch/project-inputs/$(printf 'f%.0s' {1..40})/.hostenv"
+(
+  # No project or delivery exists while the new project's lock is being reviewed.
+  touch "$scratch/private-registration"
+  mkdir -p "$new_source"
+  jq -n --arg url "https://$gitlab_host/fixture/shop-data.git" '
+    {root:"root",nodes:{root:{inputs:{catalogue:"catalogue"}},
+      catalogue:{flake:false,locked:{type:"git",url:$url,rev:("4"*40),narHash:("sha256-"+("A"*43)+"=")}}}}' > "$new_source/flake.lock"
+  [[ $(http --cookie "hostenv_session=$admin_session" http://localhost/ui/add-project) == 200 ]] ||
+    fail "Could not review the new project."
+  version=$(grep -o 'name="approve" value="[^"]*"' "$scratch/response" | cut -d'"' -f4)
+  [[ $(add_managed_project "main&approve=$version") == 500 &&
+     $(managed_db -c 'SELECT count(*) FROM projects WHERE repo_id=702') == 0 &&
+     $(managed_db -c 'SELECT count(*) FROM repository_permissions WHERE repo_id=702') == 1 ]] &&
+    grep -Fq 'fixture/shop-data' "$scratch/response" && managed_empty ||
+    fail "The registration did not stop for its private dependency after the first approval."
+  review_url=http://localhost/ui/repository-access?all
+  read_access
+  grep -Fq 'fixture__new.catalogue' "$scratch/response" ||
+    fail "The temporary project lock did not survive for review."
+  choice=$(grep -o 'name="use" value="[^"]*"' "$scratch/response" | cut -d'"' -f4)
+  [[ $(review_access --data "$access_form&use=$choice") == 302 &&
+     $(managed_db -c "SELECT consumer_id FROM repository_permissions WHERE repo_id=724 AND consumer='fixture__new'") == 702 ]] ||
+    fail "The new project's dependency could not be approved before registration."
+)
 touch "$scratch/reject-webhook"
 [[ $(add_managed_project "") == 500 ]] &&
   grep -Fq '?ref=refs/heads/main' "$scratch/registration-pins" &&
@@ -2181,9 +2413,13 @@ git_origin show main:.tack/pins.toml | grep -Fq '?ref=refs/heads/deploy/producti
 push_delivery refs/heads/main "$published" "$(git_origin rev-parse main)"
 managed_empty && [[ $(wc -l < "$scratch/deployment-commits") == "$before_registration" ]] ||
   fail "Publication of a project registration unexpectedly deployed it."
-[[ $(http --cookie "hostenv_session=$admin_session" http://localhost/ui) == 200 ]] &&
+[[ $(http --cookie "hostenv_session=$admin_session" http://localhost/ui/deployments) == 200 ]] &&
   grep -Fq 'Project fixture/new was added to the provider repository.' "$scratch/response" ||
-  fail "The Projects page did not show that fixture/new was added."
+  fail "The Deployments page did not show that fixture/new was added."
+
+# Return the fixture to a public project for the publication and SSH tests.
+rm "$scratch/private-registration" "$new_source/flake.lock"
+managed_db -c "DELETE FROM repository_permissions WHERE consumer='fixture__new'"
 
 reject_hook="$scratch/provider-origin/.git/hooks/pre-receive"
 printf '#!%s\n' "$BASH" > "$reject_hook"
@@ -2211,7 +2447,7 @@ resume_managed
 wait_for managed_empty
 corrected=$(git_origin rev-parse main)
 jq -e '.environments.registration.providerInput=="fixture__new"' "$scratch/managed-checkout/.hostenv-provider/provider-plan/generated/plan.json"
-[[ $(git_origin show main:.tack/pins.lock.json | jq -c '.acme__site') == '{"corrected":true}' &&
+[[ $(git_origin show main:.tack/pins.lock.json | jq -c '.acme__site.corrected') == true &&
    $(git_origin rev-parse main^) == "$before_rejection" &&
    $(tail -n 1 "$scratch/deployment-commits") == "$corrected" ]] &&
   ! git -C "$scratch/managed-checkout" show-ref --verify --quiet "refs/hostenv/proposals/$rejected" ||
@@ -2231,7 +2467,7 @@ wait_for provider_queue_empty
 [[ ! -s "$scratch/fleet-deployment-commits" &&
    $(git -C "$scratch/managed-checkout" rev-parse HEAD) == "$corrected" &&
    $(managed_db -c 'SELECT seen_commit FROM provider_branch_deployment') == "$corrected" ]] &&
-  [[ $(http --cookie "hostenv_session=$admin_session" http://localhost/ui) == 200 ]] &&
+  [[ $(http --cookie "hostenv_session=$admin_session" http://localhost/ui/deployments) == 200 ]] &&
   grep -Fq 'Deploy this change from another machine' "$scratch/response" &&
   grep -Fq 'disables the provider service in main' "$scratch/response" ||
   fail "The fleet worker did not stop and explain how to disable the service from another machine."
@@ -2277,11 +2513,13 @@ managed_db -c 'SELECT event FROM provider_progress ORDER BY sequence' >"$scratch
 jq -e 'has("fleet")|not' "$scratch/managed-checkout/state.json"
 
 retry_url=http://localhost/ui/deployment
-[[ $(http --cookie "hostenv_session=$admin_session" http://localhost/ui) == 200 ]] &&
+[[ $(http --cookie "hostenv_session=$admin_session" http://localhost/ui/deployments) == 200 ]] &&
   grep -Fq 'Retry deployment' "$scratch/response" &&
   grep -Fq "$failed_fleet" "$scratch/response" &&
+  [[ $(http --cookie "hostenv_session=$admin_session" 'http://localhost/ui/deployments?retry') == 200 ]] &&
+  grep -Fq 'name="scope" value="provider"' "$scratch/response" &&
   [[ $(http --cookie "hostenv_session=$admin_session" --data 'csrf=wrong&action=retry' "$retry_url") == 403 &&
-     $(http --cookie "hostenv_session=$admin_session" --data "csrf=$admin_csrf&action=retry" "$retry_url") == 302 ]] ||
+     $(http --cookie "hostenv_session=$admin_session" --data "csrf=$admin_csrf&action=retry&scope=provider" "$retry_url") == 302 ]] ||
   fail "The provider page did not show the failed revision or protect the retry action."
 fleet_attempts() { [[ $(wc -l < "$scratch/fleet-deployment-commits") == "$1" ]]; }
 wait_for fleet_attempts 2
@@ -2345,6 +2583,16 @@ fleet_attempts 5 && [[ $(tail -n 1 "$scratch/fleet-deployment-commits") == "$pro
   fail "The worker did not deploy the provider change promoted from staging."
 # A stuck advisory evaluation must not prevent the worker from finishing.
 touch "$scratch/pause-comparison"
+managed_db -c "UPDATE provider_repository_check SET retry_at=now(),failure=NULL"
+wait_for test -f "$scratch/comparing"
+retry_timed_out() {
+  [[ $(managed_db -c "SELECT failure->1->>'tag' FROM provider_repository_check") == CheckTimedOut ]]
+}
+wait_for retry_timed_out
+[[ ! -d $(cat "$scratch/comparison-plan") ]] ||
+  fail "A scheduled retry left its checkout behind after timing out."
+rm "$scratch/comparing"
+touch "$scratch/pause-comparison"
 queue_provider_deployment
 wait_for test -f "$scratch/comparing"
 wait_for provider_queue_empty
@@ -2362,14 +2610,15 @@ queue_provider_deployment
 wait_for fleet_attempts 6
 git_origin -c user.name=Fixture -c user.email=fixture@example.test commit --allow-empty -qm 'Advance the branch during deployment.'
 next_fleet=$(git_origin rev-parse main)
-touch "$scratch/pause-validation"
+touch "$scratch/pause-probe"
 queue_provider_deployment
 rm "$scratch/hold-fleet"
-wait_for test -s "$scratch/validation-root"
-root=$(cat "$scratch/validation-root")
-[[ -L $root ]] || fail "The comparison did not create the validation root."
-wait_for test ! -L "$root"
-rm "$scratch/validating"
+wait_for test -s "$scratch/probe-files"
+mapfile -t probe_files < "$scratch/probe-files"
+[[ ${#probe_files[@]} == 2 && -f ${probe_files[0]} && -f ${probe_files[1]} ]] ||
+  fail "The source probe did not create both private configuration files."
+for file in "${probe_files[@]}"; do wait_for test ! -e "$file"; done
+rm "$scratch/probing"
 wait_for branch_seen "$next_fleet"
 check_timeout_visible() {
   [[ $(http --cookie "hostenv_session=$admin_session" "$1") == 200 ]] &&
@@ -2468,14 +2717,14 @@ project_deferred() {
 wait_for project_deferred
 deferred_commit=$(managed_db -c 'SELECT deploy_commit FROM provider_publication')
 review_deferred() {
-  [[ $(http --cookie "hostenv_session=$admin_session" http://localhost/ui) == 200 ]] &&
+  [[ $(http --cookie "hostenv_session=$admin_session" http://localhost/ui/deployments) == 200 ]] &&
     grep -Fq 'Skipped node2' "$scratch/response" &&
     grep -Fq 'Review recovery instructions' "$scratch/response" &&
     grep -Fq 'Retry deployment' "$scratch/response" ||
-    fail "Projects omitted the cancelled destination, recovery guidance or retry action."
+    fail "Deployments omitted the cancelled destination, recovery guidance or retry action."
 }
 retry_deferred() {
-  [[ $(http --cookie "hostenv_session=$admin_session" --data "csrf=$admin_csrf&action=retry" "$retry_url") == 302 ]] ||
+  [[ $(http --cookie "hostenv_session=$admin_session" --data "csrf=$admin_csrf&action=retry&scope=$1" "$retry_url") == 302 ]] ||
     fail "The administrator could not resume the incomplete deployment."
 }
 review_deferred
@@ -2487,10 +2736,10 @@ project_deferred && [[ ! -s "$scratch/incomplete-attempts" &&
     $(managed_db -c 'SELECT deploy_commit FROM provider_publication') == "$deferred_commit" ]] ||
   fail "Restart or redelivery retried the incomplete project or discarded its publication."
 rm "$scratch/abandoned-copy"
-retry_deferred
+retry_deferred projects
+# Wait for the saved deployment and then the newer delivery queued behind it.
+wait_for grep -Fxq "$deferred_commit" "$scratch/deployment-commits"
 wait_for managed_empty
-grep -Fxq "$deferred_commit" "$scratch/deployment-commits" ||
-  fail "Retry did not deploy the saved project revision."
 managed_db -c "DELETE FROM provider_cancelled_destination WHERE node = 'node2'"
 rm "$scratch/project-discovery"
 jq '.nodes.node2 = {} | .nodes.node3 = {}' "$scratch/plan-before-project-discovery" > "$scratch/candidate-plan.json"
@@ -2573,12 +2822,12 @@ hooks_partly_updated() {
      $(managed_db -c "SELECT update_error LIKE '%HTTP 401%' FROM webhooks WHERE webhook_id = '805'") == t ]]
 }
 wait_for hooks_partly_updated
-[[ $(http --cookie "hostenv_session=$admin_session" http://localhost/ui) == 200 ]] &&
+[[ $(http --cookie "hostenv_session=$admin_session" http://localhost/ui/deployments) == 200 ]] &&
   grep -Fq 'Webhooks awaiting an address update' "$scratch/response" &&
   grep -Fq 'example/provider' "$scratch/response" &&
   grep -Fq "https://hosting.test/webhook/$address" "$scratch/response" &&
   grep -Fq 'HTTP 401' "$scratch/response" ||
-  fail "Projects did not show the repository, saved address and reason why the webhook is pending."
+  fail "Deployments did not show the repository, saved address and reason why the webhook is pending."
 
 other_state=$(new_oauth_state)
 [[ $(http "$callback?code=after-expiry&state=$other_state") == 302 ]] ||
@@ -2629,10 +2878,10 @@ project_hook_updated() {
 }
 wait_for project_hook_updated
 new_project_address=$(managed_db -c 'SELECT webhook_address FROM projects WHERE repo_id = 702')
-[[ $(http --cookie "hostenv_session=$admin_session" http://localhost/ui) == 200 ]] &&
+[[ $(http --cookie "hostenv_session=$admin_session" http://localhost/ui/deployments) == 200 ]] &&
   ! grep -Fq "https://hosting.test/webhook/$address" "$scratch/response" &&
   grep -Fq "https://hosting.test/webhook/$new_project_address" "$scratch/response" ||
-  fail "Projects did not remove the updated webhook while keeping the other pending webhook visible."
+  fail "Deployments did not remove the updated webhook while keeping the other pending webhook visible."
 
 kill "$worker_pid"
 wait "$worker_pid" || true
@@ -2797,17 +3046,22 @@ waiting_to_repeat_move() {
     AND NOT EXISTS (SELECT FROM provider_publication) FROM webhook_events") == t ]]
 }
 wait_for waiting_to_repeat_move
-[[ $(http --cookie "hostenv_session=$admin_session" http://localhost/ui) == 200 ]] &&
+[[ $(http --cookie "hostenv_session=$admin_session" http://localhost/ui/deployments) == 200 ]] &&
   grep -Fq 'Retry move' "$scratch/response" ||
-  fail "Projects did not offer confirmation for the saved push after cancellation."
+  fail "Deployments did not offer confirmation for the saved push after cancellation."
+move_id=$(managed_db -c 'SELECT id FROM webhook_events WHERE generation = move_review_generation')
+[[ $(http --cookie "hostenv_session=$admin_session" "http://localhost/ui/deployments?move=$move_id") == 200 ]] &&
+  grep -Fq 'node2' "$scratch/response" && grep -Fq 'value="retry-move"' "$scratch/response" &&
+  grep -Fq 'Back without changes' "$scratch/response" && waiting_to_repeat_move ||
+  fail "Opening the move review lost the destination or resumed the saved push."
 # A correction that no longer proposes the move must still reach the placement checks.
 jq 'del(.environments.main.providerServiceRepository)' "$scratch/previous-candidate-plan" > "$scratch/candidate-plan.json"
 token_delivery 202 "$address" db-token
 wait_for managed_empty
-[[ $(http --cookie "hostenv_session=$admin_session" http://localhost/ui) == 200 ]] &&
+[[ $(http --cookie "hostenv_session=$admin_session" http://localhost/ui/deployments) == 200 ]] &&
   grep -Fq 'Hostenv cancelled the move' "$scratch/response" &&
   grep -Fq 'The fixture could not activate the destination.' "$scratch/response" ||
-  fail "Cancelling after an expiry check failed hid the original preparation error from the Projects page."
+  fail "Cancelling after an expiry check failed hid the original preparation error from the Deployments page."
 rm "$scratch/provider-required-token"
 kill "$worker_pid"
 wait "$worker_pid" || true
@@ -3076,7 +3330,7 @@ wait_for handoff_cancelled
   fail "The old server did not protect the cancelled copy before reopening deployments."
 [[ $(managed_db -c 'SELECT generation = 3 AND waiting_for_host_key FROM webhook_events') == t ]] &&
   [[ $(managed_db -c 'SELECT count(*) FROM provider_delivery_buffer') == 0 ]] &&
-  [[ $(http --cookie "hostenv_session=$admin_session" http://localhost/ui) == 200 ]] &&
+  [[ $(http --cookie "hostenv_session=$admin_session" http://localhost/ui/deployments) == 200 ]] &&
   grep -Fq 'The old server has resumed deployments and kept the GitLab notifications it saved' "$scratch/response" &&
   grep -Fq 'provider-service-reference.md#recover-a-provider-service-handoff' "$scratch/response" ||
   fail "Cancellation did not replay accepted deliveries or show the administrator how to retry."
@@ -3096,7 +3350,7 @@ fleet_deferred && [[ $(cat "$scratch/incomplete-attempts") == "$move_base" &&
     $(git -C "$scratch/managed-checkout" rev-parse HEAD) != "$move_base" ]] ||
   fail "A new delivery retried the deferred fleet or advanced the checkout before manual recovery."
 rm "$scratch/abandoned-copy"
-retry_deferred
+retry_deferred provider
 wait_for branch_seen "$move_base"
 wait_for provider_queue_empty
 [[ $(cat "$scratch/incomplete-attempts") == "$move_base" ]] && ! grep -Fq '"node2"."main"' "$scratch/activated" ||
@@ -3112,9 +3366,7 @@ jq --arg db "host=$scratch dbname=$destination_database" --arg checkout "$scratc
   "$scratch/destination.json" > "$scratch/destination-retry.json"
 mv "$scratch/destination-retry.json" "$scratch/destination.json"
 cp "$scratch/reviewed-move/generated/plan.json" "$scratch/candidate-plan.json"
-jq '{type:"gitlab", host:"gitlab.example.test", owner:"fixture", repo:"private"}' \
-  "$scratch/lock-content" > "$scratch/lock-with-private-pin"
-mv "$scratch/lock-with-private-pin" "$scratch/lock-content"
+echo '{"updated":true}' > "$scratch/lock-content"
 managed_db -c 'UPDATE webhook_events SET waiting_for_host_key = FALSE, pending_ssh = NULL, available_at = now()'
 touch "$scratch/test-worker-handoff" "$scratch/project-fleet" "$scratch/provision-handoff"
 export HOSTENV_SIGNING_KEY_FILE=secrets/signing/provider.key
@@ -3169,7 +3421,7 @@ renew_destination_token() {
 }
 [[ $(renew_destination_token after-expiry) == 302 &&
    $(destination_db -c "SELECT state FROM provider_queue_state") == closed &&
-   $(destination_db -c "SELECT token FROM gitlab_tokens ORDER BY id DESC LIMIT 1") == sign-in-after-expiry ]] ||
+   $(destination_db -c "SELECT token FROM gitlab_tokens JOIN provider_git_account USING (user_id) WHERE project_id IS NULL") == sign-in-after-expiry ]] ||
   fail "The connected administrator could not renew the token on the restored destination while intake was closed."
 token_delivery 202 "$address" db-token
 confirm_destination() {
@@ -3265,10 +3517,10 @@ destination_accepting() {
 }
 wait_for destination_accepting
 [[ $(curl -s -o "$scratch/response" -w '%{http_code}' --unix-socket "$scratch/destination.sock" \
-  --cookie "hostenv_session=$admin_session" http://localhost/ui) == 200 ]] &&
+  --cookie "hostenv_session=$admin_session" http://localhost/ui/deployments) == 200 ]] &&
   grep -Fq "$handoff_id" "$scratch/response" &&
   grep -Fq 'the old server forwards its remaining GitLab notifications' "$scratch/response" ||
-  fail "Projects did not show the receiving handoff while the old server still had deliveries to forward."
+  fail "Deployments did not show the receiving handoff while the old server still had deliveries to forward."
 printf 'sign-in-admin\n' > "$scratch/provider-required-token"
 if check_cutover_owner > "$scratch/handoff-error.log" 2>&1; then
   fail "The fixture allowed a Git fetch with the expired destination token."
@@ -3280,6 +3532,24 @@ fi
 rm "$scratch/provider-required-token"
 [[ $(destination_db -c "SELECT owned AND state = 'receiving' FROM provider_handoff_destination JOIN provider_queue_state USING (singleton)") == t ]] ||
   fail "The destination did not retain ownership and keep deployments paused across restart."
+(
+  # A second administrator may need to renew the account that reads a
+  # project. Only the destination that owns the queue may change access.
+  destination_db -c "UPDATE users SET role='admin' WHERE gitlab_user_id=43"
+  [[ $(renew_destination_token user) == 302 ]] ||
+    fail "The destination refused to reconnect the project administrator."
+  touch "$scratch/private-settings"
+  review_access() {
+    curl -s --max-time 15 --unix-socket "$scratch/destination.sock" --cookie "hostenv_session=$admin_session" \
+      -o "$scratch/response" -w '%{http_code}' "$@" 'http://localhost/ui/repository-access?branch&all'
+  }
+  read_access
+  choice=$(grep -o 'name="use" value="[^"]*"' "$scratch/response" | cut -d'"' -f4 | grep '\.727\.')
+  [[ $(review_access --data "$access_form&use=$choice") == 302 &&
+     $(destination_db -c 'SELECT count(*) FROM repository_permissions WHERE repo_id=727') == 1 &&
+     $(destination_db -c 'SELECT state FROM provider_queue_state') == receiving ]] ||
+    fail "The destination could not approve the branch's private input with deployments paused."
+)
 
 generation_before_forward=$(destination_db -c 'SELECT generation FROM webhook_events')
 touch "$scratch/lose-delivery-receipt"
@@ -3380,6 +3650,7 @@ repository_blocked() {
 wait_for repository_blocked
 [[ ! -e "$scratch/retirement-started" ]] ||
   fail "The destination attempted to retire the old account with a different live provider branch."
+touch "$scratch/deny-private-pin"
 git_origin -c user.name=Fixture -c user.email=fixture@example.test revert --no-edit HEAD
 destination_db -c 'UPDATE provider_handoff_destination SET retirement_retry_at = NULL'
 private_pin_blocked() {
@@ -3407,4 +3678,7 @@ token_delivery 503 "$address" db-token
   fail "The destination did not finish the saved project deployment after retirement or keep the later project delivery queued."
 stop_peer
 
+if [[ -n ${HOSTENV_TEST_NIX:-} && ! -e "$scratch/checked-evaluator-settings" ]]; then
+  fail "The service did not exercise the evaluator with conflicting system credentials."
+fi
 echo "Provider webhook queue, repository setup and publication tests passed."

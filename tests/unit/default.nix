@@ -9,7 +9,7 @@
   // (import ./cli-command-names.nix { inherit pkgs makeHostenv; })
   // (import ./cli-flags.nix { inherit pkgs makeHostenv; })
   // (import ./cli-spinner.nix { inherit pkgs; })
-  // (import ./hostenv-provider-service.nix { inherit pkgs documentationEnabled; })
+  // (import ./hostenv-provider-service.nix { inherit pkgs hostenv documentationEnabled; })
   // (import ./provider-cli.nix { inherit pkgs documentationEnabled; })
   // (import ./backups-repo-host.nix { inherit pkgs makeHostenv; })
   // (import ./mysql-backups.nix { inherit pkgs hostenv; })

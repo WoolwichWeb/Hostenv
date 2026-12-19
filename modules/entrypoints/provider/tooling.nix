@@ -93,7 +93,7 @@ in
           ) sopsKeys;
 
         providerGenerator = providerPlan {
-          inputs = inputs // { hostenv = hostenvInput; };
+          inputs = inputs // cfg.pinSource.projectInputs // { hostenv = hostenvInput; };
           lib = pkgs.lib;
           inherit pkgs system sopsSecretKeys;
           inherit (cfg)

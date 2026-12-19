@@ -26,12 +26,11 @@ import Hostenv.Provider.HandoffCredentials (installHandoffCredentials)
 import Hostenv.Provider.HandoffReservation (checkDestinationReservation, destinationWaitingForOwnership, installRenewedTicket, prepareQueue, reserveFromTicket, restorePrivateTicket, takeOverFromTicket)
 import Hostenv.Provider.HandoffSnapshot (restoreHandoffSnapshot, writeHandoffSnapshot)
 import Hostenv.Provider.Publication (checkHandoffCutover)
-import Hostenv.Provider.RepositoryCheck (runKeyEvaluation)
-import Hostenv.Provider.Repo (checkGitCredentialsPath, checkProviderCheckout, checkProviderPlan, checkTackCheckout, providerContext, checkoutIdentity, connectRepository, ensureGitConfig, hasTackCheckout, withCheckoutLock, writeGitCredentials)
+import Hostenv.Provider.Repo (checkGitCredentialsPath, checkProviderCheckout, checkProviderPlan, checkTackCheckout, providerContext, checkoutIdentity, connectRepository, ensureGitConfig, hasTackCheckout, withCheckoutLock)
 import Hostenv.Provider.Server (runServer, runSetupServer)
 import Hostenv.Provider.Util (serviceFailure)
 import Hostenv.Provider.Webhook (runWebhookWorkerWhile)
-import System.Environment (getArgs, setEnv)
+import System.Environment (getArgs, setEnv, unsetEnv)
 import System.Directory (doesDirectoryExist, doesFileExist)
 import System.Exit (ExitCode, exitFailure)
 import System.IO (hPutStrLn, stderr)
@@ -51,11 +50,17 @@ loadConfig path = Config.loadConfig path >>= either startupError pure
 
 runService :: IO ()
 runService = do
+    mapM_ unsetEnv ["GITLAB_TOKEN","GITLAB_ACCESS_TOKEN","NIX_CONFIG","GIT_CONFIG_COUNT","GIT_CONFIG_PARAMETERS"]
+    setEnv "NIX_USER_CONF_FILES" "/dev/null"
+    -- Override credentials inherited from the system nix.conf as well.
+    setEnv "NIX_CONFIG" "access-tokens =\nnetrc-file = /dev/null"
+    setEnv "TACK_NIX_CONF_TOKENS" "0"
+    setEnv "GIT_CONFIG_NOSYSTEM" "1"
+    setEnv "GIT_CONFIG_GLOBAL" "/dev/null"
     args <- getArgs
     case args of
       ["--config", path] -> serveProvider path
       ["--worker", "--config", path] -> serveWorker path
-      ["--evaluate-deployment-keys", gitConfig] -> runKeyEvaluation gitConfig
       ["--take-over-handoff", ticket, "--config", path] -> do
         cfg <- loadConfig path
         takeOverFromTicket cfg ticket >>= either startupError pure
@@ -191,7 +196,7 @@ prepareProvider cfg = do
     -- separate worker still holds the checkout lock for deploy-rs.
     if externalWorker && usesTack
       then do
-        setEnv "GIT_CONFIG_GLOBAL" cfg.appGitConfigPath
+        setEnv "GIT_CONFIG_GLOBAL" "/dev/null"
         setEnv "GIT_TERMINAL_PROMPT" "0"
       else prepareGit cfg
     let activate = if externalWorker then initialiseProvider cfg else withCheckoutLock cfg (initialiseProvider cfg)
@@ -254,7 +259,6 @@ serveWorker configPath = do
 prepareGit :: AppConfig -> IO ()
 prepareGit cfg = withCheckoutLock cfg $ do
     ensureGitConfig cfg
-    writeGitCredentials cfg
 
 initialiseProvider :: AppConfig -> IO (Either Text ())
 initialiseProvider cfg = runExceptT $ do

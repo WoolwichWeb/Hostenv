@@ -6,13 +6,27 @@ import Data.Aeson (FromJSON, ToJSON)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as M
 import Data.Text (Text)
+import Data.Text qualified as T
 import GHC.Generics (Generic)
 
-data Step = Authority | Planning | Validation | Publication | Activation | Verification | Dns | Migration | Cleanup | Recording
+data Step = Authority | RepositoryAccess | SourcePin | Planning | Validation | Publication | Activation | Verification | Dns | Migration | Cleanup | Recording
     deriving (Eq, Show, Generic)
 data Problem = Failure Step Text | Review Text | Unavailable Text | Cancelled Text
+    | AccessRequired Text Text
     | ProjectsRejected {publishedProjects :: [Text], rejectedProjects :: [Text]}
     deriving (Eq, Show, Generic)
+
+problemText :: Problem -> Text
+problemText (Failure step reason) = T.pack (show step) <> " failed. " <> reason
+problemText (ProjectsRejected published rejected) =
+    (if null published then "" else "Published updates for " <> T.intercalate ", " published <> ". ") <>
+    "Kept the previous revisions for " <> T.intercalate ", " rejected <>
+    ". See 'Update project revisions' in docs/provider-reference.md."
+problemText (Review reason) = reason
+problemText (Unavailable reason) = reason
+problemText (Cancelled reason) = reason
+problemText (AccessRequired _ reason) = reason
+
 data Target = Target {serverName :: Text, profileName :: Text}
     deriving (Eq, Ord, Show, Generic)
 data CheckResult = ChecksPassed | ChecksFailed Text | ChecksSkipped | NoChecksRequired

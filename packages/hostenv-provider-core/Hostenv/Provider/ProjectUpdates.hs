@@ -1,8 +1,7 @@
 module Hostenv.Provider.ProjectUpdates
-    ( Ops (..)
+    ( Ops (..), UpdatePins, localPins
     , PinBackend (..)
     , UpdateRequest (..)
-    , UpdateError (..)
     , UpdateResult (..)
     , withPlanLock
     , readPinBackend
@@ -35,6 +34,7 @@ import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Text.Encoding.Error (lenientDecode)
 import Hostenv.Provider.Decision qualified as D
+import Hostenv.Provider.Events qualified as E
 import Hostenv.Provider.SigningTarget (deployProfilePathInstallable)
 import System.Directory qualified as Dir
 import System.Environment (getEnvironment)
@@ -48,8 +48,23 @@ import System.Process.Typed qualified as Proc
 import Text.Read (readMaybe)
 import Toml qualified
 
+-- During planning the candidate inventory may include new environments.
+-- Pass their actual providerInput values to the hosted permission check.
+type UpdatePins = FilePath -> A.Object -> [Text] -> Updating ()
+
+-- Retain source failures through candidate generation. A worker can then
+-- wait for permission, request a correction or retry a temporary outage.
+type Updating = ExceptT E.Problem IO
+
+checked :: Planning a -> Updating a
+checked = withExceptT (E.Failure E.Validation)
+
+localPins :: UpdatePins
+localPins directory _ names = checked $ void $ run directory "tack" (["update","--"] <> map T.unpack names)
+
 data Ops = Ops
     { checkout :: FilePath
+    , updatePins :: UpdatePins
     , checkHealth :: KM.KeyMap A.Object -> ([Text], [Text])
     , startingFiles :: [(FilePath, Maybe BL.ByteString)]
     , finish :: FilePath -> [FilePath] -> Planning ()
@@ -220,29 +235,29 @@ activationPaths slots directory environments = do
             let target = deployProfilePathInstallable node name <> ".drvPath"
             nix directory ["eval", "--raw", "--no-update-lock-file", "--no-write-lock-file", T.unpack target]
 
-prepareProject :: PinBackend -> Ops -> QSem -> FilePath -> String -> Candidate -> Text -> Planning Candidate
+prepareProject :: PinBackend -> Ops -> QSem -> FilePath -> String -> Candidate -> Text -> Updating Candidate
 prepareProject backend ops slots directory system before project = do
     let unrelated = KM.filter ((/= Just project) . owner) . (.environments)
-    previousPaths <- case backend of
+    previousPaths <- checked $ case backend of
         NativePins -> pure []
         TackPins -> do
             previous <- tackPlanBytes directory ops.formatPlan before
             writeCandidate directory system previous
             activationPaths slots directory (unrelated before)
-    updatePin backend directory project
-    after <- buildCandidate directory system
+    updatePin ops.updatePins backend directory project
+    after <- checked (buildCandidate directory system)
     unless (before.projects == after.projects) $
-        throwE "The update would change which inputs are recognised as projects."
+        throwE $ E.Failure E.Validation "The update would change which inputs are recognised as projects."
     unless (unrelated before == unrelated after) $
-        throwE "The update would change the plan for another project."
+        throwE $ E.Failure E.Validation "The update would change the plan for another project."
     let projectEnvironments = KM.filter ((== Just project) . owner) . (.environments)
         (_, errors) = ops.checkHealth (projectEnvironments after)
         projectApps = map K.toText . KM.keys . projectEnvironments
         apps = sort (projectApps after)
         changedApps = projectApps before <> apps
-    unless (null errors) $ throwE (T.unlines errors)
+    unless (null errors) $ throwE (E.Failure E.Validation (T.unlines errors))
     case backend of
-        NativePins -> do
+        NativePins -> checked $ do
             let appLock = directory </> "generated/flake.lock"
             beforeApps <- readBytes appLock
             let checkoutParent = relativeParent beforeApps
@@ -255,18 +270,18 @@ prepareProject backend ops slots directory system before project = do
             readBytes appLock >>= unchangedSources "generated/flake.lock"
                 (S.fromList (["parent" | checkoutParent] <> allowed)) beforeApps
         TackPins -> do
-            beforeApps <- readBytes (directory </> tackLock)
-            syncTackDeployment directory system apps
-            readBytes (directory </> tackLock) >>= compareSources tackSources tackLock
+            beforeApps <- checked (readBytes (directory </> tackLock))
+            syncTackDeployment ops.updatePins after.plan directory system apps
+            checked $ readBytes (directory </> tackLock) >>= compareSources tackSources tackLock
                 (tackChangedNames (map environmentPin changedApps)) beforeApps
-            candidate <- tackPlanBytes directory ops.formatPlan after
-            writeCandidate directory system candidate
-            currentPaths <- activationPaths slots directory (unrelated after)
+            candidate <- checked (tackPlanBytes directory ops.formatPlan after)
+            checked (writeCandidate directory system candidate)
+            currentPaths <- checked (activationPaths slots directory (unrelated after))
             unless (currentPaths == previousPaths) $
-                throwE "The update would change an unrelated environment's activation package. Review shared Tack follows before updating projects."
-    void (activationPaths slots directory (projectEnvironments after))
-    state <- buildOutput directory system "state"
-    io "Could not save the candidate environment reservations" $
+                throwE $ E.Failure E.Validation "The update would change an unrelated environment's activation package. Review shared Tack follows before updating projects."
+    checked $ void (activationPaths slots directory (projectEnvironments after))
+    state <- checked $ buildOutput directory system "state"
+    checked $ io "Could not save the candidate environment reservations" $
         BL.writeFile (directory </> "state.json") state
     pure after
 
@@ -286,21 +301,33 @@ writeCandidate directory system plan = do
 environmentPin :: Text -> Text
 environmentPin name = "env-" <> name
 
-syncTackDeployment :: FilePath -> String -> [Text] -> Planning ()
-syncTackDeployment directory system apps = do
+syncTackDeployment :: UpdatePins -> A.Object -> FilePath -> String -> [Text] -> Updating ()
+syncTackDeployment update plan directory system apps = do
+    updated <- checked (prepareEnvironmentPins directory system)
+    unless (null apps) $ update directory plan (map environmentPin apps)
+    checked $ do
+        after <- decodeOutput <$> readBytes (directory </> tackManifest)
+        unless (after == updated) $
+            throwE "Tack changed pins.toml during the update. Review the pin declarations before planning."
+        void (run directory "git" ["add", "--all", "--", ".tack"])
+
+prepareEnvironmentPins :: FilePath -> String -> Planning Text
+prepareEnvironmentPins directory system = do
     let path = directory </> tackManifest
         start = "# Begin Hostenv environment pins"
         end = "# End Hostenv environment pins"
     before <- decodeOutput <$> readBytes path
     let (prefix, managed) = T.breakOn (start <> "\n") before
-        (_, suffix) = T.breakOn (end <> "\n") managed
+        (old, suffix) = T.breakOn (end <> "\n") managed
     when (not (T.null managed) && T.null suffix) $
         throwE "The Hostenv environment pins in .tack/pins.toml are incomplete. Restore the manifest before planning."
     declarations <- nix directory
         [ "eval", "--json", "--no-update-lock-file", "--no-write-lock-file"
         , ".#lib.provider.tackPinDeclarations." <> system
         ]
-    pins <- either throwE pure (renderEnvironmentPins (BL.fromStrict (TE.encodeUtf8 declarations)))
+    entries <- either (throwE . ("Could not read the planned Tack environment pins. " <>) . T.pack) pure
+        (A.eitherDecodeStrict' (TE.encodeUtf8 declarations))
+    pins <- either throwE pure (renderEnvironmentPins entries)
     let section = if T.null pins then "" else
             start <> "\n" <> T.stripEnd pins <> "\n" <> end <> "\n"
         updated = if T.null managed
@@ -308,19 +335,30 @@ syncTackDeployment directory system apps = do
             else prefix <> section <> T.drop (T.length end + 1) suffix
     when (before /= updated) $ do
         _ <- either (throwE . ("Could not add environment pins to .tack/pins.toml. " <>) . T.pack) pure (Toml.parse updated)
+        removeRetiredPins directory old entries
         io "Could not prepare the environment pins" (BS.writeFile path (TE.encodeUtf8 updated))
-    unless (null apps) $ do
-        _ <- run directory "tack" (["update", "--"] <> map (T.unpack . environmentPin) apps)
-        pure ()
-    after <- decodeOutput <$> readBytes path
-    unless (after == updated) $
-        throwE "Tack changed pins.toml during the update. Review the pin declarations before planning."
-    _ <- run directory "git" ["add", "--all", "--", ".tack"]
-    pure ()
+    pure updated
 
-renderEnvironmentPins :: BL.ByteString -> Either Text Text
-renderEnvironmentPins bytes = do
-    pins <- either (Left . ("Could not read the planned Tack environment pins. " <>) . T.pack) Right (A.eitherDecode' bytes)
+-- A project can retire its last environment. Calling 'tack update'
+-- without a name would refresh every unrelated repository. Remove only
+-- entries that belonged to the previous generated section.
+removeRetiredPins :: FilePath -> Text -> A.Object -> Planning ()
+removeRetiredPins directory old entries = do
+    Toml.MkTable previous <- either (throwE . ("Could not read the previous environment pins. " <>) . T.pack) pure (Toml.parse old)
+    let names = case M.lookup "inputs" previous of
+            Just (_, Toml.Table' _ (Toml.MkTable inputs)) -> M.keys inputs
+            _ -> []
+        removed = [n | n <- names, "env-" `T.isPrefixOf` n, not (KM.member (K.fromText n) entries)]
+    unless (null removed) $ do
+        remaining <- run directory "jq"
+            [ "-e", "--argjson", "removed", T.unpack (decodeOutput (A.encode removed))
+            , "reduce $removed[] as $name (. ; del(.[$name], .[\"$declared\"][$name]))", tackLock
+            ]
+        io "Could not remove retired environments from .tack/pins.lock.json" $
+            BS.writeFile (directory </> tackLock) (TE.encodeUtf8 remaining)
+
+renderEnvironmentPins :: A.Object -> Either Text Text
+renderEnvironmentPins pins = do
     table <- tomlTable pins
     pure $ if KM.null pins then "" else
         T.unlines $ filter (/= "[inputs]") $ T.lines $ T.pack $ show $
@@ -360,23 +398,24 @@ tackSources bytes = do
 tackChangedNames :: [Text] -> S.Set Text
 tackChangedNames = S.fromList . concatMap (\name -> [name, "$declared/" <> name])
 
-updatePin :: PinBackend -> FilePath -> Text -> Planning ()
-updatePin NativePins directory project = do
+updatePin :: UpdatePins -> PinBackend -> FilePath -> Text -> Updating ()
+updatePin _ NativePins directory project = checked $ do
     let lock = directory </> "flake.lock"
     before <- readBytes lock
     _ <- nix directory ["flake", "update", "--", T.unpack project]
     readBytes lock >>= unchangedSources "flake.lock" (S.singleton project) before
-updatePin TackPins directory project = do
+updatePin update TackPins directory project = do
     let lock = directory </> tackLock
     let manifest = directory </> tackManifest
-    before <- readBytes lock
-    declarations <- readBytes manifest
-    _ <- run directory "tack" ["update", "--", T.unpack project]
-    after <- readBytes lock
-    compareSources tackSources tackLock (tackChangedNames [project]) before after
-    currentDeclarations <- readBytes manifest
-    unless (declarations == currentDeclarations) $
-        throwE "Tack changed pins.toml during the update. Review the proposed pin changes and run Tack manually before planning."
+    before <- checked (readBytes lock)
+    declarations <- checked (readBytes manifest)
+    update directory KM.empty [project]
+    checked $ do
+        after <- readBytes lock
+        compareSources tackSources tackLock (tackChangedNames [project]) before after
+        currentDeclarations <- readBytes manifest
+        unless (declarations == currentDeclarations) $
+            throwE "Tack changed pins.toml during the update. Review the proposed pin changes and run Tack manually before planning."
 
 checkParents :: FilePath -> Planning ()
 checkParents file = do
@@ -477,42 +516,42 @@ initCandidate checkout directory original = do
     _ <- run directory "git" ["add", "--force", "--", "."]
     pure ()
 
-planProvider :: PinBackend -> Ops -> IO (Either UpdateError D.Targets)
-planProvider backend ops = fmap (either (Left . UpdateFailed) Right) $
+planProvider :: PinBackend -> Ops -> IO (Either E.Problem D.Targets)
+planProvider backend ops =
     withSystemTempDirectory "hostenv-plan" $ \directory -> runExceptT $ do
-        initCandidate ops.checkout directory ops.startingFiles
-        paths <- prepareProvider backend ops.formatPlan ops.startingFiles directory
-        ops.finish directory paths
+        checked (initCandidate ops.checkout directory ops.startingFiles)
+        paths <- prepareProvider ops.updatePins backend ops.formatPlan ops.startingFiles directory
+        checked (ops.finish directory paths)
         pure D.PublishOnly
 
 -- Recovery evaluates the same flake and locks as ordinary planning,
 -- keeping them in the temporary checkout until the operator confirms.
-prepareProvider :: PinBackend -> (BL.ByteString -> Planning BL.ByteString) ->
-    [(FilePath, Maybe BL.ByteString)] -> FilePath -> Planning [FilePath]
-prepareProvider backend formatPlan startingFiles directory = do
-    system <- T.unpack . T.strip <$> nix directory ["eval", "--impure", "--raw", "--expr", "builtins.currentSystem"]
+prepareProvider :: UpdatePins -> PinBackend -> (BL.ByteString -> Planning BL.ByteString) ->
+    [(FilePath, Maybe BL.ByteString)] -> FilePath -> Updating [FilePath]
+prepareProvider update backend formatPlan startingFiles directory = do
+    system <- checked $ T.unpack . T.strip <$> nix directory ["eval", "--impure", "--raw", "--expr", "builtins.currentSystem"]
     let generated = ["generated/flake.nix", "state.json", "generated/plan.json"]
         applicationLock = "generated/flake.lock"
-    case backend of
+    checked $ case backend of
         NativePins -> do
             _ <- nix directory ["flake", "lock"]
             _ <- run directory "git" ["add", "--force", "flake.lock"]
             pure ()
         TackPins -> pure ()
-    raw <- buildOutput directory system "plan"
+    raw <- checked (buildOutput directory system "plan")
     plan <- case backend of
-        NativePins -> formatPlan raw
+        NativePins -> checked (formatPlan raw)
         TackPins -> do
-            candidate <- buildCandidate directory system
-            locked <- readBytes (directory </> tackLock) >>= either throwE pure . tackSources
+            candidate <- checked (buildCandidate directory system)
+            locked <- checked $ readBytes (directory </> tackLock) >>= either throwE pure . tackSources
             let new = filter (\name -> M.notMember (environmentPin name) locked) (map K.toText (KM.keys candidate.environments))
-            syncTackDeployment directory system new
-            tackPlanBytes directory formatPlan candidate
-    writeCandidate directory system plan
-    state <- buildOutput directory system "state"
-    io "Could not save the candidate environment reservations" $
+            syncTackDeployment update candidate.plan directory system new
+            checked (tackPlanBytes directory formatPlan candidate)
+    checked (writeCandidate directory system plan)
+    state <- checked $ buildOutput directory system "state"
+    checked $ io "Could not save the candidate environment reservations" $
         BL.writeFile (directory </> "state.json") state
-    locks <- case backend of
+    locks <- checked $ case backend of
         NativePins -> do
             -- A plain lock preserves the transitive inputs of path:..
             -- even when the root flake.lock has advanced.
@@ -532,8 +571,8 @@ data UpdateRequest = ManualUpdate Bool [Text] | WebhookUpdate Text
 
 data PinBackend = NativePins | TackPins
 
-readPinBackend :: FilePath -> IO (Either UpdateError PinBackend)
-readPinBackend checkout = runExceptT $ withExceptT UpdateFailed $ do
+readPinBackend :: FilePath -> IO (Either E.Problem PinBackend)
+readPinBackend checkout = runExceptT $ checked $ do
     backend <- T.strip <$> withExceptT
         ("Could not read lib.provider.pinBackend. Check that flake.nix uses the Hostenv provider module or mkTackProvider. See 'Planning and deployment' in docs/provider-reference.md.\n" <>)
         (nix checkout ["eval", "--raw", "--no-write-lock-file", ".#lib.provider.pinBackend"])
@@ -542,14 +581,10 @@ readPinBackend checkout = runExceptT $ withExceptT UpdateFailed $ do
         "tack" -> pure TackPins
         _ -> throwE ("Unknown provider pin backend '" <> backend <> "'. Check lib.provider.pinBackend in the provider flake. Use 'native' for flake inputs or 'tack' for Tack pins.")
 
-data UpdateError
-    = UpdateFailed Text
-    | WebhookProjectUnavailable Text
-
 data UpdateResult = UpdateResult
     { targets :: D.Targets, acceptedProjects :: [Text], rejectedProjects :: [Text] }
 
-updateProjects :: PinBackend -> Ops -> UpdateRequest -> IO (Either UpdateError UpdateResult)
+updateProjects :: PinBackend -> Ops -> UpdateRequest -> IO (Either E.Problem UpdateResult)
 updateProjects backend ops request =
     withSystemTempDirectory "hostenv-project-updates" $ \directory -> runExceptT $ do
         let original = ops.startingFiles
@@ -561,20 +596,20 @@ updateProjects backend ops request =
         forM_ webhookProject $ \input -> case backend of
             TackPins -> do
                 metadata <- checked (nix directory ["eval", "--json", "--no-update-lock-file", ".#lib.provider.tackProjects"])
-                projects <- either (throwE . UpdateFailed . ("Could not read the provider's Tack project group. " <>) . T.pack) pure $
+                projects <- either (throwE . E.Failure E.Validation . ("Could not read the provider's Tack project group. " <>) . T.pack) pure $
                     A.eitherDecodeStrict' (TE.encodeUtf8 metadata)
                 unless (KM.member (K.fromText input) (projects :: A.Object)) $
-                    throwE (WebhookProjectUnavailable ("Project " <> input <> " is missing from the Tack projects group. Restore the pin before sending another webhook."))
+                    throwE (E.Unavailable ("Project " <> input <> " is missing from the Tack projects group. Restore the pin before sending another webhook."))
             NativePins -> do
                 -- An edited flake can have a stale lock. Ask Nix for the current
                 -- input names without saving a new lock, even if no projects remain.
                 metadata <- checked (nix directory ["flake", "metadata", "--json", "--no-write-lock-file", "."])
-                locks <- either (throwE . UpdateFailed . ("Could not read provider flake metadata. " <>) . T.pack) pure $
+                locks <- either (throwE . E.Failure E.Validation . ("Could not read provider flake metadata. " <>) . T.pack) pure $
                     A.eitherDecodeStrict' (TE.encodeUtf8 metadata) >>= parseEither (A.withObject "flake metadata" (.: "locks"))
-                inputs <- either (throwE . UpdateFailed . ("Could not read the provider input list. " <>)) pure $
+                inputs <- either (throwE . E.Failure E.Validation . ("Could not read the provider input list. " <>)) pure $
                     lockSources (A.encode (A.Object locks))
                 unless (M.member input inputs) $
-                    throwE (WebhookProjectUnavailable ("Provider input " <> input <> " is missing from flake.nix. Restore the input before sending another webhook."))
+                    throwE (E.Unavailable ("Provider input " <> input <> " is missing from flake.nix. Restore the input before sending another webhook."))
 
         system <- checked $ T.unpack . T.strip <$> nix directory ["eval", "--impure", "--raw", "--expr", "builtins.currentSystem"]
         baseline <- checked (buildCandidate directory system)
@@ -589,10 +624,10 @@ updateProjects backend ops request =
         let unknown = selected S.\\ baseline.projects
         unless (S.null unknown) $
             throwE $ case webhookProject of
-                Nothing -> UpdateFailed ("Unknown provider project input: " <> T.intercalate ", " (S.toList unknown) <> ".")
-                Just input -> WebhookProjectUnavailable ("Provider input " <> input <> " is not a Hostenv project. Check its flake before sending another webhook.")
+                Nothing -> E.Failure E.Validation ("Unknown provider project input: " <> T.intercalate ", " (S.toList unknown) <> ".")
+                Just input -> E.Unavailable ("Provider input " <> input <> " is not a Hostenv project. Check its flake before sending another webhook.")
         slots <- lift (activationEvaluationLimit ops directory >>= newQSem)
-        (accepted, rejected) <- checked (foldM (tryProject slots directory system) (baseline, []) (S.toList selected))
+        (accepted, rejected) <- foldM (tryProject slots directory system) (baseline, []) (S.toList selected)
         let saved = selected S.\\ S.fromList rejected
         targets <- if S.null saved then pure D.PublishOnly else do
             (final, pretty) <- checked $ do
@@ -625,9 +660,6 @@ updateProjects backend ops request =
             pure targets
         pure (UpdateResult targets (S.toList saved) (reverse rejected))
   where
-    checked :: Planning a -> ExceptT UpdateError IO a
-    checked = withExceptT UpdateFailed
-
     rootLocks = case backend of
         NativePins -> ["flake.lock"]
         TackPins -> [tackLock]
@@ -645,17 +677,17 @@ updateProjects backend ops request =
         WebhookUpdate input -> (False, [input], Just input)
 
     tryProject slots directory system (previous, rejected) project = do
-        backups <- traverse (readBytes . (directory </>)) planFiles
-        artifacts <- case backend of
+        backups <- checked $ traverse (readBytes . (directory </>)) planFiles
+        artifacts <- checked $ case backend of
             NativePins -> pure []
             TackPins -> tackArtifacts directory
         outcome <- lift (runExceptT (prepareProject backend ops slots directory system previous project))
         case outcome of
             Right next -> pure (next, rejected)
             Left reason -> do
-                io "Could not restore the previous candidate files" $
+                checked $ io "Could not restore the previous candidate files" $
                     sequence_ (zipWith (BL.writeFile . (directory </>)) planFiles backups)
-                case backend of
+                checked $ case backend of
                     NativePins -> pure ()
                     TackPins -> do
                         current <- tackArtifacts directory
@@ -664,17 +696,19 @@ updateProjects backend ops request =
                                 writePublishedFile (directory </> path) content
                         _ <- run directory "git" ["add", "--all", "--", ".tack"]
                         pure ()
-                forM_ webhookProject $ \_ -> throwE ("Kept the previous revisions for " <> project <> ". " <> reason)
-                lift (ops.reportError ("Could not prepare update for " <> project <> ". " <> reason))
+                forM_ webhookProject $ \_ -> throwE $ case reason of
+                    E.Failure step why -> E.Failure step ("Kept the previous revisions for " <> project <> ". " <> why)
+                    other -> other
+                lift (ops.reportError ("Could not prepare update for " <> project <> ". " <> E.problemText reason))
                 pure (previous, project : rejected)
 
-webhookTargets :: Text -> Maybe BL.ByteString -> Candidate -> Either UpdateError D.Targets
+webhookTargets :: Text -> Maybe BL.ByteString -> Candidate -> Either E.Problem D.Targets
 webhookTargets input previous candidate = do
-    saved <- maybe (Left (UpdateFailed "Restore generated/plan.json or run plan before processing a webhook.")) Right previous
-    before <- either (Left . UpdateFailed) Right (D.readPlan saved)
-    after <- either (Left . UpdateFailed) Right (D.readPlan candidate.rawPlan)
+    saved <- maybe (Left (E.Failure E.Validation "Restore generated/plan.json or run plan before processing a webhook.")) Right previous
+    before <- either (Left . E.Failure E.Validation) Right (D.readPlan saved)
+    after <- either (Left . E.Failure E.Validation) Right (D.readPlan candidate.rawPlan)
     let unavailable = KM.null (D.project input after) && KM.null (D.project input before)
-    either (Left . if unavailable then WebhookProjectUnavailable else UpdateFailed) Right (D.projectTargets input before after)
+    either (Left . if unavailable then E.Unavailable else E.Failure E.Validation) Right (D.projectTargets input before after)
 
 replaceFile :: FilePath -> BL.ByteString -> IO ()
 replaceFile path bytes = do

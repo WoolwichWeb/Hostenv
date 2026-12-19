@@ -21,6 +21,12 @@ can [choose it to run deployments](provider-operation.md#where-the-work-runs).
 An operator using a [temporary local session](provider-operation.md#local-operation)
 works from their own checkout and skips the GitLab connection screen.
 
+From stage 1d, the [administrator interface](provider-service-usability.md#where-to-find-things)
+updates the layout of the examples below. **Servers** opens with an
+overview. Each task opens when the administrator chooses it. **Deployments**
+shows the queue and automatic deployment settings. The setup checks and
+[usability tests](#usability-acceptance-tests) still apply.
+
 ## Usability criteria
 
 At any point during setup, an administrator should be able to answer

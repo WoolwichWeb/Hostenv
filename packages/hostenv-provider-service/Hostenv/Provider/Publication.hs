@@ -48,7 +48,8 @@ import Hostenv.Provider.DB (providerPushProjectId, recordProviderPush, withDb)
 import Hostenv.Provider.Handoff (continueHandoffCutover, continueHandoffRetirement, provisionQueuedHandoff)
 import Hostenv.Provider.HostKeys (fleetHostKeysToApprove, projectHostKeysToApprove)
 import Hostenv.Provider.RepositoryCheck (CheckMode(Worker), CheckedBranch(..), checkForUpdates)
-import Hostenv.Provider.Repo (writeGitCredentials, providerContext)
+import Hostenv.Provider.Repo (providerContext)
+import qualified Hostenv.Provider.RepositoryAccess as Access
 import Hostenv.Provider.Service
   ( CommandError(..), CommandOutput(..), DeployResult(..)
   , WebhookConfig(..), WebhookError(..), WebhookResult(..), cleanupStatus, recoveryStatus, deploymentScope
@@ -107,6 +108,8 @@ operation action = do
   case outcome of
     Core.Held (Core.Cancelled message) -> throwE (WebhookPaused cleanupStatus (T.unlines (message : progress.diagnostics)))
     Core.Held (Core.Unavailable message) -> throwE (WebhookProjectUnavailable message)
+    Core.Held (E.Failure E.SourcePin message) -> throwE (WebhookPinError message)
+    Core.Held (E.AccessRequired scope message) -> throwE (WebhookNeedsAccess scope message)
     _ -> either stop pure (Core.describe result)
 
 placement :: Core.Provider -> AppConfig -> Publication D.Placement
@@ -144,7 +147,7 @@ saveProgress cfg attempt event = do
     Left err -> Left (E.Failure E.Recording ("Check PostgreSQL before retrying deployment attempt " <>
       T.pack (show attempt) <> ". " <> TE.decodeUtf8 (sqlErrorMsg err)))
 
--- The Projects page can show committed events while the worker is still
+-- The Deployments page can show committed events while the worker is still
 -- waiting for a health check or a DNS update.
 recentProgress :: AppConfig -> IO [Text]
 recentProgress cfg = withDb cfg $ \conn -> do
@@ -217,11 +220,12 @@ checkHandoffCutover cfg reviewed ticket verifyOnly = do
     Right () -> Right ()
     Left (WebhookCommandError err) -> Left (commandErrorText err)
     Left (WebhookPlanError err) -> Left err
+    Left (WebhookNeedsAccess _ err) -> Left err
+    Left (WebhookPinError err) -> Left err
     Left _ -> Left "Hostenv needs the commit for the move to update DNS. Check that it is still available in the provider repository on the old server."
 
 runHandoffRetirement :: AppConfig -> IO ()
 runHandoffRetirement cfg = continueHandoffRetirement cfg $ \reviewed profile source destination hosts -> do
-  writeGitCredentials cfg
   provider <- providerContext cfg
   void . Core.describe <$> Core.handoff provider (appWorkDir cfg) (Core.Retire reviewed profile source destination hosts)
 
@@ -391,7 +395,7 @@ prepareUpdate cfg repo message action = do
         _ -> headCommit
   external <- providerTargets cfg repo seen base
   forM_ external $ \_ ->
-    stop "The provider branch has a change awaiting deployment. On Projects, refresh the provider webhook to check the branch, or resend the push delivery in GitLab."
+    stop "The provider branch has a change awaiting deployment. On Deployments, refresh the provider webhook to check the branch, or resend the push delivery in GitLab."
   withExceptT WebhookPlanError (ExceptT (Core.captureBaseline provider))
   void (gitRoot ["merge", "--ff-only", base])
   initialiseSubmodules cfg cfg.appDataDir
@@ -423,10 +427,12 @@ prepareRegistration cfg repo input action =
   where
     describe (WebhookCommandError failure) = commandErrorText failure
     describe (WebhookPlanError message) = message
+    describe (WebhookNeedsAccess _ message) = message
+    describe (WebhookPinError message) = message
     describe (WebhookProjectUnavailable message) = message
     describe (WebhookExternalRunnerRequired message) = message
     describe (WebhookPaused _ message) = message
-    describe (WebhookMoveConfirmation node) = "Confirm the move to " <> node <> " on Projects."
+    describe (WebhookMoveConfirmation node) = "Confirm the move to " <> node <> " on Deployments."
     describe (WebhookHandoffStarted message) = message
     describe (WebhookWaitingForHostKeys _) = "Review the pending SSH host keys before retrying."
 
@@ -486,7 +492,9 @@ runPublication cfg repo eventId generation input reportScope report = runExceptT
     prepare = do
       (base, proposal, targets) <- prepareUpdate cfg repo ("Update provider project " <> input <> ".") $ \candidate -> do
         provider <- authority cfg
-        result <- operation (Core.proposal provider (appWorkDir candidate) (Core.ProjectPush input))
+        let update = Access.deliveryUpdate cfg eventId generation input
+            scoped = Core.withSources (Access.prepareSources cfg) update provider
+        result <- operation (Core.proposal scoped (appWorkDir candidate) (Core.ProjectPush input))
         move <- placement provider candidate
         case cfg.appHandoffReservationFile of
           Nothing -> either (throwE . WebhookExternalRunnerRequired) pure (D.requireStationary move)

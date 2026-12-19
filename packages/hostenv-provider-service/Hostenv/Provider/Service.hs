@@ -7,8 +7,6 @@ module Hostenv.Provider.Service
   , verifyGitLabToken
   , projectIdentityForPin
   , renderProjectPin
-  , renderGitCredentials
-  , renderGitAuthConfig
   , GitlabSecrets(..)
   , readGitlabSecrets
   , WebhookConfig(..)
@@ -147,32 +145,6 @@ decodeEnvironmentsFromRoot root =
     Nothing -> Left "generated/plan.json is missing the environments object."
     Just envs -> Right envs
 
-renderGitCredentials :: [(Text, Text)] -> Text
-renderGitCredentials entries =
-  let lines' = map (uncurry injectToken) entries
-   in T.intercalate "\n" lines' <> "\n"
-
-renderGitAuthConfig :: [(Text, Text)] -> Text
-renderGitAuthConfig entries = T.unlines
-  [ "[http \"" <> escape url <> "\"]\n\textraHeader = Authorization: Basic "
-      <> TE.decodeUtf8 (BAE.convertToBase BAE.Base64 (TE.encodeUtf8 ("oauth2:" <> token)))
-  | (url, token) <- entries
-  , "https://" `T.isPrefixOf` url
-  , not (T.any (\c -> c == '\n' || c == '\r') url)
-  ]
-  where
-    escape = T.replace "\"" "\\\"" . T.replace "\\" "\\\\"
-
-injectToken :: Text -> Text -> Text
-injectToken url token =
-  case T.stripPrefix "https://" url of
-    Just rest -> "https://oauth2:" <> token <> "@" <> rest
-    Nothing ->
-      case T.stripPrefix "http://" url of
-        Just rest -> "http://oauth2:" <> token <> "@" <> rest
-        Nothing -> url
-
-
 data GitlabSecrets = GitlabSecrets
   { gitlabClientId :: Text
   , gitlabClientSecret :: Text
@@ -269,6 +241,8 @@ instance A.ToJSON WebhookResult where
 data WebhookError
   = WebhookCommandError CommandError
   | WebhookPlanError Text
+  | WebhookNeedsAccess Text Text
+  | WebhookPinError Text
   | WebhookProjectUnavailable Text
   | WebhookExternalRunnerRequired Text
   | WebhookMoveConfirmation Text

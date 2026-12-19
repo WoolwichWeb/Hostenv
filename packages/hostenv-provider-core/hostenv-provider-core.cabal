@@ -8,6 +8,8 @@ build-type: Simple
 library
   exposed-modules:
     Hostenv.Provider.Operation
+    Hostenv.Provider.Sources
+    Hostenv.Provider.Fetch
     Hostenv.Provider.Events
     Hostenv.Provider.Request
     Hostenv.Provider.Registration
@@ -39,6 +41,7 @@ library
     directory,
     filepath,
     hnix,
+    memory,
     http-types,
     process,
     regex-tdfa >= 1.3.2,
@@ -46,6 +49,7 @@ library
     toml-parser,
     turtle,
     scientific,
+    stm,
     temporary,
     transformers,
     typed-process,
@@ -65,5 +69,5 @@ test-suite operations
   type: exitcode-stdio-1.0
   hs-source-dirs: test
   main-is: Spec.hs
-  build-depends: base, hostenv-provider-core, aeson, text, directory, filepath, bytestring
+  build-depends: base, containers, hostenv-provider-core, aeson, text, directory, filepath, bytestring
   default-language: GHC2021

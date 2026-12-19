@@ -27,6 +27,7 @@ executable hostenv-provider-service
     Hostenv.Provider.Publication
     Hostenv.Provider.Repo
     Hostenv.Provider.RepositoryCheck
+    Hostenv.Provider.RepositoryAccess
     Hostenv.Provider.Server
     Hostenv.Provider.Service
     Hostenv.Provider.Fingerprint
@@ -34,7 +35,10 @@ executable hostenv-provider-service
     Hostenv.Provider.Webhook
     Hostenv.Provider.WebhookHost
     Hostenv.Provider.UI.Access
+    Hostenv.Provider.UI.Layout
+    Hostenv.Provider.UI.Dashboard
     Hostenv.Provider.UI.Repository
+    Hostenv.Provider.UI.Permissions
     Hostenv.Provider.UI.Helpers
     Hostenv.Provider.UI.Handlers
     Hostenv.Provider.UI.Router

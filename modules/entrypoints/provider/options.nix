@@ -229,6 +229,7 @@ let
 
   providerDeployOutputs =
     { inputs
+    , environmentInputs ? inputs
     , config
     , nixpkgs
     , deploy-rs
@@ -262,7 +263,7 @@ let
       environments = forEachSystem (system: builtins.mapAttrs
         (name: environment: pkgs.${system}.buildEnv {
           inherit name;
-          paths = [ inputs.${name}.packages.${system}.${environment.hostenv.environmentName} ];
+          paths = [ environmentInputs.${name}.packages.${system}.${environment.hostenv.environmentName} ];
         })
         config.environments
       );
@@ -384,6 +385,10 @@ in
         options = {
           backend = mkOption { type = types.enum [ "native" "tack" ]; };
           projectSource = mkOption { type = types.functionTo types.attrs; };
+          projectInputs = mkOption {
+            type = types.lazyAttrsOf types.raw;
+            default = { };
+          };
           lockedEnvironmentInputs = mkOption {
             type = types.attrsOf types.attrs;
             default = { };
@@ -596,6 +601,46 @@ in
   };
 
   config.flake.lib.provider = {
+    # Both deployment and the key check use the node modules, users and
+    # environments in the committed plan. Neither needs to plan the projects.
+    nodeSettings = plan:
+      let
+        deployment = plan.deploymentSettings;
+        cloudflare = plan.cloudflare;
+        root = inputs.self.outPath;
+        cfInputs = lib.optionalAttrs
+          (cloudflare.enable && cloudflare.apiTokenFile != null && cloudflare.zoneId != null)
+          (lib.mapAttrs' (name: _: lib.nameValuePair "${name}-cf" cloudflare.apiTokenFile) plan.environments);
+      in deployment // {
+        config = removeAttrs plan [ "_description" "deploymentSettings" "_tackLock" "_tackManifest" ];
+        inputs = inputs // cfInputs // {
+          parent = config.flake // {
+            inherit (inputs.self) outPath;
+            inherit inputs;
+          };
+        };
+        secretsPath = root + "/${deployment.secretsFile}";
+        nodesPath = root + "/nodes";
+        nodeModules = map (path: root + "/${path}") deployment.nodeModules;
+      };
+    deploymentKeys =
+      let
+        plan = builtins.fromJSON (builtins.readFile (inputs.self.outPath + "/generated/plan.json"));
+        settings = config.flake.lib.provider.nodeSettings plan;
+        inherit (inputs) nixpkgs;
+        systems = lib.unique (builtins.attrValues settings.nodeSystems);
+        pkgs = lib.genAttrs systems (system: import nixpkgs { inherit system; });
+        server = node: _:
+          let
+            machine = providerNixosSystem (settings // { inherit nixpkgs pkgs node; });
+          in { provider.deployPublicKeys = machine.config.provider.deployPublicKeys; };
+      in
+      assert lib.assertMsg (builtins.isAttrs (plan.environments or null))
+        "The environment list is missing from generated/plan.json. Regenerate the provider plan and check the keys again.";
+      {
+        inherit (plan) hostenvHostname deployUser nodeConnections;
+        nodes = lib.mapAttrs server plan.nodes;
+      };
     nixosModules = providerNixosModules;
     nixosSystemArgs = providerNixosSystemArgs;
     nixosSystem = providerNixosSystem;

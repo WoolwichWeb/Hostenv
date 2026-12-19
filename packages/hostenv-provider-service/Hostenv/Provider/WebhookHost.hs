@@ -74,7 +74,7 @@ pendingWebhookUpdates :: AppConfig -> IO [(Text, Text, Maybe Text, Maybe Text)]
 pendingWebhookUpdates cfg = withDb cfg $ \conn -> query conn
   (pendingHooks <> "SELECT pending.git_host || '/' || pending.repo_path, COALESCE(pending.webhook_url, pending.possible_webhook_urls[1]), users.username, \
     \CASE WHEN pending.target IS NULL OR pending.webhook_id IS NULL \
-    \THEN 'GitLab has not confirmed this webhook. Retry setup on Projects to check for an existing webhook.' \
+    \THEN 'GitLab has not confirmed this webhook. Retry setup for this repository to check for an existing webhook.' \
     \WHEN pending.owner_id IS NULL THEN 'Set up the webhook again with a GitLab account that can manage it.' \
     \WHEN pending.target = pending.update_target THEN pending.update_error END \
     \FROM pending LEFT JOIN users ON users.id = pending.owner_id ORDER BY 1")

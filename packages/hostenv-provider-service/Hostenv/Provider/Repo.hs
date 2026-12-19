@@ -10,10 +10,6 @@ module Hostenv.Provider.Repo
   , hasTackCheckout
   , checkGitCredentialsPath
   , ensureGitConfig
-  , writeGitConfig
-  , projectGitCredentials
-  , writeCredentials
-  , writeGitCredentials
   , writePrivateFile
   , openUnixSocket
   , withCheckoutLock
@@ -25,18 +21,12 @@ module Hostenv.Provider.Repo
   ) where
 
 import Control.Exception (bracketOnError, finally)
-import Control.Monad (forM, forM_, unless, void, when)
+import Control.Monad (forM_, unless, void, when)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Except (ExceptT(..), runExceptT, throwE)
-import qualified Data.Aeson as A
-import qualified Data.Aeson.KeyMap as KM
-import Data.Aeson.Types (parseEither)
-import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import qualified Data.Text as T
-import qualified Data.Text.Encoding as TE
 import qualified Data.Text.IO as TIO
-import Database.PostgreSQL.Simple (Connection, query_)
 import System.Directory (XdgDirectory (XdgState), canonicalizePath, createDirectoryIfMissing, doesFileExist, doesPathExist, getXdgDirectory, removeFile, renameDirectory, renameFile)
 import System.Environment (setEnv)
 import System.Exit (exitFailure)
@@ -47,46 +37,15 @@ import System.IO.Error (isDoesNotExistError, tryIOError)
 import System.IO.Temp (withSystemTempDirectory, withTempDirectory)
 import System.Posix.Files (setFileMode)
 import Network.Socket (Family (AF_UNIX), Socket, SocketType (Stream), SockAddr (SockAddrUnix), bind, defaultProtocol, listen, socket)
-import Network.HTTP.Types.URI (urlEncode)
 
 import qualified Hostenv.Provider.Decision as D
 import qualified Hostenv.Provider.Operation as Core
 import Hostenv.Provider.Command (commandErrorText, initialiseSubmodules, runCommand, runProviderGit)
 import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..), appWorkDir)
-import Hostenv.Provider.DB (queueIsOpen, queuePausedMessage, withDb)
-import Hostenv.Provider.Gitlab (accessGitlabConnection)
-import Hostenv.Provider.Service (CommandOutput(..), CommandSpec(..), renderGitAuthConfig, renderGitCredentials)
+import Hostenv.Provider.DB (queueIsOpen, queuePausedMessage)
+import qualified Hostenv.Provider.RepositoryAccess as Access
+import Hostenv.Provider.Service (CommandOutput(..), CommandSpec(..))
 import Hostenv.Provider.Util (randomToken)
-
-projectGitCredentials :: AppConfig -> Connection -> IO [(T.Text, T.Text)]
-projectGitCredentials cfg conn = do
-  -- Projects assigned to the same account on the same host use one grant.
-  projects <- query_ conn
-    "SELECT project.repo_url, renewal.id, assigned.token \
-    \FROM projects AS project JOIN gitlab_tokens AS assigned ON assigned.project_id = project.id \
-    \LEFT JOIN LATERAL (SELECT personal.id FROM gitlab_tokens AS personal \
-    \WHERE personal.project_id IS NULL AND personal.user_id = assigned.user_id \
-    \AND personal.git_host = assigned.git_host AND personal.git_host = project.git_host \
-    \AND string_to_array(personal.scopes, ' ') @> ARRAY['api', 'read_repository'] \
-    \ORDER BY personal.id DESC LIMIT 1) AS renewal ON TRUE ORDER BY project.repo_url"
-  let connections = Set.fromList [ident | (_, Just ident, _) <- projects]
-  credentials <- fmap Map.fromList $ forM (Set.toList connections) $ \ident -> do
-    token <- accessGitlabConnection cfg conn ident
-    pure (ident, token)
-  -- Keep other repositories usable when one account needs to reconnect.
-  pure [(url, token) | (url, ident, saved) <- projects, Just (Right token) <- [maybe (Just (Right saved)) (`Map.lookup` credentials) ident]]
-
-writeGitCredentials :: AppConfig -> IO ()
-writeGitCredentials cfg =
-  case cfg.appDbConnString of
-    Nothing -> pure ()
-    Just _ -> withDb cfg (projectGitCredentials cfg) >>= writeCredentials cfg
-
-writeCredentials :: AppConfig -> [(T.Text, T.Text)] -> IO ()
-writeCredentials cfg entries = do
-  checkGitCredentialsPath cfg
-  writePrivateFile cfg.appGitCredentialsPath (renderGitCredentials entries)
-  writePrivateFile (cfg.appGitCredentialsPath <> ".config") (renderGitAuthConfig entries)
 
 withRepositorySetup :: AppConfig -> ExceptT T.Text IO a -> IO (Either T.Text a)
 withRepositorySetup cfg action = do
@@ -226,45 +185,19 @@ checkTackCheckout cfg = runExceptT $ do
         fmap (either (Left . commandErrorText) (const (Right ()))) $
           runCommand cfg (CommandSpec tool args dir)
   check "tack" ["--version"]
-  check "git" ["ls-files", "--error-unmatch", "--", ".tack/default.nix", ".tack/pins.toml", ".tack/pins.lock.json"]
-  check "nix" ["eval", "--json", "--no-update-lock-file", ".#lib.provider.tackProjects"]
+
 
 checkGitlabPinAccess :: AppConfig -> Set.Set T.Text -> IO (Either T.Text ())
 checkGitlabPinAccess cfg revisions = runExceptT $ do
-  repos <- concat <$> traverse gitlabPins (Set.toAscList revisions)
-  unless (null repos) $
-    ExceptT $ withSystemTempDirectory "hostenv-gitlab-pin-access-" $ \cache -> runExceptT $
-      forM_ (Set.fromList repos) (checkAccess cache)
-  where
-    gitlabPins revision = do
-      let path = T.pack (normalise (cfg.appFlakeRoot </> ".tack/pins.lock.json"))
-          unreadable detail = "Could not read " <> path <> " at " <> revision <>
-            " on the new server. Check the Tack lock file on the provider branch. " <> detail
-      result <- lift (runProviderGit cfg cfg.appDataDir ["show", revision <> ":" <> path])
-      output <- either (throwE . unreadable . commandErrorText) pure result
-      pins <- either (throwE . unreadable . T.pack) pure (A.eitherDecodeStrict' (TE.encodeUtf8 output.outStdout))
-      either (throwE . unreadable . T.pack) pure $ traverse (parseEither repoSource)
-        [pin | A.Object pin <- KM.elems pins, KM.lookup "type" pin == Just (A.String "gitlab")]
-    repoSource pin = (,,)
-      <$> (pin A..:? "host" A..!= "gitlab.com")
-      <*> pin A..: "owner"
-      <*> pin A..: "repo"
-    urlPart = TE.decodeUtf8 . urlEncode False . TE.encodeUtf8
-
-    -- Resolve the default branch without a locked revision. Nix can fall
-    -- back to a stale cache even with --refresh, so give the probe its own.
-    checkAccess cache (host, owner, repo) = do
-      let ref = "gitlab:" <> urlPart owner <> "/" <> urlPart repo <> "?host=" <> urlPart host
-          recovery =
-            "Nix could not read " <> host <> "/" <> owner <> "/" <> repo <> " as the provider service account on the new server. " <>
-            "Check its network access and Nix access-tokens in ~/.config/nix/nix.conf. " <>
-            "See docs/provider-service-reference.md#private-gitlab-repositories. Hostenv will retry before removing the old account. "
-          args =
-            [ "XDG_CACHE_HOME=" <> T.pack cache, "nix", "--option", "flake-registry", ""
-            , "flake", "prefetch", "--refresh", "--", ref
-            ]
-      result <- lift (runCommand cfg (CommandSpec "env" args (appWorkDir cfg)))
-      either (throwE . (recovery <>) . commandErrorText) (const (pure ())) result
+  forM_ (Set.toAscList revisions) $ \revision -> ExceptT $
+    withSystemTempDirectory "hostenv-handoff-sources" $ \tmp -> runExceptT $ do
+      forM_ [".tack/pins.toml",".tack/pins.lock.json","generated/plan.json"] $ \file -> do
+        let path = T.pack (normalise (cfg.appFlakeRoot </> file))
+        out <- ExceptT (fmap (either (Left . commandErrorText) Right) (runProviderGit cfg cfg.appDataDir ["show",revision <> ":" <> path]))
+        lift $ do
+          createDirectoryIfMissing True (takeDirectory (tmp </> file))
+          TIO.writeFile (tmp </> file) out.outStdout
+      Access.fetchSources cfg tmp
 
 checkGitCredentialsPath :: AppConfig -> IO ()
 checkGitCredentialsPath cfg = do
@@ -297,26 +230,18 @@ startError message = do
 
 ensureGitConfig :: AppConfig -> IO ()
 ensureGitConfig cfg = do
-  runExceptT (writeGitConfig cfg) >>= either startError pure
-  setEnv "GIT_CONFIG_GLOBAL" cfg.appGitConfigPath
+  checkGitCredentialsPath cfg
+  -- Retire the service-owned credential files on upgrade.
+  writePrivateFile cfg.appGitCredentialsPath ""
+  writePrivateFile (cfg.appGitCredentialsPath <> ".config") ""
+  -- Keep the service's settings private to its processes. The configured
+  -- Git file may also contain settings belonging to the administrator.
+  setEnv "GIT_CONFIG_GLOBAL" "/dev/null"
+  setEnv "GIT_CONFIG_NOSYSTEM" "1"
+  setEnv "GIT_CONFIG_COUNT" "1"
+  setEnv "GIT_CONFIG_KEY_0" "http.followRedirects"
+  setEnv "GIT_CONFIG_VALUE_0" "false"
   setEnv "GIT_TERMINAL_PROMPT" "0"
-
-writeGitConfig :: AppConfig -> ExceptT T.Text IO ()
-writeGitConfig cfg = do
-  let AppConfig { appGitConfigPath = gitConfigPath, appGitCredentialsPath = credsPath } = cfg
-  lift $ createDirectoryIfMissing True (takeDirectory gitConfigPath)
-  let helper = "store --file '" <> T.replace "'" "'\"'\"'" (T.pack credsPath) <> "'"
-  let configure args = do
-        result <- lift $ runCommand cfg (CommandSpec "git" (["config", "--file", T.pack gitConfigPath] <> args) (appWorkDir cfg))
-        case result of
-          Left err -> throwE (commandErrorText err)
-          Right _ -> pure ()
-  configure ["--replace-all", "credential.helper", helper]
-  configure ["--replace-all", "credential.useHttpPath", "true"]
-  -- Keep scoped authentication in an owner-only file instead of passing
-  -- credentials in Git arguments or embedding them in the pin URLs.
-  let includePath = T.pack (credsPath <> ".config")
-  configure ["--fixed-value", "--replace-all", "include.path", includePath, includePath]
 
 openUnixSocket :: FilePath -> IO Socket
 openUnixSocket path = do
@@ -335,4 +260,4 @@ providerContext :: AppConfig -> IO Core.Provider
 providerContext cfg = do
   identity <- checkoutIdentity cfg
   let service = (\name -> D.Service name cfg.appRepository.url cfg.appRepository.branch) <$> cfg.appServiceProfile
-  pure (Core.hosted identity service)
+  pure (Core.withSources (Access.prepareSources cfg) (Access.updateSources cfg) (Core.hosted identity service))

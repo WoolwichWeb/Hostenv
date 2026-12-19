@@ -54,6 +54,10 @@ Add fingerprint comparison and review expiry cases to
 uses PostgreSQL and local Git repositories with substitutes for GitLab,
 SSH and the deployment command. Add setup and restart cases to
 [`test-deployment-access.sh`](../packages/hostenv-provider-service/test-deployment-access.sh),
+repository approvals and withdrawals to
+[`test-repository-access.sh`](../packages/hostenv-provider-service/test-repository-access.sh),
+changes to a project's own private inputs during a push to
+[`test-project-inputs.sh`](../packages/hostenv-provider-service/test-project-inputs.sh),
 provider branch comparisons and concurrent checks to
 [`test-repository-status.sh`](../packages/hostenv-provider-service/test-repository-status.sh)
 and browser interactions to
@@ -66,9 +70,21 @@ The queue test starts Chromium with a temporary browser profile.
 nix build --no-link -L .#checks.x86_64-linux.hostenv-provider-service-tests .#checks.x86_64-linux.provider-webhook-queue
 ```
 
+Test project lock discovery and Tack overrides with real Nix downloads
+from a [local GitLab archive fixture](integration/provider-project-inputs.py).
+Run the check from the same directory.
+
+```sh
+nix build --no-link -L .#checks.x86_64-linux.provider-project-inputs
+```
+
 Use the [handoff VM test](#vm-tests) for OpenSSH connections to two
-servers. For a usability review, follow the
-[administrator scenarios](../docs/proposals/provider-service-setup.md#usability-acceptance-tests).
+servers. Compare the running service with the
+[interactive design](../docs/proposals/provider-service-usability.html)
+using the [interface scenarios](../docs/proposals/provider-service-usability.md#acceptance-tests).
+Check which actions are visible before a decision and what the service
+saved afterwards. Record the [unaided administrator exercise](../docs/proposals/provider-service-setup.md#usability-acceptance-tests)
+separately from the browser tests.
 
 ## Deployment health checks
 

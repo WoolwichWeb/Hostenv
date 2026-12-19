@@ -7,6 +7,7 @@ module Hostenv.Provider.Gitlab
   , GitlabUser(..)
   , GitlabProject(..)
   , GitlabHook(..)
+  , requireManager
   , requireSecrets
   , selectGitlabHost
   , createOauthState
@@ -52,7 +53,7 @@ import qualified Network.Wai as Wai
 import System.IO.Error (ioeGetErrorString, isDoesNotExistError)
 
 import Hostenv.Provider.Config (AppConfig(..), InitialAdmin(..), ProviderRepository(..), uiPath)
-import Hostenv.Provider.DB (SessionInfo(..), User(..), createSession, lockQueueState, queuePausedMessage, withDb)
+import Hostenv.Provider.DB (SessionInfo(..), User(..), createSession, lockQueueState, queuePausedMessage, repositoryChangesAllowed, withDb)
 import Hostenv.Provider.Service (GitlabSecrets(..))
 import Hostenv.Provider.Util (randomToken, readInt64)
 
@@ -273,14 +274,17 @@ restoreGitlabConnections conn grants =
     \JOIN users ON (users.id, users.gitlab_host) = (source.user_id, source.git_host) \
     \LEFT JOIN LATERAL (SELECT created_at, updated_at FROM gitlab_tokens \
     \WHERE user_id = source.user_id AND git_host = source.git_host AND project_id IS NULL ORDER BY id DESC LIMIT 1) AS latest ON true \
-    \WHERE latest.created_at IS NULL OR (source.created_at, source.updated_at) > (latest.created_at, latest.updated_at)"
+    \WHERE latest.created_at IS NULL OR (source.created_at, source.updated_at) > (latest.created_at, latest.updated_at) \
+    \ON CONFLICT (user_id,git_host) WHERE project_id IS NULL DO UPDATE SET token=excluded.token,scopes=excluded.scopes, \
+    \refresh_token=excluded.refresh_token,expires_at=excluded.expires_at,oauth_redirect_uri=excluded.oauth_redirect_uri, \
+    \created_at=excluded.created_at,updated_at=excluded.updated_at"
     (Only (TE.decodeUtf8 (BL.toStrict (A.encode grants))))
 
 fetchGitlabUser :: AppConfig -> Text -> Text -> IO (Either Text GitlabUser)
 fetchGitlabUser cfg host token = do
   manager <- requireManager cfg
   req <- parseRequest (T.unpack ("https://" <> host <> "/api/v4/user"))
-  let req' = req { requestHeaders = [("Authorization", TE.encodeUtf8 ("Bearer " <> token))] }
+  let req' = req { redirectCount = 0, requestHeaders = [("Authorization", TE.encodeUtf8 ("Bearer " <> token))] }
   resp <- httpLbs req' manager
   if isSuccessStatus (responseStatus resp)
     then case A.eitherDecode' (responseBody resp) of
@@ -300,7 +304,7 @@ fetchGitlabProjects :: AppConfig -> Text -> Text -> IO (Either Text [GitlabProje
 fetchGitlabProjects cfg host token = do
   manager <- requireManager cfg
   req <- parseRequest (T.unpack ("https://" <> host <> "/api/v4/projects?membership=true&per_page=100&simple=true"))
-  let req' = req { requestHeaders = [("Authorization", TE.encodeUtf8 ("Bearer " <> token))] }
+  let req' = req { redirectCount = 0, requestHeaders = [("Authorization", TE.encodeUtf8 ("Bearer " <> token))] }
   resp <- httpLbs req' manager
   if isSuccessStatus (responseStatus resp)
     then case A.eitherDecode' (responseBody resp) of
@@ -320,7 +324,7 @@ fetchGitlabProjectAt :: AppConfig -> Text -> Text -> Text -> IO (Either Text Git
 fetchGitlabProjectAt cfg host token projectRef = do
   manager <- requireManager cfg
   req <- parseRequest (T.unpack ("https://" <> host <> "/api/v4/projects/" <> projectRef))
-  let req' = req { requestHeaders = [("Authorization", TE.encodeUtf8 ("Bearer " <> token))] }
+  let req' = req { redirectCount = 0, requestHeaders = [("Authorization", TE.encodeUtf8 ("Bearer " <> token))] }
   resp <- httpLbs req' manager
   if isSuccessStatus (responseStatus resp)
     then case A.eitherDecode' (responseBody resp) of
@@ -338,7 +342,7 @@ ensureGitlabWebhook cfg host token repoId savedId previous url secret tagPushes 
       (status, saved) <- save hookId
       if statusCode status == 404 then reconcile 1 [] else pure saved
   pure $ case result of
-    Left (_ :: HttpException) -> Left "Hostenv could not confirm the webhook in GitLab. Retry setup on Projects to check for an existing webhook."
+    Left (_ :: HttpException) -> Left "Hostenv could not confirm the webhook in GitLab. Retry setup for this repository to check for an existing webhook."
     Right saved -> saved
   where
     -- A lost POST response can leave a working hook without a local ID.
@@ -347,16 +351,16 @@ ensureGitlabWebhook cfg host token repoId savedId previous url secret tagPushes 
     reconcile page matches = do
       manager <- requireManager cfg
       req <- parseRequest ("https://" <> T.unpack host <> "/api/v4/projects/" <> show repoId <> "/hooks?per_page=100&page=" <> show page)
-      resp <- httpLbs (req { requestHeaders = [("Authorization", TE.encodeUtf8 ("Bearer " <> token))], redirectCount = 0 }) manager
+      resp <- httpLbs (req { redirectCount = 0, requestHeaders = [("Authorization", TE.encodeUtf8 ("Bearer " <> token))] }) manager
       case A.decode (responseBody resp) of
         Just hooks | isSuccessStatus (responseStatus resp) -> do
           let found = matches <> [ident | GitlabHook ident address <- hooks, address `elem` (url : previous)]
           case found of
-            _:_:_ -> pure (Left "Several GitLab webhooks match this registration. Check Settings → Webhooks in GitLab, keep one matching hook and retry setup on Projects.")
+            _:_:_ -> pure (Left "Several GitLab webhooks match this registration. Check Settings → Webhooks in GitLab, keep one matching hook and retry setup for this repository.")
             _ | length hooks == 100 -> reconcile (page + 1) found
             _ -> snd <$> save (listToMaybe found)
         _ -> pure (Left ("Could not check existing GitLab webhooks (HTTP " <> T.pack (show (statusCode (responseStatus resp))) <>
-          "). Check access to Settings → Webhooks in GitLab and retry setup on Projects."))
+          "). Check access to Settings → Webhooks in GitLab and retry setup for this repository."))
 
     save existing = do
       (status, body) <- writeGitlabWebhook cfg host token repoId existing $
@@ -504,7 +508,15 @@ upsertUserSession cfg host glUser token = withDb cfg $ \conn -> withTransaction 
   state <- lockQueueState conn
   case state of
     [Only "open"] -> Right <$> signIn conn
-    [Only paused] | paused `elem` ["buffering", "closed", "receiving"] -> renewProviderSession conn
+    [Only "receiving"] -> do
+      owner <- repositoryChangesAllowed conn
+      admins <- query conn
+        "SELECT id FROM users WHERE gitlab_host=? AND gitlab_user_id=? AND role='admin' FOR SHARE"
+        (host,glUser.glUserId)
+      case admins of
+        [Only uid] | owner -> Right <$> reconnect conn (uid :: Int)
+        _ -> pure (Left queuePausedMessage)
+    [Only paused] | paused `elem` ["buffering", "closed"] -> renewProviderSession conn
     _ -> pure (Left queuePausedMessage)
   where
     repo = cfg.appRepository
@@ -524,7 +536,14 @@ upsertUserSession cfg host glUser token = withDb cfg $ \conn -> withTransaction 
         void $ execute conn
           "INSERT INTO provider_git_account (provider_url, user_id) SELECT ?, id FROM users WHERE id = ? AND role = 'admin' ON CONFLICT DO NOTHING"
           (repo.url, userIdVal)
-      saveSession conn userIdVal
+      reconnect conn userIdVal
+
+    reconnect conn userIdVal = do
+      session <- saveSession conn userIdVal
+      -- Only the returning account can restore its failed reads.
+      void $ execute conn "UPDATE repository_permissions SET retry_at=now() WHERE problem IS NOT NULL AND connection_id IN \
+        \(SELECT id FROM gitlab_tokens WHERE user_id=? AND git_host=? AND project_id IS NULL)" (userIdVal,host)
+      pure session
 
     -- A paused worker may need fresh credentials to finish the move.
     -- Only the account already connected to this repository can renew them.
@@ -546,8 +565,13 @@ upsertUserSession cfg host glUser token = withDb cfg $ \conn -> withTransaction 
       now <- getCurrentTime
       let expiry = (\seconds -> addUTCTime (fromIntegral seconds) now) <$> token.tokenExpiresIn
       _ <- execute conn
-        "INSERT INTO gitlab_tokens (user_id, git_host, token, scopes, refresh_token, expires_at, oauth_redirect_uri) VALUES (?, ?, ?, ?, ?, ?, ?)"
+        "INSERT INTO gitlab_tokens (user_id, git_host, token, scopes, refresh_token, expires_at, oauth_redirect_uri) VALUES (?, ?, ?, ?, ?, ?, ?) \
+        \ON CONFLICT (user_id,git_host) WHERE project_id IS NULL DO UPDATE SET token=excluded.token,scopes=excluded.scopes, \
+        \refresh_token=excluded.refresh_token,expires_at=excluded.expires_at,oauth_redirect_uri=excluded.oauth_redirect_uri, \
+        \created_at=clock_timestamp(),updated_at=clock_timestamp()"
         (userIdVal, host, token.tokenAccessToken, token.tokenScope, token.tokenRefreshToken, expiry, oauthRedirectUri cfg)
+      void $ execute conn "UPDATE webhooks SET update_token_id=NULL WHERE update_token_id IN \
+        \(SELECT id FROM gitlab_tokens WHERE user_id=? AND git_host=? AND project_id IS NULL)" (userIdVal,host)
       createSession conn userIdVal
 
 

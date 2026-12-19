@@ -21,7 +21,8 @@ repository_post() {
 comparison() { managed_db -c "SELECT success FROM provider_repository_check"; }
 compare_branch() {
   local expected='302 http://localhost/ui' actual
-  if [[ $page == access ]]; then expected+='/host-keys?status#repository'; fi
+  if [[ $page == access ]]; then expected+='/host-keys?status'; fi
+  expected+='#repository'
   repository_snapshot > "$scratch/before-comparison"
   actual=$(repository_post service "$page")
   [[ $actual == "$expected" ]] || fail "$page did not return to the repository after a check ($actual)."
@@ -35,7 +36,10 @@ compare_branch() {
       grep -Fq "$fact" "$scratch/response" ||
         fail "$url did not show '$fact' after the check from $page ($automation)."
     done
-    if [[ $1 == 'Historical result.' ]]; then
+    if [[ $* == *'Hostenv will retry at'* ]]; then
+      [[ $(comparison) == "$previous_success" ]] ||
+        fail "A temporary download failure replaced the historical key result."
+    elif [[ $1 == 'Historical result.' ]]; then
       [[ $(comparison) == "$previous_success" ]] &&
         ! grep -Fq 'Repository up to date.' "$scratch/response" &&
         ! grep -Fqf "$scratch/preview-token" "$scratch/response" ||
@@ -82,7 +86,7 @@ ssh-keygen -q -t ed25519 -N '' -f "$scratch/alternate-key"
 managed_db -c 'CREATE TABLE saved_hook AS WITH removed AS (DELETE FROM webhooks WHERE provider_url IS NOT NULL RETURNING *) SELECT * FROM removed'
 
 # The provider account still works, but a different account owns the
-# private project. Only the manual evaluation should see its renewed token.
+# project. An independent key check must leave that account alone.
 managed_db -v host="$gitlab_host" <<'SQL'
 INSERT INTO projects (org, project, git_host, repo_id, repo_url, repo_path, flake_input)
 VALUES ('example','private',:'host',910,'https://' || :'host' || '/example/private.git','example/private','example__private');
@@ -93,30 +97,36 @@ UPDATE gitlab_tokens SET expires_at = now() - interval '1 day' WHERE token = 'si
 SQL
 printf 'fixture-refresh-0' > "$scratch/oauth-current-refresh"
 shared_git_files() { sha256sum "$scratch/managed-state/"{gitconfig,git-credentials,git-credentials.config}; }
+cmp "$scratch/original-gitconfig" "$scratch/managed-state/gitconfig" ||
+  fail "Service startup replaced the administrator's Git settings."
 before_credentials=$(shared_git_files)
 pause_comparison projects
 wait_for test -s "$scratch/comparison-gitconfig"
 check_config=$(cat "$scratch/comparison-gitconfig")
-[[ $check_config != "$scratch/managed-state/gitconfig" &&
-   $(shared_git_files) == "$before_credentials" &&
-   $(cat "$scratch/oauth-refreshes") == 1 ]] &&
-  printf 'url=https://%s/example/private.git\n\n' "$gitlab_host" |
-    GIT_CONFIG_GLOBAL="$check_config" GIT_TERMINAL_PROMPT=0 git credential fill |
-    grep -Fxq 'password=fixture-access-1' ||
-  fail "The manual plan did not receive the renewed project credential in a separate Git configuration."
+[[ $(shared_git_files) == "$before_credentials" && ! -s "$scratch/oauth-refreshes" ]] &&
+  ! printf 'url=https://%s/example/private.git\n\n' "$gitlab_host" |
+    GIT_CONFIG_GLOBAL="$check_config" GIT_TERMINAL_PROMPT=0 git credential fill >/dev/null 2>&1 ||
+  fail "The key check renewed or exposed an unrelated project credential."
 rm "$scratch/comparing"
 wait "$delayed_pid"
 grep -q '^302 ' "$scratch/delayed-response" && key_page_shows 'Repository up to date.' &&
-  [[ ! -d $(dirname "$check_config") && $(shared_git_files) == "$before_credentials" ]] ||
-  fail "The manual check failed, left its credentials behind or replaced the worker's Git files."
+  [[ $(shared_git_files) == "$before_credentials" ]] ||
+  fail "The manual check failed or replaced the worker's Git files."
 managed_db -c "DELETE FROM projects WHERE repo_id = 910"
-rm "$scratch/oauth-current-refresh" "$scratch/oauth-current-access" "$scratch/oauth-refreshes"
+rm -f "$scratch/oauth-current-refresh" "$scratch/oauth-current-access" "$scratch/oauth-refreshes"
 [[ $(http "$callback?code=user&state=$(new_oauth_state)") == 302 ]] ||
   fail "Could not restore the project owner's sign-in after checking renewal."
 
 for automation in 'Automatic deployments are off' 'Automatic deployments are enabled'; do
   for page in projects access; do
     echo "Checking the provider repository from $page. $automation."
+    compare_branch 'Repository up to date.' 'Key missing' 'SSH sign-in refused.'
+    previous_success=$(comparison)
+    touch "$scratch/temporary-source"
+    compare_branch 'Repository up to date.' 'Historical result.' 'Hostenv will retry at'
+    [[ $(managed_db -c 'SELECT retry_at > now() FROM provider_repository_check') == t ]] ||
+      fail "An anonymous repository outage did not schedule a new comparison."
+    rm "$scratch/temporary-source"
     compare_branch 'Repository up to date.' 'Key missing' 'SSH sign-in refused.'
     git_origin -c user.name=Fixture -c user.email=fixture@example.test commit --allow-empty -qm 'Advance only GitLab.'
     compare_branch 'GitLab is one commit ahead' 'Advance only GitLab.'
@@ -171,10 +181,17 @@ for automation in 'Automatic deployments are off' 'Automatic deployments are ena
         missing)
           git_origin branch -m main absent
           compare_branch 'Historical result.' 'GitLab has no branch with this name.'
+          [[ $(http --cookie "hostenv_session=$admin_session" http://localhost/ui/repository-access?branch) == 200 ]] &&
+            grep -Fq 'GitLab has no branch named main' "$scratch/response" ||
+            fail "The repository review did not identify the missing branch."
           git_origin branch -m absent main ;;
         lookup)
           touch "$scratch/preview-unavailable"
           compare_branch 'Historical result.' 'Could not look up the branch on GitLab.' 'Fixture unavailable [redacted] [redacted]'
+          [[ $(http --cookie "hostenv_session=$admin_session" http://localhost/ui/repository-access?branch) == 200 ]] &&
+            grep -Fq 'Fixture unavailable [redacted] [redacted]' "$scratch/response" &&
+            ! grep -Fqf "$scratch/preview-token" "$scratch/response" ||
+            fail "The review dropped the Git error or exposed a credential."
           rm "$scratch/preview-unavailable" ;;
         evaluation)
           echo 'invalid' > "$scratch/provider-origin/keys.json"
@@ -241,7 +258,7 @@ done
 # A preview that fetched the old configuration must leave the newer
 # observation intact, including an unsuccessful lookup.
 preview_finished() {
-  key_page_shows 'Authorise Hostenv' && ! grep -Fq 'Preparing preview' "$scratch/response"
+  key_page_shows 'id="key-setup"' && ! grep -Fq 'Preparing preview' "$scratch/response"
 }
 for newer in success failure; do
   touch "$scratch/pause-comparison"
@@ -349,6 +366,20 @@ BEGIN
   RAISE EXCEPTION 'Fixture rejected comparison update';
 END $$;
 SQL
+  touch "$scratch/old-hostenv"
+  git_origin -c user.name=Fixture -c user.email=fixture@example.test commit --allow-empty -qm 'Deploy with an older Hostenv pin.'
+  tip=$(git_origin rev-parse main)
+  queue_provider_deployment
+  wait_for branch_seen "$tip"
+  wait_for provider_queue_empty
+  for url in http://localhost/ui "$keys_url"; do
+    [[ $(http --cookie "hostenv_session=$admin_session" "$url") == 200 ]] &&
+      grep -Fq 'Repository up to date.' "$scratch/response" &&
+      grep -Fq 'The pinned Hostenv version lacks' "$scratch/response" &&
+      grep -Fq 'Historical result.' "$scratch/response" ||
+      fail "After deployment $url lost the key failure or showed the old branch comparison."
+  done
+  rm "$scratch/old-hostenv"
   for stage in start save confirm; do
     case $stage in
       start) condition='NEW.request <> OLD.request' ;;

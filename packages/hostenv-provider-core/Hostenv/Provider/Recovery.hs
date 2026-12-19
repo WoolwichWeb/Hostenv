@@ -2,7 +2,7 @@ module Hostenv.Provider.Recovery (recover) where
 
 import Control.Monad (foldM, forM, forM_, unless, void, when)
 import Control.Monad.Trans.Class (lift)
-import Control.Monad.Trans.Except (ExceptT(..), runExceptT, throwE)
+import Control.Monad.Trans.Except (ExceptT(..), runExceptT, throwE, withExceptT)
 import Data.Aeson ((.:), (.:?), (.!=))
 import Data.Aeson qualified as A
 import Data.Aeson.Key qualified as K
@@ -22,7 +22,7 @@ import Hostenv.Provider.Dns qualified as Dns
 import Hostenv.Provider.Generation qualified as Gen
 import Hostenv.Provider.MigrationHandoff (handoffSourceNode)
 import Hostenv.Provider.PlanTransition qualified as Transition
-import Hostenv.Provider.ProjectUpdates (Planning, io, pathIsLink, readBytes, run, PinBackend(..), initCandidate, prepareProvider)
+import Hostenv.Provider.ProjectUpdates (Planning, io, pathIsLink, readBytes, run, PinBackend(..), initCandidate, prepareProvider, localPins)
 import Hostenv.Provider.Reservations qualified as Reservations
 import Hostenv.Provider.UserLifecycle qualified as Users
 import System.Directory qualified as Dir
@@ -153,7 +153,7 @@ recover output ops check archive confirm unmanaged = do
             when (tack && not (null missing)) $ do
                 void (run directory "tack" ["update"])
                 void (run directory "git" ["add", "--force", "--", ".tack"])
-            void (prepareProvider (if tack then TackPins else NativePins) pure initial directory)
+            void $ withExceptT E.problemText (prepareProvider localPins (if tack then TackPins else NativePins) pure initial directory)
             raw <- readBytes (directory </> Gen.plan)
             resolved <- forM missing $ \file -> (file,) <$> readBytes (directory </> file)
             pure (raw,resolved)

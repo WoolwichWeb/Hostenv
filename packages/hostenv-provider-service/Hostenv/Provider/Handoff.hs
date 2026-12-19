@@ -23,6 +23,7 @@ module Hostenv.Provider.Handoff
   , resumeRestoredSource
   , continueHandoffCutover
   , continueHandoffRetirement
+  , MoveStatus(..)
   , sourceHandoffStatus
   ) where
 
@@ -62,7 +63,7 @@ import Hostenv.Provider.DB
   )
 import Hostenv.Provider.Gitlab (readGitlabConnections, restoreGitlabConnections)
 import qualified Hostenv.Provider.Operation as Core
-import Hostenv.Provider.Repo (providerContext, checkGitlabPinAccess, checkoutIdentity, connectRepository, ensureGitConfig, withCheckoutLock, writeGitCredentials, writePrivateFile)
+import Hostenv.Provider.Repo (providerContext, checkGitlabPinAccess, checkoutIdentity, connectRepository, ensureGitConfig, withCheckoutLock, writePrivateFile)
 import Hostenv.Provider.HandoffSnapshot (writeHandoffSnapshotTo)
 import Hostenv.Provider.HandoffCredentials (readHandoffCredentials)
 import qualified Hostenv.Provider.HostKeys as SSH
@@ -91,7 +92,7 @@ allowDroppedWebhookHosts cfg revision = withSourceCheckout cfg $ do
     (repo.url, repo.branch, revision)
   unless (changed == 1) $
     throwE ("There is no unpublished provider update for " <> revision <>
-      ". Copy the full commit ID from the deployment notice on Projects.")
+      ". Copy the full commit ID from the deployment notice on Deployments.")
 
 -- The webhook worker already holds the checkout lock.
 provisionQueuedHandoff
@@ -467,7 +468,7 @@ importHandoffCheckout cfg handoff reviewed = runExceptT $ do
   ExceptT (bindWebhookQueue cfg installation path)
   provider <- lift (providerContext cfg)
   ExceptT (Core.bindProvider provider)
-  lift (ensureGitConfig cfg >> writeGitCredentials cfg)
+  lift (ensureGitConfig cfg)
   ExceptT (checkHandoffDestination cfg handoff reviewed)
 
 destinationTarget :: AppConfig -> Text -> Text -> Handoff (SSH.Connection, Text)
@@ -978,7 +979,11 @@ saveDetail :: AppConfig -> Text -> Text -> IO ()
 saveDetail cfg handoff message = withDb cfg $ \conn ->
   void (execute conn "UPDATE provider_handoff_source SET operator_detail = ? WHERE handoff_id = ?" (message, handoff))
 
-sourceHandoffStatus :: AppConfig -> IO (Maybe Text)
+-- A normal handover needs no administrator action. Keep its progress
+-- separate from a stalled move, even when both pause deployments.
+data MoveStatus = Moving Text | Stalled Text | Finished Text
+
+sourceHandoffStatus :: AppConfig -> IO (Maybe MoveStatus)
 sourceHandoffStatus cfg = withDb cfg $ \conn -> do
   rows <- query_ conn "SELECT handoff_id, source_node, destination_node, reviewed_commit, phase, operator_detail, preparation_error, deadline <= clock_timestamp() FROM provider_handoff_source"
   destinationRows <- query_ conn
@@ -986,16 +991,20 @@ sourceHandoffStatus cfg = withDb cfg $ \conn -> do
     \FROM provider_handoff_destination WHERE owned"
   pure $ case rows of
     [(handoff, source, destination, reviewed, phase, detail, preparationError, expired)] ->
-      Just ("Moving the provider service from " <> source <> " to " <> destination <> ". Handoff ID " <> handoff <> ". Commit for the move " <> reviewed <> ". " <>
+      let state
+            | phase `elem` ["cancelled","transferred"] = Finished
+            | expired || not (T.null preparationError) = Stalled
+            | otherwise = Moving
+      in Just $ state ("Moving the provider service from " <> source <> " to " <> destination <> ". Handoff ID " <> handoff <> ". Commit for the move " <> reviewed <> ". " <>
         stage phase expired <> T.concat [" " <> message | message <- [detail, preparationError], not (T.null message)])
     _ -> case destinationRows of
       [(_, Just source, revision, True, _)] ->
-        Just ("Hostenv has moved the provider service and removed its account on " <> source <> ". Commit for the move " <> revision <> ".")
+        Just $ Finished ("Hostenv has moved the provider service and removed its account on " <> source <> ". Commit for the move " <> revision <> ".")
       [(_, Just source, revision, False, reason)] ->
-        Just ("This server is accepting GitLab notifications. Deployments will resume after Hostenv removes the old service account on " <>
+        Just $ (if T.null reason then Moving else Stalled) ("This server is accepting GitLab notifications. Deployments will resume after Hostenv removes the old service account on " <>
           source <> ". Commit for the move " <> revision <> "." <> if T.null reason then "" else " " <> reason)
       [(handoff, Nothing, revision, False, _)] ->
-        Just ("This server has taken over the provider service. Handoff ID " <> handoff <>
+        Just $ Moving ("This server has taken over the provider service. Handoff ID " <> handoff <>
           ". Commit for the move " <> revision <>
           ". Deployments are paused while the old server forwards its remaining GitLab notifications. Check Projects on the old server if forwarding stalls.")
       _ -> Nothing
