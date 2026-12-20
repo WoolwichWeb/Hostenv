@@ -18,7 +18,7 @@ import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..), uiPath)
 import qualified Hostenv.Provider.Events as E
 import Hostenv.Provider.HostKeys
 import Hostenv.Provider.Migration (ChangeState(..), KeyAdvice(..), Preview(..))
-import Hostenv.Provider.RepositoryCheck (RepositoryStatus(..), Problem(..), KeyState(..), currentKeys)
+import Hostenv.Provider.RepositoryCheck (RepositoryStatus(..), Problem(..), KeySource(ProposedPlan), KeyState(..), currentKeys)
 import Hostenv.Provider.UI.Layout (adminPage)
 import Hostenv.Provider.UI.Repository (RepositoryView(..), configurationAction, accessLink, repositoryPanel)
 
@@ -200,7 +200,11 @@ hostKeysPage cfg csrf sign message result identity change repository =
       | otherwise = "Hostenv can connect to " <> count (length connected)
           <> " of " <> count (length nodes) <> " servers."
           <> if null refused || outstanding > 0 then "" else " Sign-in refused. Check the deployment key."
-    -- Publication recovery and the current key list are independent.
+    -- Plan and publication errors can still need attention after a
+    -- comparison has established which servers need the key.
+    planFailed = case change of
+      KeySetup (KeyProblem ProposedPlan _) _ -> True
+      _ -> False
     publicationFailed = case change of
       ReadyToPublish _ _ (Just _) -> True
       SupersededPublication {} -> True
@@ -208,17 +212,16 @@ hostKeysPage cfg csrf sign message result identity change repository =
     checked = currentKeys repository
     missing = [conn.node | (conn, Missing) <- checked]
     duplicates = [conn.node | (conn, UnrestrictedDuplicate _) <- checked]
-    resolved = complete || any ((/= Missing) . snd) checked
+    -- reviewedKeyState has already cleared any advice the comparison resolved.
     useComparison = not (null checked) && case change of
-      _ | publicationFailed -> True
+      _ | planFailed || publicationFailed -> True
       Published {} -> True
       AwaitingPreview "" -> True
-      AwaitingPreview _ -> resolved
-      KeySetup {} -> resolved
       _ -> False
     -- A failed refresh cannot bring back instructions contradicted by
     -- the last successful comparison.
     needsRefresh = null checked && case (repository.lastCheckForInputs, change) of
+      _ | planFailed -> True
       (Just observed, ReadyToPublish review _ (Just _)) -> observed > review.prepared
       (Just _, SupersededPublication {}) -> True
       (Just _, AwaitingPreview "") -> True
@@ -265,12 +268,11 @@ hostKeysPage cfg csrf sign message result identity change repository =
     problem :: Maybe Text
     problem = case change of
       _ | publicationFailed -> Just "Check whether the deployment key was published."
-      _ | useComparison -> Nothing
       KeySetup (Restricted _) _ -> Just "Review the existing SSH restrictions."
       KeySetup (DuplicateKey _) _ -> Just "Review the unrestricted copy of the deployment key."
       KeySetup (Overridden _) _ -> Just "A server configuration still omits the deployment key."
-      KeySetup (KeyProblem (E.AccessRequired _ _)) _ -> Just "The deployment key preview needs repository access."
-      KeySetup (KeyProblem _) _ -> Just "Hostenv couldn’t prepare the deployment key change."
+      KeySetup (KeyProblem _ (E.AccessRequired _ _)) _ -> Just "The deployment key preview needs repository access."
+      KeySetup KeyProblem{} _ -> Just "Hostenv couldn’t prepare the deployment key change."
       AwaitingPreview err | not (T.null err) -> Just "Hostenv couldn’t prepare the deployment key change."
       _ -> Nothing
     issue :: Text -> Text -> Html () -> Html ()
@@ -334,6 +336,36 @@ hostKeysPage cfg csrf sign message result identity change repository =
             action "publish-deployment-key" (Just review.tree) $
               if useComparison || needsRefresh then "Retry reviewed publication" else "Commit and push deployment key"
           preview "Prepare again"
+        KeySetup (KeyProblem source failure) output -> do
+          let diagnostic = technical (output <> "\n" <> E.problemText failure)
+              summary :: Text -> Html ()
+              summary reason = p_ (toHtml (T.strip (T.takeWhile (/= '\n') reason)))
+          case failure of
+            E.AccessRequired target reason -> do
+              warning "The deployment key preview needs repository access" $ do
+                summary reason
+                accessLink cfg target "&servers"
+                diagnostic
+              when (source == ProposedPlan) $ do
+                p_ "After granting access, prepare the change again to check the deployment plan."
+                preview "Prepare again"
+            E.Failure E.SourcePin reason -> do
+              warning "Check the provider pins" $ do
+                summary reason
+                p_ "Check the affected repository and revision. Correct the pin or lock file before preparing the change again."
+                diagnostic
+              preview "Prepare again"
+            E.Failure E.RepositoryAccess reason -> do
+              warning "Hostenv couldn’t read a repository" $ do
+                summary reason
+                p_ "Try the preview again when the repository is available."
+                diagnostic
+              preview "Retry preview"
+            _ -> do
+              warning "Couldn’t prepare the deployment key change" $ do
+                summary (E.problemText failure)
+                diagnostic
+              preview "Prepare again"
         _ -> pure ()
       case change of
         _ | useComparison && not publishedKey -> do
@@ -350,7 +382,8 @@ hostKeysPage cfg csrf sign message result identity change repository =
               strong_ (toHtml (T.intercalate ", " missing))
               " only. Keep existing keys and their restrictions."
             manual
-          when (not publicationFailed && length missing == length checked) $ preview "Preview deployment key change"
+          when (not (planFailed || publicationFailed) && length missing == length checked) $
+            preview "Preview deployment key change"
           p_ $ a_ [href_ "#repository"] "See the key and connection status for each server"
         KeySetup (ManualSetup reason file) output -> do
           section_ [class_ "manual-setup alert"] $ do
@@ -385,34 +418,6 @@ hostKeysPage cfg csrf sign message result identity change repository =
             strong_ "Deployment access verified"
             "."
           technical (reason <> "\n" <> output)
-        KeySetup (KeyProblem failure) output -> do
-          let diagnostic = technical (output <> "\n" <> E.problemText failure)
-              summary :: Text -> Html ()
-              summary reason = p_ (toHtml (T.strip (T.takeWhile (/= '\n') reason)))
-          case failure of
-            E.AccessRequired target reason -> do
-              warning "The deployment key preview needs repository access" $ do
-                summary reason
-                accessLink cfg target "&servers"
-                diagnostic
-            E.Failure E.SourcePin reason -> do
-              warning "Check the provider pins" $ do
-                summary reason
-                p_ "Check the affected repository and revision. Correct the pin or lock file before preparing the change again."
-                diagnostic
-              preview "Prepare again"
-            E.Failure E.RepositoryAccess reason -> do
-              warning "Hostenv couldn’t read a repository" $ do
-                summary reason
-                p_ "Try the preview again when the repository is available."
-                diagnostic
-              preview "Retry preview"
-            _ -> do
-              warning "Couldn’t prepare the deployment key change" $ do
-                summary (E.problemText failure)
-                diagnostic
-              preview "Prepare again"
-          manual
         KeySetup (DuplicateKey names) output -> do
           warning "Review the unrestricted copy of the deployment key" $ do
             p_ (toHtml ("An unrestricted copy of this key can bypass the SSH options on " <> names <> ". Review both entries on GitLab."))
@@ -444,7 +449,8 @@ hostKeysPage cfg csrf sign message result identity change repository =
             "Hostenv couldn’t confirm the current deployment keys. "
             a_ [href_ "#repository"] "Check for updates"
             " before changing any keys."
-          showKey
+          if planFailed then manual else showKey
+        KeySetup KeyProblem{} _ -> manual
         AwaitingPreview err -> do
           unless (T.null err) $ warning "Couldn’t prepare the deployment key change" $ do
             p_ "Check the command output below. If GitLab was unavailable, try the preview again."
@@ -481,6 +487,7 @@ hostKeysPage cfg csrf sign message result identity change repository =
         "."
       ol_ $ do
         li_ $ case change of
+          _ | needsRefresh -> "After checking for updates, add the key only for servers where it is missing. Keep existing keys and their SSH restrictions."
           _ | useComparison && not (null missing) -> do
             "Find the key list for " >> toHtml (T.intercalate ", " missing) >> " in your provider configuration. Add this line between the square brackets."
             forM_ key $ \value -> code_ [class_ "key-line"] (toHtml ("\"" <> value <> "\""))
@@ -520,9 +527,9 @@ hostKeysPage cfg csrf sign message result identity change repository =
           "."
           code_ [class_ "command"] "nix run .#hostenv-provider -- plan && nix run .#hostenv-provider -- deploy"
           unless publishedKey "If you edited the configuration, commit and push it with the updated plan so the next deployment keeps the key."
-      unless publishedKey $ details_ $ do
+      unless (publishedKey || needsRefresh) $ details_ $ do
         summary_ "Which servers need the key?"
-        p_ (toHtml (T.intercalate ", " (if useComparison then missing else map (.connection.node) nodes)))
+        p_ (toHtml (T.intercalate ", " (if null checked then map (.connection.node) nodes else missing)))
       a_ [href_ "https://gitlab.com/woolwichweb/hostenv/-/blob/main/docs/provider-reference.md#a-plan-or-deployment-failed"] "What to check if deployment fails"
     serverName :: Server -> Text
     serverName server

@@ -1957,6 +1957,16 @@ manual_key_available() {
     grep -Fq "$(cut -d' ' -f1,2 "$managed_key.pub")" "$scratch/response" &&
     grep -Fq 'View manual setup instructions' "$scratch/response"
 }
+# A branch comparison repeats the provider check, but never generates or
+# verifies the proposed plan.
+touch "$scratch/old-hostenv"
+prepare_key && wait_for key_page_shows 'The pinned Hostenv version lacks' ||
+  fail "A missing provider key check did not block the preview."
+rm "$scratch/old-hostenv"
+[[ $(repository_post service access) == '302 '* ]] && key_page_shows 'Deployment key missing on node1.' &&
+  ! grep -Fq 'The pinned Hostenv version lacks' "$scratch/response" ||
+  fail "A successful provider check did not clear the earlier provider error."
+
 # Only an edit should need the project, and a missing grant must lead to
 # the relevant permission on the fetched branch, with Git's error retained.
 touch "$scratch/private-shop"
@@ -1966,14 +1976,48 @@ prepare_key && wait_for key_page_shows 'The deployment key preview needs reposit
   manual_key_available &&
   ! grep -Eq 'Retry preview|Commit and push deployment key' "$scratch/response" ||
   fail "The editable preview needs the access problem, permission link and manual setup."
-review=$(grep -oE '/ui/repository-access\?branch&amp;scope=[0-9a-f]{64}&amp;servers' "$scratch/response" | head -1 | sed 's/&amp;/\&/g')
+review_link=$(grep -oE '/ui/repository-access\?branch&amp;scope=[0-9a-f]{64}&amp;servers' "$scratch/response" | head -1)
+review=$(sed 's/&amp;/\&/g' <<< "$review_link")
 [[ -n "$review" && $(http --cookie "hostenv_session=$admin_session" "http://localhost$review") == 200 ]] &&
   grep -Fq 'Allow read access to acme__site' "$scratch/response" ||
   fail "The preview did not link to the affected project permission."
-rm "$scratch/private-shop"
+[[ $(repository_post service access) == '302 '* ]] && key_page_shows 'Deployment key missing on node1.' &&
+  grep -Fq 'git could not fetch' "$scratch/response" &&
+  grep -Fq 'Prepare again' "$scratch/response" && manual_key_available ||
+  fail "Checking the provider lost the project error or the option to prepare the change again."
+# A working connection to the deployed server says nothing about the next plan.
+rm "$scratch/ssh-auth-fails"
+[[ $(key_action "$admin_session" "$admin_csrf" check) == 200 ]] &&
+  grep -Fq 'Deployment access verified' "$scratch/response" &&
+  grep -Fq "$review_link" "$scratch/response" && grep -Fq 'Prepare again' "$scratch/response" ||
+  fail "Signing in to the current server lost the permission link or the option to retry the plan."
+touch "$scratch/ssh-auth-fails"
+
+jq --arg key "$(cut -d' ' -f1,2 "$managed_key.pub")" '
+  .nodes.node1.provider.deployPublicKeys = ["restrict " + $key] |
+  .nodes.node2.provider.deployPublicKeys = []' \
+  "$scratch/provider-origin/generated/plan.json" > "$scratch/access-plan"
+[[ $(repository_post service projects) == '302 '* ]] && key_page_shows 'Deployment key missing on node2.' &&
+  grep -Fq 'node1</strong> · Key configured with restrictions' "$scratch/response" &&
+  grep -Fq 'Find the key list for node2 in your provider configuration.' "$scratch/response" &&
+  ! grep -Fq 'Open <code>flake.nix</code>' "$scratch/response" &&
+  grep -Fq "$review_link" "$scratch/response" && grep -Fq 'Prepare again' "$scratch/response" ||
+  fail "A partial correction must keep plan recovery available and limit manual edits to node2."
+touch "$scratch/preview-unavailable"
+[[ $(repository_post service access) == '302 '* ]] && key_page_shows 'Could not look up the branch on GitLab.' &&
+  grep -Fq 'Hostenv couldn’t confirm the current deployment keys.' "$scratch/response" &&
+  ! grep -Eq 'Which servers need the key|Find the key list for|Open <code>flake.nix</code>' "$scratch/response" &&
+  grep -Fq "$review_link" "$scratch/response" && grep -Fq 'Prepare again' "$scratch/response" ||
+  fail "A failed comparison must keep plan recovery available without recommending edits to unconfirmed servers."
+rm "$scratch/preview-unavailable"
+[[ $(repository_post service access) == '302 '* ]] && key_page_shows 'Find the key list for node2' &&
+  grep -Fq "$review_link" "$scratch/response" ||
+  fail "A fresh comparison did not restore the instructions for the missing key on node2."
+rm "$scratch/access-plan" "$scratch/private-shop"
 touch "$scratch/temporary-source"
 prepare_key && wait_for key_page_shows 'Retry preview' &&
   grep -Fq 'HTTP error 503' "$scratch/response" &&
+  ! grep -Fq 'The deployment key preview needs repository access' "$scratch/response" &&
   manual_key_available &&
   ! grep -Fq 'Commit and push deployment key' "$scratch/response" ||
   fail "A temporary repository failure needs the cause, retry action and manual setup."
@@ -1989,6 +2033,15 @@ prepare_key && wait_for key_page_shows 'The pinned Hostenv version lacks' &&
   grep -Fq 'Prepare again' "$scratch/response" && manual_key_available ||
   fail "A missing key check needs the pin update advice, a new preview and manual setup."
 rm "$scratch/old-deployment-flake"
+[[ $(repository_post service access) == '302 '* ]] && key_page_shows 'Deployment key missing on node1.' &&
+  grep -Fq 'The pinned Hostenv version lacks' "$scratch/response" ||
+  fail "Checking the provider dismissed the failed check of the proposed deployment."
+jq --arg key "$(cut -d' ' -f1,2 "$managed_key.pub")" '.nodes[].provider.deployPublicKeys = [$key]' \
+  "$scratch/provider-origin/generated/plan.json" > "$scratch/access-plan"
+[[ $(repository_post service access) == '302 '* ]] && key_page_shows 'GitLab already has the key for every server.' &&
+  ! grep -Fq 'The pinned Hostenv version lacks' "$scratch/response" ||
+  fail "The preview error remained after every server listed the key."
+rm "$scratch/access-plan"
 for omission in omit-plan-key omit-deployment-key; do
   touch "$scratch/$omission"
   prepare_key && wait_for key_page_shows 'The deployment key is missing from the server configuration for node1' &&

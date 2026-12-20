@@ -408,9 +408,17 @@ overrides before offering the change for review. If the key is missing,
 compare `provider.deployPublicKeys` with the affected server’s key list in
 `generated/plan.json` and check its server configuration.
 
-If the preview fails, follow the recovery action shown with the error.
+If the preview needs access to a project, select **Review repository access**.
+After granting access, select **Prepare again** on **Servers** to retry
+the plan. Signing in to the running servers does not clear a plan error.
+Select **Check for updates** to see which servers still need the key.
+The error stays visible until you retry the preview or the comparison
+confirms that every server lists the key.
+
 You can also select **Copy public key** and **View manual setup instructions**
-to prepare the change on your workstation.
+to prepare the change on your workstation. If the comparison fails, repeat
+**Check for updates** before editing any keys. Add the key only for the
+servers where it is missing and keep any existing SSH restrictions.
 
 Open **Deployments** for the deployment result.
 If a check fails, Hostenv labels the last successful comparison

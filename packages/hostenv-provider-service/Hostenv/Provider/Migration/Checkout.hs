@@ -195,7 +195,7 @@ data KeyAdvice
   | DuplicateKey Text
   | ManualSetup Text (Maybe FilePath)
   | Overridden Text
-  | KeyProblem Core.Problem
+  | KeyProblem KeySource Core.Problem
 
 generatePlan :: Core.Provider -> FilePath -> Work (Either Core.Problem D.Plan)
 generatePlan provider candidate = do
@@ -213,10 +213,11 @@ generatePlan provider candidate = do
 prepareKey :: AppConfig -> Core.Provider -> FilePath -> Text -> ExceptT KeyAdvice Work ()
 prepareKey cfg provider candidate key = do
   let flake = candidate </> "flake.nix"
-      evaluate :: ExceptT Core.Problem IO [ServerKey] -> ExceptT KeyAdvice Work [ServerKey]
-      evaluate action = do
+      evaluate :: KeySource -> ExceptT KeyAdvice Work [ServerKey]
+      evaluate source = do
         lift (logStep "Checking the deployment key on each server in the configuration.")
-        entries <- lift (io (runExceptT action)) >>= either (throwE . KeyProblem) pure
+        result <- lift (io (runExceptT (checkDeploymentKeys cfg source candidate key)))
+        entries <- either (throwE . KeyProblem source) pure result
         let duplicates = [entry.node | entry <- entries, UnrestrictedDuplicate _ <- [entry.state]]
             restricted = [entry.node | entry <- entries, RestrictedKey _ <- [entry.state]]
         unless (null duplicates) (throwE (DuplicateKey (names duplicates)))
@@ -225,7 +226,7 @@ prepareKey cfg provider candidate key = do
       names = T.intercalate ", "
       missing :: [ServerKey] -> [Text]
       missing entries = [entry.node | entry <- entries, entry.state == Missing]
-  before <- evaluate (checkDeploymentKeys (ProviderSettings cfg) candidate key)
+  before <- evaluate ProviderSettings
   when (null (missing before)) (throwE (AlreadyConfigured (names (map (.node) before))))
   symbolic <- lift (io (pathIsSymbolicLink flake))
   when symbolic (throwE (ManualSetup "flake.nix is a symbolic link." Nothing))
@@ -237,8 +238,8 @@ prepareKey cfg provider candidate key = do
       lift $ do
         io (TIO.writeFile flake source)
         gitLogged candidate ["add", "--", "flake.nix"]
-      plan <- lift (generatePlan provider candidate) >>= either (throwE . KeyProblem) pure
-      after <- evaluate (checkDeploymentKeys ProposedPlan candidate key)
+      plan <- lift (generatePlan provider candidate) >>= either (throwE . KeyProblem ProposedPlan) pure
+      after <- evaluate ProposedPlan
       let expected = Set.fromList (map (.node) before <> map K.toText (KM.keys plan.machines) <> map (.node) after)
           configured = Set.fromList [entry.node | entry <- after, entry.state == Configured]
           omitted = Set.toAscList (Set.difference expected configured)

@@ -30,7 +30,9 @@ import Hostenv.Provider.Util (serviceFailure)
 import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..))
 import Hostenv.Provider.DB (withDb)
 import Hostenv.Provider.HostKeys (DeploymentIdentity(..), deploymentIdentity)
-import Hostenv.Provider.RepositoryCheck (Comparison(..), RepositoryStatus(..), Result(..), correctsKeys, repositoryStatus, reserveComparison)
+import Hostenv.Provider.RepositoryCheck
+  ( Comparison(..), KeySource(..), KeyState(Missing), ServerKey(..), RepositoryStatus(..)
+  , Result(..), correctsKeys, repositoryStatus, reserveComparison )
 import Hostenv.Provider.Migration.Checkout (Change(..), Preview(..), KeyAdvice(..), changeDescription, prepareCheckout, publishCheckout)
 import Hostenv.Provider.Repo (withCheckoutLock, withQueueChanges)
 
@@ -74,14 +76,15 @@ forgetAdvice cfg = withDb cfg $ \conn -> do
   let repo = cfg.appRepository
   void $ execute conn "DELETE FROM provider_key_advice WHERE provider_url = ? AND branch = ?" (repo.url, repo.branch)
 
--- A successful sign-in resolves setup advice, never a publication failure.
+-- Sign-in confirms access to the running servers. It cannot resolve a
+-- failure to prepare or publish the next deployment plan.
 clearSetupError :: AppConfig -> ReviewedChange -> IO ()
 clearSetupError cfg (ReviewedChange state) = modifyMVar_ state $ \current ->
   case current of
     AwaitingPreview _ -> pure (AwaitingPreview "")
     KeySetup ManualSetup{} _ -> forgetAdvice cfg >> pure (AwaitingPreview "")
     KeySetup (Overridden _) _ -> pure (AwaitingPreview "")
-    KeySetup (KeyProblem _) _ -> pure (AwaitingPreview "")
+    KeySetup (KeyProblem ProviderSettings _) _ -> pure (AwaitingPreview "")
     _ -> pure current
 
 -- The worker can confirm a correction in a different process. Reconcile
@@ -105,7 +108,11 @@ reviewedKeyState cfg (ReviewedChange state) identity = modifyMVar state $ \curre
         KeySetup (AlreadyConfigured _) _ -> AwaitingPreview ""
         KeySetup (Restricted _) _ -> AwaitingPreview ""
         KeySetup (DuplicateKey _) _ -> AwaitingPreview ""
-        KeySetup (KeyProblem _) _ -> AwaitingPreview ""
+        -- Comparing the branch repeats the provider check. It cannot
+        -- resolve a plan failure while any server still needs the key.
+        KeySetup (KeyProblem ProviderSettings _) _ -> AwaitingPreview ""
+        KeySetup (KeyProblem ProposedPlan _) _
+          | any ((== Missing) . (.state)) keys -> change
         _ | not (correctsKeys keys) -> change
         KeySetup {} -> AwaitingPreview ""
         AwaitingPreview _ -> AwaitingPreview ""

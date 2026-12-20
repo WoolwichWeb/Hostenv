@@ -428,7 +428,7 @@ compareBranch cfg mode original tmp (tip, observed) = do
         let relative = makeRelative root candidate
         when (isAbsolute relative) $ throwE "Check flakeRoot. It points outside the fetched repository."
         pure candidate
-      withExceptT sourceIssue (checkDeploymentKeys (ProviderSettings cfg) candidate key)
+      withExceptT sourceIssue (checkDeploymentKeys cfg ProviderSettings candidate key)
   pure branch{keys=keys}
 
 -- Review the same fetched revision. Repeat the lookup on submission so a
@@ -447,12 +447,13 @@ reviewBranch cfg action = ExceptT $ withSystemTempDirectory "hostenv-review" $ \
 
 -- Only the initial check needs to prepare provider inputs. The generated
 -- flake already has its sources and uses the proposed plan's keys unchanged.
-data KeySource = ProviderSettings AppConfig | ProposedPlan
+data KeySource = ProviderSettings | ProposedPlan
+  deriving (Eq)
 
-checkDeploymentKeys :: KeySource -> FilePath -> Text -> ExceptT E.Problem IO [ServerKey]
-checkDeploymentKeys source candidate key = do
+checkDeploymentKeys :: AppConfig -> KeySource -> FilePath -> Text -> ExceptT E.Problem IO [ServerKey]
+checkDeploymentKeys cfg source candidate key = do
   flake <- case source of
-    ProviderSettings cfg -> fetchKeys cfg candidate >> pure "."
+    ProviderSettings -> fetchKeys cfg candidate >> pure "."
     ProposedPlan -> pure "./generated"
   withCandidate candidate [] $ \directory -> withExceptT (E.Failure E.Validation) $ do
     let explain why
