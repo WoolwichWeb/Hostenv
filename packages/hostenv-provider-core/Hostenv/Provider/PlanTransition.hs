@@ -9,8 +9,6 @@
 module Hostenv.Provider.PlanTransition
     ( Ops (..)
     , DnsObservations (..)
-    , planConnectionNodes
-    , planDeployUser
     , planSystemTargetNodes
     , validatePlanTransition
     ) where
@@ -28,7 +26,7 @@ import Data.Maybe (fromMaybe, isNothing, mapMaybe)
 import Data.Set qualified as S
 import Data.Text (Text)
 import Data.Text qualified as T
-import Hostenv.Provider.DeployVerification (NodeConnection, nodeConnectionFor)
+import Hostenv.Provider.DeployVerification (NodeConnection, PlanConnections, connectionDomain, connectionUser, nodeConnectionFor, readConnections)
 import Hostenv.Provider.Dns qualified as Dns
 import Hostenv.Provider.EnvironmentState qualified as EnvironmentState
 import Hostenv.Provider.MigrationHandoff qualified as MigrationHandoff
@@ -60,10 +58,6 @@ queryPlanSafetyCnames name = do
             Left err -> Left (Dns.renderLookupFailure err)
             Right answers -> Right answers
 
-planDeployUser :: KM.KeyMap A.Value -> Text
-planDeployUser plan =
-    fromMaybe "deploy" (lookupText (K.fromString "deployUser") plan)
-
 planSystemTargetNodes :: KM.KeyMap A.Value -> Maybe Text -> [Text]
 planSystemTargetNodes plan mNode =
     let nodeNames =
@@ -74,13 +68,6 @@ planSystemTargetNodes plan mNode =
      in case mNode of
             Nothing -> nodeNames
             Just nodeName -> filter (== nodeName) nodeNames
-
-planConnectionNodes :: KM.KeyMap A.Value -> [Text]
-planConnectionNodes plan =
-    maybe
-        []
-        (map K.toText . KM.keys)
-        (lookupObj (K.fromString "nodeConnections") plan)
 
 planNodeStatus :: KM.KeyMap A.Value -> Text -> Text
 planNodeStatus plan nodeName =
@@ -95,18 +82,13 @@ planEnvironmentHostnames :: D.Plan -> [Text]
 planEnvironmentHostnames plan =
     mapMaybe (\env -> lookupObj "hostenv" env >>= lookupText "hostname") (KM.elems plan.environments)
 
-requireHostname :: Text -> KM.KeyMap A.Value -> ExceptT Text IO Text
-requireHostname source plan =
-    maybe (throwE ("Check hostenvHostname in " <> source <> ". It must be a string.")) pure (lookupText "hostenvHostname" plan)
-
 data DnsObservations = DnsObservations
     { destinations :: M.Map Text [Text]
     , retiredRecords :: [(Text, Text)]
     }
 
-validatePlanDnsSafety :: Maybe D.Plan -> Reservations.Reservations -> D.Plan -> ExceptT Text IO DnsObservations
-validatePlanDnsSafety previousPlan reservations newPlan = do
-    hostenvHostname <- requireHostname "the generated plan" newPlan.settings
+validatePlanDnsSafety :: Text -> Maybe D.Plan -> Reservations.Reservations -> D.Plan -> ExceptT Text IO DnsObservations
+validatePlanDnsSafety hostenvHostname previousPlan reservations newPlan = do
     let inventory = S.fromList (map Dns.normalizeName (serverNames newPlan))
         suffix = "." <> Dns.normalizeName hostenvHostname
         names = S.fromList . map Dns.normalizeName . planEnvironmentHostnames
@@ -160,16 +142,9 @@ validatePlanDnsSafety previousPlan reservations newPlan = do
         , retiredRecords = [(host, target) | (host, target, _) <- outside, S.member host retired]
         }
 
-validatePendingMigrationHandoffs ::
-    Ops ->
-    KM.KeyMap A.Value ->
-    [Text] ->
-    ExceptT Text IO ()
-validatePendingMigrationHandoffs ops plan inventoryNodes = do
-    hostenvHostname <- requireHostname "the generated plan" plan
-    let deployUser = planDeployUser plan
-    let resolveConnection = nodeConnectionFor plan hostenvHostname
-    let lifecycleOps = ops.makeUserLifecycleOps deployUser resolveConnection
+validatePendingMigrationHandoffs :: Ops -> PlanConnections -> [Text] -> ExceptT Text IO ()
+validatePendingMigrationHandoffs ops connections inventoryNodes = do
+    let lifecycleOps = ops.makeUserLifecycleOps (connectionUser connections) (nodeConnectionFor connections)
     handoffResults <-
         liftIO $ forM inventoryNodes $
             UserLifecycle.readNodeMigrationHandoffs lifecycleOps
@@ -204,6 +179,7 @@ validatePendingMigrationHandoffs ops plan inventoryNodes = do
 
 validatePlanTransition :: Ops -> Maybe D.Plan -> Reservations.Reservations -> D.Plan -> ExceptT Text IO DnsObservations
 validatePlanTransition ops previousPlan reservations newPlan = do
+    connections <- either throwE pure (readConnections "the generated plan" newPlan.settings)
     let newNodes = serverNames newPlan
         removedNodes = maybe [] (\old -> serverNames old \\ newNodes) previousPlan
 
@@ -301,10 +277,8 @@ validatePlanTransition ops previousPlan reservations newPlan = do
 
             unless (null removedNodes) $ do
                 let managedIdentityState = KM.union (Reservations.toObject reservations) (A.Object <$> oldPlan.environments)
-                let deployUser = planDeployUser oldPlan.settings
-                oldHostname <- requireHostname "the selected plan" oldPlan.settings
-                let resolveOldConnection = nodeConnectionFor oldPlan.settings oldHostname
-                let lifecycleOps = ops.makeUserLifecycleOps deployUser resolveOldConnection
+                old <- either throwE pure (readConnections "the selected plan" oldPlan.settings)
+                let lifecycleOps = ops.makeUserLifecycleOps (connectionUser old) (nodeConnectionFor old)
                 forM_ removedNodes $ \nodeName ->
                     validateRemovedNode
                         nodeName
@@ -315,8 +289,8 @@ validatePlanTransition ops previousPlan reservations newPlan = do
 
     -- A new fleet may have DNS records before any server accepts SSH.
     when (not (null removedNodes)) $
-        validatePendingMigrationHandoffs ops newPlan.settings newNodes
+        validatePendingMigrationHandoffs ops connections newNodes
 
     if isNothing previousPlan || not (null removedNodes)
-        then validatePlanDnsSafety previousPlan reservations newPlan
+        then validatePlanDnsSafety (connectionDomain connections) previousPlan reservations newPlan
         else pure (DnsObservations M.empty [])

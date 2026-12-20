@@ -227,6 +227,19 @@ let
   providerNixosSystem = args@{ nixpkgs, ... }:
     nixpkgs.lib.nixosSystem (providerNixosSystemArgs args);
 
+  providerNodes = settings:
+    lib.mapAttrs (node: _: providerNixosSystem (settings // { inherit node; })) settings.config.nodes;
+
+  deploymentKeysFor = plan: nodes:
+    assert lib.assertMsg (builtins.isAttrs (plan.environments or null))
+      "The environment list is missing from generated/plan.json. Regenerate the provider plan and check the keys again.";
+    {
+      inherit (plan) hostenvHostname deployUser nodeConnections;
+      nodes = lib.mapAttrs (_: machine: {
+        provider.deployPublicKeys = machine.config.provider.deployPublicKeys;
+      }) nodes;
+    };
+
   providerDeployOutputs =
     { inputs
     , environmentInputs ? inputs
@@ -252,13 +265,9 @@ let
       forEachSystem = nixpkgs.lib.genAttrs (if builtins.isList systems then systems else import systems);
       pkgs = forEachSystem (system: import nixpkgs { inherit system; });
 
-      nixosSystem = node: providerNixosSystem {
-        inherit config node nixpkgs pkgs inputs nodesPath secretsFile secretsPath sopsSecretKeys nodeSystems nodeModules;
+      nodes = providerNodes {
+        inherit config nixpkgs pkgs inputs nodesPath secretsFile secretsPath sopsSecretKeys nodeSystems nodeModules;
       };
-
-      nodes = builtins.mapAttrs
-        (node: _: nixosSystem node)
-        config.nodes;
 
       environments = forEachSystem (system: builtins.mapAttrs
         (name: environment: pkgs.${system}.buildEnv {
@@ -276,6 +285,9 @@ let
     in
     {
       inherit inputs config environmentsWith;
+
+      # Check the proposed keys on the same systems that deploy-rs will use.
+      lib.provider.deploymentKeys = deploymentKeysFor config nodes;
 
       apps = forEachSystem (system: {
         deploy-rs = deploy-rs.apps.${system}.deploy-rs;
@@ -637,17 +649,8 @@ in
         inherit (inputs) nixpkgs;
         systems = lib.unique (builtins.attrValues settings.nodeSystems);
         pkgs = lib.genAttrs systems (system: import nixpkgs { inherit system; });
-        server = node: _:
-          let
-            machine = providerNixosSystem (settings // { inherit nixpkgs pkgs node; });
-          in { provider.deployPublicKeys = machine.config.provider.deployPublicKeys; };
-      in
-      assert lib.assertMsg (builtins.isAttrs (plan.environments or null))
-        "The environment list is missing from generated/plan.json. Regenerate the provider plan and check the keys again.";
-      {
-        inherit (plan) hostenvHostname deployUser nodeConnections;
-        nodes = lib.mapAttrs server plan.nodes;
-      };
+        nodes = providerNodes (settings // { inherit nixpkgs pkgs; });
+      in deploymentKeysFor plan nodes;
     nixosModules = providerNixosModules;
     nixosSystemArgs = providerNixosSystemArgs;
     nixosSystem = providerNixosSystem;

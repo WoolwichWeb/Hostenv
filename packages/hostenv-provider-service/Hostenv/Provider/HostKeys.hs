@@ -155,15 +155,12 @@ proposalConnections plan = connectionsFor Nothing plan.machines plan.settings
 
 connectionsFor :: Maybe D.Targets -> A.Object -> A.Object -> Parser [Connection]
 connectionsFor targets nodes o = do
-  hostname <- o A..: "hostenvHostname"
-  user <- o A..:? "deployUser" A..!= "deploy"
-  connections <- o A..:? "nodeConnections" A..!= KM.empty
+  connections <- Verify.parseConnections o
   let inventory = sort (map K.toText (KM.keys nodes))
-      required request = D.inspectionNodes request inventory (map K.toText (KM.keys connections))
+      required request = D.inspectionNodes request inventory (Verify.connectionNodes connections)
   forM (maybe inventory required targets) $ \name -> do
-    conn <- maybe (pure (Verify.defaultNodeConnection hostname name)) (Verify.parseNodeConnection hostname name)
-      (KM.lookup (K.fromText name) connections)
-    pure (Connection name (user <> "@" <> conn.hostname) conn.sshOpts)
+    let conn = Verify.nodeConnectionFor connections name
+    pure (Connection name (Verify.connectionUser connections <> "@" <> conn.hostname) conn.sshOpts)
 
 -- Save the exact connections that need approval while the proposed worktree
 -- is available. The SSH page can review them without checking out the plan.

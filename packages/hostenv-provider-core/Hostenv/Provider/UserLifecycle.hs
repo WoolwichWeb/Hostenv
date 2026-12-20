@@ -33,6 +33,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Hostenv.Provider.EnvironmentState qualified as EnvironmentState
 import Hostenv.Provider.MigrationHandoff qualified as MigrationHandoff
+import Hostenv.Provider.Shell (shellEscape)
 import System.Exit (ExitCode (..))
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Except (ExceptT, throwE, runExceptT)
@@ -51,12 +52,6 @@ data ObservationFailure = ObservationFailure
     , observationExitStatus :: Int
     , observationReason :: Text
     }
-
-shellEscape :: Text -> Text
-shellEscape value =
-    if T.null value
-        then "''"
-        else "'" <> T.replace "'" "'\\''" value <> "'"
 
 readNodeUsers ::
     Ops ->

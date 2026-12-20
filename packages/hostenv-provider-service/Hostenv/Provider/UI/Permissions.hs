@@ -130,7 +130,7 @@ approvalImpact db = do
   allowed <- repositoryChangesAllowed db
   rows <- query_ db
     "WITH jobs AS (SELECT waiting_for_access AS access, waiting_for_host_key AS ssh, waiting_for_cleanup AS paused FROM webhook_events \
-    \UNION ALL SELECT retry_at='infinity' AND status='Review repository access', pending_ssh IS NOT NULL, waiting_for_cleanup FROM provider_branch_deployment) \
+    \UNION ALL SELECT retry_at='infinity' AND access_scope IS NOT NULL, pending_ssh IS NOT NULL, waiting_for_cleanup FROM provider_branch_deployment) \
     \SELECT EXISTS(SELECT FROM provider_queue_state WHERE state='open'), EXISTS(SELECT FROM jobs WHERE paused), \
     \count(*) FILTER (WHERE access AND NOT ssh), count(*) FILTER (WHERE ssh) FROM jobs"
   pure $ case rows of

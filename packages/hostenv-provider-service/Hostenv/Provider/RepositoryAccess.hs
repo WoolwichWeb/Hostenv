@@ -1,7 +1,7 @@
 {-# LANGUAGE OverloadedRecordDot, OverloadedStrings, NoFieldSelectors, PackageImports #-}
 
 module Hostenv.Provider.RepositoryAccess
-  ( SourceFailure(..), Review(..), Entry(..), Grant(..), Submission(..), review, summary, submit, label, identifier, scope
+  ( Review(..), Entry(..), Grant(..), Submission(..), review, summary, submit, label, identifier, scope
   , approveNewProject, registrationUpdate, deliveryUpdate, prepareSources, claimRetry, retryDue, retryMigration, fetchSources, fetchKeys, updateSources, migrateSources, migrationPins
   ) where
 
@@ -462,7 +462,7 @@ resume cfg db = do
   void $ execute db "UPDATE repository_permissions SET retry_at=NULL WHERE provider_url=? AND problem IS NULL AND retry_at IS NOT NULL" (Only cfg.appRepository.url)
   void $ execute db "UPDATE provider_handoff_destination SET retirement_retry_at=NULL WHERE restored AND owned AND NOT retired" ()
   void $ execute db "UPDATE webhook_events SET available_at=now(),waiting_for_access=false WHERE waiting_for_access AND available_at='infinity'" ()
-  void $ execute db "UPDATE provider_branch_deployment SET retry_at=now() WHERE retry_at='infinity' AND status='Review repository access'" ()
+  void $ execute db "UPDATE provider_branch_deployment SET retry_at=now() WHERE retry_at='infinity' AND access_scope IS NOT NULL" ()
 
 data Retry = Approval Text Text Text Text | Permission Text Text Text Text
 
@@ -541,9 +541,11 @@ type Download = ExceptT (SourceFailure,Text) IO
 
 resolve :: AppConfig -> [Pin] -> [Pin] -> Download [(Pin,Maybe Text)]
 resolve cfg inventoryPins pins = fmap concat $ forM (M.toList (repositories pins)) $ \(repo,uses) -> do
-  let context use (temporary,reason) =
+  let need Provider = "Hostenv needs to read " <> address repo
+      need (Project name) = name <> " needs " <> address repo
+      context use (temporary,reason) =
         (if temporary then Temporary else NeedsPermission (scope repo use),
-         label use <> " needs " <> address repo <> ". " <> reason)
+         need use <> ".\n" <> reason)
   grants <- liftIO $ withDb cfg $ \db -> traverse (\use -> permission cfg db repo use (maybe "" address (ownerOf inventoryPins use))) (M.keys uses)
   let accounts = nub [g.connection | Just g <- grants]
   when (length accounts > 1) $ throwE (NeedsPermission "","Cannot share the download of " <> address repo <> " between " <>
@@ -551,7 +553,7 @@ resolve cfg inventoryPins pins = fmap concat $ forM (M.toList (repositories pins
   case [(use,refs) | ((use,refs),Nothing) <- zip (M.toList uses) grants] of
     missing@((use,_):_) | host repo /= "file:" -> do
       let recovery msg | fst (classify msg) = context use (True,"The repository service is temporarily unavailable.\n" <> msg)
-                       | elem (host repo) cfg.appGitlabHosts = context use (False,"Access required. Review repository access.\n" <> msg)
+                       | elem (host repo) cfg.appGitlabHosts = context use (False,"Review repository access.\n" <> msg)
                        | otherwise = (IncorrectPin,"Hostenv cannot sign in to " <> host repo <> ". Check that " <> path repo <> " is public.\n" <> msg)
       withExceptT recovery (probePublic cfg repo (concatMap snd missing))
     _ -> pure ()
@@ -616,7 +618,7 @@ prepareWith cfg remember pins = do
     throwE failure
 
 sourceProblem :: (SourceFailure,Text) -> E.Problem
-sourceProblem (Temporary,msg) = E.Failure E.Planning msg
+sourceProblem (Temporary,msg) = E.Failure E.RepositoryAccess msg
 sourceProblem (NeedsPermission target,msg) = E.AccessRequired target msg
 sourceProblem (IncorrectPin,msg) = E.Failure E.SourcePin msg
 
@@ -628,8 +630,8 @@ prepareSources cfg directory = do
   pins <- withExceptT (E.Failure E.SourcePin) (readInventory directory)
   withExceptT sourceProblem (preparePins cfg pins)
 
-fetchKeys :: AppConfig -> FilePath -> Download ()
-fetchKeys cfg directory = do
+fetchKeys :: AppConfig -> FilePath -> ExceptT E.Problem IO ()
+fetchKeys cfg directory = withExceptT sourceProblem $ do
   pins <- withExceptT (\why -> (IncorrectPin,why)) (readInventory directory)
   preparePins cfg [pin{uses=S.singleton Provider} | pin <- pins, S.member Provider pin.uses]
 

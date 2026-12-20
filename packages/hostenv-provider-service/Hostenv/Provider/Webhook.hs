@@ -36,7 +36,7 @@ import Hostenv.Provider.DB (WebhookIntake(..), enqueueProjectPush, enqueueProvid
 import Hostenv.Provider.Handoff (recoverExpiredHandoff)
 import qualified Hostenv.Provider.Decision as D
 import Hostenv.Provider.RepositoryCheck (CheckedBranch(..), retryChecks)
-import Hostenv.Provider.Publication (FleetOutcome(..), checkProviderBranch, releaseProposal, runFleetDeployment, runHandoffCutover, runHandoffRetirement, runPublication)
+import Hostenv.Provider.Publication (FleetOutcome(..), webhookErrorText, checkProviderBranch, releaseProposal, runFleetDeployment, runHandoffCutover, runHandoffRetirement, runPublication)
 import Hostenv.Provider.Repo (tryWithCheckoutLock)
 import Hostenv.Provider.Http (ErrorResponse(..), errorWithBody)
 import Hostenv.Provider.WebhookHost (updateOneWebhook)
@@ -46,7 +46,6 @@ import Hostenv.Provider.Service
   , DeployResult(..)
   , WebhookConfig(..)
   , WebhookError(..)
-  , WebhookResult(..)
   , externalRunnerStatus
   , verifyGitHubSignature
   , verifyGitLabToken
@@ -342,14 +341,14 @@ runProjectIteration cfg = do
           (eventId, generation, describeProject <> " is being prepared or deployed.")
         outcome <- trySynchronous $ do
           if not pending && onlyPublishedPushes
-            then pure (Right (Just (WebhookResult D.PublishOnly [] [] True)))
+            then pure (Right (Just D.PublishOnly))
             else runPublication cfg cfg.appRepository eventId generation input reportScope report
         case outcome of
           Right (Right Nothing) -> do
             logOperator ("A newer push for " <> projectName <> " will replace the project update that has yet to reach the provider branch.")
             finish
-          Right (Right (Just success)) | success.webhookOk -> do
-            status $ case success.webhookTargets of
+          Right (Right (Just targets)) -> do
+            status $ case targets of
               D.PublishOnly | not pending && onlyPublishedPushes -> " push already handled by Hostenv."
                  | otherwise -> " was added to the provider repository."
               _ -> " deployment succeeded."
@@ -407,31 +406,21 @@ runProjectIteration cfg = do
 failureDetails :: Either SomeException (Either WebhookError a) -> Text
 failureDetails = \case
   Left err -> serviceFailure err
-  Right (Left (WebhookCommandError err)) -> commandErrorText err
-  Right (Left (WebhookPlanError msg)) -> msg
-  Right (Left (WebhookNeedsAccess _ msg)) -> msg
-  Right (Left (WebhookPinError msg)) -> msg
-  Right (Left (WebhookProjectUnavailable msg)) -> msg
-  Right (Left (WebhookExternalRunnerRequired msg)) -> msg
-  Right (Left (WebhookMoveConfirmation node)) -> "Confirm the move to " <> node <> " on Deployments."
-  Right (Left (WebhookHandoffStarted msg)) -> msg
-  Right (Left (WebhookPaused _ msg)) -> msg
-  Right (Left (WebhookWaitingForHostKeys _)) -> "Review the pending SSH host keys before retrying."
+  Right (Left err) -> webhookErrorText err
   Right (Right _) -> "See the node deployment results above."
 
 logNodeDeployment :: Text -> DeployResult -> IO ()
 logNodeDeployment project deploy =
   logOperator $
-    "Deployment command for " <> project <> " on " <> deploy.deployNode <> deploymentOutcome deploy
+    "Deployment command for " <> project <> " on " <> deploymentOutcome deploy
 
 deploymentDetails :: DeployResult -> Text
 deploymentDetails deploy =
-  "Deployment target " <> deploy.deployNode <> deploymentOutcome deploy
+  "Deployment target " <> deploymentOutcome deploy
 
 deploymentOutcome :: DeployResult -> Text
-deploymentOutcome deploy
-  | deploy.deploySuccess = " succeeded."
-  | otherwise = " failed.\n" <> T.strip (deploy.deployStdout <> "\n" <> deploy.deployStderr)
+deploymentOutcome (DeploySucceeded node) = node <> " succeeded."
+deploymentOutcome (DeployFailed node details) = node <> " failed.\n" <> T.strip details
 
 logOperator :: Text -> IO ()
 logOperator message = BS.hPut stderr (TE.encodeUtf8 ("Provider webhook. " <> message <> "\n"))

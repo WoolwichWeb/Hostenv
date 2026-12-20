@@ -268,25 +268,29 @@ ownerState settings = do
 tcpListening :: ProcessID -> Int -> IO Bool
 tcpListening pid destination = do
   ipv4 <- B8.readFile ("/proc/" ++ show pid ++ "/net/tcp")
-  if any (listensAt ["0100007F", "00000000"]) (B8.lines ipv4) then
+  if any (ipv4Listening destination) (B8.lines ipv4) then
     pure True
   else do
     -- An IPv6 socket table may be unavailable when IPv6 is disabled.
     ipv6 <- B8.readFile ("/proc/" ++ show pid ++ "/net/tcp6")
       `catch` \(err :: IOException) ->
         if isDoesNotExistError err then pure B8.empty else ioError err
-    pure (any (listensAt ["00000000000000000000000000000000"]) (B8.lines ipv6))
-  where
-    listensAt addresses row =
-      case B8.words row of
-        _ : local : _ : state : _
-          | state == "0A" ->
-              let (address, encodedPort) = B8.break (== ':') local
-              in address `elem` addresses &&
-                 (case readHex (B8.unpack (B8.drop 1 encodedPort)) of
-                    [(number, "")] -> number == destination
-                    _ -> False)
-        _ -> False
+    pure (any (listensAt ["00000000000000000000000000000000"] destination) (B8.lines ipv6))
+
+ipv4Listening :: Int -> B8.ByteString -> Bool
+ipv4Listening = listensAt ["0100007F", "00000000"]
+
+-- Both kernel tables use the same columns and hexadecimal port numbers.
+listensAt :: [B8.ByteString] -> Int -> B8.ByteString -> Bool
+listensAt addresses destination row =
+  case B8.words row of
+    _ : local : _ : "0A" : _ ->
+      let (address, encodedPort) = B8.break (== ':') local
+      in address `elem` addresses &&
+         (case readHex (B8.unpack (B8.drop 1 encodedPort)) of
+            [(number, "")] -> number == destination
+            _ -> False)
+    _ -> False
 
 -- | Enter the owner's namespaces once systemd considers it ready and its
 -- TCP listener is open. Otherwise return a reason to keep waiting.
@@ -422,19 +426,6 @@ startProxy settings descriptors = do
     signalProcess sigTERM child
     invalid ("cannot pin the endpoint proxy: " ++ displayException err)
   pure (child, childFd)
-
--- | Check whether an IPv4 listener is present on loopback or all addresses.
-ipv4Listening :: Int -> B8.ByteString -> Bool
-ipv4Listening destination row =
-  case B8.words row of
-    _ : local : _ : state : _
-      | state == "0A" ->
-          let (address, encodedPort) = B8.break (== ':') local
-          in address `elem` ["0100007F", "00000000"] &&
-             (case readHex (B8.unpack (B8.drop 1 encodedPort)) of
-                [(number, "")] -> number == destination
-                _ -> False)
-    _ -> False
 
 -- | Confirm that the helper entered the owning service's private namespaces,
 -- then wait for an IPv4-reachable TCP listener and supervise the forwarder.

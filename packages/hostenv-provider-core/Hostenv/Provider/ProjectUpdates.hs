@@ -4,8 +4,8 @@ module Hostenv.Provider.ProjectUpdates
     , UpdateRequest (..)
     , UpdateResult (..)
     , withPlanLock
-    , readPinBackend
-    , planProvider, prepareProvider, initCandidate
+    , readPinBackend, readTackProjects
+    , planProvider, prepareProvider, initCandidate, withCandidate
     , Planning, run, nix, io, readBytes, readCheckoutFiles, replaceFile, writePublishedFile
     , pathIsLink, tackArtifacts, artifactChanges, snapshot
     , updateProjects
@@ -516,10 +516,17 @@ initCandidate checkout directory original = do
     _ <- run directory "git" ["add", "--force", "--", "."]
     pure ()
 
+-- Nix normally omits Git submodules. Evaluate the same tracked files,
+-- including pinned submodule contents, for planning and read-only checks.
+withCandidate :: FilePath -> [(FilePath, Maybe BL.ByteString)] -> (FilePath -> Updating a) -> Updating a
+withCandidate checkout original action = ExceptT $
+    withSystemTempDirectory "hostenv-plan" $ \directory -> runExceptT $ do
+        checked (initCandidate checkout directory original)
+        action directory
+
 planProvider :: PinBackend -> Ops -> IO (Either E.Problem D.Targets)
 planProvider backend ops =
-    withSystemTempDirectory "hostenv-plan" $ \directory -> runExceptT $ do
-        checked (initCandidate ops.checkout directory ops.startingFiles)
+    runExceptT $ withCandidate ops.checkout ops.startingFiles $ \directory -> do
         paths <- prepareProvider ops.updatePins backend ops.formatPlan ops.startingFiles directory
         checked (ops.finish directory paths)
         pure D.PublishOnly
@@ -581,24 +588,25 @@ readPinBackend checkout = runExceptT $ checked $ do
         "tack" -> pure TackPins
         _ -> throwE ("Unknown provider pin backend '" <> backend <> "'. Check lib.provider.pinBackend in the provider flake. Use 'native' for flake inputs or 'tack' for Tack pins.")
 
+readTackProjects :: FilePath -> Planning A.Object
+readTackProjects directory = do
+    metadata <- nix directory ["eval", "--json", "--no-update-lock-file", "--no-write-lock-file", ".#lib.provider.tackProjects"]
+    either (throwE . ("Could not read the provider's Tack project group. " <>) . T.pack) pure $
+        A.eitherDecodeStrict' (TE.encodeUtf8 metadata)
+
 data UpdateResult = UpdateResult
     { targets :: D.Targets, acceptedProjects :: [Text], rejectedProjects :: [Text] }
 
 updateProjects :: PinBackend -> Ops -> UpdateRequest -> IO (Either E.Problem UpdateResult)
-updateProjects backend ops request =
-    withSystemTempDirectory "hostenv-project-updates" $ \directory -> runExceptT $ do
-        let original = ops.startingFiles
-        checked $ do
-            when (any (\path -> isNothing (lookup path original >>= id)) trialFiles) $
-                throwE "Prepare a plan with the current project revisions before running plan --update-projects. The project pins and generated state and lock files are needed to retain previous revisions."
-            initCandidate ops.checkout directory original
-
+updateProjects backend ops request = runExceptT $ do
+    let original = ops.startingFiles
+    checked $ when (any (\path -> isNothing (lookup path original >>= id)) trialFiles) $
+        throwE "Prepare a plan with the current project revisions before running plan --update-projects. The project pins and generated state and lock files are needed to retain previous revisions."
+    withCandidate ops.checkout original $ \directory -> do
         forM_ webhookProject $ \input -> case backend of
             TackPins -> do
-                metadata <- checked (nix directory ["eval", "--json", "--no-update-lock-file", ".#lib.provider.tackProjects"])
-                projects <- either (throwE . E.Failure E.Validation . ("Could not read the provider's Tack project group. " <>) . T.pack) pure $
-                    A.eitherDecodeStrict' (TE.encodeUtf8 metadata)
-                unless (KM.member (K.fromText input) (projects :: A.Object)) $
+                projects <- checked (readTackProjects directory)
+                unless (KM.member (K.fromText input) projects) $
                     throwE (E.Unavailable ("Project " <> input <> " is missing from the Tack projects group. Restore the pin before sending another webhook."))
             NativePins -> do
                 -- An edited flake can have a stale lock. Ask Nix for the current

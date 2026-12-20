@@ -21,8 +21,9 @@ import Hostenv.Provider.Config (AppConfig(..))
 import Hostenv.Provider.DB (ensureSchema, reserveHandoffDestination, withDb)
 import Hostenv.Provider.Handoff (takeOverHandoff, tokenHash)
 import qualified Hostenv.Provider.HostKeys as SSH
+import Hostenv.Provider.Operation (validNodeName)
 import Hostenv.Provider.Repo (withCheckoutLock, writePrivateFile)
-import Hostenv.Provider.Util (databaseConnectionFailure, validNodeName)
+import Hostenv.Provider.Util (databaseConnectionFailure)
 
 data Reservation = Reservation Text Text Text Text
 

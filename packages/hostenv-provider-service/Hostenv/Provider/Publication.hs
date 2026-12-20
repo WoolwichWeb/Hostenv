@@ -11,6 +11,7 @@ module Hostenv.Provider.Publication
   , checkHandoffCutover
   , runHandoffRetirement
   , prepareRegistration
+  , webhookErrorText
   , queueRegistration
   , recentProgress
   , publicationStatus
@@ -52,7 +53,7 @@ import Hostenv.Provider.Repo (providerContext)
 import qualified Hostenv.Provider.RepositoryAccess as Access
 import Hostenv.Provider.Service
   ( CommandError(..), CommandOutput(..), DeployResult(..)
-  , WebhookConfig(..), WebhookError(..), WebhookResult(..), cleanupStatus, recoveryStatus, deploymentScope
+  , WebhookConfig(..), WebhookError(..), cleanupStatus, recoveryStatus, deploymentScope
   )
 
 type Publication = ExceptT WebhookError IO
@@ -422,19 +423,20 @@ savePublication conn repo eventId generation base proposal targets = do
 
 prepareRegistration :: AppConfig -> ProviderRepository -> Text -> (AppConfig -> ExceptT Text IO D.Targets) -> ExceptT Text IO (Text, Text, D.Targets)
 prepareRegistration cfg repo input action =
-  withExceptT describe $
+  withExceptT webhookErrorText $
     prepareUpdate cfg repo ("Register provider project " <> input <> ".") (withExceptT WebhookPlanError . action)
-  where
-    describe (WebhookCommandError failure) = commandErrorText failure
-    describe (WebhookPlanError message) = message
-    describe (WebhookNeedsAccess _ message) = message
-    describe (WebhookPinError message) = message
-    describe (WebhookProjectUnavailable message) = message
-    describe (WebhookExternalRunnerRequired message) = message
-    describe (WebhookPaused _ message) = message
-    describe (WebhookMoveConfirmation node) = "Confirm the move to " <> node <> " on Deployments."
-    describe (WebhookHandoffStarted message) = message
-    describe (WebhookWaitingForHostKeys _) = "Review the pending SSH host keys before retrying."
+
+webhookErrorText :: WebhookError -> Text
+webhookErrorText (WebhookCommandError failure) = commandErrorText failure
+webhookErrorText (WebhookPlanError message) = message
+webhookErrorText (WebhookNeedsAccess _ message) = message
+webhookErrorText (WebhookPinError message) = message
+webhookErrorText (WebhookProjectUnavailable message) = message
+webhookErrorText (WebhookExternalRunnerRequired message) = message
+webhookErrorText (WebhookPaused _ message) = message
+webhookErrorText (WebhookMoveConfirmation node) = "Confirm the move to " <> node <> " on Deployments."
+webhookErrorText (WebhookHandoffStarted message) = message
+webhookErrorText (WebhookWaitingForHostKeys _) = "Review the pending SSH host keys before retrying."
 
 -- Queue publication after webhook setup. Keep any project pushes already
 -- queued so they can deploy once the registration is published.
@@ -457,7 +459,7 @@ publicationStatus cfg = withDb cfg $ \conn -> do
     _ -> Nothing
 
 -- Returning Nothing retires an unpublished proposal and leaves the newer delivery queued.
-runPublication :: AppConfig -> ProviderRepository -> Int64 -> Int64 -> Text -> (Text -> IO ()) -> (DeployResult -> IO ()) -> IO (Either WebhookError (Maybe WebhookResult))
+runPublication :: AppConfig -> ProviderRepository -> Int64 -> Int64 -> Text -> (Text -> IO ()) -> (DeployResult -> IO ()) -> IO (Either WebhookError (Maybe D.Targets))
 runPublication cfg repo eventId generation input reportScope report = runExceptT $ do
   checkCheckout cfg repo
   pending <- lift $ withDb cfg $ \conn ->
@@ -581,13 +583,13 @@ runPublication cfg repo eventId generation input reportScope report = runExceptT
       result <- executeRequest (ProjectRevision eventId generation revision) cfg cfg provider requested request `catchE` \failure -> do
         case failure of
           WebhookPlanError details -> do
-            lift (report (DeployResult input False "" details))
+            lift (report (DeployFailed input details))
             unless (request == D.PublishOnly) $ do
               keys <- withExceptT WebhookPlanError (ExceptT (projectHostKeysToApprove cfg request))
               forM_ keys (throwE . WebhookWaitingForHostKeys)
           _ -> pure ()
         throwE failure
-      let deployments = [DeployResult node True (profile <> " confirmed") "" |
-            E.TargetConfirmed (E.Target node profile) <- result.events]
-      lift (mapM_ report deployments)
-      pure (WebhookResult result.targets (D.nodes result.targets) deployments True)
+      forM_ result.events $ \event -> case event of
+        E.TargetConfirmed (E.Target node _) -> lift (report (DeploySucceeded node))
+        _ -> pure ()
+      pure result.targets

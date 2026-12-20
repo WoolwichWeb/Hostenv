@@ -46,6 +46,15 @@ blocked_input() {
     grep -Fq "fixture/${1:-shop-data}" "$scratch/response" ||
     fail "The worker did not offer the newly discovered input for the shop."
 }
+# Under strace, checking a dependency and deploying the provider revision
+# can each take most of the time allowed by wait_for.
+downloaded_revision() {
+  [[ -f $scratch/data-reads ]] && grep -Fxq "$(printf '%040d' "$1")" "$scratch/data-reads"
+}
+wait_for_input_delivery() {
+  wait_for downloaded_revision "$1"
+  wait_for queue_empty
+}
 change_input 10 20 museum-data
 blocked_input museum-data
 full_review='http://localhost/ui/repository-access?branch&all'
@@ -69,13 +78,10 @@ blocked_input
 [[ $(review --data "csrf=csrf&version=$version&use=$choice") == 409 ]] ||
   fail "A later delivery reused the approval form for a superseded push."
 permission_action use
-wait_for queue_empty
-grep -Fxq "$(printf '%040d' 21)" "$scratch/data-reads" ||
-  fail "The worker did not download the reviewed data revision."
+wait_for_input_delivery 21
 change_input 12 22
-wait_for queue_empty
-grep -Fxq "$(printf '%040d' 22)" "$scratch/data-reads" &&
-  [[ $(db -c 'SELECT consumer_id FROM repository_permissions WHERE repo_id=724') == 709 ]] ||
+wait_for_input_delivery 22
+[[ $(db -c 'SELECT consumer_id FROM repository_permissions WHERE repo_id=724') == 709 ]] ||
   fail "The new data revision did not reuse the shop's approval."
 permission_action remove
 : > "$scratch/data-reads"
@@ -83,7 +89,7 @@ token_delivery 202 "$address" db-token
 blocked_input
 [[ ! -s $scratch/data-reads ]] || fail "The worker used a cached input after permission was withdrawn."
 permission_action use
-wait_for queue_empty
+wait_for_input_delivery 22
 touch "$scratch/replace-data"
 : > "$scratch/data-reads"
 token_delivery 202 "$address" db-token
@@ -91,7 +97,7 @@ blocked_input
 [[ ! -s $scratch/data-reads ]] || fail "The replacement inherited the former data repository's approval."
 permission_action remove
 permission_action use
-wait_for queue_empty
+wait_for_input_delivery 22
 [[ $(db -c 'SELECT consumer_id FROM repository_permissions WHERE repo_id=725') == 709 ]] ||
   fail "The replacement did not get its own approval."
 # The museum already has access to a different repository. Keeping
@@ -107,9 +113,8 @@ blocked_input museum-data
 ! grep -Fxq "$(printf '%040d' 23)" "$scratch/data-reads" ||
   fail "The shop used the museum's approval."
 permission_action use
-wait_for queue_empty
-grep -Fxq "$(printf '%040d' 23)" "$scratch/data-reads" &&
-  [[ $(db -c 'SELECT count(DISTINCT consumer_id) FROM repository_permissions WHERE repo_id=726') == 2 ]] ||
+wait_for_input_delivery 23
+[[ $(db -c 'SELECT count(DISTINCT consumer_id) FROM repository_permissions WHERE repo_id=726') == 2 ]] ||
   fail "The shop and museum should have separate approvals."
 jq '.rev=("a"*40)' "$scratch/valid-contents" > "$scratch/lock-content"
 token_delivery 202 "$address" db-token

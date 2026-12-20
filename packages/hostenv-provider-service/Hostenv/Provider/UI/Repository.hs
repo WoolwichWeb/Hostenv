@@ -2,7 +2,7 @@
 {-# LANGUAGE OverloadedRecordDot #-}
 {-# LANGUAGE OverloadedStrings #-}
 
-module Hostenv.Provider.UI.Repository (RepositoryView(..), configurationAction, repositoryPanel) where
+module Hostenv.Provider.UI.Repository (RepositoryView(..), configurationAction, accessLink, repositoryPanel) where
 
 import Control.Monad (forM_, unless, when)
 import Data.Maybe (isJust)
@@ -21,11 +21,14 @@ configurationAction :: AppConfig -> Bool -> Text -> Text -> Html ()
 configurationAction cfg servers target reason = do
   div_ $ do
     h3_ "Server configuration check blocked"
-    p_ (toHtml (T.replace "Provider configuration needs " "Hostenv needs to read " $
-      T.replace " Access required. Review repository access." "" (T.takeWhile (/= '\n') reason)))
+    p_ (toHtml (T.strip (T.takeWhile (/= '\n') reason)))
     p_ "This check does not require server sign-in."
+  accessLink cfg target (if servers then "&check&servers" else "&check")
+
+accessLink :: AppConfig -> Text -> Text -> Html ()
+accessLink cfg target returnTo = do
   let query | T.null target = ""
-            | otherwise = "&scope=" <> target <> "&check" <> if servers then "&servers" else ""
+            | otherwise = "&scope=" <> target <> returnTo
   a_ [href_ (uiPath cfg ("/repository-access?branch" <> query))] "Review repository access"
 
 data RepositoryView = ProjectOverview | ServerOverview | CheckResult (Maybe Text)

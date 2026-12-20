@@ -17,7 +17,7 @@ import System.IO (hClose, openTempFile)
 
 import Hostenv.Provider.Service
 import Hostenv.Provider.Fingerprint
-import Hostenv.Provider.Migration.DeploymentKey (addDeploymentKey, deploymentKeyOptions)
+import Hostenv.Provider.Migration.DeploymentKey (KeyState(..), addDeploymentKey, keyState)
 
 assert :: Bool -> String -> IO ()
 assert cond msg = unless cond $ do
@@ -40,17 +40,26 @@ testKeySource :: IO ()
 testKeySource = do
   let key = "ssh-ed25519 fixture"
       options = "restrict,command=\"run  \\\"ssh-ed25519 fixture\\\"\""
-  assert (deploymentKeyOptions key (options <> " " <> key <> " user") == Just options)
+      restricted = options <> " " <> key <> " user"
+  assert (keyState key [restricted] == RestrictedKey [options])
     "preserve quoted spaces and escaped quotes in the configured key restrictions"
-  assert (all ((== Nothing) . deploymentKeyOptions key)
-    ["# " <> key, "ssh-ed25519 other " <> key, key])
-    "ignore commented entries, comments on other keys and keys with no restrictions"
+  assert (keyState key [restricted,key] == UnrestrictedDuplicate [options])
+    "an unrestricted copy defeats the restrictions on the other entry"
+  assert (keyState key ["# " <> key, "ssh-ed25519 other " <> key] == Missing)
+    "ignore commented entries and comments on other keys"
+  assert (keyState key [key <> " user"] == Configured)
+    "recognise the public key even when its comment differs"
   let preview expr = addDeploymentKey "ssh-ed25519 fixture" $
         "{ outputs = { self }: let pins = import ./.tack; in pins.hostenv.lib.provider.mkTackProvider " <>
         "{ modules = [{ provider.deployPublicKeys = " <> expr <> "; }]; }; }"
       manual path expr = case preview expr of
         Left (_, actual) -> actual == path
         Right _ -> False
+  assert (preview "[ \"restrict ssh-ed25519 fixture\" ]" == Right Nothing)
+    "never add an unrestricted copy of a key with SSH options"
+  assert (case preview "[ \"# ssh-ed25519 fixture\" ]" of
+      Right (Just _) -> True
+      _ -> False) "a comment cannot authorise a key or prevent a real entry"
   assert (manual (Just "ssh/keys.nix") "import ./ssh/keys.nix")
     "show the imported key list relative to the provider flake without editing it"
   assert (all (manual Nothing)

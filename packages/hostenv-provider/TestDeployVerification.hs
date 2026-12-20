@@ -104,7 +104,8 @@ testUnit = do
     let legacyConnPlan =
             asObject $
                 A.object
-                    [ "nodeConnections"
+                    [ "hostenvHostname" .= ("hosting.test" :: Text)
+                    , "nodeConnections"
                         .= A.object
                             [ "node-a"
                                 .= A.object
@@ -113,7 +114,25 @@ testUnit = do
                                     ]
                             ]
                     ]
-    let legacyConn = nodeConnectionFor legacyConnPlan "hosting.test" "node-a"
+    connections <- either (fail . T.unpack) pure (readConnections "test plan" legacyConnPlan)
+    let legacyConn = nodeConnectionFor connections "node-a"
+    assert (connectionUser connections == "deploy" && nodeConnectionFor connections "node-b" == NodeConnection "node-b.hosting.test" [])
+        "use the default user and address only when the settings are absent"
+    let invalid field value = case readConnections "test plan" (KM.insert field value legacyConnPlan) of
+            Left err -> T.isInfixOf "test plan" err
+            Right _ -> False
+    assert (all (invalid "deployUser") [A.Null, A.String " ", A.Bool False]
+        && all (invalid "nodeConnections") [A.Null, A.String "invalid", A.object ["node-b" .= A.Null]]
+        && invalid "hostenvHostname" (A.String ""))
+        "malformed SSH settings must stop the operation before it selects a default target"
+    let broken field value = case readConnections "test plan" (KM.insert "nodeConnections"
+            (A.object ["node-b" .= A.object [field .= value]]) legacyConnPlan) of
+            Left err -> T.isInfixOf "node-b" err && T.isInfixOf "nodeConnections" err
+            Right _ -> False
+    assert (all (broken "sshOpts") [A.Null, A.String "-p 2222", A.toJSON [1 :: Int]]
+        && all (broken "hostname") [A.Null, A.String " ", A.Bool False])
+        "report the server with invalid SSH options or hostname even before it is selected"
+
 
     assert
         (legacyConn.hostname == "bastion.example.test")
@@ -130,7 +149,8 @@ testUnit = do
     let oldConnPlan =
             asObject $
                 A.object
-                    [ "nodeConnections"
+                    [ "hostenvHostname" .= ("hosting.test" :: Text)
+                    , "nodeConnections"
                         .= A.object
                             [ "node-a"
                                 .= A.object
@@ -141,7 +161,8 @@ testUnit = do
                             ]
                     ]
 
-    let oldConn = nodeConnectionFor oldConnPlan "hosting.test" "node-a"
+    oldConnections <- either (fail . T.unpack) pure (readConnections "test plan" oldConnPlan)
+    let oldConn = nodeConnectionFor oldConnections "node-a"
 
     assert
         (oldConn.hostname == "bastion.example.test")

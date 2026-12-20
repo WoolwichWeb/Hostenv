@@ -28,8 +28,8 @@ renderProjectPin name url = T.unlines
   ]
   where quote = TE.decodeUtf8 . BL.toStrict . A.encode
 
-ensureProjectPin :: Updates.UpdatePins -> FilePath -> Text -> Text -> Text -> Text -> Maybe Text -> A.Object -> Updates.Planning ()
-ensureProjectPin update workDir name host cloneUrl projectPath branch projects = ensure
+ensureProjectPin :: Updates.UpdatePins -> FilePath -> Text -> Text -> Text -> Text -> Maybe Text -> Updates.Planning ()
+ensureProjectPin update workDir name host cloneUrl projectPath branch = ensure
   where
     manifest = workDir </> ".tack/pins.toml"
     lock = workDir </> ".tack/pins.lock.json"
@@ -62,6 +62,7 @@ ensureProjectPin update workDir name host cloneUrl projectPath branch projects =
     ensure = do
       selected <- maybe (throwE "Enter the branch containing the project's .hostenv directory. GitLab did not supply a default branch.")
         pure branch
+      projects <- Updates.readTackProjects workDir
       newPin <- case KM.lookup key projects of
         Just (A.Object project)
           | sameRepository project -> do

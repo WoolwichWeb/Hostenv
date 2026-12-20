@@ -17,14 +17,10 @@ import Control.Applicative ((<|>))
 import Control.Monad (forM_, unless, when)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Except (ExceptT(..), runExceptT, throwE)
-import qualified Data.Aeson as A
-import qualified Data.Aeson.Key as K
-import qualified Data.Aeson.KeyMap as KM
 import Data.Int (Int64)
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
-import qualified Data.Text.Encoding as TE
 import Database.PostgreSQL.Simple.Types (PGArray(..))
 import Database.PostgreSQL.Simple (Connection, Only (..), (:.) (..), execute, query, withTransaction)
 
@@ -32,13 +28,12 @@ import qualified Hostenv.Provider.Operation as Core
 import qualified Hostenv.Provider.Sources as Sources
 import qualified Hostenv.Provider.RepositoryAccess as Access
 import qualified Hostenv.Provider.Decision as D
-import Hostenv.Provider.Command (commandErrorText, runCommand)
 import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..), appWorkDir)
 import Hostenv.Provider.DB (ProjectRow(..), SessionInfo(..), User(..), enqueueProviderPush, withDb)
 import Hostenv.Provider.Gitlab (GitlabHook(..), GitlabProject(..), ensureGitlabWebhook, fetchGitlabProject, fetchGitlabProjectByPath, userGitlabConnection)
 import Hostenv.Provider.Publication (prepareRegistration, queueRegistration, releaseProposal)
 import Hostenv.Provider.Repo (providerContext, withQueueChanges)
-import Hostenv.Provider.Service (CommandOutput(..), CommandSpec(..), projectIdentityForPin)
+import Hostenv.Provider.Service (projectIdentityForPin)
 import Hostenv.Provider.Util (randomToken, sanitizeName, splitNamespace)
 import Hostenv.Provider.Webhook (loadPlan)
 import Hostenv.Provider.WebhookHost (rememberWebhookAddress)
@@ -69,11 +64,10 @@ addProjectFlow cfg sess repoId orgInput projectInput branchInput approval = with
                     branch = branchInput >>= nonempty . T.strip
                     planRegistration candidate = do
                       forM_ approval $ \version -> Access.approveNewProject cfg sess version input host repo
-                      projects <- ExceptT (loadTackProjects candidate)
                       context <- lift (providerContext cfg)
                       update <- Access.registrationUpdate cfg sess input
                       let provider = Core.withSources (Access.prepareSources cfg) update context
-                          registration = Core.Registration input host repo.glProjectHttpUrl repo.glProjectPath (branch <|> repo.glDefaultBranch) projects
+                          registration = Core.Registration input host repo.glProjectHttpUrl repo.glProjectPath (branch <|> repo.glDefaultBranch)
                       result <- lift (Core.proposal provider (appWorkDir candidate) registration)
                       either throwE (pure . (.targets)) (Core.describe result)
                 registerProject cfg conn userIdVal host token repo org proj input (Just planRegistration)
@@ -86,14 +80,6 @@ data PinnedProject = PinnedProject
   { pinName :: Text
   , pinGitlabRepository :: Maybe (Text, Text)
   }
-
-loadTackProjects :: AppConfig -> IO (Either Text A.Object)
-loadTackProjects cfg = runExceptT $ do
-  Access.fetchSources cfg (appWorkDir cfg)
-  output <- ExceptT $ fmap (either (Left . commandErrorText) (Right . outStdout)) $
-    runCommand cfg (CommandSpec "nix" ["eval", "--json", "--no-update-lock-file", ".#lib.provider.tackProjects"] (appWorkDir cfg))
-  either (throwE . ("Could not read the provider's Tack project group. " <>) . T.pack) pure $
-    A.eitherDecodeStrict' (TE.encodeUtf8 output)
 
 loadPinnedProjects :: AppConfig -> IO (Either Text [PinnedProject])
 loadPinnedProjects cfg = runExceptT $ do

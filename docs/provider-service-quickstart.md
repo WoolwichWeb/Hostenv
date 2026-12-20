@@ -196,10 +196,14 @@ Choose either of these tasks under **Server sign-in** to begin.
   or generates a key during setup. If you see **View deployment key**,
   check whether the servers already list it. If the configuration check
   is blocked, review access to the server settings first. To add a
-  generated key, select **Preview deployment key change**. Check the
-  branch and the changes to both the configuration and the plan before
-  selecting **Commit and push deployment key**. If the branch changes,
-  select **Prepare again** and review the new preview.
+  generated key, select **Preview deployment key change**. Hostenv checks
+  each server’s settings before editing the key list. If it can make the
+  edit, it generates a deployment plan and checks the keys again.
+  If a repository blocks the preview, select **Review repository access**.
+  Check the repository and its use before granting access, then repeat
+  the preview. Review the branch, configuration and plan before selecting
+  **Commit and push deployment key**. If the branch changes, select
+  **Prepare again** and review the new preview.
 - **Verify server identities.** Select a server. On its trusted console,
   run the command shown for the preferred host key. Paste the fingerprint
   or the full output line and select **Verify fingerprint**. Only approve

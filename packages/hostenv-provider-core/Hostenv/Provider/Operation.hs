@@ -54,6 +54,7 @@ import Hostenv.Provider.DnsTransition (
     collectDnsItems,
     isHostenvManagedDnsItem,
  )
+import Hostenv.Provider.Shell (shellEscape)
 import Hostenv.Provider.SigningTarget (deployProfilePathInstallableAt)
 import Hostenv.Provider.TlsReadiness qualified as TlsReadiness
 import Hostenv.Provider.UserLifecycle qualified as UserLifecycle
@@ -875,12 +876,6 @@ locked checkout action = ExceptT $ StateT $ \initial -> do
         Right (Right value) -> value
 
 -- -------- Deploy wrapper --------
-shellEscape :: Text -> Text
-shellEscape t =
-    if T.null t
-        then "''"
-        else "'" <> T.replace "'" "'\\''" t <> "'"
-
 pickTag :: Text -> Text -> Text
 pickTag base body =
     let go n =
@@ -1575,7 +1570,8 @@ cutoverProviderHandoff output checkout handoff tokenOverride zoneOverride verify
     ExceptT (checkReviewedHandoffCheckout checkout handoff.revision)
     raw <- lift (BL.readFile (checkout FP.</> Gen.plan))
     plan <- either (throwE . ("Could not read generated/plan.json for the move. " <>) . T.pack) pure (A.eitherDecode raw)
-    namespace <- maybe (throwE "The plan is missing the provider hostname. Set provider.hostenvHostname in the provider configuration and generate the plan again.") pure (lookupText "hostenvHostname" plan)
+    connections <- either throwE pure (Verify.readConnections "generated/plan.json" plan)
+    let namespace = Verify.connectionDomain connections
     envs <- maybe (throwE "The plan for the move lists no environments. Check the service project's configuration and generate the plan again.") pure (lookupObj "environments" plan)
     (environment, verification) <- case KM.lookup (K.fromText handoff.profile) envs of
         Just value@(A.Object definition) -> case A.fromJSON value of
@@ -1584,7 +1580,7 @@ cutoverProviderHandoff output checkout handoff tokenOverride zoneOverride verify
                 pure (entry, spec)
             _ -> missing
         _ -> missing
-    let destination = mkSshTarget (PlanTransition.planDeployUser plan) (nodeConnectionFor plan namespace handoff.destination)
+    let destination = mkSshTarget (Verify.connectionUser connections) (nodeConnectionFor connections handoff.destination)
         target = destination { targetSshOpts = ["-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no", "-o", "ConnectTimeout=5"] <> destination.targetSshOpts }
         action = "cd \"$HOME\" && " <> T.unwords (map shellEscape ["exec", "hostenv-provider-handoff", "--check-handoff-owner", handoff.handoffId, handoff.revision])
         command = T.unwords (map shellEscape ["sudo", "-n", "-H", "-u", handoff.profile, "--", "bash", "-lc", action])
@@ -1763,10 +1759,9 @@ deploySystems deployment access request intent task = do
                     [ "eval", "--no-update-lock-file", "--no-write-lock-file", "--raw"
                     , generatedFlake <> "#deploy.nodes", "--apply", "nodes: builtins.seq nodes \"\""
                     ] Sh.empty) >>= failedCommand
-            hostenvHostname <- case lookupText (K.fromString "hostenvHostname") plan of
-                    Nothing -> stop Validation ("Check hostenvHostname in " <> planPath <> ". It must be a string. Correct the provider configuration and run plan again.")
-                    Just hostname -> pure hostname
-            let resolveNodeConnection = nodeConnectionFor plan hostenvHostname
+            connections <- either (stop Validation) pure (Verify.readConnections planPath plan)
+            let hostenvHostname = Verify.connectionDomain connections
+                resolveNodeConnection = nodeConnectionFor connections
             let envs = fromMaybe KM.empty (lookupObj (K.fromString "environments") plan)
             -- Reconciliation is destructive: the desired environment set must
             -- decode atomically before any node observation or cleanup begins.
@@ -1952,7 +1947,7 @@ deploySystems deployment access request intent task = do
                 when failures (stop Activation "Dry-run deployment failed.")
 
             else do
-                let deployUser = PlanTransition.planDeployUser plan
+                let deployUser = Verify.connectionUser connections
                 let userLifecycleOps = mkUserLifecycleOps output deployUser resolveNodeConnection
                 let checkNodeOs nodeName =
                         let target = mkSshTarget deployUser (resolveNodeConnection nodeName)
@@ -1985,7 +1980,7 @@ deploySystems deployment access request intent task = do
                 let observationNodes
                         | scoped || not (null lifecycleEnvInfos) =
                             D.inspectionNodes (maybe D.WholeFleet D.Servers selection)
-                                inventoryNodes (PlanTransition.planConnectionNodes plan ++ map snd selectedSourceOverrides)
+                                inventoryNodes (Verify.connectionNodes connections ++ map snd selectedSourceOverrides)
                         | otherwise = candidateNodes
                 let stopOnObservationErrors :: [Either UserLifecycle.ObservationFailure a] -> Action ()
                     stopOnObservationErrors results =
@@ -3236,14 +3231,15 @@ inspectProfile deployment remote node target requireMatch
 deployExistingProfile :: Gen.Deployment -> KM.KeyMap A.Value -> EnvInfo -> Maybe Text -> Action ()
 deployExistingProfile deployment plan environment mSigningKeyPath = do
     output <- lift (gets (.output))
-    host <- maybe (stop Activation "generated/plan.json is missing hostenvHostname. Regenerate the plan.") pure (lookupText "hostenvHostname" plan)
+    connections <- either (stop Validation) pure (Verify.readConnections "generated/plan.json" plan)
+    let host = Verify.connectionDomain connections
     let nodeName = environment.node
         profile = environment.userName
         flakeRef = deployment.reference
         target = nodeName <> "." <> profile
         path = deployProfilePathInstallableAt flakeRef nodeName profile
-        resolveNode = nodeConnectionFor plan host
-        user = PlanTransition.planDeployUser plan
+        resolveNode = nodeConnectionFor connections
+        user = Verify.connectionUser connections
         useRemote = nodeUsesRemoteBuild (planNodeRemoteBuild plan) nodeName
     -- Evaluation checks the accepted plan against its Tack pins before SSH.
     evaluated <- attempt Activation $ runNix output ["eval", "--raw", "--no-update-lock-file", "--no-write-lock-file", path <> ".drvPath"] Sh.empty
@@ -3391,7 +3387,7 @@ authoriseSource provider checkout = do
         unless (T.null changes) $
             throwE "The managed checkout has local edits. Review git status before retrying this delivery."
 
-data Change = Registration Text Text Text Text (Maybe Text) A.Object | ProjectPush Text | Configuration deriving (Eq, Show)
+data Change = Registration Text Text Text Text (Maybe Text) | ProjectPush Text | Configuration deriving (Eq, Show)
 
 -- Export is restricted to a disposable checkout. Publication comes later,
 -- after the installation has confirmed the Git revision.
@@ -3405,8 +3401,8 @@ proposal provider checkout change = hostedOperation provider $ locked checkout $
     when managed $ stop Authority "Use a disposable checkout without a provider profile for the preview."
     prepareSources provider checkout
     case change of
-        Registration input host url path branch projects ->
-            planning Planning (ensureProjectPin provider.updateSources checkout input host url path branch projects)
+        Registration input host url path branch ->
+            planning Planning (ensureProjectPin provider.updateSources checkout input host url path branch)
         _ -> pure ()
     ctx <- planning Planning (Gen.beginAt provider.output provider.history checkout (records provider) provider.identity True provider.running Gen.Export)
     let update = case change of
@@ -3415,7 +3411,7 @@ proposal provider checkout change = hostedOperation provider $ locked checkout $
     targets <- preparePlan provider.updateSources ctx update
     plan <- readPlanAt checkout
     case change of
-        Registration input _ _ _ _ _ | KM.null (D.project input plan) ->
+        Registration input _ _ _ _ | KM.null (D.project input plan) ->
             stop Validation ("The proposed plan has no enabled environment for " <> input <> ". Check the project configuration.")
         _ -> pure ()
     updateProgress $ \p -> p{targets = targets}

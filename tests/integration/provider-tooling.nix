@@ -21,32 +21,33 @@ let
     };
   };
 
-  keys = (inputs.flake-parts.lib.mkFlake {
+  keyPlan = {
+    hostenvHostname = "hosting.example.test";
+    deployUser = "deploy";
+    cloudflare.enable = false;
+    deploymentSettings = {
+      nodeSystems = { one = system; two = system; };
+      nodeModules = [ ];
+      secretsFile = "secrets.yaml";
+      sopsSecretKeys = { };
+    };
+    nodeConnections.one.hostname = "special.example.test";
+    nodeConnections.two.sshOpts = [ "-p" "2202" ];
+    environments.shop = {
+      node = "one";
+      uid = 1234;
+      hostenv = { organisation = "example"; project = "shop"; userName = "shop"; };
+    };
+    nodes = lib.genAttrs [ "one" "two" ] (node: {
+      provider.deployPublicKeys = [ ];
+      users.users = lib.optionalAttrs (node == "one") { shop.uid = 1234; };
+    });
+  };
+  keyProvider = (inputs.flake-parts.lib.mkFlake {
     inputs = inputs // {
       hostenv = inputs.self;
       self.outPath = pkgs.linkFarm "provider-key-check" {
-        "generated/plan.json" = pkgs.writers.writeJSON "plan.json" {
-          hostenvHostname = "hosting.example.test";
-          deployUser = "deploy";
-          cloudflare.enable = false;
-          deploymentSettings = {
-            nodeSystems = { one = system; two = system; };
-            nodeModules = [ ];
-            secretsFile = "secrets.yaml";
-            sopsSecretKeys = { };
-          };
-          nodeConnections.one.hostname = "special.example.test";
-          nodeConnections.two.sshOpts = [ "-p" "2202" ];
-          environments.shop = {
-            node = "one";
-            uid = 1234;
-            hostenv = { organisation = "example"; project = "shop"; userName = "shop"; };
-          };
-          nodes = lib.genAttrs [ "one" "two" ] (node: {
-            provider.deployPublicKeys = [ "default key" ];
-            users.users = lib.optionalAttrs (node == "one") { shop.uid = 1234; };
-          });
-        };
+        "generated/plan.json" = pkgs.writers.writeJSON "plan.json" keyPlan;
         "nodes/one/configuration.nix" = pkgs.writeText "one.nix" ''
           { inputs, ... }: { imports = [ inputs.parent.disko.nixosModules.disko ]; }
         '';
@@ -70,7 +71,14 @@ let
       nodeSshPorts.two = 2202;
       nodeAddresses.one = "special.example.test";
     };
-  }).lib.provider.deploymentKeys;
+  }).lib.provider;
+  keys = keyProvider.deploymentKeys;
+  deployment = keyProvider.deployOutputs (keyProvider.nodeSettings keyPlan // {
+    inherit (inputs) nixpkgs deploy-rs;
+    systems = [ system ];
+    localSystem = system;
+  });
+  proposedKeys = deployment.lib.provider.deploymentKeys;
 
   evaluation = inputs.flake-parts.lib.evalFlakeModule {
     inputs = inputs // {
@@ -126,6 +134,10 @@ assert lib.assertMsg (
   && keys.nodeConnections.one.hostname == "special.example.test"
   && keys.nodeConnections.two.sshOpts == [ "-p" "2202" ]
 ) "Check the server key overrides and SSH destinations independently of private projects.";
+assert lib.assertMsg (
+  proposedKeys.nodes.one.provider.deployPublicKeys == [ "restricted key" ]
+  && proposedKeys.nodes.two.provider.deployPublicKeys == [ ]
+) "The proposed deployment must use the plan's own keys and apply each server's overrides.";
 assert lib.assertMsg (
   perSystem.provider.planPaths.plan == expectedPlan
   && defaultPackage.outPath == providerPackage.outPath

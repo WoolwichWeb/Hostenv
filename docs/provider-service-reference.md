@@ -268,8 +268,9 @@ checked** means Hostenv could check which servers include its public
 key. To see whether Hostenv can connect, open **Servers** and check
 **Server sign-in**. Check **Deployments** for the result of any waiting work.
 
-- If the provider lacks `lib.provider.deploymentKeys`, check the Hostenv
-  revision in `.tack/pins.lock.json`. From your local provider checkout,
+- If the provider or its generated deployment flake lacks
+  `lib.provider.deploymentKeys`, check the Hostenv revision in
+  `.tack/pins.lock.json`. From your local provider checkout,
   check that `.tack/pins.toml` selects a branch or release containing
   that output. Run `tack update -- hostenv`, stage both Tack files and
   run `nix run .#hostenv-provider -- plan`. Review the lock and generated
@@ -394,6 +395,30 @@ to see the result for each server.
   If SSH still refuses the connection, check whether you deployed that
   revision and whether the account allows sign-in. Keep any restrictions
   shown beside the key when editing the configuration.
+- **Unrestricted copy of the same key** means a second entry allows
+  sign-in without the restrictions on the first. Review both entries
+  and keep the intended restrictions before deploying.
+
+**Preview deployment key change** checks the same server settings on
+the latest provider branch. If the key is already present or the list
+needs a manual edit, the preview can report that without reading unrelated
+projects. An automatic edit needs a new plan, which can require access to
+project repositories. Hostenv checks the proposed plan with each server’s
+overrides before offering the change for review. If the key is missing,
+compare `provider.deployPublicKeys` with the affected server’s key list in
+`generated/plan.json` and check its server configuration.
+
+If the preview needs access to a project, select **Review repository access**.
+After granting access, select **Prepare again** on **Servers** to retry
+the plan. Signing in to the running servers does not clear a plan error.
+Select **Check for updates** to see which servers still need the key.
+The error stays visible until you retry the preview or the comparison
+confirms that every server lists the key.
+
+You can also select **Copy public key** and **View manual setup instructions**
+to prepare the change on your workstation. If the comparison fails, repeat
+**Check for updates** before editing any keys. Add the key only for the
+servers where it is missing and keep any existing SSH restrictions.
 
 Open **Deployments** for the deployment result.
 If a check fails, Hostenv labels the last successful comparison
