@@ -28,6 +28,8 @@ prepare_key && wait_for key_page_shows 'Fixture unavailable [redacted] [redacted
   ! grep -Fqf "$scratch/preview-token" "$scratch/response" ||
   fail "The failed fetch lost its diagnostic or exposed an OAuth credential."
 rm "$scratch/preview-unavailable"
+touch "$scratch/private-shop" "$scratch/watch-probes"
+: > "$scratch/observed-probes"
 prepare_key || fail "Could not preview the external key list."
 wait_for key_page_shows 'Could not find a single literal provider.deployPublicKeys'
 grep -Fq '2 server identities need verification' "$scratch/response" &&
@@ -39,6 +41,10 @@ grep -Fq '2 server identities need verification' "$scratch/response" &&
   ! grep -Eq 'sign-in-admin|sign-in-renewed|PRIVATE KEY|Commit and push deployment key' "$scratch/response" &&
   cmp "$HOME/.ssh/known_hosts" "$scratch/before-trust" ||
   fail "The external key preview omitted recovery steps, offered publication, exposed credentials or approved a host."
+! grep -Fq '/fixture/acme__site.git' "$scratch/observed-probes" &&
+  ! grep -Fq 'Generating the deployment plan' "$scratch/response" ||
+  fail "Manual key setup tried to read an unrelated project or regenerate the plan."
+rm "$scratch/private-shop" "$scratch/watch-probes"
 access_page() { [[ $(http --cookie "hostenv_session=$admin_session" "$keys_url") == 200 ]]; }
 read_review "$first"
 [[ $(approve "$admin_session" "$admin_csrf" "$first") == 200 ]] &&
@@ -116,19 +122,25 @@ check_removed_keys() {
   cp "$scratch/provider-origin/generated/plan.json" "$scratch/access-plan"
   [[ $(repository_post service access) == '302 '* ]] &&
     key_page_shows 'Add the key for node-1, node-2.' &&
-    ! grep -Eq 'The plan already includes this key|The key has SSH options on' "$scratch/response" ||
+    ! grep -Eq 'The server configuration already includes this key|The key has SSH options on' "$scratch/response" ||
     fail "Removing every deployment key left the previous preview advice in step 1."
   touch "$scratch/preview-unavailable"
   [[ $(repository_post service projects) == '302 '* ]] &&
     key_page_shows 'Could not look up the branch on GitLab.' &&
-    ! grep -Eq 'The plan already includes this key|The key has SSH options on|Key configured on GitLab' "$scratch/response" ||
+    ! grep -Eq 'The server configuration already includes this key|The key has SSH options on|Key configured on GitLab' "$scratch/response" ||
     fail "A failed refresh restored advice for a key removed from every server."
   rm "$scratch/preview-unavailable"
 }
 # An effective key from another file must be detected before attempting an edit.
+touch "$scratch/private-shop"
+jq --arg key "$(cut -d' ' -f1,2 "$managed_key.pub")" '.nodes["node-1"].provider.deployPublicKeys = ["restrict " + $key, $key]' \
+  "$scratch/provider-origin/generated/plan.json" > "$scratch/access-plan"
+prepare_key && wait_for key_page_shows 'An unrestricted copy of this key can bypass the SSH options on node-1' &&
+  ! grep -Fq 'Commit and push deployment key' "$scratch/response" ||
+  fail "The preview missed an unrestricted duplicate of a restricted key."
 jq --arg key "$(cut -d' ' -f1,2 "$managed_key.pub")" '.nodes[].provider.deployPublicKeys = [$key]' \
   "$scratch/provider-origin/generated/plan.json" > "$scratch/access-plan"
-prepare_key && wait_for key_page_shows 'The plan already includes this key for node-1, node-2' &&
+prepare_key && wait_for key_page_shows 'The server configuration already includes this key for node-1, node-2' &&
   ! grep -Fq 'Commit and push deployment key' "$scratch/response" ||
   fail "Hostenv offered a duplicate of the key supplied by the external list."
 check_removed_keys
@@ -138,6 +150,7 @@ prepare_key && wait_for key_page_shows 'The key has SSH options on node-1' &&
   ! grep -Fq 'Commit and push deployment key' "$scratch/response" ||
   fail "Hostenv offered an unrestricted copy of the restricted key."
 check_removed_keys
+rm "$scratch/private-shop"
 if [[ -n ${PLAYWRIGHT_CORE:-} ]]; then
   access_plan 20
   sync_access_plan 'Add twenty servers for browser checks.'

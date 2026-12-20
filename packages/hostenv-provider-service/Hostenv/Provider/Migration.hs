@@ -81,6 +81,7 @@ clearSetupError cfg (ReviewedChange state) = modifyMVar_ state $ \current ->
     AwaitingPreview _ -> pure (AwaitingPreview "")
     KeySetup ManualSetup{} _ -> forgetAdvice cfg >> pure (AwaitingPreview "")
     KeySetup (Overridden _) _ -> pure (AwaitingPreview "")
+    KeySetup (KeyProblem _) _ -> pure (AwaitingPreview "")
     _ -> pure current
 
 -- The worker can confirm a correction in a different process. Reconcile
@@ -103,6 +104,8 @@ reviewedKeyState cfg (ReviewedChange state) identity = modifyMVar state $ \curre
         _ | null keys -> change
         KeySetup (AlreadyConfigured _) _ -> AwaitingPreview ""
         KeySetup (Restricted _) _ -> AwaitingPreview ""
+        KeySetup (DuplicateKey _) _ -> AwaitingPreview ""
+        KeySetup (KeyProblem _) _ -> AwaitingPreview ""
         _ | not (correctsKeys keys) -> change
         KeySetup {} -> AwaitingPreview ""
         AwaitingPreview _ -> AwaitingPreview ""

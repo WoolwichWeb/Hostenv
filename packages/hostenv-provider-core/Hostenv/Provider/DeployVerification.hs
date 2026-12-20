@@ -4,8 +4,12 @@
 
 module Hostenv.Provider.DeployVerification (
     NodeConnection (..),
-    defaultNodeConnection,
-    parseNodeConnection,
+    PlanConnections,
+    parseConnections,
+    readConnections,
+    connectionDomain,
+    connectionUser,
+    connectionNodes,
     nodeConnectionFor,
     TargetHostSource (..),
     TlsMode (..),
@@ -29,7 +33,7 @@ module Hostenv.Provider.DeployVerification (
 import Control.Concurrent.Async (withAsync, wait)
 import Control.Exception (AllocationLimitExceeded, bracket_, evaluate, try)
 import Control.Monad (forM)
-import Data.Aeson ((.!=), (.:), (.:?))
+import Data.Aeson ((.!=), (.:), (.:?), (.:!))
 import Data.Aeson qualified as A
 import Data.Aeson.Key qualified as K
 import Data.Aeson.KeyMap qualified as KM
@@ -68,38 +72,46 @@ canonicalNodeHostname :: Text -> Text -> Text
 canonicalNodeHostname hostenvHostname nodeName =
     nodeName <> "." <> hostenvHostname
 
-defaultNodeConnection :: Text -> Text -> NodeConnection
-defaultNodeConnection hostenvHostname nodeName =
-    let hostname = canonicalNodeHostname hostenvHostname nodeName
-     in NodeConnection
-            { hostname = hostname
-            , sshOpts = []
-            }
+-- Parse every override before contacting any server. Only omitted settings
+-- may use the provider defaults, including for migration source nodes.
+data PlanConnections = PlanConnections Text Text (KM.KeyMap NodeConnection)
+    deriving (Eq, Show)
 
-parseNodeConnection :: Text -> Text -> A.Value -> Parser NodeConnection
-parseNodeConnection hostenvHostname nodeName =
-    A.withObject "NodeConnection" $ \o ->
-        let canonicalHostname = canonicalNodeHostname hostenvHostname nodeName
-         in NodeConnection
-                <$> o .:? "hostname" .!= canonicalHostname
-                <*> o .:? "sshOpts" .!= []
+connectionDomain :: PlanConnections -> Text
+connectionDomain (PlanConnections domain _ _) = domain
 
-nodeConnectionFor :: KM.KeyMap A.Value -> Text -> Text -> NodeConnection
-nodeConnectionFor plan hostenvHostname nodeName =
-    fromMaybe
-        (defaultNodeConnection hostenvHostname nodeName)
-        (lookupNodeConnection plan hostenvHostname nodeName)
+connectionUser :: PlanConnections -> Text
+connectionUser (PlanConnections _ user _) = user
 
-lookupNodeConnection :: KM.KeyMap A.Value -> Text -> Text -> Maybe NodeConnection
-lookupNodeConnection plan hostenvHostname nodeName = do
-    conns <- lookupObj (K.fromString "nodeConnections") plan
-    raw <- KM.lookup (K.fromText nodeName) conns
-    either (const Nothing) Just (parseEither (parseNodeConnection hostenvHostname nodeName) raw)
+connectionNodes :: PlanConnections -> [Text]
+connectionNodes (PlanConnections _ _ connections) = map K.toText (KM.keys connections)
 
-lookupObj :: K.Key -> KM.KeyMap A.Value -> Maybe (KM.KeyMap A.Value)
-lookupObj key obj = case KM.lookup key obj of
-    Just (A.Object o) -> Just o
-    _ -> Nothing
+nodeConnectionFor :: PlanConnections -> Text -> NodeConnection
+nodeConnectionFor (PlanConnections domain _ connections) node =
+    fromMaybe (NodeConnection (canonicalNodeHostname domain node) []) (KM.lookup (K.fromText node) connections)
+
+parseConnections :: A.Object -> Parser PlanConnections
+parseConnections settings = do
+    domain <- settings .: "hostenvHostname" >>= required "hostenvHostname"
+    user <- settings .:! "deployUser" .!= "deploy" >>= required "deployUser"
+    raw <- settings .:! "nodeConnections" .!= KM.empty
+    connections <- KM.traverseWithKey (parseNode domain) raw <?> Key "nodeConnections"
+    pure (PlanConnections domain user connections)
+  where
+    parseNode domain key value = A.withObject "SSH connection" parse value <?> Key key
+      where
+        parse o = do
+            hostname <- o .:! "hostname" .!= canonicalNodeHostname domain (K.toText key) >>= required "hostname"
+            NodeConnection hostname <$> o .:! "sshOpts" .!= []
+    required field value
+        | T.null (T.strip value) = fail ("Missing " <> field)
+        | otherwise = pure value
+
+readConnections :: Text -> A.Object -> Either Text PlanConnections
+readConnections source settings = case parseEither parseConnections settings of
+    Left err -> Left ("Could not read SSH settings in " <> source <> ". " <> T.pack err <>
+        ". Correct the provider configuration and regenerate the plan.")
+    Right connections -> Right connections
 
 data TargetHostSource
     = TargetNodeConnectionHost

@@ -3,7 +3,7 @@ module Hostenv.Provider.Recovery (recover) where
 import Control.Monad (foldM, forM, forM_, unless, void, when)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Except (ExceptT(..), runExceptT, throwE, withExceptT)
-import Data.Aeson ((.:), (.:?), (.!=))
+import Data.Aeson ((.:))
 import Data.Aeson qualified as A
 import Data.Aeson.Key qualified as K
 import Data.Aeson.KeyMap qualified as KM
@@ -11,13 +11,14 @@ import Data.Aeson.Types (parseEither)
 import Data.ByteString.Lazy qualified as BL
 import Data.List (nub)
 import Data.Map.Strict qualified as M
-import Data.Maybe (fromMaybe, maybeToList)
+import Data.Maybe (maybeToList)
+import Data.Set qualified as S
 import Data.Text (Text)
 import Data.Text qualified as T
 import Hostenv.Provider.Events qualified as E
 import Data.Text.Encoding qualified as Encoding
 import Hostenv.Provider.Decision qualified as D
-import Hostenv.Provider.DeployVerification (NodeConnection (..), defaultNodeConnection, parseNodeConnection)
+import Hostenv.Provider.DeployVerification (PlanConnections, connectionDomain, connectionUser, nodeConnectionFor, parseConnections)
 import Hostenv.Provider.Dns qualified as Dns
 import Hostenv.Provider.Generation qualified as Gen
 import Hostenv.Provider.MigrationHandoff (handoffSourceNode)
@@ -32,9 +33,8 @@ import System.IO.Temp (withSystemTempDirectory, withTempDirectory)
 import System.Posix.Files qualified as Posix
 
 data Inventory = Inventory
-    { hostname :: Text
-    , deployUser :: Text
-    , servers :: M.Map Text NodeConnection
+    { connections :: PlanConnections
+    , servers :: S.Set Text
     , assignments :: KM.KeyMap (Text, Text)
     , environments :: Reservations.Reservations
     } deriving Eq
@@ -43,21 +43,17 @@ readInventory :: D.Plan -> Either Text Inventory
 readInventory plan = do
     environments <- Reservations.fromEnvironments plan.environments
     either (Left . T.pack) Right $ parseEither (\settings -> do
-        hostname <- settings .: "hostenvHostname" >>= required "hostenvHostname"
-        user <- settings .:? "deployUser" .!= "deploy" >>= required "deployUser"
-        connections <- settings .:? "nodeConnections" .!= KM.empty
+        connections <- parseConnections settings
         when (KM.null plan.machines) (fail "Restore the server inventory, including retiring servers.")
         servers <- forM (KM.toList plan.machines) $ \(key, server) -> do
             node <- required "server name" (K.toText key)
             A.withObject ("server " <> T.unpack node) (const (pure ())) server
-            connection <- parseNodeConnection hostname node (fromMaybe (A.object []) (KM.lookup key connections))
-            void (required ("SSH hostname for " <> T.unpack node) connection.hostname)
-            pure (node, connection)
+            pure node
         hostnames <- KM.traverseWithKey (\key env -> do
             host <- env .: "hostenv"
             host .: "hostname" >>= required ("hostenv.hostname for " <> K.toString key)) plan.environments
         let assignments = KM.intersectionWith (,) plan.assignments (Dns.normalizeName <$> hostnames)
-        pure (Inventory hostname user (M.fromList servers) assignments environments)) plan.settings
+        pure (Inventory connections (S.fromList servers) assignments environments)) plan.settings
   where
     required field value
         | T.null (T.strip value) = fail ("Missing " <> field)
@@ -164,10 +160,9 @@ recover output ops check archive confirm unmanaged = do
     let forRecovery = either (throwE . ("Check the server inventory and environment details in the recovery plan. " <>)) pure
     reviewed <- forRecovery (D.readPlan candidate)
     inventory <- forRecovery (readInventory reviewed)
-    let hostname = inventory.hostname
-        servers = M.keys inventory.servers
-        resolve node = M.findWithDefault (defaultNodeConnection hostname node) node inventory.servers
-        lifecycle = ops.makeUserLifecycleOps inventory.deployUser resolve
+    let hostname = connectionDomain inventory.connections
+        servers = S.toList inventory.servers
+        lifecycle = ops.makeUserLifecycleOps (connectionUser inventory.connections) (nodeConnectionFor inventory.connections)
     lift $ output.message ("Check all active and retiring servers for " <> hostname <> " on " <> owner <> ".")
     -- Force the DNS inventory check even if a copy of the old plan survives.
     initialDns <- check Nothing saved reviewed
@@ -238,7 +233,7 @@ recover output ops check archive confirm unmanaged = do
                 move = "The migration from " <> origin <> " to " <> node <> " for UID " <> T.pack (show uid)
             case M.lookup uid owners of
                 Just user | fmap fst (KM.lookup (K.fromText user) inventory.assignments) == Just node
-                          , origin /= node, M.member origin inventory.servers ->
+                          , origin /= node, S.member origin inventory.servers ->
                     unless (M.lookup user users == Just uid) $
                         throwE (move <> " requires the account " <> user <> " on " <> node <>
                             ". Check getent passwd " <> user <> " on that server and compare the UID with state.json before confirming recovery.")

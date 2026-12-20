@@ -6,7 +6,7 @@
 
 module Hostenv.Provider.RepositoryCheck
   ( CheckMode(..), CheckedBranch(..), checkForUpdates, repositoryStatus, reserveComparison
-  , reviewBranch, retryChecks
+  , reviewBranch, retryChecks, checkDeploymentKeys, serverKeys
   , RepositoryStatus(..), Result(..), Comparison(..), Inputs(..), Problem(..)
   , Relationship(..), KeyState(..), ServerKey(..), keyConnection, currentKeys, correctsKeys
   ) where
@@ -51,16 +51,14 @@ import Hostenv.Provider.HostKeys (Connection(..), DeploymentIdentity(..), deploy
 import Hostenv.Provider.ProjectUpdates (nix)
 import Data.Aeson.Types (parseEither)
 import qualified Data.Aeson.Key as K
-import Hostenv.Provider.Migration.DeploymentKey (deploymentKeyOptions, hasDeploymentKey)
-import Hostenv.Provider.RepositoryAccess (SourceFailure(..),fetchKeys,claimRetry,retryDue)
+import qualified Hostenv.Provider.Events as E
+import Hostenv.Provider.Migration.DeploymentKey (KeyState(..), keyState)
+import Hostenv.Provider.RepositoryAccess (fetchKeys,claimRetry,retryDue)
 import Hostenv.Provider.Service (CommandError(..), CommandSpec(..), CommandOutput(..))
 import Hostenv.Provider.Util (serviceFailure, trySynchronous)
 
 data Inputs = Inputs
   { url :: Text, branch :: Text, root :: FilePath, working :: Text, publicKey :: Maybe Text }
-  deriving (Eq, Generic, A.ToJSON, A.FromJSON)
-
-data KeyState = Missing | Configured | RestrictedKey [Text] | UnrestrictedDuplicate [Text]
   deriving (Eq, Generic, A.ToJSON, A.FromJSON)
 
 data ServerKey = ServerKey
@@ -415,9 +413,10 @@ compareBranch cfg mode original tmp (tip, observed) = do
     Nothing -> pure []
     Just key -> do
       let failed = ConfigurationFailed branch
-          sourceIssue (NeedsPermission target,why) = PermissionRequired branch target why
-          sourceIssue (Temporary,why) = RetryConfiguration branch why
-          sourceIssue (IncorrectPin,why) = failed why
+          sourceIssue (E.AccessRequired target why) = PermissionRequired branch target why
+          sourceIssue (E.Failure E.RepositoryAccess why) = RetryConfiguration branch why
+          sourceIssue (E.Failure _ why) = failed why
+          sourceIssue problem = failed (E.problemText problem)
       candidate <- withExceptT failed $ do
         void $ local ["checkout","--quiet","--detach",tip]
         -- Resolve relative submodule URLs against the same origin as a deployment.
@@ -428,8 +427,7 @@ compareBranch cfg mode original tmp (tip, observed) = do
         let relative = makeRelative root candidate
         when (isAbsolute relative) $ throwE "Check flakeRoot. It points outside the fetched repository."
         pure candidate
-      withExceptT sourceIssue (fetchKeys cfg candidate)
-      withExceptT failed (serverKeys candidate key)
+      withExceptT sourceIssue (checkDeploymentKeys cfg candidate key)
   pure branch{keys=keys}
 
 -- Review the same fetched revision. Repeat the lookup on submission so a
@@ -446,8 +444,14 @@ reviewBranch cfg action = ExceptT $ withSystemTempDirectory "hostenv-review" $ \
   when (isAbsolute (makeRelative root candidate)) $ throwE "Check flakeRoot. It points outside the fetched repository."
   action candidate
 
-serverKeys :: FilePath -> Text -> Git [ServerKey]
-serverKeys candidate key = do
+-- Both callers supply a checkout of the revision they are reviewing.
+checkDeploymentKeys :: AppConfig -> FilePath -> Text -> ExceptT E.Problem IO [ServerKey]
+checkDeploymentKeys cfg candidate key = fetchKeys cfg candidate >> serverKeys candidate key
+
+-- A generated proposal has already prepared its sources. Read the effective
+-- keys again so that server overrides apply to the newly generated inventory.
+serverKeys :: FilePath -> Text -> ExceptT E.Problem IO [ServerKey]
+serverKeys candidate key = withExceptT (E.Failure E.Validation) $ do
   let explain why
         | (_,missing) <- T.breakOn "Missing provider declaration for " why, not (T.null missing) =
             T.takeWhile (/= '\n') missing <> "\n" <> why
@@ -466,12 +470,3 @@ serverKeys candidate key = do
           pure (ServerKey conn.node conn.destination conn.sshOpts (keyState key entries))
   either (throwE . ("Could not read the servers’ deployment keys. " <>) . T.pack) pure
     (A.eitherDecodeStrict' (TE.encodeUtf8 output) >>= parseEither parse)
-
-keyState :: Text -> [Text] -> KeyState
-keyState key entries =
-  let options = [value | entry <- entries, Just value <- [deploymentKeyOptions key entry]]
-  in case (options, any (hasDeploymentKey key) entries) of
-    ([], False) -> Missing
-    ([], True) -> Configured
-    (_, False) -> RestrictedKey options
-    (_, True) -> UnrestrictedDuplicate options

@@ -101,9 +101,12 @@ if [[ $1 == --extra-experimental-features ]]; then
         echo "The flake does not provide attribute 'lib.provider.deploymentKeys'." >&2
         exit 1
       fi
-      if [[ ! -f .git/base-plan ]]; then cp generated/plan.json .git/base-plan; fi
-      cp .git/base-plan .git/evaluated
-      if [[ -e "$d/access-plan" ]]; then cp "$d/access-plan" .git/evaluated; fi
+      # Linked preview worktrees keep a file at .git.
+      meta=$PWD/.git
+      if [[ -f .git ]]; then meta=$(git rev-parse --absolute-git-dir); fi
+      if [[ ! -f "$meta/base-plan" || $* == *"#lib.provider.deploymentKeys" ]]; then cp generated/plan.json "$meta/base-plan"; fi
+      cp "$meta/base-plan" "$meta/evaluated"
+      if [[ -e "$d/access-plan" ]]; then cp "$d/access-plan" "$meta/evaluated"; fi
       if [[ -e "$d/pause-comparison" ]] &&
          mv "$d/pause-comparison" "$d/comparing"; then
         echo "$PWD" > "$d/comparison-plan"
@@ -113,32 +116,38 @@ if [[ $1 == --extra-experimental-features ]]; then
       if [[ -e keys.json ]]; then
         grep -Fxq pinned module/value || { echo "The key check needs the pinned provider module." >&2; exit 1; }
         jq --slurpfile keys keys.json '.nodes |= with_entries(.value.provider.deployPublicKeys = $keys[0][.key])' \
-          .git/evaluated > .git/tmp
-        mv .git/tmp .git/evaluated
+          "$meta/evaluated" > "$meta/tmp"
+        mv "$meta/tmp" "$meta/evaluated"
       fi
-      if [[ -e .git/project ]]; then
-        jq --arg input "$(cat .git/project)" --slurpfile update "$d/candidate-plan.json" '
+      if [[ -e "$meta/project" ]]; then
+        jq --arg input "$(cat "$meta/project")" --slurpfile update "$d/candidate-plan.json" '
           . as $original | $update[0] as $new |
-          .nodes = $new.nodes | .nodeConnections = $new.nodeConnections |
+          .nodes = $new.nodes | .nodeConnections = ($new.nodeConnections // {}) |
           .environments = ((.environments | with_entries(select(.value.providerInput != $input))) +
-            ($new.environments | with_entries(select(.value.providerInput == $input))))' .git/base-plan > .git/evaluated
+            ($new.environments | with_entries(select(.value.providerInput == $input))))' "$meta/base-plan" > "$meta/evaluated"
         if [[ -e $d/project-fleet && ! -e $d/test-worker-handoff ]]; then
-          jq '.nodes.node2.provider.deployPublicKeys = []' .git/evaluated >.git/tmp && mv .git/tmp .git/evaluated
+          jq '.nodes.node2.provider.deployPublicKeys = []' "$meta/evaluated" >"$meta/tmp" && mv "$meta/tmp" "$meta/evaluated"
         fi
       fi
-      if [[ -f "$d/managed-state/deployment-ssh/id_ed25519.pub" && ! -f "$d/omit-deployment-key" ]]; then
+      if [[ -f "$d/managed-state/deployment-ssh/id_ed25519.pub" ]]; then
         key=$(cut -d' ' -f1,2 "$d/managed-state/deployment-ssh/id_ed25519.pub")
         if grep -Fq "\"$key\"" flake.nix; then
-          jq --arg key "$key" '.nodes.node1.provider.deployPublicKeys |= ((. + [$key]) | unique)' .git/evaluated >.git/tmp && mv .git/tmp .git/evaluated
+          jq --arg key "$key" '.nodes.node1.provider.deployPublicKeys |= ((. + [$key]) | unique)' "$meta/evaluated" >"$meta/tmp" && mv "$meta/tmp" "$meta/evaluated"
         fi
+      fi
+      # An override can remove the key from the effective configuration
+      # even when the updated plan contains the new default.
+      if [[ -f "$d/omit-deployment-key" && $* == *'#lib.provider.deploymentKeys' ]]; then
+        jq '.nodes.node1.provider.deployPublicKeys = []' "$meta/evaluated" > "$meta/tmp"
+        mv "$meta/tmp" "$meta/evaluated"
       fi
       if grep -q 'fixture__new' .tack/pins.toml; then
         cp .tack/pins.toml "$d/registration-pins"
-        jq '.environments.registration = {providerInput:"fixture__new", node:"node1", hostenv:{organisation:"fixture", project:"new"}}' .git/evaluated >.git/tmp && mv .git/tmp .git/evaluated
+        jq '.environments.registration = {providerInput:"fixture__new", node:"node1", hostenv:{organisation:"fixture", project:"new"}}' "$meta/evaluated" >"$meta/tmp" && mv "$meta/tmp" "$meta/evaluated"
       fi
-      jq -f "$d/complete.jq" .git/evaluated >.git/output
-      if [[ -e $d/truncate ]]; then printf '{"nodes":' >.git/output; fi
-      if [[ $* == *'#lib.provider.deploymentKeys' ]]; then cat .git/output; else echo "$PWD/.git/output"; fi ;;
+      jq -f "$d/complete.jq" "$meta/evaluated" >"$meta/output"
+      if [[ -e $d/truncate ]]; then printf '{"nodes":' >"$meta/output"; fi
+      if [[ $* == *'#lib.provider.deploymentKeys' ]]; then cat "$meta/output"; else echo "$meta/output"; fi ;;
     *) echo "Unexpected Nix operation $*" >&2; exit 9 ;;
   esac
   exit
@@ -1001,6 +1010,10 @@ token_delivery 202 "$retry_address" db-token
 wait_for queued_for_retry
 [[ $(db -c "SELECT available_at='infinity' AND NOT waiting_for_access AND failure_details LIKE '%pins.lock.json%manual__site%' FROM webhook_events") == t ]] ||
   fail "A malformed project hash should identify the affected lock and wait for correction."
+db -c "UPDATE webhook_events SET failure='A pin changed.'"
+[[ $(http --cookie hostenv_session=admin http://localhost/ui/deployments) == 200 ]] &&
+  grep -Fq 'Correct the provider pin' "$scratch/response" ||
+  fail "The pin correction action depended on the wording of the deployment status."
 cp "$scratch/valid-contents" "$scratch/lock-content"
 touch "$scratch/tack-limited"
 db -c 'UPDATE webhook_events SET available_at=now()'
@@ -1028,6 +1041,10 @@ for code in 403 503; do
   if [[ $code == 403 ]]; then
     [[ $(db -c "SELECT available_at='infinity' AND waiting_for_access AND access_scope IS NOT NULL FROM webhook_events") == t ]] ||
       fail "The worker should wait for access to the updated project."
+    db -c "UPDATE webhook_events SET failure='Access blocked.'"
+    [[ $(http --cookie hostenv_session=admin http://localhost/ui/deployments) == 200 ]] &&
+      grep -Fq "scope=$(db -c 'SELECT access_scope FROM webhook_events')&amp;deployments" "$scratch/response" ||
+      fail "The repository access action depended on the wording of the deployment status."
   else
     [[ $(db -c 'SELECT isfinite(available_at) AND NOT waiting_for_access AND access_scope IS NULL FROM webhook_events') == t ]] ||
       fail "The updated project's temporary outage needs a timed retry."
@@ -1925,11 +1942,30 @@ wait_for key_page_shows 'Keep its existing entry and any SSH options.'
 
 cp "$scratch/original-key-flake" "$scratch/provider-origin/flake.nix"
 commit_origin 'Restore the operator key list.'
+# Only an edit should need the project, and a missing grant must lead to
+# the relevant permission on the fetched branch, with Git's error retained.
+touch "$scratch/private-shop"
+prepare_key && wait_for key_page_shows 'The deployment key preview needs repository access' &&
+  grep -Fq 'acme__site needs' "$scratch/response" &&
+  grep -Fq 'git could not fetch' "$scratch/response" &&
+  ! grep -Eq 'Retry preview|Commit and push deployment key' "$scratch/response" ||
+  fail "The editable preview lost the access problem or treated it as an outage."
+review=$(grep -oE '/ui/repository-access\?branch&amp;scope=[0-9a-f]{64}&amp;servers' "$scratch/response" | head -1 | sed 's/&amp;/\&/g')
+[[ -n "$review" && $(http --cookie "hostenv_session=$admin_session" "http://localhost$review") == 200 ]] &&
+  grep -Fq 'Allow read access to acme__site' "$scratch/response" ||
+  fail "The preview did not link to the affected project permission."
+rm "$scratch/private-shop"
+touch "$scratch/temporary-source"
+prepare_key && wait_for key_page_shows 'Retry preview' &&
+  grep -Fq 'HTTP error 503' "$scratch/response" &&
+  ! grep -Fq 'Commit and push deployment key' "$scratch/response" ||
+  fail "The preview did not keep the cause of a temporary repository failure."
+rm "$scratch/temporary-source"
 touch "$scratch/omit-deployment-key"
 prepare_key || fail "Could not prepare the deployment key with the simulated override."
-wait_for key_page_shows 'The deployment key is missing from generated/plan.json for node1'
+wait_for key_page_shows 'The deployment key is missing from the server configuration for node1'
 ! grep -Fq 'Commit and push deployment key' "$scratch/response" ||
-  fail "A deployment plan missing the service key was offered for publication."
+  fail "A server override removed the service key but the preview still offered publication."
 rm "$scratch/omit-deployment-key"
 
 # A newer comparison can supersede a publishable preview while it evaluates.
@@ -2794,11 +2830,14 @@ wait_for managed_retry
 expiry_state=$(new_oauth_state)
 [[ $(http "$callback?code=after-expiry&state=$expiry_state") == 302 ]] ||
   fail "The administrator could not renew access after the GitLab token expired."
+# A failed fetch schedules a retry after 30 seconds. Check publication
+# with the renewed account separately from the subsequent deployment.
 deadline=$((SECONDS + 45))
-until managed_empty; do
-  (( SECONDS < deadline )) || fail "The saved delivery did not retry after OAuth renewal."
+while [[ $(git_origin rev-parse main) == "$before_renewal" ]]; do
+  (( SECONDS < deadline )) || fail "The saved delivery did not publish after OAuth renewal."
   sleep .2
 done
+wait_for managed_empty
 [[ $(git_origin rev-parse main^) == "$before_renewal" &&
    $(tail -n 1 "$scratch/deployment-commits") == "$(git_origin rev-parse main)" ]] ||
   fail "The running worker did not fetch and push with the renewed GitLab token."

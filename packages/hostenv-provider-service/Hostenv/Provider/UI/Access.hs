@@ -15,11 +15,12 @@ import Lucid
 import System.FilePath ((</>), normalise)
 
 import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..), uiPath)
+import qualified Hostenv.Provider.Events as E
 import Hostenv.Provider.HostKeys
 import Hostenv.Provider.Migration (ChangeState(..), KeyAdvice(..), Preview(..))
 import Hostenv.Provider.RepositoryCheck (RepositoryStatus(..), Problem(..), KeyState(..), currentKeys)
 import Hostenv.Provider.UI.Layout (adminPage)
-import Hostenv.Provider.UI.Repository (RepositoryView(..), configurationAction, repositoryPanel)
+import Hostenv.Provider.UI.Repository (RepositoryView(..), configurationAction, accessLink, repositoryPanel)
 
 priority :: Server -> Int
 priority server = case server.trust of
@@ -266,7 +267,10 @@ hostKeysPage cfg csrf sign message result identity change repository =
       _ | publicationFailed -> Just "Check whether the deployment key was published."
       _ | useComparison -> Nothing
       KeySetup (Restricted _) _ -> Just "Review the existing SSH restrictions."
-      KeySetup (Overridden _) _ -> Just "The plan still omits the deployment key."
+      KeySetup (DuplicateKey _) _ -> Just "Review the unrestricted copy of the deployment key."
+      KeySetup (Overridden _) _ -> Just "A server configuration still omits the deployment key."
+      KeySetup (KeyProblem (E.AccessRequired _ _)) _ -> Just "The deployment key preview needs repository access."
+      KeySetup (KeyProblem _) _ -> Just "Hostenv couldn’t prepare the deployment key change."
       AwaitingPreview err | not (T.null err) -> Just "Hostenv couldn’t prepare the deployment key change."
       _ -> Nothing
     issue :: Text -> Text -> Html () -> Html ()
@@ -381,6 +385,39 @@ hostKeysPage cfg csrf sign message result identity change repository =
             strong_ "Deployment access verified"
             "."
           technical (reason <> "\n" <> output)
+        KeySetup (KeyProblem failure) output -> do
+          let diagnostic = technical (output <> "\n" <> E.problemText failure)
+              summary :: Text -> Html ()
+              summary reason = p_ (toHtml (T.strip (T.takeWhile (/= '\n') reason)))
+          case failure of
+            E.AccessRequired target reason -> do
+              warning "The deployment key preview needs repository access" $ do
+                summary reason
+                accessLink cfg target "&servers"
+                diagnostic
+              showKey
+            E.Failure E.SourcePin reason -> do
+              warning "Check the provider pins" $ do
+                summary reason
+                p_ "Check the affected repository and revision. Correct the pin or lock file before preparing the change again."
+                diagnostic
+              preview "Prepare again"
+            E.Failure E.RepositoryAccess reason -> do
+              warning "Hostenv couldn’t read a repository" $ do
+                summary reason
+                p_ "Try the preview again when the repository is available."
+                diagnostic
+              preview "Retry preview"
+            _ -> do
+              warning "Couldn’t prepare the deployment key change" $ do
+                summary (E.problemText failure)
+                diagnostic
+              preview "Prepare again"
+        KeySetup (DuplicateKey names) output -> do
+          warning "Review the unrestricted copy of the deployment key" $ do
+            p_ (toHtml ("An unrestricted copy of this key can bypass the SSH options on " <> names <> ". Review both entries on GitLab."))
+            technical output
+          preview "Prepare again"
         KeySetup (Restricted names) output -> do
           details "Check the restrictions on this key" $ p_ $ toHtml $
             "The key has SSH options on " <> names <> ". Keep those restrictions. Check whether they allow Hostenv to sign in before making changes."
@@ -388,12 +425,12 @@ hostKeysPage cfg csrf sign message result identity change repository =
           preview "Prepare again"
         KeySetup (Overridden names) output -> do
           details "Check which setting supplies the deployment keys" $ p_ $ toHtml $
-            "The deployment key is missing from generated/plan.json for " <> names <> ". Check for an override of provider.deployPublicKeys. Keep its existing entry and any SSH options."
+            "The deployment key is missing from the server configuration for " <> names <> ". Check for an override of provider.deployPublicKeys. Keep its existing entry and any SSH options."
           technical output
           preview "Prepare again"
         KeySetup (AlreadyConfigured names) output -> do
           p_ $ do
-            toHtml ("The plan already includes this key for " <> names <> ". ")
+            toHtml ("The server configuration already includes this key for " <> names <> ". ")
             a_ [href_ "#checks"] "Check deployment access"
           manual
           technical output
@@ -449,6 +486,7 @@ hostKeysPage cfg csrf sign message result identity change repository =
             forM_ key $ \value -> code_ [class_ "key-line"] (toHtml ("\"" <> value <> "\""))
           Published {} -> "Pull the commit that Hostenv published and check that it includes the key."
           KeySetup (AlreadyConfigured _) _ -> "Pull the latest changes. The key is already in the configuration."
+          KeySetup (DuplicateKey _) _ -> "Review both copies of the key and keep the intended SSH restrictions."
           KeySetup (Restricted _) _ -> "Keep the existing key. Check whether the options before it allow Hostenv to connect."
           KeySetup (Overridden _) _ -> "Find the setting that replaces the key list on the affected servers and include the key there."
           _ -> do

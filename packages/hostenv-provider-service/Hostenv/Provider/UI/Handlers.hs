@@ -215,6 +215,7 @@ handleRepositoryAccess cfg migration req respond = do
       | not (null more) = "/repository-access" <> (if branch then "?branch&new" else "?new")
       | Just key <- target, flag "check" = "/?checked&access=" <> key
       | Just key <- target, flag "deployments" = "/deployments?access=" <> key
+      | flag "servers" = "/host-keys#authorise"
       | Just key <- target, not (flag "overview") = "/?access=" <> key
       | otherwise = "/repository-access" <> overview
     inspect sess | branch = reviewBranch cfg (\dir -> Access.review cfg sess dir False)
@@ -342,7 +343,7 @@ handleDeploymentAction cfg (AccessSetup _ _ job) req respond = do
     -- A provider failure can clear or appear while a project retry is
     -- open. Never switch the reviewed scope when the form is submitted.
     retryProvider conn = execute conn
-      "UPDATE provider_branch_deployment SET retry_at = now(), waiting_for_cleanup = false, access_scope = NULL WHERE (provider_url, provider_branch) = (?, ?) AND (waiting_for_cleanup OR (retry_at IS NOT NULL AND status IN ('Fleet deployment failed', 'Could not check the provider branch', 'Review repository access', 'Check the provider pins')))"
+      "UPDATE provider_branch_deployment SET retry_at = now(), waiting_for_cleanup = false, access_scope = NULL WHERE (provider_url, provider_branch) = (?, ?) AND (waiting_for_cleanup OR retry_at > now())"
       (cfg.appRepository.url, cfg.appRepository.branch)
     retryProjects conn = execute_ conn
       "UPDATE webhook_events SET available_at = now(), waiting_for_cleanup = false, waiting_for_access = false, access_scope = NULL WHERE failure IS NOT NULL AND (waiting_for_cleanup OR (available_at > now() AND NOT waiting_for_host_key))"

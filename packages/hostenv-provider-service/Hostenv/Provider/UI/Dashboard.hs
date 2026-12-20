@@ -39,7 +39,7 @@ data DeploymentDecision = AutomaticDeployments | RetryDeployment | RetryMove Int
 
 data Deployment = Deployment
   { status :: Text, revision :: Text, output :: Text
-  , retry :: Bool, permission :: Maybe Text, scheduled :: Maybe Text
+  , retry :: Bool, permission :: Maybe Text, badPin :: Bool, scheduled :: Maybe Text
   } deriving Generic
 
 instance FromRow Deployment
@@ -51,25 +51,32 @@ data Queue = Queue
 loadQueue :: AppConfig -> IO Queue
 loadQueue cfg = withDb cfg $ \conn -> do
   let repo = cfg.appRepository
+  -- Source failures wait indefinitely. A scope (including the empty scope
+  -- for a joint review) identifies a permission request. Other source
+  -- failures need a corrected pin. A retry clears the hold.
   fleet <- query conn
     "SELECT status, COALESCE(attempted_commit, deployed_commit, seen_commit), details, \
-    \(waiting_for_cleanup OR (retry_at IS NOT NULL AND status IN ('Fleet deployment failed', 'Could not check the provider branch', 'Review repository access', 'Check the provider pins'))), access_scope, \
+    \(waiting_for_cleanup OR COALESCE(retry_at > now(), false)), \
+    \CASE WHEN retry_at='infinity' THEN access_scope END, \
+    \COALESCE(retry_at='infinity' AND access_scope IS NULL, false), \
     \CASE WHEN isfinite(retry_at) THEN to_char(retry_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS UTC') END \
     \FROM provider_branch_deployment WHERE (provider_url, provider_branch) = (?, ?) AND status <> ''"
     (repo.url, repo.branch)
   -- A later push can share the active event ID. Show it as queued until
   -- the worker starts its generation. A failure already describes its job.
   projects <- query_ conn
-    "SELECT status, '', details, retry, scope, scheduled FROM (\
+    "SELECT status, '', details, retry, scope, bad_pin, scheduled FROM (\
     \ SELECT e.id, COALESCE(e.failure, 'Project ' || p.org || '/' || p.project || \
     \   CASE WHEN e.waiting_for_host_key THEN ' is waiting for SSH access.' ELSE ' is queued.' END) AS status, \
     \ COALESCE(e.failure_details, '') AS details, e.failure IS NOT NULL AND (e.waiting_for_cleanup OR (e.available_at > now() AND NOT e.waiting_for_host_key)) AS retry, \
-    \ e.access_scope AS scope, CASE WHEN e.failure IS NOT NULL AND isfinite(e.available_at) AND NOT (e.waiting_for_host_key OR e.waiting_for_cleanup OR e.waiting_for_access) \
+    \ CASE WHEN e.waiting_for_access THEN COALESCE(e.access_scope, '') END AS scope, \
+    \ e.failure IS NOT NULL AND e.available_at='infinity' AND NOT (e.waiting_for_access OR e.waiting_for_host_key OR e.waiting_for_cleanup) AS bad_pin, \
+    \ CASE WHEN e.failure IS NOT NULL AND isfinite(e.available_at) AND NOT (e.waiting_for_host_key OR e.waiting_for_cleanup OR e.waiting_for_access) \
     \ THEN to_char(e.available_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS UTC') END AS scheduled \
     \ FROM webhook_events e JOIN projects p ON p.id = e.project_id \
     \ WHERE e.failure IS NOT NULL OR (e.move_review_generation IS DISTINCT FROM e.generation AND NOT EXISTS \
     \ (SELECT FROM provider_project_deployment d WHERE d.event_id=e.id AND (d.generation IS NULL OR d.generation=e.generation))) \
-    \ UNION ALL SELECT NULL, status, details, false, NULL, NULL FROM provider_project_deployment AS deployment \
+    \ UNION ALL SELECT NULL, status, details, false, NULL, false, NULL FROM provider_project_deployment AS deployment \
     \ WHERE NOT EXISTS (SELECT FROM webhook_events WHERE id = deployment.event_id AND failure IS NOT NULL)\
     \) AS jobs ORDER BY id NULLS LAST"
   notices <- query_ conn "SELECT event_id, generation, details FROM provider_project_manual_notice ORDER BY event_id DESC, generation DESC"
@@ -260,7 +267,7 @@ queueIssues cfg queue entries config =
         (permissionLink cfg False d.permission) | d <- pending]
   <> [row cleanupStatus "Deployments are paused until the abandoned copy has been removed." review | any (kind cleanupStatus) jobs]
   <> [row recoveryStatus "Restore the missing provider generation before retrying." review | any (kind recoveryStatus) jobs]
-  <> [row "The provider settings need a correction" "Check the revision before retrying the deployment." review | any badPin jobs]
+  <> [row "The provider settings need a correction" "Check the revision before retrying the deployment." review | any (.badPin) jobs]
   <> [row "A saved push would repeat a cancelled move" "Review the proposed destination." review | not (null queue.moves)]
   <> [row externalRunnerStatus "Review the affected changes before deploying." review | not (null queue.notices)]
   where
@@ -268,20 +275,16 @@ queueIssues cfg queue entries config =
     connections = [(e,g) | e <- entries, Just g <- [e.grant], needsSignIn g]
     linked = [scope e.repo e.use | (e,_) <- connections]
     waiting :: [Text] -> Text -> Html ()
-    waiting uses reason = case length [d | d <- jobs, needsAccess d, isNothing d.scheduled, Just key <- [d.permission], key `elem` uses] of
+    waiting uses reason = case length [d | d <- jobs, Just key <- [d.permission], key `elem` uses] of
       0 -> pure ()
       1 -> p_ (toHtml ("One deployment is waiting for " <> reason <> "."))
       n -> p_ (toHtml (T.pack (show n) <> " deployments are waiting for " <> reason <> "."))
     pending = nubBy (\a b -> isJust a.permission && a.permission == b.permission)
-      [d | d <- jobs, needsAccess d, isNothing d.scheduled, d.permission /= (fst <$> config) || isNothing config,
+      [d | d <- jobs, isJust d.permission, d.permission /= (fst <$> config) || isNothing config,
         maybe True (`notElem` linked) d.permission]
     kind :: Text -> Deployment -> Bool
     kind title d = title `T.isPrefixOf` d.status
     review = link cfg "/deployments#deployment-status" "Review deployment"
-
-badPin, needsAccess :: Deployment -> Bool
-badPin d = d.status == "Check the provider pins" || "needs a correction to the provider pins." `T.isSuffixOf` d.status
-needsAccess d = d.status == "Review repository access" || "is waiting for repository access." `T.isSuffixOf` d.status
 
 permissionLink :: AppConfig -> Bool -> Maybe Text -> Html ()
 permissionLink cfg deployments key = case key of
@@ -305,7 +308,7 @@ deploymentPanel cfg open progress publication webhookUpdates repository queue = 
         " again. Check the deployment plan and clear any abandoned copy on that server before retrying.")
       when open $ link cfg ("/deployments?move=" <> T.pack (show eventId)) "Retry move…"
     forM_ queue.notices $ \(eventId, generation, details) -> do
-      deploymentStatus (Deployment externalRunnerStatus "" details False Nothing Nothing)
+      deploymentStatus (Deployment externalRunnerStatus "" details False Nothing False Nothing)
       when open $ link cfg ("/deployments?notice=" <> T.pack (show eventId) <> "&generation=" <> T.pack (show generation)) "Dismiss notice…"
     when (open && any (.retry) jobs) $
       link cfg "/deployments?retry" "Retry deployment…"
@@ -332,7 +335,7 @@ deploymentPanel cfg open progress publication webhookUpdates repository queue = 
   where
     jobs = queue.fleet <> queue.projects
     deploymentStatus :: Deployment -> Html ()
-    deploymentStatus d@(Deployment status revision details _ target _)
+    deploymentStatus (Deployment status revision details _ target badPin _)
       | recoveryStatus `T.isPrefixOf` status = do
           strong_ title
           p_ "Deployments are paused. Restore the missing generation on the provider server before selecting Retry deployment."
@@ -343,12 +346,12 @@ deploymentPanel cfg open progress publication webhookUpdates repository queue = 
           p_ "Deployments are paused. Confirm which copy is abandoned and remove it before selecting Retry deployment."
           a_ [href_ "https://gitlab.com/woolwichweb/hostenv/-/blob/main/docs/provider-service-reference.md#recover-a-provider-service-handoff"] "Review recovery instructions"
           deploymentDetails details
-      | badPin d = do
+      | badPin = do
           strong_ title
           p_ (toHtml (T.takeWhile (/= '\n') details))
           p_ "Check the revision in the affected repository. Correct the provider pin or the project’s lock file before retrying the deployment."
           deploymentDetails details
-      | needsAccess d = do
+      | isJust target = do
           strong_ title
           p_ (toHtml (T.takeWhile (/= '\n') details))
           permissionLink cfg True target

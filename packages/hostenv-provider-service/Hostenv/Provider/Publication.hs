@@ -11,6 +11,7 @@ module Hostenv.Provider.Publication
   , checkHandoffCutover
   , runHandoffRetirement
   , prepareRegistration
+  , webhookErrorText
   , queueRegistration
   , recentProgress
   , publicationStatus
@@ -422,19 +423,20 @@ savePublication conn repo eventId generation base proposal targets = do
 
 prepareRegistration :: AppConfig -> ProviderRepository -> Text -> (AppConfig -> ExceptT Text IO D.Targets) -> ExceptT Text IO (Text, Text, D.Targets)
 prepareRegistration cfg repo input action =
-  withExceptT describe $
+  withExceptT webhookErrorText $
     prepareUpdate cfg repo ("Register provider project " <> input <> ".") (withExceptT WebhookPlanError . action)
-  where
-    describe (WebhookCommandError failure) = commandErrorText failure
-    describe (WebhookPlanError message) = message
-    describe (WebhookNeedsAccess _ message) = message
-    describe (WebhookPinError message) = message
-    describe (WebhookProjectUnavailable message) = message
-    describe (WebhookExternalRunnerRequired message) = message
-    describe (WebhookPaused _ message) = message
-    describe (WebhookMoveConfirmation node) = "Confirm the move to " <> node <> " on Deployments."
-    describe (WebhookHandoffStarted message) = message
-    describe (WebhookWaitingForHostKeys _) = "Review the pending SSH host keys before retrying."
+
+webhookErrorText :: WebhookError -> Text
+webhookErrorText (WebhookCommandError failure) = commandErrorText failure
+webhookErrorText (WebhookPlanError message) = message
+webhookErrorText (WebhookNeedsAccess _ message) = message
+webhookErrorText (WebhookPinError message) = message
+webhookErrorText (WebhookProjectUnavailable message) = message
+webhookErrorText (WebhookExternalRunnerRequired message) = message
+webhookErrorText (WebhookPaused _ message) = message
+webhookErrorText (WebhookMoveConfirmation node) = "Confirm the move to " <> node <> " on Deployments."
+webhookErrorText (WebhookHandoffStarted message) = message
+webhookErrorText (WebhookWaitingForHostKeys _) = "Review the pending SSH host keys before retrying."
 
 -- Queue publication after webhook setup. Keep any project pushes already
 -- queued so they can deploy once the registration is published.

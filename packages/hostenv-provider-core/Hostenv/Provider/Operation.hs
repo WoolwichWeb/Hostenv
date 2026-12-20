@@ -1575,7 +1575,8 @@ cutoverProviderHandoff output checkout handoff tokenOverride zoneOverride verify
     ExceptT (checkReviewedHandoffCheckout checkout handoff.revision)
     raw <- lift (BL.readFile (checkout FP.</> Gen.plan))
     plan <- either (throwE . ("Could not read generated/plan.json for the move. " <>) . T.pack) pure (A.eitherDecode raw)
-    namespace <- maybe (throwE "The plan is missing the provider hostname. Set provider.hostenvHostname in the provider configuration and generate the plan again.") pure (lookupText "hostenvHostname" plan)
+    connections <- either throwE pure (Verify.readConnections "generated/plan.json" plan)
+    let namespace = Verify.connectionDomain connections
     envs <- maybe (throwE "The plan for the move lists no environments. Check the service project's configuration and generate the plan again.") pure (lookupObj "environments" plan)
     (environment, verification) <- case KM.lookup (K.fromText handoff.profile) envs of
         Just value@(A.Object definition) -> case A.fromJSON value of
@@ -1584,7 +1585,7 @@ cutoverProviderHandoff output checkout handoff tokenOverride zoneOverride verify
                 pure (entry, spec)
             _ -> missing
         _ -> missing
-    let destination = mkSshTarget (PlanTransition.planDeployUser plan) (nodeConnectionFor plan namespace handoff.destination)
+    let destination = mkSshTarget (Verify.connectionUser connections) (nodeConnectionFor connections handoff.destination)
         target = destination { targetSshOpts = ["-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no", "-o", "ConnectTimeout=5"] <> destination.targetSshOpts }
         action = "cd \"$HOME\" && " <> T.unwords (map shellEscape ["exec", "hostenv-provider-handoff", "--check-handoff-owner", handoff.handoffId, handoff.revision])
         command = T.unwords (map shellEscape ["sudo", "-n", "-H", "-u", handoff.profile, "--", "bash", "-lc", action])
@@ -1763,10 +1764,9 @@ deploySystems deployment access request intent task = do
                     [ "eval", "--no-update-lock-file", "--no-write-lock-file", "--raw"
                     , generatedFlake <> "#deploy.nodes", "--apply", "nodes: builtins.seq nodes \"\""
                     ] Sh.empty) >>= failedCommand
-            hostenvHostname <- case lookupText (K.fromString "hostenvHostname") plan of
-                    Nothing -> stop Validation ("Check hostenvHostname in " <> planPath <> ". It must be a string. Correct the provider configuration and run plan again.")
-                    Just hostname -> pure hostname
-            let resolveNodeConnection = nodeConnectionFor plan hostenvHostname
+            connections <- either (stop Validation) pure (Verify.readConnections planPath plan)
+            let hostenvHostname = Verify.connectionDomain connections
+                resolveNodeConnection = nodeConnectionFor connections
             let envs = fromMaybe KM.empty (lookupObj (K.fromString "environments") plan)
             -- Reconciliation is destructive: the desired environment set must
             -- decode atomically before any node observation or cleanup begins.
@@ -1952,7 +1952,7 @@ deploySystems deployment access request intent task = do
                 when failures (stop Activation "Dry-run deployment failed.")
 
             else do
-                let deployUser = PlanTransition.planDeployUser plan
+                let deployUser = Verify.connectionUser connections
                 let userLifecycleOps = mkUserLifecycleOps output deployUser resolveNodeConnection
                 let checkNodeOs nodeName =
                         let target = mkSshTarget deployUser (resolveNodeConnection nodeName)
@@ -1985,7 +1985,7 @@ deploySystems deployment access request intent task = do
                 let observationNodes
                         | scoped || not (null lifecycleEnvInfos) =
                             D.inspectionNodes (maybe D.WholeFleet D.Servers selection)
-                                inventoryNodes (PlanTransition.planConnectionNodes plan ++ map snd selectedSourceOverrides)
+                                inventoryNodes (Verify.connectionNodes connections ++ map snd selectedSourceOverrides)
                         | otherwise = candidateNodes
                 let stopOnObservationErrors :: [Either UserLifecycle.ObservationFailure a] -> Action ()
                     stopOnObservationErrors results =
@@ -3236,14 +3236,15 @@ inspectProfile deployment remote node target requireMatch
 deployExistingProfile :: Gen.Deployment -> KM.KeyMap A.Value -> EnvInfo -> Maybe Text -> Action ()
 deployExistingProfile deployment plan environment mSigningKeyPath = do
     output <- lift (gets (.output))
-    host <- maybe (stop Activation "generated/plan.json is missing hostenvHostname. Regenerate the plan.") pure (lookupText "hostenvHostname" plan)
+    connections <- either (stop Validation) pure (Verify.readConnections "generated/plan.json" plan)
+    let host = Verify.connectionDomain connections
     let nodeName = environment.node
         profile = environment.userName
         flakeRef = deployment.reference
         target = nodeName <> "." <> profile
         path = deployProfilePathInstallableAt flakeRef nodeName profile
-        resolveNode = nodeConnectionFor plan host
-        user = PlanTransition.planDeployUser plan
+        resolveNode = nodeConnectionFor connections
+        user = Verify.connectionUser connections
         useRemote = nodeUsesRemoteBuild (planNodeRemoteBuild plan) nodeName
     -- Evaluation checks the accepted plan against its Tack pins before SSH.
     evaluated <- attempt Activation $ runNix output ["eval", "--raw", "--no-update-lock-file", "--no-write-lock-file", path <> ".drvPath"] Sh.empty

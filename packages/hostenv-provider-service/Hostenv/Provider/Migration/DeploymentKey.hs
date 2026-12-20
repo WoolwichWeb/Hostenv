@@ -1,9 +1,13 @@
+{-# LANGUAGE DeriveAnyClass #-}
+{-# LANGUAGE DeriveGeneric #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE PatternSynonyms #-}
 
-module Hostenv.Provider.Migration.DeploymentKey (addDeploymentKey, hasDeploymentKey, isDeploymentKey, deploymentKeyOptions) where
+module Hostenv.Provider.Migration.DeploymentKey (KeyState(..), keyState, addDeploymentKey) where
 
 import Control.Monad (guard)
+import qualified Data.Aeson as A
+import GHC.Generics (Generic)
 import Data.List.NonEmpty (NonEmpty(..))
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -28,7 +32,7 @@ addDeploymentKey key source = do
   let start = sourceOffset source (Nix.getSpanBegin span')
       literal = "\"" <> keyValue key <> "\""
       (before, after) = T.splitAt (start + 1) source
-  if any (isDeploymentKey key) entries
+  if keyState key entries /= Missing
     then Right Nothing
     else if T.take 1 (T.drop start source) == "["
       then Right (Just (before <> insertLiteral literal after))
@@ -69,14 +73,17 @@ literalKey :: Nix.NExprLoc -> Maybe Text
 literalKey (Nix.NStrAnn _ (DoubleQuoted [Plain value])) = Just value
 literalKey _ = Nothing
 
--- OpenSSH allows an options field before the key type and public key.
--- Treat any occurrence of the key pair as a match to avoid adding a second,
--- unrestricted entry when an existing entry has options.
-isDeploymentKey :: Text -> Text -> Bool
-isDeploymentKey key entry =
-  let fields = T.words entry
-      expected = take 2 (T.words key)
-  in any (== expected) (zipWith (\a b -> [a, b]) fields (drop 1 fields))
+data KeyState = Missing | Configured | RestrictedKey [Text] | UnrestrictedDuplicate [Text]
+  deriving (Eq, Generic, A.ToJSON, A.FromJSON)
+
+keyState :: Text -> [Text] -> KeyState
+keyState key entries =
+  let options = [value | entry <- entries, Just value <- [deploymentKeyOptions key entry]]
+  in case (options, any (hasDeploymentKey key) entries) of
+    ([], False) -> Missing
+    ([], True) -> Configured
+    (_, False) -> RestrictedKey options
+    (_, True) -> UnrestrictedDuplicate options
 
 -- Only the first field may contain options. Preserve quoted arguments
 -- exactly and ignore a matching key found in another entry’s comment.

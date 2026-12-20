@@ -36,7 +36,7 @@ import Hostenv.Provider.DB (WebhookIntake(..), enqueueProjectPush, enqueueProvid
 import Hostenv.Provider.Handoff (recoverExpiredHandoff)
 import qualified Hostenv.Provider.Decision as D
 import Hostenv.Provider.RepositoryCheck (CheckedBranch(..), retryChecks)
-import Hostenv.Provider.Publication (FleetOutcome(..), checkProviderBranch, releaseProposal, runFleetDeployment, runHandoffCutover, runHandoffRetirement, runPublication)
+import Hostenv.Provider.Publication (FleetOutcome(..), webhookErrorText, checkProviderBranch, releaseProposal, runFleetDeployment, runHandoffCutover, runHandoffRetirement, runPublication)
 import Hostenv.Provider.Repo (tryWithCheckoutLock)
 import Hostenv.Provider.Http (ErrorResponse(..), errorWithBody)
 import Hostenv.Provider.WebhookHost (updateOneWebhook)
@@ -407,16 +407,7 @@ runProjectIteration cfg = do
 failureDetails :: Either SomeException (Either WebhookError a) -> Text
 failureDetails = \case
   Left err -> serviceFailure err
-  Right (Left (WebhookCommandError err)) -> commandErrorText err
-  Right (Left (WebhookPlanError msg)) -> msg
-  Right (Left (WebhookNeedsAccess _ msg)) -> msg
-  Right (Left (WebhookPinError msg)) -> msg
-  Right (Left (WebhookProjectUnavailable msg)) -> msg
-  Right (Left (WebhookExternalRunnerRequired msg)) -> msg
-  Right (Left (WebhookMoveConfirmation node)) -> "Confirm the move to " <> node <> " on Deployments."
-  Right (Left (WebhookHandoffStarted msg)) -> msg
-  Right (Left (WebhookPaused _ msg)) -> msg
-  Right (Left (WebhookWaitingForHostKeys _)) -> "Review the pending SSH host keys before retrying."
+  Right (Left err) -> webhookErrorText err
   Right (Right _) -> "See the node deployment results above."
 
 logNodeDeployment :: Text -> DeployResult -> IO ()

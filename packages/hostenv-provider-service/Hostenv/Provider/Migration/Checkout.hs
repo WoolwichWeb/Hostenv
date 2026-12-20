@@ -14,15 +14,15 @@ module Hostenv.Provider.Migration.Checkout
   , publishCheckout
   ) where
 
-import Control.Monad (forM, forM_, unless, when)
+import Control.Monad (forM_, unless, when)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Except (ExceptT(..), catchE, runExceptT, throwE)
 import Control.Monad.Trans.Writer.Strict (WriterT(..), tell)
 import "cryptonite" Crypto.Hash (Digest, SHA256, hash)
 import qualified Data.Aeson as A
 import qualified Data.Aeson.Key as K
-import Data.Aeson.Types (parseEither)
-import qualified Data.Map.Strict as Map
+import qualified Data.Aeson.KeyMap as KM
+import qualified Data.Set as Set
 import qualified Data.ByteString.Lazy as BL
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -38,7 +38,7 @@ import System.Posix.Files (setFileMode)
 
 import Hostenv.Provider.Command (commandErrorText, exactRemoteRef, initialiseSubmodules, runCommandSpec, runProviderGit)
 import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..), appWorkDir)
-import Hostenv.Provider.HostKeys (Connection(..), proposalConnections)
+import Hostenv.Provider.RepositoryCheck (KeyState(..), ServerKey(..), checkDeploymentKeys, serverKeys)
 import Hostenv.Provider.DB (recordProviderPush, withDb)
 import Hostenv.Provider.Repo (providerContext)
 import Hostenv.Provider.RepositoryAccess (migrateSources, prepareSources)
@@ -47,7 +47,7 @@ import Hostenv.Provider.Util (serviceFailure, trySynchronous)
 import qualified Hostenv.Provider.Operation as Core
 import qualified Hostenv.Provider.Decision as D
 import qualified Hostenv.Provider.Migration.Import as Migration
-import Hostenv.Provider.Migration.DeploymentKey (addDeploymentKey, hasDeploymentKey, isDeploymentKey)
+import Hostenv.Provider.Migration.DeploymentKey (addDeploymentKey)
 import Hostenv.Provider.Service (CommandError, CommandOutput(..), CommandSpec(..))
 
 data Change = TackMigration | DeploymentKey Text
@@ -192,63 +192,57 @@ ignoreMissing action = do
 data KeyAdvice
   = AlreadyConfigured Text
   | Restricted Text
+  | DuplicateKey Text
   | ManualSetup Text (Maybe FilePath)
   | Overridden Text
+  | KeyProblem Core.Problem
 
-generatePlan :: Core.Provider -> FilePath -> Work D.Plan
+generatePlan :: Core.Provider -> FilePath -> Work (Either Core.Problem D.Plan)
 generatePlan provider candidate = do
   logStep "Generating the deployment plan."
-  report@(Core.Report outcome _) <- io (Core.proposal provider candidate Core.Configuration)
-  _ <- either throwE pure (Core.describe report)
+  Core.Report outcome progress <- io (Core.proposal provider candidate Core.Configuration)
   case outcome of
-    Core.Proposed plan -> pure plan
+    Core.Proposed plan -> pure (Right plan)
+    Core.Held problem -> do
+      mapM_ logStep progress.diagnostics
+      pure (Left problem)
     _ -> throwE "The provider returned no proposed plan. Check the service log and retry the preview."
 
-planKeys :: Core.Provider -> FilePath -> Work [(Connection, [Text])]
-planKeys context candidate = do
-  plan <- generatePlan context candidate
-  either (throwE . ("Could not read deployment keys from the proposed plan. " <>) . T.pack) pure $
-    parseEither readKeys plan
-  where
-    readKeys plan = do
-      connections <- proposalConnections plan
-      when (null connections) $
-        fail "Configure at least one deployment node and check the plan again."
-      forM connections $ \conn -> do
-        node <- plan.machines A..: K.fromText conn.node
-        provider <- node A..: "provider"
-        keys <- provider A..:? "deployPublicKeys" A..!= []
-        pure (conn, keys)
-
--- Evaluate the fetched configuration before editing. A provider can
--- supply the key from another file or override the template's list.
-prepareKey :: Core.Provider -> FilePath -> Text -> Work (Maybe KeyAdvice)
-prepareKey provider candidate key = do
+-- Only an edit needs a full plan. Recheck the effective settings against the
+-- new inventory before offering the diff, including any per-server overrides.
+prepareKey :: AppConfig -> Core.Provider -> FilePath -> Text -> ExceptT KeyAdvice Work ()
+prepareKey cfg provider candidate key = do
   let flake = candidate </> "flake.nix"
-      evaluate = do
-        entries <- planKeys provider candidate
-        pure (Map.fromList [(conn.node, keys) | (conn, keys) <- entries])
-      names predicate nodes = T.intercalate ", " (Map.keys (Map.filter predicate nodes))
-      restricted = names (any (\entry -> isDeploymentKey key entry && not (hasDeploymentKey key entry)))
-      missing = names (not . any (hasDeploymentKey key))
-  before <- evaluate
-  if not (T.null (restricted before)) then pure (Just (Restricted (restricted before)))
-  else if T.null (missing before) then pure (Just (AlreadyConfigured (T.intercalate ", " (Map.keys before))))
-  else do
-    symbolic <- io (pathIsSymbolicLink flake)
-    update <- if symbolic then pure (Left ("flake.nix is a symbolic link.", Nothing)) else addDeploymentKey key <$> io (TIO.readFile flake)
-    case update of
-      Left (reason, file) -> pure (Just (ManualSetup reason file))
-      Right Nothing -> pure (Just (Overridden (missing before)))
-      Right (Just source) -> do
+      evaluate :: ExceptT Core.Problem IO [ServerKey] -> ExceptT KeyAdvice Work [ServerKey]
+      evaluate action = do
+        lift (logStep "Checking the deployment key on each server in the configuration.")
+        entries <- lift (io (runExceptT action)) >>= either (throwE . KeyProblem) pure
+        let duplicates = [entry.node | entry <- entries, UnrestrictedDuplicate _ <- [entry.state]]
+            restricted = [entry.node | entry <- entries, RestrictedKey _ <- [entry.state]]
+        unless (null duplicates) (throwE (DuplicateKey (names duplicates)))
+        unless (null restricted) (throwE (Restricted (names restricted)))
+        pure entries
+      names = T.intercalate ", "
+      missing :: [ServerKey] -> [Text]
+      missing entries = [entry.node | entry <- entries, entry.state == Missing]
+  before <- evaluate (checkDeploymentKeys cfg candidate key)
+  when (null (missing before)) (throwE (AlreadyConfigured (names (map (.node) before))))
+  symbolic <- lift (io (pathIsSymbolicLink flake))
+  when symbolic (throwE (ManualSetup "flake.nix is a symbolic link." Nothing))
+  original <- lift (io (TIO.readFile flake))
+  case addDeploymentKey key original of
+    Left (reason, file) -> throwE (ManualSetup reason file)
+    Right Nothing -> throwE (Overridden (names (missing before)))
+    Right (Just source) -> do
+      lift $ do
         io (TIO.writeFile flake source)
         gitLogged candidate ["add", "--", "flake.nix"]
-        after <- evaluate
-        let absent = T.intercalate ", " (Map.keys (Map.difference before after))
-            omitted = T.intercalate ", " (filter (not . T.null) [absent, missing after])
-        pure $ if not (T.null (restricted after)) then Just (Restricted (restricted after))
-               else if not (T.null omitted) then Just (Overridden omitted)
-               else Nothing
+      plan <- lift (generatePlan provider candidate) >>= either (throwE . KeyProblem) pure
+      after <- evaluate (serverKeys candidate key)
+      let expected = Set.fromList (map (.node) before <> map K.toText (KM.keys plan.machines) <> map (.node) after)
+          configured = Set.fromList [entry.node | entry <- after, entry.state == Configured]
+          omitted = Set.toAscList (Set.difference expected configured)
+      unless (null omitted) (throwE (Overridden (names omitted)))
 
 prepareCheckout :: AppConfig -> Change -> IO (Either Text (Either KeyAdvice Preview), Text)
 prepareCheckout cfg change = runWork $ do
@@ -281,14 +275,14 @@ prepareCheckout cfg change = runWork $ do
   result <- case change of
     TackMigration -> do
       (warnings,update) <- migrateToTack cfg candidate
-      _ <- generatePlan (Core.withSources (prepareSources cfg) update provider) candidate
+      _ <- generatePlan (Core.withSources (prepareSources cfg) update provider) candidate >>= either (throwE . Core.problemText) pure
       pure (Right warnings)
     DeploymentKey key -> do
       worktreeRoot <- io (canonicalizePath worktree)
       directoryInWorktree <- io (canonicalizePath candidate)
       when (isAbsolute (makeRelative worktreeRoot directoryInWorktree)) $
         throwE "flakeRoot points outside the preview checkout after refreshing the provider branch. Check the service configuration and prepare the change again."
-      maybe (Right []) Left <$> prepareKey provider candidate key
+      fmap (const []) <$> runExceptT (prepareKey cfg provider candidate key)
   case result of
     Left advice -> pure (Left advice)
     Right warnings -> do

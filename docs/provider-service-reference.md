@@ -394,6 +394,17 @@ to see the result for each server.
   If SSH still refuses the connection, check whether you deployed that
   revision and whether the account allows sign-in. Keep any restrictions
   shown beside the key when editing the configuration.
+- **Unrestricted copy of the same key** means a second entry allows
+  sign-in without the restrictions on the first. Review both entries
+  and keep the intended restrictions before deploying.
+
+**Preview deployment key change** checks the same server settings on
+the latest provider branch. If the key is already present or the list
+needs a manual edit, the preview can report that without reading unrelated
+projects. An automatic edit needs a new plan, which can require access to
+project repositories. Hostenv checks the resulting settings for each
+server before offering the change for review. If a server overrides the
+key list, check its configuration as well as `provider.deployPublicKeys`.
 
 Open **Deployments** for the deployment result.
 If a check fails, Hostenv labels the last successful comparison
