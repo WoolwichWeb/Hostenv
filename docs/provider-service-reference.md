@@ -268,8 +268,9 @@ checked** means Hostenv could check which servers include its public
 key. To see whether Hostenv can connect, open **Servers** and check
 **Server sign-in**. Check **Deployments** for the result of any waiting work.
 
-- If the provider lacks `lib.provider.deploymentKeys`, check the Hostenv
-  revision in `.tack/pins.lock.json`. From your local provider checkout,
+- If the provider or its generated deployment flake lacks
+  `lib.provider.deploymentKeys`, check the Hostenv revision in
+  `.tack/pins.lock.json`. From your local provider checkout,
   check that `.tack/pins.toml` selects a branch or release containing
   that output. Run `tack update -- hostenv`, stage both Tack files and
   run `nix run .#hostenv-provider -- plan`. Review the lock and generated
@@ -402,9 +403,14 @@ to see the result for each server.
 the latest provider branch. If the key is already present or the list
 needs a manual edit, the preview can report that without reading unrelated
 projects. An automatic edit needs a new plan, which can require access to
-project repositories. Hostenv checks the resulting settings for each
-server before offering the change for review. If a server overrides the
-key list, check its configuration as well as `provider.deployPublicKeys`.
+project repositories. Hostenv checks the proposed plan with each server’s
+overrides before offering the change for review. If the key is missing,
+compare `provider.deployPublicKeys` with the affected server’s key list in
+`generated/plan.json` and check its server configuration.
+
+If the preview fails, follow the recovery action shown with the error.
+You can also select **Copy public key** and **View manual setup instructions**
+to prepare the change on your workstation.
 
 Open **Deployments** for the deployment result.
 If a check fails, Hostenv labels the last successful comparison

@@ -395,7 +395,6 @@ hostKeysPage cfg csrf sign message result identity change repository =
                 summary reason
                 accessLink cfg target "&servers"
                 diagnostic
-              showKey
             E.Failure E.SourcePin reason -> do
               warning "Check the provider pins" $ do
                 summary reason
@@ -413,6 +412,7 @@ hostKeysPage cfg csrf sign message result identity change repository =
                 summary (E.problemText failure)
                 diagnostic
               preview "Prepare again"
+          manual
         KeySetup (DuplicateKey names) output -> do
           warning "Review the unrestricted copy of the deployment key" $ do
             p_ (toHtml ("An unrestricted copy of this key can bypass the SSH options on " <> names <> ". Review both entries on GitLab."))
@@ -425,7 +425,7 @@ hostKeysPage cfg csrf sign message result identity change repository =
           preview "Prepare again"
         KeySetup (Overridden names) output -> do
           details "Check which setting supplies the deployment keys" $ p_ $ toHtml $
-            "The deployment key is missing from the server configuration for " <> names <> ". Check for an override of provider.deployPublicKeys. Keep its existing entry and any SSH options."
+            "The deployment key is missing from the server configuration for " <> names <> ". Check how the plan and the server configuration set provider.deployPublicKeys. Keep its existing entry and any SSH options."
           technical output
           preview "Prepare again"
         KeySetup (AlreadyConfigured names) output -> do
@@ -488,7 +488,7 @@ hostKeysPage cfg csrf sign message result identity change repository =
           KeySetup (AlreadyConfigured _) _ -> "Pull the latest changes. The key is already in the configuration."
           KeySetup (DuplicateKey _) _ -> "Review both copies of the key and keep the intended SSH restrictions."
           KeySetup (Restricted _) _ -> "Keep the existing key. Check whether the options before it allow Hostenv to connect."
-          KeySetup (Overridden _) _ -> "Find the setting that replaces the key list on the affected servers and include the key there."
+          KeySetup (Overridden _) _ -> "Check the key list in generated/plan.json for the affected servers. Correct the provider settings or server overrides that leave out the key."
           _ -> do
             case change of
               KeySetup (ManualSetup _ (Just file)) _ -> do

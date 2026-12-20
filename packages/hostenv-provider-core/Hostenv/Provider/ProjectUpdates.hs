@@ -5,7 +5,7 @@ module Hostenv.Provider.ProjectUpdates
     , UpdateResult (..)
     , withPlanLock
     , readPinBackend, readTackProjects
-    , planProvider, prepareProvider, initCandidate
+    , planProvider, prepareProvider, initCandidate, withCandidate
     , Planning, run, nix, io, readBytes, readCheckoutFiles, replaceFile, writePublishedFile
     , pathIsLink, tackArtifacts, artifactChanges, snapshot
     , updateProjects
@@ -516,10 +516,17 @@ initCandidate checkout directory original = do
     _ <- run directory "git" ["add", "--force", "--", "."]
     pure ()
 
+-- Nix normally omits Git submodules. Evaluate the same tracked files,
+-- including pinned submodule contents, for planning and read-only checks.
+withCandidate :: FilePath -> [(FilePath, Maybe BL.ByteString)] -> (FilePath -> Updating a) -> Updating a
+withCandidate checkout original action = ExceptT $
+    withSystemTempDirectory "hostenv-plan" $ \directory -> runExceptT $ do
+        checked (initCandidate checkout directory original)
+        action directory
+
 planProvider :: PinBackend -> Ops -> IO (Either E.Problem D.Targets)
 planProvider backend ops =
-    withSystemTempDirectory "hostenv-plan" $ \directory -> runExceptT $ do
-        checked (initCandidate ops.checkout directory ops.startingFiles)
+    runExceptT $ withCandidate ops.checkout ops.startingFiles $ \directory -> do
         paths <- prepareProvider ops.updatePins backend ops.formatPlan ops.startingFiles directory
         checked (ops.finish directory paths)
         pure D.PublishOnly
@@ -591,14 +598,11 @@ data UpdateResult = UpdateResult
     { targets :: D.Targets, acceptedProjects :: [Text], rejectedProjects :: [Text] }
 
 updateProjects :: PinBackend -> Ops -> UpdateRequest -> IO (Either E.Problem UpdateResult)
-updateProjects backend ops request =
-    withSystemTempDirectory "hostenv-project-updates" $ \directory -> runExceptT $ do
-        let original = ops.startingFiles
-        checked $ do
-            when (any (\path -> isNothing (lookup path original >>= id)) trialFiles) $
-                throwE "Prepare a plan with the current project revisions before running plan --update-projects. The project pins and generated state and lock files are needed to retain previous revisions."
-            initCandidate ops.checkout directory original
-
+updateProjects backend ops request = runExceptT $ do
+    let original = ops.startingFiles
+    checked $ when (any (\path -> isNothing (lookup path original >>= id)) trialFiles) $
+        throwE "Prepare a plan with the current project revisions before running plan --update-projects. The project pins and generated state and lock files are needed to retain previous revisions."
+    withCandidate ops.checkout original $ \directory -> do
         forM_ webhookProject $ \input -> case backend of
             TackPins -> do
                 projects <- checked (readTackProjects directory)

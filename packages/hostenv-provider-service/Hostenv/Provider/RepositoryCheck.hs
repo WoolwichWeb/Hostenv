@@ -6,7 +6,7 @@
 
 module Hostenv.Provider.RepositoryCheck
   ( CheckMode(..), CheckedBranch(..), checkForUpdates, repositoryStatus, reserveComparison
-  , reviewBranch, retryChecks, checkDeploymentKeys, serverKeys
+  , reviewBranch, retryChecks, KeySource(..), checkDeploymentKeys
   , RepositoryStatus(..), Result(..), Comparison(..), Inputs(..), Problem(..)
   , Relationship(..), KeyState(..), ServerKey(..), keyConnection, currentKeys, correctsKeys
   ) where
@@ -48,7 +48,7 @@ import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..))
 import Hostenv.Provider.DB (withDb)
 import Hostenv.Provider.Gitlab (accessGitlabConnection)
 import Hostenv.Provider.HostKeys (Connection(..), DeploymentIdentity(..), deploymentIdentity, planConnections)
-import Hostenv.Provider.ProjectUpdates (nix)
+import Hostenv.Provider.ProjectUpdates (nix, withCandidate)
 import Data.Aeson.Types (parseEither)
 import qualified Data.Aeson.Key as K
 import qualified Hostenv.Provider.Events as E
@@ -217,7 +217,7 @@ checkForUpdates cfg mode = case mode of
       _ <- either (throwE . LocalFailure) pure start
       initialiseComparison cfg tmp
       fetchBranch cfg tmp cfg.appRepository.url
-    _ <- observe pending fetched tmp
+    _ <- observe pending fetched (\original -> compareBranch cfg Manual original tmp)
     pure (checkedBranch fetched (pure ()))
   Worker -> do
     pending <- advisory "start" Nothing (Just <$> begin)
@@ -225,18 +225,16 @@ checkForUpdates cfg mode = case mode of
     confirm <- case pending of
       Nothing -> pure (pure ())
       Just request -> advisory "save" (pure ()) $
-        withSystemTempDirectory "hostenv-repository" (observe request fetched)
+        observe request fetched (workerComparison cfg)
     pure (checkedBranch fetched (advisory "confirm" () confirm))
   where
     begin = (,) <$> reserveComparison cfg <*> (deploymentIdentity cfg >>= readInputs cfg)
-    observe (request, start) fetched tmp = case start of
+    observe (request, start) fetched inspect = case start of
       Left _ -> pure (pure ())
       Right original -> do
         attempt <- trySynchronous $ runExceptT $ do
           branch <- either throwE pure fetched
-          case mode of
-            Manual -> compareBranch cfg Manual original tmp branch
-            Worker -> workerComparison cfg original tmp branch
+          inspect original branch
         end <- deploymentIdentity cfg >>= readInputs cfg
         let result | end /= Right original = Left InputsChanged
                    | otherwise = either (Left . LocalFailure . serviceFailure) id attempt
@@ -270,21 +268,21 @@ retryChecks cfg = advisory "retry" () $ do
   retry <- claimRetry cfg False
   restored <- case retry of
     Nothing -> pure False
-    Just permission -> withSystemTempDirectory "hostenv-permission" $ \tmp -> do
-      outcome <- runExceptT $ isolatedCheck cfg tmp Nothing $ \isolated _ ->
+    Just permission -> do
+      outcome <- runExceptT $ isolatedCheck cfg Nothing $ \isolated _ ->
         liftIO (retryDue isolated (Just (reviewBranch isolated)) permission)
       case outcome of
         Right ok -> pure ok
         Left problem -> do
           TIO.hPutStrLn stderr (branchFailure cfg problem)
           pure False
-  when (restored || scheduled) $ withSystemTempDirectory "hostenv-repository" $ \tmp -> do
+  when (restored || scheduled) $ do
     request <- reserveComparison cfg
     start <- deploymentIdentity cfg >>= readInputs cfg
     case start of
       Left _ -> pure ()
       Right original -> do
-        result <- runExceptT $ isolatedCheck cfg tmp Nothing $ \isolated directory -> do
+        result <- runExceptT $ isolatedCheck cfg Nothing $ \isolated directory -> do
           initialiseComparison isolated directory
           branch <- fetchBranch isolated directory isolated.appRepository.url
           compareBranch isolated Manual original directory branch
@@ -295,14 +293,17 @@ retryChecks cfg = advisory "retry" () $ do
 -- Cancelling a Haskell thread can still wait for Git or Nix to exit.
 -- Give the optional check its own process group so the worker can stop
 -- the whole command tree before releasing the disposable directory.
-workerComparison :: AppConfig -> Inputs -> FilePath -> (Text, UTCTime) -> ExceptT Problem IO Comparison
-workerComparison cfg original tmp branch@(tip, _) = isolatedCheck cfg tmp (Just tip) $ \isolated directory -> do
+workerComparison :: AppConfig -> Inputs -> (Text, UTCTime) -> ExceptT Problem IO Comparison
+workerComparison cfg original branch@(tip, _) = isolatedCheck cfg (Just tip) $ \isolated directory -> do
   initialiseComparison isolated directory
   compareBranch isolated Worker original directory branch
 
-isolatedCheck :: (A.ToJSON a, A.FromJSON a) => AppConfig -> FilePath -> Maybe Text
+-- Finish removing the checkout and its snapshots before callers publish
+-- the result, including when the child could not run its cleanup handlers.
+isolatedCheck :: (A.ToJSON a, A.FromJSON a) => AppConfig -> Maybe Text
   -> (AppConfig -> FilePath -> ExceptT Problem IO a) -> ExceptT Problem IO a
-isolatedCheck cfg tmp tip action = ExceptT $ withPipe $ \(requests,sendRequest) ->
+isolatedCheck cfg tip action = ExceptT $ withSystemTempDirectory "hostenv-repository" $ \tmp ->
+  withPipe $ \(requests,sendRequest) ->
   withPipe $ \(answers,sendAnswer) -> mask $ \restore -> do
   let directory = tmp </> "checkout"
       result = tmp </> "result.json"
@@ -427,7 +428,7 @@ compareBranch cfg mode original tmp (tip, observed) = do
         let relative = makeRelative root candidate
         when (isAbsolute relative) $ throwE "Check flakeRoot. It points outside the fetched repository."
         pure candidate
-      withExceptT sourceIssue (checkDeploymentKeys cfg candidate key)
+      withExceptT sourceIssue (checkDeploymentKeys (ProviderSettings cfg) candidate key)
   pure branch{keys=keys}
 
 -- Review the same fetched revision. Repeat the lookup on submission so a
@@ -444,29 +445,31 @@ reviewBranch cfg action = ExceptT $ withSystemTempDirectory "hostenv-review" $ \
   when (isAbsolute (makeRelative root candidate)) $ throwE "Check flakeRoot. It points outside the fetched repository."
   action candidate
 
--- Both callers supply a checkout of the revision they are reviewing.
-checkDeploymentKeys :: AppConfig -> FilePath -> Text -> ExceptT E.Problem IO [ServerKey]
-checkDeploymentKeys cfg candidate key = fetchKeys cfg candidate >> serverKeys candidate key
+-- Only the initial check needs to prepare provider inputs. The generated
+-- flake already has its sources and uses the proposed plan's keys unchanged.
+data KeySource = ProviderSettings AppConfig | ProposedPlan
 
--- A generated proposal has already prepared its sources. Read the effective
--- keys again so that server overrides apply to the newly generated inventory.
-serverKeys :: FilePath -> Text -> ExceptT E.Problem IO [ServerKey]
-serverKeys candidate key = withExceptT (E.Failure E.Validation) $ do
-  let explain why
-        | (_,missing) <- T.breakOn "Missing provider declaration for " why, not (T.null missing) =
-            T.takeWhile (/= '\n') missing <> "\n" <> why
-        | "does not provide attribute" `T.isInfixOf` why && "lib.provider.deploymentKeys" `T.isInfixOf` why =
-            "The pinned Hostenv version lacks the deployment key check. Update the hostenv pin in the provider repository, review the plan and push the change.\n" <> why
-        | otherwise = "Check the provider configuration at this revision. If an input is missing, declare it in .tack/pins.toml and review its use.\n" <> why
-  output <- withExceptT explain $ nix candidate ["eval","--json","--no-update-lock-file","--no-write-lock-file",".#lib.provider.deploymentKeys"]
-  let parse value = do
-        connections <- planConnections Nothing value
-        when (null connections) $ fail "Configure at least one deployment node and check again."
-        nodes <- A.withObject "server configuration" (A..: "nodes") value
-        forM connections $ \conn -> do
-          node <- nodes A..: K.fromText conn.node
-          provider <- node A..: "provider"
-          entries <- provider A..: "deployPublicKeys"
-          pure (ServerKey conn.node conn.destination conn.sshOpts (keyState key entries))
-  either (throwE . ("Could not read the servers’ deployment keys. " <>) . T.pack) pure
-    (A.eitherDecodeStrict' (TE.encodeUtf8 output) >>= parseEither parse)
+checkDeploymentKeys :: KeySource -> FilePath -> Text -> ExceptT E.Problem IO [ServerKey]
+checkDeploymentKeys source candidate key = do
+  flake <- case source of
+    ProviderSettings cfg -> fetchKeys cfg candidate >> pure "."
+    ProposedPlan -> pure "./generated"
+  withCandidate candidate [] $ \directory -> withExceptT (E.Failure E.Validation) $ do
+    let explain why
+          | (_,missing) <- T.breakOn "Missing provider declaration for " why, not (T.null missing) =
+              T.takeWhile (/= '\n') missing <> "\n" <> why
+          | "does not provide attribute" `T.isInfixOf` why && "lib.provider.deploymentKeys" `T.isInfixOf` why =
+              "The pinned Hostenv version lacks the deployment key check. Update the hostenv pin in the provider repository, review the plan and push the change.\n" <> why
+          | otherwise = "Check the provider configuration at this revision. If an input is missing, declare it in .tack/pins.toml and review its use.\n" <> why
+    output <- withExceptT explain $ nix directory ["eval","--json","--no-update-lock-file","--no-write-lock-file",flake <> "#lib.provider.deploymentKeys"]
+    let parse value = do
+          connections <- planConnections Nothing value
+          when (null connections) $ fail "Configure at least one deployment node and check again."
+          nodes <- A.withObject "server configuration" (A..: "nodes") value
+          forM connections $ \conn -> do
+            node <- nodes A..: K.fromText conn.node
+            provider <- node A..: "provider"
+            entries <- provider A..: "deployPublicKeys"
+            pure (ServerKey conn.node conn.destination conn.sshOpts (keyState key entries))
+    either (throwE . ("Could not read the servers’ deployment keys. " <>) . T.pack) pure
+      (A.eitherDecodeStrict' (TE.encodeUtf8 output) >>= parseEither parse)

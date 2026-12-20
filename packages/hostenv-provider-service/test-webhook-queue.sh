@@ -97,13 +97,18 @@ if [[ $1 == --extra-experimental-features ]]; then
         [[ -z ${effective// /} ]] || { echo 'The evaluator retained a system access token.' >&2; exit 1; }
         touch "$d/checked-evaluator-settings"
       fi
-      if [[ -e "$d/old-hostenv" && $* == *'#lib.provider.deploymentKeys' ]]; then
+      if [[ -e "$d/old-hostenv" && $* == *'#lib.provider.deploymentKeys' ]] ||
+         [[ -e "$d/old-deployment-flake" && $* == *'./generated#lib.provider.deploymentKeys' ]]; then
         echo "The flake does not provide attribute 'lib.provider.deploymentKeys'." >&2
         exit 1
       fi
-      # Linked preview worktrees keep a file at .git.
+      # A Git flake can only import the file if it is tracked in this
+      # snapshot. A checked-out submodule leaves only a Git link here.
+      if [[ $* == *'#lib.provider.deploymentKeys' && -e .gitmodules ]]; then
+        git ls-files --error-unmatch -- module/value >/dev/null && grep -Fxq pinned module/value ||
+          { echo "The key check needs the pinned provider module in its snapshot." >&2; exit 1; }
+      fi
       meta=$PWD/.git
-      if [[ -f .git ]]; then meta=$(git rev-parse --absolute-git-dir); fi
       if [[ ! -f "$meta/base-plan" || $* == *"#lib.provider.deploymentKeys" ]]; then cp generated/plan.json "$meta/base-plan"; fi
       cp "$meta/base-plan" "$meta/evaluated"
       if [[ -e "$d/access-plan" ]]; then cp "$d/access-plan" "$meta/evaluated"; fi
@@ -114,7 +119,6 @@ if [[ $1 == --extra-experimental-features ]]; then
         while [[ -e "$d/comparing" ]]; do sleep .05; done
       fi
       if [[ -e keys.json ]]; then
-        grep -Fxq pinned module/value || { echo "The key check needs the pinned provider module." >&2; exit 1; }
         jq --slurpfile keys keys.json '.nodes |= with_entries(.value.provider.deployPublicKeys = $keys[0][.key])' \
           "$meta/evaluated" > "$meta/tmp"
         mv "$meta/tmp" "$meta/evaluated"
@@ -129,15 +133,18 @@ if [[ $1 == --extra-experimental-features ]]; then
           jq '.nodes.node2.provider.deployPublicKeys = []' "$meta/evaluated" >"$meta/tmp" && mv "$meta/tmp" "$meta/evaluated"
         fi
       fi
-      if [[ -f "$d/managed-state/deployment-ssh/id_ed25519.pub" ]]; then
+      # Only the provider settings and plan generator read the edited
+      # default. The deployment flake consumes the resulting plan as is.
+      if [[ -f "$d/managed-state/deployment-ssh/id_ed25519.pub" && $* != *'./generated#lib.provider.deploymentKeys' ]]; then
         key=$(cut -d' ' -f1,2 "$d/managed-state/deployment-ssh/id_ed25519.pub")
         if grep -Fq "\"$key\"" flake.nix; then
           jq --arg key "$key" '.nodes.node1.provider.deployPublicKeys |= ((. + [$key]) | unique)' "$meta/evaluated" >"$meta/tmp" && mv "$meta/tmp" "$meta/evaluated"
         fi
       fi
-      # An override can remove the key from the effective configuration
-      # even when the updated plan contains the new default.
-      if [[ -f "$d/omit-deployment-key" && $* == *'#lib.provider.deploymentKeys' ]]; then
+      # A custom plan can omit the new key, or a server override can
+      # remove it even when the plan contains the new default.
+      if [[ -f "$d/omit-plan-key" && $* == *'.plan' ]] ||
+         [[ -f "$d/omit-deployment-key" && $* == *'#lib.provider.deploymentKeys' ]]; then
         jq '.nodes.node1.provider.deployPublicKeys = []' "$meta/evaluated" > "$meta/tmp"
         mv "$meta/tmp" "$meta/evaluated"
       fi
@@ -1944,14 +1951,21 @@ wait_for key_page_shows 'Keep its existing entry and any SSH options.'
 
 cp "$scratch/original-key-flake" "$scratch/provider-origin/flake.nix"
 commit_origin 'Restore the operator key list.'
+manual_key_available() {
+  grep -Fq 'Copy public key' "$scratch/response" &&
+    grep -Fq 'Show public key' "$scratch/response" &&
+    grep -Fq "$(cut -d' ' -f1,2 "$managed_key.pub")" "$scratch/response" &&
+    grep -Fq 'View manual setup instructions' "$scratch/response"
+}
 # Only an edit should need the project, and a missing grant must lead to
 # the relevant permission on the fetched branch, with Git's error retained.
 touch "$scratch/private-shop"
 prepare_key && wait_for key_page_shows 'The deployment key preview needs repository access' &&
   grep -Fq 'acme__site needs' "$scratch/response" &&
   grep -Fq 'git could not fetch' "$scratch/response" &&
+  manual_key_available &&
   ! grep -Eq 'Retry preview|Commit and push deployment key' "$scratch/response" ||
-  fail "The editable preview lost the access problem or treated it as an outage."
+  fail "The editable preview needs the access problem, permission link and manual setup."
 review=$(grep -oE '/ui/repository-access\?branch&amp;scope=[0-9a-f]{64}&amp;servers' "$scratch/response" | head -1 | sed 's/&amp;/\&/g')
 [[ -n "$review" && $(http --cookie "hostenv_session=$admin_session" "http://localhost$review") == 200 ]] &&
   grep -Fq 'Allow read access to acme__site' "$scratch/response" ||
@@ -1960,15 +1974,28 @@ rm "$scratch/private-shop"
 touch "$scratch/temporary-source"
 prepare_key && wait_for key_page_shows 'Retry preview' &&
   grep -Fq 'HTTP error 503' "$scratch/response" &&
+  manual_key_available &&
   ! grep -Fq 'Commit and push deployment key' "$scratch/response" ||
-  fail "The preview did not keep the cause of a temporary repository failure."
+  fail "A temporary repository failure needs the cause, retry action and manual setup."
 rm "$scratch/temporary-source"
-touch "$scratch/omit-deployment-key"
-prepare_key || fail "Could not prepare the deployment key with the simulated override."
-wait_for key_page_shows 'The deployment key is missing from the server configuration for node1'
-! grep -Fq 'Commit and push deployment key' "$scratch/response" ||
-  fail "A server override removed the service key but the preview still offered publication."
-rm "$scratch/omit-deployment-key"
+touch "$scratch/bad-download-hash"
+prepare_key && wait_for key_page_shows 'Check the provider pins' &&
+  grep -Fq 'content hash' "$scratch/response" && grep -Fq 'Prepare again' "$scratch/response" &&
+  manual_key_available ||
+  fail "An incorrect hash needs the pin error, a new preview and manual setup."
+rm "$scratch/bad-download-hash"
+touch "$scratch/old-deployment-flake"
+prepare_key && wait_for key_page_shows 'The pinned Hostenv version lacks' &&
+  grep -Fq 'Prepare again' "$scratch/response" && manual_key_available ||
+  fail "A missing key check needs the pin update advice, a new preview and manual setup."
+rm "$scratch/old-deployment-flake"
+for omission in omit-plan-key omit-deployment-key; do
+  touch "$scratch/$omission"
+  prepare_key && wait_for key_page_shows 'The deployment key is missing from the server configuration for node1' &&
+    ! grep -Fq 'Commit and push deployment key' "$scratch/response" ||
+    fail "The preview must block publication when node1 would lack the key ($omission)."
+  rm "$scratch/$omission"
+done
 
 # A newer comparison can supersede a publishable preview while it evaluates.
 editable_base=$(git_origin rev-parse main)

@@ -38,7 +38,7 @@ import System.Posix.Files (setFileMode)
 
 import Hostenv.Provider.Command (commandErrorText, exactRemoteRef, initialiseSubmodules, runCommandSpec, runProviderGit)
 import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..), appWorkDir)
-import Hostenv.Provider.RepositoryCheck (KeyState(..), ServerKey(..), checkDeploymentKeys, serverKeys)
+import Hostenv.Provider.RepositoryCheck (KeyState(..), ServerKey(..), KeySource(..), checkDeploymentKeys)
 import Hostenv.Provider.DB (recordProviderPush, withDb)
 import Hostenv.Provider.Repo (providerContext)
 import Hostenv.Provider.RepositoryAccess (migrateSources, prepareSources)
@@ -225,7 +225,7 @@ prepareKey cfg provider candidate key = do
       names = T.intercalate ", "
       missing :: [ServerKey] -> [Text]
       missing entries = [entry.node | entry <- entries, entry.state == Missing]
-  before <- evaluate (checkDeploymentKeys cfg candidate key)
+  before <- evaluate (checkDeploymentKeys (ProviderSettings cfg) candidate key)
   when (null (missing before)) (throwE (AlreadyConfigured (names (map (.node) before))))
   symbolic <- lift (io (pathIsSymbolicLink flake))
   when symbolic (throwE (ManualSetup "flake.nix is a symbolic link." Nothing))
@@ -238,7 +238,7 @@ prepareKey cfg provider candidate key = do
         io (TIO.writeFile flake source)
         gitLogged candidate ["add", "--", "flake.nix"]
       plan <- lift (generatePlan provider candidate) >>= either (throwE . KeyProblem) pure
-      after <- evaluate (serverKeys candidate key)
+      after <- evaluate (checkDeploymentKeys ProposedPlan candidate key)
       let expected = Set.fromList (map (.node) before <> map K.toText (KM.keys plan.machines) <> map (.node) after)
           configured = Set.fromList [entry.node | entry <- after, entry.state == Configured]
           omitted = Set.toAscList (Set.difference expected configured)
