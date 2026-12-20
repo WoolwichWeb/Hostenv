@@ -53,7 +53,7 @@ import Hostenv.Provider.Repo (providerContext)
 import qualified Hostenv.Provider.RepositoryAccess as Access
 import Hostenv.Provider.Service
   ( CommandError(..), CommandOutput(..), DeployResult(..)
-  , WebhookConfig(..), WebhookError(..), WebhookResult(..), cleanupStatus, recoveryStatus, deploymentScope
+  , WebhookConfig(..), WebhookError(..), cleanupStatus, recoveryStatus, deploymentScope
   )
 
 type Publication = ExceptT WebhookError IO
@@ -459,7 +459,7 @@ publicationStatus cfg = withDb cfg $ \conn -> do
     _ -> Nothing
 
 -- Returning Nothing retires an unpublished proposal and leaves the newer delivery queued.
-runPublication :: AppConfig -> ProviderRepository -> Int64 -> Int64 -> Text -> (Text -> IO ()) -> (DeployResult -> IO ()) -> IO (Either WebhookError (Maybe WebhookResult))
+runPublication :: AppConfig -> ProviderRepository -> Int64 -> Int64 -> Text -> (Text -> IO ()) -> (DeployResult -> IO ()) -> IO (Either WebhookError (Maybe D.Targets))
 runPublication cfg repo eventId generation input reportScope report = runExceptT $ do
   checkCheckout cfg repo
   pending <- lift $ withDb cfg $ \conn ->
@@ -583,13 +583,13 @@ runPublication cfg repo eventId generation input reportScope report = runExceptT
       result <- executeRequest (ProjectRevision eventId generation revision) cfg cfg provider requested request `catchE` \failure -> do
         case failure of
           WebhookPlanError details -> do
-            lift (report (DeployResult input False "" details))
+            lift (report (DeployFailed input details))
             unless (request == D.PublishOnly) $ do
               keys <- withExceptT WebhookPlanError (ExceptT (projectHostKeysToApprove cfg request))
               forM_ keys (throwE . WebhookWaitingForHostKeys)
           _ -> pure ()
         throwE failure
-      let deployments = [DeployResult node True (profile <> " confirmed") "" |
-            E.TargetConfirmed (E.Target node profile) <- result.events]
-      lift (mapM_ report deployments)
-      pure (WebhookResult result.targets (D.nodes result.targets) deployments True)
+      forM_ result.events $ \event -> case event of
+        E.TargetConfirmed (E.Target node _) -> lift (report (DeploySucceeded node))
+        _ -> pure ()
+      pure result.targets

@@ -54,6 +54,7 @@ import Hostenv.Provider.DnsTransition (
     collectDnsItems,
     isHostenvManagedDnsItem,
  )
+import Hostenv.Provider.Shell (shellEscape)
 import Hostenv.Provider.SigningTarget (deployProfilePathInstallableAt)
 import Hostenv.Provider.TlsReadiness qualified as TlsReadiness
 import Hostenv.Provider.UserLifecycle qualified as UserLifecycle
@@ -875,12 +876,6 @@ locked checkout action = ExceptT $ StateT $ \initial -> do
         Right (Right value) -> value
 
 -- -------- Deploy wrapper --------
-shellEscape :: Text -> Text
-shellEscape t =
-    if T.null t
-        then "''"
-        else "'" <> T.replace "'" "'\\''" t <> "'"
-
 pickTag :: Text -> Text -> Text
 pickTag base body =
     let go n =
@@ -3392,7 +3387,7 @@ authoriseSource provider checkout = do
         unless (T.null changes) $
             throwE "The managed checkout has local edits. Review git status before retrying this delivery."
 
-data Change = Registration Text Text Text Text (Maybe Text) A.Object | ProjectPush Text | Configuration deriving (Eq, Show)
+data Change = Registration Text Text Text Text (Maybe Text) | ProjectPush Text | Configuration deriving (Eq, Show)
 
 -- Export is restricted to a disposable checkout. Publication comes later,
 -- after the installation has confirmed the Git revision.
@@ -3406,8 +3401,8 @@ proposal provider checkout change = hostedOperation provider $ locked checkout $
     when managed $ stop Authority "Use a disposable checkout without a provider profile for the preview."
     prepareSources provider checkout
     case change of
-        Registration input host url path branch projects ->
-            planning Planning (ensureProjectPin provider.updateSources checkout input host url path branch projects)
+        Registration input host url path branch ->
+            planning Planning (ensureProjectPin provider.updateSources checkout input host url path branch)
         _ -> pure ()
     ctx <- planning Planning (Gen.beginAt provider.output provider.history checkout (records provider) provider.identity True provider.running Gen.Export)
     let update = case change of
@@ -3416,7 +3411,7 @@ proposal provider checkout change = hostedOperation provider $ locked checkout $
     targets <- preparePlan provider.updateSources ctx update
     plan <- readPlanAt checkout
     case change of
-        Registration input _ _ _ _ _ | KM.null (D.project input plan) ->
+        Registration input _ _ _ _ | KM.null (D.project input plan) ->
             stop Validation ("The proposed plan has no enabled environment for " <> input <> ". Check the project configuration.")
         _ -> pure ()
     updateProgress $ \p -> p{targets = targets}

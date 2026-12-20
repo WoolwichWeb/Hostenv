@@ -4,7 +4,7 @@ module Hostenv.Provider.ProjectUpdates
     , UpdateRequest (..)
     , UpdateResult (..)
     , withPlanLock
-    , readPinBackend
+    , readPinBackend, readTackProjects
     , planProvider, prepareProvider, initCandidate
     , Planning, run, nix, io, readBytes, readCheckoutFiles, replaceFile, writePublishedFile
     , pathIsLink, tackArtifacts, artifactChanges, snapshot
@@ -581,6 +581,12 @@ readPinBackend checkout = runExceptT $ checked $ do
         "tack" -> pure TackPins
         _ -> throwE ("Unknown provider pin backend '" <> backend <> "'. Check lib.provider.pinBackend in the provider flake. Use 'native' for flake inputs or 'tack' for Tack pins.")
 
+readTackProjects :: FilePath -> Planning A.Object
+readTackProjects directory = do
+    metadata <- nix directory ["eval", "--json", "--no-update-lock-file", "--no-write-lock-file", ".#lib.provider.tackProjects"]
+    either (throwE . ("Could not read the provider's Tack project group. " <>) . T.pack) pure $
+        A.eitherDecodeStrict' (TE.encodeUtf8 metadata)
+
 data UpdateResult = UpdateResult
     { targets :: D.Targets, acceptedProjects :: [Text], rejectedProjects :: [Text] }
 
@@ -595,10 +601,8 @@ updateProjects backend ops request =
 
         forM_ webhookProject $ \input -> case backend of
             TackPins -> do
-                metadata <- checked (nix directory ["eval", "--json", "--no-update-lock-file", ".#lib.provider.tackProjects"])
-                projects <- either (throwE . E.Failure E.Validation . ("Could not read the provider's Tack project group. " <>) . T.pack) pure $
-                    A.eitherDecodeStrict' (TE.encodeUtf8 metadata)
-                unless (KM.member (K.fromText input) (projects :: A.Object)) $
+                projects <- checked (readTackProjects directory)
+                unless (KM.member (K.fromText input) projects) $
                     throwE (E.Unavailable ("Project " <> input <> " is missing from the Tack projects group. Restore the pin before sending another webhook."))
             NativePins -> do
                 -- An edited flake can have a stale lock. Ask Nix for the current

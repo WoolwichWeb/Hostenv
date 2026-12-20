@@ -32,6 +32,8 @@ library
     Hostenv.Provider.SigningTarget
     Hostenv.Provider.TlsReadiness
     Hostenv.Provider.UserLifecycle
+  other-modules:
+    Hostenv.Provider.Shell
   build-depends:
     base >=4.14 && <5,
     containers,

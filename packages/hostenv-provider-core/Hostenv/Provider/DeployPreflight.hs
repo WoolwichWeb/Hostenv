@@ -9,6 +9,7 @@ module Hostenv.Provider.DeployPreflight
 
 import Data.Text (Text)
 import Data.Text qualified as T
+import Hostenv.Provider.Shell (shellEscape)
 import System.Exit (ExitCode (..))
 
 data DeployPreflightConfig = DeployPreflightConfig
@@ -193,9 +194,3 @@ commandFailure context args code out err =
             <> T.pack (show code)
             <> ")"
             <> if T.null detail then "" else " - " <> detail
-
-shellEscape :: Text -> Text
-shellEscape t =
-    if T.null t
-        then "''"
-        else "'" <> T.replace "'" "'\\''" t <> "'"

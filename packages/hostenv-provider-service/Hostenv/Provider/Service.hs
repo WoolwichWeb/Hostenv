@@ -14,7 +14,6 @@ module Hostenv.Provider.Service
   , CommandOutput(..)
   , CommandError(..)
   , DeployResult(..)
-  , WebhookResult(..)
   , WebhookError(..)
   , CommandRunner
   , deploymentScope
@@ -205,38 +204,7 @@ data CommandError = CommandError
   } deriving (Eq, Show)
 
 
-data DeployResult = DeployResult
-  { deployNode :: Text
-  , deploySuccess :: Bool
-  , deployStdout :: Text
-  , deployStderr :: Text
-  } deriving (Eq, Show)
-
-instance A.ToJSON DeployResult where
-  toJSON d =
-    A.object
-      [ "node" A..= d.deployNode
-      , "success" A..= d.deploySuccess
-      , "stdout" A..= d.deployStdout
-      , "stderr" A..= d.deployStderr
-      ]
-
-
-data WebhookResult = WebhookResult
-  { webhookTargets :: D.Targets
-  , webhookNodes :: [Text]
-  , webhookDeploys :: [DeployResult]
-  , webhookOk :: Bool
-  } deriving (Eq, Show)
-
-instance A.ToJSON WebhookResult where
-  toJSON r =
-    A.object
-      [ "ok" A..= r.webhookOk
-      , "nodes" A..= r.webhookNodes
-      , "deployments" A..= r.webhookDeploys
-      ]
-
+data DeployResult = DeploySucceeded Text | DeployFailed Text Text
 
 data WebhookError
   = WebhookCommandError CommandError

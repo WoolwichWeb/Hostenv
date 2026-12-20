@@ -69,7 +69,7 @@ import Hostenv.Provider.HandoffCredentials (readHandoffCredentials)
 import qualified Hostenv.Provider.HostKeys as SSH
 import qualified Hostenv.Provider.Decision as D
 import Hostenv.Provider.Service (CommandError(..), CommandOutput(..), CommandSpec(..), serviceHostInPlan, serviceNodeInPlan, serviceServingHostsInPlan)
-import Hostenv.Provider.Util (randomToken, validNodeName, validProfileName)
+import Hostenv.Provider.Util (randomToken)
 import Hostenv.Provider.WebhookHost (normaliseHost, registeredWebhookHosts)
 
 type Handoff = ExceptT Text IO
@@ -134,7 +134,7 @@ beginHandoffLocked cfg base reviewed seconds trigger allowDropped = do
   before <- readPlanAt cfg base
   after <- readPlanAt cfg reviewed
   (source, destination) <- either throwE pure (D.handoffNodes profile before after)
-  unless (validProfileName profile && all validNodeName [source, destination]) $
+  unless (Core.validProfileName profile && all Core.validNodeName [source, destination]) $
     throwE "Check the service account and both server names in generated/plan.json. Use letters, numbers, hyphens or underscores, with dots allowed between parts of server names."
   checkMoveRepository cfg profile after
   void (handoffHostnames cfg profile after)

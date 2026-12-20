@@ -54,14 +54,6 @@ if [[ $* == '--option flake-registry  flake prefetch --json --refresh -- git+htt
   exit
 fi
 printf '%s\n' "$*" >> "$d/nix.log"
-if [[ $* == 'eval --json --no-update-lock-file .#lib.provider.tackProjects' ]]; then
-  if [[ -e "$d/tack-evaluation-failed" ]]; then
-    printf 'Fixture Tack evaluation failed.\n' >&2
-    exit 2
-  fi
-  cat "$d/tack-projects.json"
-  exit
-fi
 case "$*" in
   'run .#hostenv-provider '*) echo "Unexpected provider CLI" >&2; exit 99 ;;
 esac
@@ -70,7 +62,15 @@ if [[ $1 == --extra-experimental-features ]]; then
   case "$*" in
     *'#lib.provider.pinBackend') echo tack ;;
     *'#lib.provider.tackProjects')
-      if [[ -e $d/missing-input ]]; then echo '{"manual__site":{}}'; else echo '{"acme__site":{},"manual__site":{}}'; fi ;;
+      if [[ -e $d/tack-evaluation-failed ]]; then
+        echo 'Fixture Tack evaluation failed.' >&2
+        exit 2
+      fi
+      if [[ -e $d/missing-input ]]; then
+        jq 'del(.acme__site)' "$d/tack-projects.json"
+      else
+        cat "$d/tack-projects.json"
+      fi ;;
     *'#lib.provider.tackPinDeclarations.'*) echo '{}' ;;
     *'builtins.currentSystem') echo x86_64-linux ;;
     'config show max-jobs') echo 2 ;;
@@ -697,6 +697,8 @@ git -C "$checkout" remote set-url origin "$fixture_remote"
 git config --global "http.https://$gitlab_host/.sslCAInfo" "$scratch/gitlab.crt"
 git -C "$scratch/repository" config http.receivepack true
 jq -nc --arg host "$gitlab_host" '{
+  acme__site: {url: ("git+https://" + $host + "/fixture/acme__site.git")},
+  manual__site: {url: ("git+https://" + $host + "/fixture/manual__site.git")},
   fixture__original: { url: "git+https://gitlab.test/unrelated/project.git" },
   imported__alias: { source: { type: "gitlab", host: $host, owner: "fixture/subgroup", repo: "imported" } }
 }' > "$scratch/tack-projects.json"
@@ -2397,10 +2399,17 @@ add_managed_project() {
 cp "$scratch/tack-projects.json" "$scratch/tack-projects-before-pin"
 jq --arg url "git+https://$gitlab_host/fixture/new.git?ref=refs/heads/deploy/production&rev=$published" \
   '.fixture__new = {url:$url}' "$scratch/tack-projects-before-pin" > "$scratch/tack-projects.json"
+# Reject this registration before any pin changes. Preparing the same
+# checkout twice would check every unrelated repository a second time.
+: > "$scratch/observed-probes"
+touch "$scratch/watch-probes"
 [[ $(add_managed_project) == 500 ]] &&
   grep -Fq 'fixes a commit with rev=' "$scratch/response" &&
   managed_empty ||
   fail "Project registration accepted a fixed revision even though its ref matched the requested branch."
+rm "$scratch/watch-probes"
+[[ $(grep -Fc '/fixture/env-extra.git' "$scratch/observed-probes") == 1 ]] ||
+  fail "Expected one check of env-extra before rejecting the fixed project revision."
 jq --arg url "git+https://$gitlab_host/fixture/new.git" \
   '.fixture__new = {url:$url}' "$scratch/tack-projects-before-pin" > "$scratch/tack-projects.json"
 [[ $(add_managed_project main) == 500 ]] &&
