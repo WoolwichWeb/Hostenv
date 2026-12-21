@@ -75,7 +75,8 @@ same saved pins.
 
 ## Deploying from the root flake
 
-The shared library, `hostenv-provider-core`, opens the root flake
+The [native library](provider-operation.md#share-the-provider-types-and-decisions),
+`hostenv-provider-operations`, opens the root flake
 at the generation's store path. It reads the deploy-rs application
 to run on the machine managing the deployment and the `deploy.nodes`
 output describing each server's profiles. For both local and hosted
@@ -136,7 +137,7 @@ revisions. Save the generated entry point before switching. Evaluate
 both entry points with the same source, plan, resolver and lock so that
 a change of input cannot disguise a difference in deployment behaviour.
 
-| Criterion | provider-core | provider-cli | provider-service |
+| Criterion | Core and operations | provider-cli | provider-service |
 | --- | --- | --- | --- |
 | 6.01 | Compare profiles, build systems and outputs. | — | — |
 | 6.02 | Select the entry point and preserve reservations. | Publish locally from the root flake. | Publish from the managed checkout. |

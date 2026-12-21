@@ -5,10 +5,11 @@ the hosted provider service to handle future deployments from GitLab.
 If the service fails, the operator can switch back to local deployment
 to repair it.
 
-Both routes use the same library to decide what can safely change on
+Both routes use the same rules to decide what can safely change on
 the servers. A local command reports what it finds on the fleet. The
 hosted service also keeps a record of each request, what succeeded and
-what remains to be done.
+what remains to be done. Operators can follow the same deployment from
+the command line or the web interface.
 
 ## Progress
 
@@ -26,6 +27,7 @@ dependencies and acceptance criteria of each stage.
 | `[x]` 2 | [Save deployment plans as generations](#2-save-deployment-plans-as-generations) | `feature/provider-plan-generations` |
 | `[x]` 2a | [Simplify the shared provider API](#2a-simplify-the-shared-provider-api) | `refactor/provider-core-api` |
 | `[ ]` 3 | [Deploy locally or through the hosted service](#3-deploy-locally-or-through-the-hosted-service) | `feature/provider-local-and-hosted-cli` |
+| `[ ]` 3a | [Move provider administration into a separate web application](#3a-move-provider-administration-into-a-separate-web-application) | `feature/provider-ui` |
 | `[ ]` 4 | [Move the hosted service between servers](#4-move-the-hosted-service-between-servers) | `feature/provider-service-handoff` |
 | `[ ]` 5 | [Complete automatic setup](#5-complete-automatic-setup) | `feature/provider-service-setup` |
 | `[ ]` 6 | [Deploy Tack providers from the root flake](#6-deploy-tack-providers-from-the-root-flake) | `refactor/tack-deployment-entrypoint` |
@@ -42,14 +44,17 @@ each requirement.
 
 | Component | Responsibility |
 | --- | --- |
-| `hostenv-provider-core` | Interpret provider data, inspect servers, decide what can change and carry out the operation. |
+| `hostenv-provider-core` | Interpret provider data and decide what can change. From stage 3, define the messages shared by both clients and the service. |
+| `hostenv-provider-operations` | From stage 3, inspect the checkout and servers and carry out the decisions made by core. |
 | `hostenv-provider-cli` | Run a local operation or act as a hosted client. Present the result to the operator. |
-| `hostenv-provider-service` | Serve the web interface. In hosted mode, authorise requests, maintain the queue and deployment history, and run the worker. |
+| `hostenv-provider-service` | Serve the web application and handle client requests. In hosted mode, authorise requests, maintain the queue and deployment history, and run the worker. |
+| `hostenv-ui` | Present the provider in the browser. Show progress and keep the operator's view up to date. |
 
-The tables use the shorter package names. A dash means the component
-has no separate task for that criterion. A local browser session uses
-the service executable with the same capabilities as the local CLI.
-When a CLI command submits a hosted request, the service runs it.
+Through stage 2a, `provider-core` includes the operations and the service
+renders the administration pages. Stage 3 separates the libraries and
+introduces the first screens in the independent web application.
+The tables use shorter names. A dash means the component has no
+separate task for that criterion.
 
 In the implementation report or merge request, give the revision under
 review and a result for every criterion. One test can cover several
@@ -90,21 +95,26 @@ can ship before the changes to the command line in stage 3.
 | 2 | 1a |
 | 2a | 2 |
 | 3 | 2a |
+| 3a | 3 |
 | 4 | 3 |
-| 5 | 1b, 1c, 1d and 4 |
+| 5 | 1b, 1c, 1d, 3a and 4 |
 | 6 | 3 |
 
 Stage 2 establishes how a saved plan behaves during deployment and
 recovery. Stage 2a gives the CLI and service a common way to request
-those operations and separates their storage needs. Stage 3 uses that
-API to choose where a deployment runs. Stage 4 covers a move between
-two hosted servers. Stage 5 brings the setup and deployment controls
-together. If work on a later stage exposes a gap in a prerequisite,
-verify the fix before signing off the dependent stage.
+those operations and separates their storage needs. Stage 3 lets an
+operator choose where a deployment runs and follow it from either
+client. Stages 3a and 4 can then proceed in parallel. The first
+completes the web application and the second keeps requests available
+when the service moves between servers. Stage 5 uses both to bring
+the setup and deployment controls together.
+
+If work on a later stage exposes a gap in a prerequisite, verify the
+fix before signing off the dependent stage.
 
 The suggested release order leaves stage 6 until last so that the
 existing deployment code provides a stable comparison. It can proceed
-independently of stages 4 and 5 once the new CLI can deploy a saved
+independently of stages 3a, 4 and 5 once the new CLI can deploy a saved
 generation.
 
 ### 1a. Extract the shared provider library
@@ -214,6 +224,11 @@ revision in Git.
 
 ### 3. Deploy locally or through the hosted service
 
+Separate the [pure provider library from native operations](provider-operation.md#share-the-provider-types-and-decisions).
+Use its versioned WebSocket protocol in the CLI, the service and the
+first release of the Miso web application. Let an operator prepare a
+generation, deploy it and follow the results from either client.
+
 Introduce the [proposed commands](provider-operation.md#deploy-from-the-command-line).
 Make planning part of `deploy`. Migrate existing callers before removing
 the separate `plan` command. Update both provider templates, command
@@ -228,6 +243,26 @@ separately. Use the CLI to repair a failed service without contacting
 it. Push a change to local deployment and check that the worker pauses
 even when other requests are waiting. Disconnect during a hosted
 deployment and retrieve the original request on reconnection.
+
+### 3a. Move provider administration into a separate web application
+
+Move the remaining administration pages into [`hostenv-ui`](provider-ui.md).
+Offer the hosted interface as a [progressive web application](provider-ui.md#opening-the-application)
+that operators can install on a computer or phone. Use the same build
+in a browser tab for temporary sessions opened by `hostenv-provider serve`.
+
+Keep the application files and a copy of projects, servers and
+deployment results in the browser. Display saved results while the
+service supplies changes since the last visit. Preserve the operator's
+place during a review and ask for a fresh decision if its inputs
+change. Download new releases in the background so the operator can
+finish the review before restarting.
+
+Run the [stage 3a checks](provider-ui.md#stage-3a-acceptance-criteria)
+against the packaged local and hosted interfaces. Measure how soon an
+operator can inspect a project on the first and subsequent visits.
+Check recovery after a disconnection, an upgrade and the loss of
+browser data, including a deployment whose first reply was lost.
 
 ### 4. Move the hosted service between servers
 

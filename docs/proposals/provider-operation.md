@@ -19,8 +19,10 @@ the hosted service share the library that answers those questions.
 The [roadmap](README.md#dependencies-and-merge-order) begins with the
 library in stage 1a. Stage 2 saves plans as generations. [Stage 2a](provider-core-api.md)
 gives both callers the same way to request work and follow its progress.
-Stage 3 introduces the [commands](#deploy-from-the-command-line) and
-the choice of publisher. Stage 4 covers [moving the hosted service](provider-service-handoff.md).
+Stage 3 introduces the [commands](#deploy-from-the-command-line), the
+choice of publisher and the [protocol shared by both clients](#how-clients-communicate-with-hostenv).
+Stage 3a completes the [web interface](provider-ui.md). Stage 4 covers
+[moving the hosted service](provider-service-handoff.md).
 
 ## Stage 1a. Extract the shared provider library
 
@@ -377,8 +379,8 @@ explains whether a push would start a deployment.
 For requests from the CLI and the [Projects page](provider-service-setup.md#check-review-and-apply-changes),
 the hosted service records the generation and requested targets. The
 service manages approvals and passes the generation and permitted
-scope to `hostenv-provider-core`. The library checks the placement and
-determines which profiles need activation.
+scope to the shared libraries. They check the placement and determine
+which profiles need activation.
 
 For example, if an operator requests a deployment to `node-a`, the
 service can retry that deployment on `node-a`. Deploying the same
@@ -391,6 +393,92 @@ reply the CLI can use `status` to find the request, follow its progress
 or retrieve its result. If the service is unreachable, the CLI reports
 the outage and explains how to reconnect or [switch to local deployment](#returning-to-local-deployment).
 The operator decides whether to switch.
+
+## How clients communicate with Hostenv
+
+An operator can prepare a generation in the browser, deploy it from the
+command line and follow the result in either place. Both clients need
+to understand the same requests and results. The browser also needs
+to show changes made by other operators while a page is open.
+
+### Share the provider types and decisions
+
+The [stage 2a library](provider-core-api.md) combines decisions such as
+whether a move needs two servers with operations such as reading the
+plan and connecting to those servers. Its [Cabal dependencies](../../packages/hostenv-provider-core/hostenv-provider-core.cabal)
+include native process and file handling even for a caller that imports
+only the type definitions.
+
+Stage 3 separates that code into two libraries so the web application
+can use the same Haskell types and calculations as the CLI and service.
+
+- `hostenv-provider-core` contains pure functions and data types. It
+  parses provider data, checks deployment scope and placement and works
+  out what remains to be done from the results so far. Its
+  `Hostenv.Provider.Protocol.V1` modules define the public requests,
+  replies and events and their JSON representations.
+- `hostenv-provider-operations` depends on core. It takes the checkout
+  lock, reads files and installed profiles, runs Git, Nix and SSH,
+  and carries out the decisions made by core. Both the local CLI and
+  the service call this library directly.
+
+For example, a client can request a generation and a server. The service
+checks the operator's permissions and supplies the credentials and
+records of cancelled moves needed for that attempt. These remain
+internal to the operation. The reply describes the work Hostenv accepted
+or explains which check stopped it.
+
+### Open a connection
+
+The CLI and web application connect to the hosted service over a
+secure WebSocket at `/api/v1` on its canonical host. Nginx forwards
+the connection to the existing Unix socket. The path stays the same
+if the provider changes the location of the administration pages.
+GitLab sign-in and webhook deliveries continue over HTTPS.
+
+The browser uses its signed-in session. The service checks the browser's
+origin and protects changes against cross-site submission. The CLI uses
+the [access granted to the workstation](#hosted-operation). The service
+checks permissions for each request and limits subscriptions to records
+the operator may see. Expiry or withdrawal stops further access, even
+on an open connection.
+
+The temporary service started by `serve` offers the same protocol to the
+local browser through its private session. It checks the publisher before
+each operation. With the hosted publisher it uses the workstation's
+authorisation to contact the service. The workstation keeps its
+credentials and unpublished files local.
+
+### Submit a request and follow its progress
+
+The client generates an identifier before submission. Replies carry
+that identifier so a status check can finish while a deployment is
+running. The service parses each message into a typed request before
+acting. It rejects unknown operations, invalid target combinations and
+unsupported versions with an explanation the client can display.
+
+The hosted service saves each accepted change and its identifier before
+acknowledging it. If the reply is lost, the same operator can look up
+the request or repeat the same submission with that identifier. The
+service returns the existing request. Reusing the identifier with
+different inputs fails. An intentional redeployment gets a new
+identifier and a fresh permission check.
+
+The worker records progress as each step finishes. A client following a
+request supplies the last event it received. The service sends the
+missing events and continues with new ones in order. The final result
+includes any work that succeeded before a failure. The CLI uses that
+result to set its exit status. If it loses contact before it can confirm
+the result, it reports the identifier and how to use `status` to check
+it.
+
+Stage 3 also provides a [subscription to provider changes](provider-ui.md#saving-a-consistent-view)
+so that the first Miso screens can show projects, servers and deployment
+results together. These screens support preparation, deployment and
+recovery through `serve` and the hosted service. Stage 3a moves the
+remaining administration tasks into the same application, adds
+persistent browser storage and lets operators [install the hosted
+interface](provider-ui.md#opening-the-application) on a computer or phone.
 
 ## Keep the repository and deployment records distinct
 
@@ -512,7 +600,7 @@ command record its exit status, revisions, selected generation, targets
 and actual activations. A request that fails must return an error to
 the caller, including when some work succeeded.
 
-| Criterion | provider-core | provider-cli | provider-service |
+| Criterion | Core and operations | provider-cli | provider-service |
 | --- | --- | --- | --- |
 | 3.01 | Apply the local default and deploy one generation. | Run locally unless the operator selects the service. | Execute the hosted request when selected. |
 | 3.02 | Compare plans without side effects. | Show the preview and reread local inputs. | Preview the hosted revision. |
@@ -530,6 +618,10 @@ the caller, including when some work succeeded.
 | 3.14 | Read the working configuration and check the fleet. | Deploy locally during an outage. | — |
 | 3.15 | Inspect the publisher at a specific revision. | — | Check the branch before starting or resuming work. |
 | 3.16 | Reassess scope and remaining changes. | Show the service's current status. | Pause on a local setting and preserve the queue. |
+| 3.17 | Build core for the browser and native callers. | Run local operations directly. | Use the same operations in the worker. |
+| 3.18 | Define versioned messages. | Exchange requests alongside the browser. | Authenticate the connection and authorise each action. |
+| 3.19 | Report completed steps. | Recover a lost acknowledgement. | Match repeated submissions and resume progress. |
+| 3.20 | Describe snapshots and changes. | Show the same status as the browser. | Supply the first Miso screens with live results. |
 
 - **3.01** Start a new provider from each of the native Nix and Tack
   templates. Omit `provider.deployment.publisher`, then set it explicitly
@@ -634,6 +726,27 @@ the caller, including when some work succeeded.
   `"service"`, recheck outstanding work and verify that each eligible
   request runs once. Repeat without a webhook and check the worker
   observes the setting before its next deployment.
+- **3.17** Build core for native Haskell and WebAssembly. Trace the
+  dependencies of the packaged CLI, service and Miso application. Only
+  the native applications use `hostenv-provider-operations`. Repeat the
+  [stage 2a operation checks](provider-core-api.md#stage-2a-acceptance-criteria)
+  through the two libraries and locate the single implementation of
+  each scope, placement and retry decision in core.
+- **3.18** Exchange the same versioned JSON examples between the native
+  and browser builds through the packaged proxy. Change the UI path and
+  repeat. Try an unsupported version, malformed request, unauthorised
+  target and untrusted browser origin. Revoke access while subscribed.
+  Check that refused requests cause no changes and updates stop on
+  revocation.
+- **3.19** Lose the reply after acceptance, repeat the submission, then
+  change its targets using the same identifier. Only the first request
+  enters the queue. Interleave a status check, reconnect part-way
+  through verification and compare the resumed events and result with
+  the worker's records. Submit an intentional redeployment separately.
+- **3.20** Open **Projects** in the first packaged Miso application and
+  start work from the CLI. Change a server's access during the initial
+  load. Check that the browser sees both changes and recovers after a
+  service restart. Use this build for 3.06, 3.09, 3.11 and 3.12.
 
 Include the local and hosted results separately in the
 [stage assessment](README.md#assessing-a-stage). Exercise the hosted

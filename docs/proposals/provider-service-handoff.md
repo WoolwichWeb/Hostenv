@@ -23,10 +23,10 @@ worker can start work, even after a restart. If ownership is uncertain,
 both workers wait.
 
 The service coordinates the transfer of the repository, PostgreSQL
-records, credentials and notifications. The shared library checks
-placement and provides the operations to inspect, copy and verify
-[generations](provider-plan-generations.md). The operator can follow
-the move at the existing public address.
+records, credentials and notifications. The [shared libraries](provider-operation.md#share-the-provider-types-and-decisions)
+check placement and inspect, copy and verify [generations](provider-plan-generations.md).
+The operator can follow the move at the existing public address using
+the command line or the web application introduced in stage 3.
 
 ### Records required at the destination
 
@@ -204,7 +204,7 @@ configured publisher and the observed state of the servers. For a
 hosted move, also record which worker may deploy, the selected generation
 on each side and the identifiers of waiting requests and approvals.
 
-| Criterion | provider-core | provider-cli | provider-service |
+| Criterion | Core and operations | provider-cli | provider-service |
 | --- | --- | --- | --- |
 | 4.01 | Compare observations with the change requested. | Choose hosted deployment. | Reassess work after local deployment. |
 | 4.02 | Read the setting from the supplied revision. | Follow the working configuration. | Check the configured branch after restart. |
@@ -216,7 +216,7 @@ on each side and the identifiers of waiting requests and approvals.
 | 4.08 | Check the reviewed revision. | — | Recover the transfer receipt and preserve later pushes. |
 | 4.09 | Verify selection and reassess scope. | — | Keep only the new worker eligible to resume. |
 | 4.10 | — | — | Save and forward each accepted delivery. Queue it once. |
-| 4.11 | — | Reconnect using the original request identifier. | Preserve identifiers and serve prior results. |
+| 4.11 | — | Reconnect using the original request identifier. | Resume both clients and preserve identifiers and results. |
 | 4.12 | Recreate the profile, selection and roots. | — | Transfer every retained and prepared generation. |
 | 4.13 | Identify missing reservations and migration evidence. | — | Stop the move and preserve outstanding approvals. |
 
@@ -281,10 +281,14 @@ move with a commit Hostenv must publish and one already on the branch.
   reaches the destination once. The old account remains until all saved
   deliveries are confirmed. Once the old endpoint stops accepting
   webhooks, requests receive HTTP 503 while it is still running.
-- **4.11** Disconnect a CLI client during the move. After the public
-  address switches, the client can find the original request, earlier
-  deployment results and prepared generations by their identifiers. A
-  deliberate return to the previous server requires a new reviewed
+- **4.11** Disconnect the CLI and browser during a move. After the public
+  address switches, both clients can find the original request, earlier
+  deployment results and prepared generations by their identifiers.
+  Resume the [subscriptions](provider-operation.md#submit-a-request-and-follow-its-progress)
+  on the new server. If it cannot replay every change, it supplies a
+  fresh snapshot. **Projects** and `status` agree on the responsible
+  server and outstanding work. Reconnection causes no new activation.
+  A deliberate return to the previous server requires a new reviewed
   handoff.
 
 ### Checking the transferred records

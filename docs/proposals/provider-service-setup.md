@@ -105,7 +105,8 @@ extend the checks on both pages to cover missing access and recovery.
 
 ### Completing setup in stage 5
 
-In stage 5 the two screens use the [deployment records](provider-operation.md#keep-the-repository-and-deployment-records-distinct)
+Stage 5 builds on the [web application from stage 3a](provider-ui.md).
+The two setup screens use the [deployment records](provider-operation.md#keep-the-repository-and-deployment-records-distinct)
 to show what is ready to apply. The administrator can review and deploy
 changes from GitLab. Hostenv registers the webhook during connection
 and resumes eligible work once the service has access and the provider
@@ -720,11 +721,11 @@ Keep a deployment waiting so that a change to the queue is observable.
 
 ### Stage 5 acceptance criteria
 
-Start after stages 1b, 1c, 1d and 4. Use a test GitLab project and two
+Start after stages 1b, 1c, 1d, 3a and 4. Use a test GitLab project and two
 disposable servers for the complete connection and deployment. Simulate
 failures separately and record which checks used a substitute for GitLab.
 
-| Criterion | provider-core | provider-cli | provider-service |
+| Criterion | Core and operations | provider-cli | provider-service and hostenv-ui |
 | --- | --- | --- | --- |
 | 5.01 | Check any required migration. | — | Connect the repository and register the webhook. |
 | 5.02 | — | — | Preserve the operator's automatic deployment preferences. |
