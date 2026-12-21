@@ -141,35 +141,35 @@ registerProjectPage cfg sess name (host, repo) replacement =
           p_ "Hostenv will create a new webhook address and secret. You can remove the old webhook in GitLab under Settings → Webhooks."
           input_ [type_ "hidden", name_ "previous", value_ (T.pack (show previous))]
           input_ [type_ "hidden", name_ "replacement", value_ (T.pack (show current))]
-      button_ [class_ "btn", type_ "submit"] "Create GitLab webhook"
-      a_ [href_ (uiPath cfg "/")] "Cancel"
+      div_ [class_ "actions"] $ do
+        button_ [class_ "btn", type_ "submit"] "Create GitLab webhook"
+        a_ [href_ (uiPath cfg "/")] "Cancel"
 
 addProjectPage :: AppConfig -> SessionInfo -> Text -> [GitlabProject] -> Html ()
 addProjectPage cfg sess version repos =
   adminPage cfg "/" "Add project" $ do
-    div_ [class_ "header"] $ do
-      h1_ "Add project"
-      div_ [class_ "actions"] $
-        a_ [class_ "btn subtle", href_ (uiPath cfg "/")] "Back to projects"
+    h1_ "Add project"
     p_ "Choose a GitLab repository. Leave the organisation and project fields blank to use the repository path."
     form_ [method_ "post", class_ "card"] $ do
       input_ [type_ "hidden", name_ "csrf", value_ csrfToken]
-      label_ "Repository"
+      label_ [for_ "project-repository"] "Repository"
       select_ [id_ "project-repository", name_ "repo_id"] (mconcat (map renderRepoOption repos))
       label_ [for_ "project-branch"] "Hostenv configuration branch"
       input_ [id_ "project-branch", type_ "text", name_ "branch", placeholder_ "Repository default branch"]
       p_ "Leave this blank to use the selected repository's default branch, or enter the branch containing the project's .hostenv settings."
-      label_ "Organisation (optional)"
-      input_ [type_ "text", name_ "org", placeholder_ "organisation"]
-      label_ "Project name (optional)"
-      input_ [type_ "text", name_ "project", placeholder_ "project"]
+      label_ [for_ "project-organisation"] "Organisation (optional)"
+      input_ [id_ "project-organisation", type_ "text", name_ "org", placeholder_ "organisation"]
+      label_ [for_ "project-name"] "Project name (optional)"
+      input_ [id_ "project-name", type_ "text", name_ "project", placeholder_ "project"]
       label_ $ do
         input_ [type_ "checkbox", name_ "approve", value_ version]
         " Allow Hostenv to read this repository as "
         strong_ (toHtml sess.sessionUser.userUsername)
         " if the new project needs private access."
       p_ "Adding a project also sets up automatic updates. If webhook setup fails, any read permission you approved is kept."
-      button_ [class_ "btn", type_ "submit"] "Add project"
+      div_ [class_ "actions"] $ do
+        button_ [class_ "btn", type_ "submit"] "Add project"
+        a_ [href_ (uiPath cfg "/")] "Cancel"
   where
     SessionInfo { sessionCsrf = csrfToken } = sess
     renderRepoOption :: GitlabProject -> Html ()

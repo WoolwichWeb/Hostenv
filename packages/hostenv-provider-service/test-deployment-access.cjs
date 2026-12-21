@@ -56,6 +56,7 @@ async function run() {
         assert.ok(text.includes(fact),fact);
       }
       assert.doesNotMatch(text,/manual__site|subgroup\/imported/);
+      assert.equal((await decision.boundingBox()).width, (await page.locator('main').boundingBox()).width);
       await noOverflow();
       return text;
     };
@@ -105,10 +106,24 @@ async function run() {
           .map(item => item.innerText)),['Projects']);
         assert.match(await shop.locator('[data-label="Hostenv read access"]').innerText(), /Access required/);
         assert.match(await shop.locator('[data-label="Automatic updates"]').innerText(), /Off/);
+        const add = page.getByRole('link',{name:'Add project from GitLab'});
+        assert.ok((await add.boundingBox()).y < (await sites.boundingBox()).y);
         assert.ok(await sites.evaluate(el => el.getBoundingClientRect().top <
           document.querySelector('#repository').getBoundingClientRect().top));
         assert.equal(await page.locator('#permissions-form,#deployment-status').count(),0);
         await noOverflow();
+        await shop.getByRole('link',{name:'Set up automatic updates'}).press('Enter');
+        const submit = page.getByRole('button',{name:'Create GitLab webhook'});
+        const back = page.getByRole('link',{name:'Cancel'});
+        await submit.waitFor();
+        if (width>1000) {
+          const action = await submit.boundingBox();
+          const cancelLink = await back.boundingBox();
+          assert.ok(action.x + action.width < cancelLink.x && cancelLink.y < action.y + action.height);
+        }
+        await noOverflow();
+        await back.press('Enter');
+        await page.waitForURL(origin+'/ui');
         await openShop();
         await page.waitForURL(/repository-access\?scope=/);
         assert.match(await singleDecision('acme__site'), /Project fixture\/acme__site only/);
@@ -122,6 +137,7 @@ async function run() {
       assert.match(await page.locator('main').innerText(),/main[\s\S]*example\/provider[\s\S]*outstanding changes to all servers immediately/);
       assert.ok(await page.getByRole('button',{name:'Refresh provider webhook'}).isVisible());
       assert.equal(await page.locator('main form button').count(),1);
+      assert.ok(await page.locator('main form').getByRole('link',{name:'Back without changes'}).isVisible());
       await noOverflow();
       await cancel();
       await page.waitForURL(origin+'/ui/deployments');
@@ -152,6 +168,9 @@ async function run() {
       await permission.press('Space');
       assert.match(await selection.innerText(), /fixture\/acme__site/);
       await noOverflow();
+      assert.ok(await page.locator('#permissions-form').getByRole('link',{name:'Back without changes'}).isVisible());
+      await cancel();
+      await page.waitForURL(origin+'/ui/repository-access');
       assert.deepEqual(posts,[]);
       assert.deepEqual(fs.readFileSync(trust),original);
     } finally {

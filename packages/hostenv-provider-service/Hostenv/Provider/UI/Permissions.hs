@@ -119,7 +119,7 @@ projectSummary cfg projects review = do
                 makeAttribute "aria-label" ("Review access for " <> name)] "Review access"
         td_ [data_ "label" "Automatic updates"] (automaticUpdates cfg projects e)
 
-data AccessMode = Overview | Single Text [Entry] | Reconnect Int64 | Bulk
+data AccessMode = Overview | Single Text [Entry] | Reconnect Int64 | Bulk Text
 
 -- A successful grant wakes all access checks. The worker still checks
 -- each use before deployment. A job waiting for SSH needs a separate action.
@@ -158,8 +158,8 @@ accessReview cfg sess suffix projects impact mode review = do
       hosts = nub [host e.repo | e <- review.entries, selectable e]
       projectRows = filter (any primary) rows
       others = filter (not . any primary) rows
-      single = case mode of Single _ _ -> True; _ -> False
-      bulk = case mode of Bulk -> True; _ -> False
+      bulkBack = case mode of Bulk back -> Just back; _ -> Nothing
+      bulk = isJust bulkBack
       allReady = not (null rows) && all readable review.entries
       signedIn = sess.sessionUser.userUsername
       account :: Entry -> Maybe (Int,Text,Text)
@@ -172,26 +172,29 @@ accessReview cfg sess suffix projects impact mode review = do
   let accounts = nub [a | e <- review.entries, Just a <- [account e]]
       affected a = [e | e <- review.entries, account e == Just a,
                         maybe False needsSignIn e.grant || (not e.retryDiscovery && signInFailure e.problem)]
-      restore :: (Int,Text,Text) -> Html ()
-      restore a@(_,name,domain) = do
+      restore :: (Int,Text,Text) -> Html () -> Html ()
+      restore a@(_,name,domain) back = do
         p_ "Sign in again with this account to restore its existing permissions. No new permissions will be granted."
         ul_ $ forM_ (affected a) $ \e -> li_ $ do
           toHtml (if primary e then consumerName e else displayName context e.repo)
           unless (primary e) $ toHtml (" · " <> consumerName e)
         consequences impact
-        when impact.canChange $ signIn domain ("Sign in again as " <> name)
+        div_ [class_ "actions"] $ do
+          when impact.canChange $ signIn domain ("Sign in again as " <> name)
+          back
   case mode of
     Single _ _ -> pure ()
-    Reconnect key -> div_ [class_ "narrow"] $ do
+    Reconnect key -> do
       p_ [class_ "eyebrow"] "Repository access"
+      let back = a_ [href_ (uiPath cfg "/")] "Back without changes"
       case [a | a@(n,_,_) <- accounts, fromIntegral n == key, not (null (affected a))] of
         [a@(_,name,domain)] -> do
           h1_ (toHtml ("Reconnect @" <> name <> " to " <> domain <> "?"))
-          section_ [class_ "panel"] (restore a)
+          section_ [class_ "panel"] (restore a back)
         _ -> do
           h1_ "Check the GitLab connection"
           p_ "The permissions for this account have changed. Check Repository access for the current status."
-      a_ [href_ (uiPath cfg "/")] "Back without changes"
+          back
     _ -> do
       h1_ (if bulk then "Review all repositories" else "Repository access")
       forM_ accounts $ \a@(_,name,domain) -> do
@@ -199,10 +202,10 @@ accessReview cfg sess suffix projects impact mode review = do
         unless (bulk && not expired) $ section_ [class_ (if expired then "panel warning" else "panel")] $ do
           h2_ "GitLab account"
           p_ (toHtml ("@" <> name <> " on " <> domain))
-          when expired (restore a)
+          when expired (restore a mempty)
   let reconnecting = case mode of Reconnect _ -> True; _ -> False
   unless reconnecting $ do
-    section_ [id_ "permissions", class_ (if single then "narrow" else if bulk then "panel" else "inventory")] $ do
+    section_ [id_ "permissions", class_ (if bulk then "panel" else "inventory")] $ do
       when (bulk && allReady) $
         p_ [class_ "check-result"] $ strong_ "Hostenv can read all the repositories in this configuration."
       when (any (.retryDiscovery) review.entries) $
@@ -249,7 +252,9 @@ accessReview cfg sess suffix projects impact mode review = do
             details_ ([open_ "" | null selected || suffix `elem` ["?all","?branch&all"]] <> [class_ "sources"]) $ do
               summary_ $ toHtml ("Show repositories (" <> count (length rows) <> ")")
               groups
-            when (impact.canChange && not (null selected)) $ button_ [class_ "btn",type_ "submit",id_ "allow"] "Allow access"
+            forM_ bulkBack $ \back -> div_ [class_ "actions"] $ do
+              when (impact.canChange && not (null selected)) $ button_ [class_ "btn",type_ "submit",id_ "allow"] "Allow access"
+              a_ [href_ (uiPath cfg back)] "Back without changes"
         unless (null review.obsolete) $ details_ $ do
           summary_ "Permissions outside this configuration"
           p_ "These permissions may belong to a different revision or an unfinished registration. Remove any that are no longer needed."
@@ -376,7 +381,7 @@ accessReview cfg sess suffix projects impact mode review = do
         when impact.canChange $ do
           when (isNothing e.account && missing e && host e.repo `elem` cfg.appGitlabHosts) $
             signIn (host e.repo) ("Sign in to GitLab on " <> host e.repo)
-          forM_ e.grant $ \_ -> do
+          forM_ e.grant $ \_ -> div_ [class_ "actions"] $ do
             button_ [class_ "btn subtle",type_ "submit",name_ "recheck",value_ (identifier e)] "Check again"
             button_ [class_ "btn subtle",type_ "submit",name_ "remove",value_ (identifier e)] "Remove access"
         pins e

@@ -282,7 +282,7 @@ hostKeysPage cfg csrf sign message result identity change repository =
         unless (T.null explanation) $ p_ (toHtml explanation)
       link
     task :: Text -> Text -> Html () -> Html ()
-    task anchor title body = section_ [id_ anchor, class_ "task narrow", hidden_ ""] $ do
+    task anchor title body = section_ [id_ anchor, class_ "task", hidden_ ""] $ do
       p_ [class_ "eyebrow"] "Servers"
       h1_ [tabindex_ "-1"] (toHtml title)
       div_ [class_ "panel"] body
@@ -566,7 +566,7 @@ hostKeysPage cfg csrf sign message result identity change repository =
             Refused _ | configured -> label <> " · configured"
             ReviewKey _ _ (preferred :| others) -> T.concat (map (reviewId jobs server) (preferred:others))
             _ -> label
-      section_ [id_ (serverId server), class_ "task server narrow", hidden_ "", data_ "version" version] $ do
+      section_ [id_ (serverId server), class_ "task server", hidden_ "", data_ "version" version] $ do
         p_ [class_ "eyebrow"] (toHtml ("Servers / " <> name))
         h1_ [tabindex_ "-1"] (toHtml title)
         div_ [class_ "panel"] $ do

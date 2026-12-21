@@ -52,10 +52,12 @@ pageStyles :: Text
 pageStyles = """
   * { box-sizing:border-box }
   :root { font:106.25%/1.5 system-ui,sans-serif; color:#142f38; background:#f6f8f8;
-          --ink:#142f38; --link:#005b62; --muted:#475f66; --line:#cedbdd }
+          --ink:#142f38; --link:#005b62; --muted:#475f66; --line:#cedbdd;
+          --page-width:68rem; --gutter:clamp(1rem,4vw,3rem); --inset:1.4rem; --section-gap:1.55rem }
   body,h1,h2,h3,p,dl,dd { margin:0 }
   body { overflow-wrap:anywhere }
-  .wrap { width:min(63rem,92%); margin:auto }
+  .wrap { width:min(var(--page-width), 100% - 2 * var(--gutter)); margin-inline:auto }
+  .narrow { max-width:42rem; margin-inline:auto }
   header { background:white; border-bottom:1px solid var(--line) }
   .top,nav,.header,.row,.actions,.split,.brand,.state { display:flex; align-items:center; gap:1rem; flex-wrap:wrap }
   .brand { gap:.45rem; font-size:1.48rem; font-weight:800; letter-spacing:-.06em }
@@ -82,16 +84,19 @@ pageStyles = """
   .sr,.skip:not(:focus) { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%) }
   .skip:focus { display:inline-block; margin:.8rem 4% }
   main { padding:2rem 0 4rem }
-  h1 { font-size:clamp(1.7rem,4vw,2.23rem); letter-spacing:-.04em; line-height:1.13; margin:.1rem 0 1.55rem }
+  h1 { font-size:clamp(1.7rem,4vw,2.23rem); letter-spacing:-.04em; line-height:1.13; margin-bottom:var(--section-gap) }
+  .header { margin-bottom:var(--section-gap) }
+  .header h1 { margin:0 }
   h2 { font-size:1.15rem; letter-spacing:-.016em }
   h3 { font-size:1rem }
   h2 + p,h3 + p,p + p { margin-top:.38rem }
   small,.note,.summary { font-size:.9rem; color:var(--muted) }
   p { max-width:63ch }
   .eyebrow { color:var(--muted); text-transform:uppercase; letter-spacing:.07em; font-size:.77rem; font-weight:740; margin-bottom:.75rem }
-  .panel,.sheet,.card,.alert,.check-result { background:white; border:1px solid var(--line); border-radius:10px; margin-bottom:1.55rem }
-  .panel,.card,.alert,.check-result { padding:1.15rem 1.4rem }
+  .panel,.sheet,.card,.alert,.check-result { background:white; border:1px solid var(--line); border-radius:10px; margin-bottom:var(--section-gap) }
+  .panel,.card,.alert,.check-result { max-width:none; padding:1.15rem var(--inset) }
   .card { display:flex; flex-direction:column; gap:.75rem; margin-top:1rem }
+  .card > button { align-self:flex-start }
   .warning,.alert { border-color:#dccba8; border-left:5px solid #9e4a0b; background:#fffaf0 }
   .warning h2,.alert h2 { color:#713505 }
   .success,.check-result { border-left:5px solid #197151; background:#f6fffa }
@@ -104,7 +109,7 @@ pageStyles = """
   .row a { font-size:.94rem }
   .sheet { overflow:clip }
   table { width:100%; border-collapse:collapse; text-align:left }
-  th,td { padding:1.08rem 1.4rem; vertical-align:top }
+  th,td { padding:1.08rem var(--inset); vertical-align:top }
   thead th { background:#ecf1f2; font-size:.9rem; color:#365055; padding-block:.72rem }
   tbody tr { border-top:1px solid var(--line) }
   td { width:34% }
@@ -113,10 +118,8 @@ pageStyles = """
   details { margin-top:1rem }
   summary { font-weight:620; color:var(--link); cursor:pointer }
   details p { margin-top:.6rem }
-  .narrow { max-width:42rem; margin:auto }
-  .narrow .panel { padding:1.45rem }
-  .actions { gap:1.4rem; margin-top:1.3rem }
-  .header .actions { margin-top:0 }
+  .actions { gap:.75rem 1rem; margin-top:1rem }
+  .card > .actions { margin-top:0 }
   dl { margin:1.3rem 0 }
   dl div { display:grid; grid-template-columns:9rem 1fr; padding:.7rem 0; border-top:1px solid var(--line); gap:1rem }
   dl div:last-child { border-bottom:1px solid var(--line) }
@@ -172,15 +175,13 @@ pageStyles = """
     .row,.split { gap:.5rem }
   }
   @media(max-width:725px) {
-    :root { font-size:100% }
+    :root { font-size:100%; --inset:1rem; --section-gap:1rem }
     main { padding-top:1.35rem }
     nav { display:grid; grid-template-columns:1fr 1.35fr; gap:0 .65rem }
     nav a { width:fit-content; font-size:.95rem; padding:.54rem 0 .41rem }
-    h1 { margin-bottom:1rem }
-    .panel,.narrow .panel,.card,.alert,.check-result { padding:1rem }
     table,tbody,tr,td,th { display:block }
     thead { position:absolute; clip-path:inset(50%); width:1px; height:1px; overflow:hidden }
-    th,td { width:auto; padding:.5rem 1rem }
+    th,td { width:auto; padding:.5rem var(--inset) }
     tbody th { font-size:1.13rem; padding-top:1rem }
     td:last-child { padding-bottom:1rem }
     td:before { content:attr(data-label); font-size:.88rem; color:var(--muted); font-weight:600; display:block }

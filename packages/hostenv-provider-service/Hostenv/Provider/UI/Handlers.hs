@@ -222,7 +222,7 @@ handleRepositoryAccess cfg migration req respond = do
                  | otherwise = Access.review cfg sess (appWorkDir cfg) migrating
     incomplete repo reason =
       respondHtmlWithHeaders respond status200 [("Cache-Control","no-store")] $
-        adminPage cfg "/repository-access" "Repository access saved" $ div_ [class_ "narrow"] $ do
+        adminPage cfg "/repository-access" "Repository access saved" $ do
           h1_ "Repository access saved"
           case repo of
             Nothing -> p_ "Hostenv could not check for further inputs."
@@ -254,10 +254,11 @@ handleRepositoryAccess cfg migration req respond = do
           (Left reason,_) -> p_ [class_ "alert"] (toHtml reason)
           (Right full,Just review) -> accessReview cfg sess suffix projects impact (Single back full.entries) review
           (Right review,Nothing) | target == Nothing -> accessReview cfg sess suffix projects impact
-            (if bulk then Bulk else maybe Overview Reconnect reconnect) review
+            (if bulk then Bulk back else maybe Overview Reconnect reconnect) review
           _ -> p_ [class_ "alert"] "This use has changed. Open the full review and check the current repositories."
-        div_ [class_ (if focused then "narrow" else "")] $ div_ [class_ "actions"] $ do
-          when (not focused) $
+        div_ [class_ "actions"] $ do
+          let bulkReview = case (result,target) of (Right _,Nothing) -> bulk; _ -> False
+          when (not focused && not bulkReview) $
             a_ [href_ (uiPath cfg back)] (if bulk || target /= Nothing then "Back without changes" else "Back to Projects")
           when (not bulk && not focused) $
             a_ [href_ (uiPath cfg ("/repository-access" <> allUses))] "Review all repositories"

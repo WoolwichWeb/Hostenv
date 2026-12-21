@@ -156,7 +156,7 @@ dashboard cfg sess monitor job screen receipt = do
                             (link cfg "/deployments#webhooks" "Review addresses") | not (null updates)]
       pure $ case (screen, repository.result) of
         (ConfigurationResult, Latest comparison) | isJust comparison.inputs.publicKey ->
-          adminPage cfg "/host-keys" "Server configuration checked" $ div_ [class_ "narrow"] $ do
+          adminPage cfg "/host-keys" "Server configuration checked" $ do
             p_ [class_ "eyebrow"] "Server configuration"
             h1_ "Server configuration checked"
             repositoryPanel cfg csrf (CheckResult granted) access repository
@@ -164,15 +164,16 @@ dashboard cfg sess monitor job screen receipt = do
             link cfg "/" "Back to projects"
         _ -> adminPage cfg "/" "Projects" $ do
           div_ [class_ "header"] $ do
-            h1_ "Projects"
-            span_ [class_ "note"] (toHtml sess.sessionUser.userUsername)
+            div_ [class_ "state"] $ do
+              h1_ "Projects"
+              span_ [class_ "note"] (toHtml ("@" <> sess.sessionUser.userUsername))
+            when open $ a_ [class_ "btn", href_ (uiPath cfg "/add-project")] "Add project from GitLab"
           notice pins
           let inventoryIssue = [row "Hostenv couldn’t list the projects" reason
                                   (link cfg "/repository-access?branch" "Check the branch again") | Left reason <- [inventory]]
           problems (servers <> otherActions <> inventoryIssue)
           forM_ inventory (projectSummary cfg projects)
           repositoryPanel cfg csrf ProjectOverview access repository
-          when open $ link cfg "/add-project" "Add project from GitLab"
 
 link :: AppConfig -> Text -> Text -> Html ()
 link cfg path label = a_ [href_ (uiPath cfg path)] (toHtml label)
@@ -393,11 +394,11 @@ deploymentPanel cfg open progress publication webhookUpdates repository queue = 
 -- overview must not offer an action which is no longer available.
 deploymentReview :: AppConfig -> Text -> Bool -> RepositoryStatus -> Queue -> DeploymentDecision -> Html ()
 deploymentReview cfg csrf open repository queue decision =
-  adminPage cfg "/deployments" title $ div_ [class_ "narrow"] $ do
+  adminPage cfg "/deployments" title $ do
     p_ [class_ "eyebrow"] "Deployments"
     h1_ (toHtml title)
     section_ [class_ "panel"] $ do
-      if not open then p_ "Changes are paused during the move." else case decision of
+      if not open then unavailable "Changes are paused during the move." else case decision of
         AutomaticDeployments -> do
           let repo = cfg.appRepository
           p_ $ do
@@ -436,14 +437,16 @@ deploymentReview cfg csrf open repository queue decision =
             p_ "Dismissing this notice does not deploy the changes."
             submit "dismiss-manual-notice" (fields event generation) "Dismiss notice"
           _ -> changed
-      p_ [class_ "actions"] $ link cfg "/deployments" "Back without changes"
   where
     title = case decision of
       AutomaticDeployments -> "Automatic deployments"
       RetryDeployment -> "Retry deployment?"
       RetryMove _ -> "Retry the move?"
       DismissNotice _ _ -> "Dismiss this notice?"
-    changed = p_ "The queue has changed. Return to Deployments to see the latest status."
+    back = link cfg "/deployments" "Back without changes"
+    unavailable :: Html () -> Html ()
+    unavailable message = p_ message >> div_ [class_ "actions"] back
+    changed = unavailable "The queue has changed. Return to Deployments to see the latest status."
     fields :: Int64 -> Int64 -> Html ()
     fields event generation = do
       input_ [type_ "hidden", name_ "event", value_ (T.pack (show event))]
@@ -453,3 +456,4 @@ deploymentReview cfg csrf open repository queue decision =
       input_ [type_ "hidden", name_ "csrf", value_ csrf]
       extra
       button_ [type_ "submit", name_ "action", value_ action] label
+      back
