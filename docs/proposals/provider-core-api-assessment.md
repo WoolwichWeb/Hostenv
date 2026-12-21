@@ -22,10 +22,10 @@ with a [typed request](../../packages/hostenv-provider-core/Hostenv/Provider/Req
 and separate access credentials.
 
 The [library tests](../../packages/hostenv-provider-core/test/Spec.hs)
-and [generation tests](../../packages/hostenv-provider/test-generations.sh)
+and [generation tests](../../packages/hostenv-provider/test/test-generations.sh)
 used Git repositories and isolated Nix stores. The fixtures simulated
 SSH, deploy-rs, DNS and application responses. The
-[queue tests](../../packages/hostenv-provider-service/test-webhook-queue.sh)
+[queue tests](../../tests/README.md#deployment-access)
 ran the service with PostgreSQL, Git over HTTPS and a simulated GitLab
 server.
 
@@ -84,7 +84,7 @@ simulated activation. PostgreSQL triggers also refused
 A failed inspection on retry left the request intact and did not change
 services. Once inspection succeeded the worker completed the request.
 
-The [migration tests](../../packages/hostenv-provider/tests.nix)
+The [migration tests](../../packages/hostenv-provider/test/default.nix)
 recorded the order of events on the destination. Hostenv checked the
 restored snapshot after activation and before accepting the migration.
 When a migration record named a missing destination account, deployment

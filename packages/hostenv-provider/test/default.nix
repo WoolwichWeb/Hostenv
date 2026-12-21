@@ -1,40 +1,37 @@
 { pkgs, documentationEnabled }:
 let
-  src = ./.;
-  providerCliPackage = pkgs.callPackage ./package.nix {
-    sourceRoot = src;
+  providerCliPackage = pkgs.callPackage ../package.nix {
     inherit documentationEnabled;
   };
   cliPkg = providerCliPackage.unwrapped;
   ghc =
-    ((import ../../lib/haskell-packages.nix pkgs).ghcWithPackages.override {
+    ((import ../../../lib/haskell-packages.nix pkgs).ghcWithPackages.override {
       installDocumentation = documentationEnabled;
     })
       (p: [
+        (pkgs.callPackage ../../hostenv-provider-core/package.nix { })
         p.aeson
         p.async
+        p.bytestring
         p.containers
         p.network
         p.process
-        p.regex-tdfa
-        p.scientific
         p.text
-        p.turtle
       ]);
-  operations = import ../hostenv-provider-core/test/fixture.nix { inherit pkgs; };
+  operations = import ../../hostenv-provider-core/test/fixture.nix { inherit pkgs; };
   providerCliDnsObservationCache = pkgs.runCommand "provider-cli-dns-observation-cache" { } ''
     set -euo pipefail
-    ${ghc}/bin/runghc -i${../hostenv-provider-core} ${src}/TestDnsObservationCache.hs
+    ${ghc}/bin/runghc ${./TestDnsObservationCache.hs}
     echo ok > "$out"
   '';
   providerCliTlsReadiness = pkgs.runCommand "provider-cli-tls-readiness" { } ''
     set -euo pipefail
-    ${ghc}/bin/runghc -i${../hostenv-provider-core} ${src}/TestTlsReadiness.hs
+    ${ghc}/bin/runghc ${./TestTlsReadiness.hs}
     echo ok > "$out"
   '';
   providerCliDnsTransition = pkgs.runCommand "provider-cli-dns-transition" { } ''
     set -euo pipefail
-    ${ghc}/bin/runghc -i${../hostenv-provider-core} ${src}/TestDnsTransition.hs
+    ${ghc}/bin/runghc ${./TestDnsTransition.hs}
     echo ok > "$out"
   '';
 in
@@ -44,18 +41,18 @@ in
     nativeBuildInputs = providerCliPackage.runtimeInputs ++ [ pkgs.git pkgs.nix pkgs.python3 ]
       ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.strace;
   } ''
-    bash ${src}/test-generations.sh ${cliPkg}/bin/hostenv-provider ${operations}
+    bash ${./test-generations.sh} ${cliPkg}/bin/hostenv-provider ${operations}
     echo ok > "$out"
   '';
   provider-cli-project-updates = pkgs.runCommand "provider-cli-project-updates" {
     nativeBuildInputs = providerCliPackage.runtimeInputs ++ [ pkgs.git pkgs.nix ];
   } ''
-    bash ${src}/test-project-updates.sh ${cliPkg}/bin/hostenv-provider ${operations}
+    bash ${./test-project-updates.sh} ${cliPkg}/bin/hostenv-provider ${operations}
     echo ok > "$out"
   '';
   provider-cli-signing-targets = pkgs.runCommand "provider-cli-signing-targets" { } ''
     set -euo pipefail
-    ${ghc}/bin/runghc -i${../hostenv-provider-core} ${src}/TestSigningTargets.hs
+    ${ghc}/bin/runghc ${./TestSigningTargets.hs}
     echo ok > "$out"
   '';
   provider-cli-dns-observation-cache = providerCliDnsObservationCache;
@@ -2786,17 +2783,17 @@ in
 
   provider-cli-dns-backoff = pkgs.runCommand "provider-cli-dns-backoff" { } ''
     set -euo pipefail
-    ${ghc}/bin/runghc -i${../hostenv-provider-core} ${src}/TestDnsBackoff.hs
+    ${ghc}/bin/runghc ${./TestDnsBackoff.hs}
     echo ok > "$out"
   '';
   provider-cli-environment-state = pkgs.runCommand "provider-cli-environment-state" { } ''
     set -euo pipefail
-    ${ghc}/bin/runghc -i${../hostenv-provider-core} ${src}/TestEnvironmentState.hs
+    ${ghc}/bin/runghc ${./TestEnvironmentState.hs}
     echo ok > "$out"
   '';
   provider-cli-migration-handoff = pkgs.runCommand "provider-cli-migration-handoff" { } ''
     set -euo pipefail
-    ${ghc}/bin/runghc -i${../hostenv-provider-core} ${src}/TestMigrationHandoff.hs
+    ${ghc}/bin/runghc ${./TestMigrationHandoff.hs}
     echo ok > "$out"
   '';
   provider-cli-deploy-verification = pkgs.runCommand "provider-cli-deploy-verification" {
@@ -2804,10 +2801,10 @@ in
     __darwinAllowLocalNetworking = pkgs.stdenv.hostPlatform.isDarwin;
   } ''
     set -euo pipefail
-    ${ghc}/bin/runghc -i${../hostenv-provider-core} ${src}/TestDeployVerification.hs
+    ${ghc}/bin/runghc ${./TestDeployVerification.hs}
     export CURL_HOME="$TMPDIR"
     printf '%s\n' location > "$CURL_HOME/.curlrc"
-    ${ghc}/bin/runghc -i${../hostenv-provider-core} ${src}/TestDeployVerification.hs loopback
+    ${ghc}/bin/runghc ${./TestDeployVerification.hs} loopback
     echo ok > "$out"
   '';
 }

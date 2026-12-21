@@ -612,8 +612,8 @@ deployment pending for the second server.
 
 Update the [quickstart](../provider-service-quickstart.md) and
 [service reference](../provider-service-reference.md) as the screens
-change. Use the [service tests](../../packages/hostenv-provider-service/Test.hs)
-for comparisons and the [webhook queue tests](../../packages/hostenv-provider-service/test-webhook-queue.sh)
+change. Use the [service tests](../../packages/hostenv-provider-service/test/Spec.hs)
+for comparisons and the [service integration tests](../../tests/README.md#deployment-access)
 for requests, Git operations and restarts. Include both the visible
 outcome and the resulting trust, repository or queue records in the
 [assessment for each stage](README.md#assessing-a-stage).

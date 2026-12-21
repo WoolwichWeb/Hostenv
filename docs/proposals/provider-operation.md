@@ -181,7 +181,7 @@ decisions. Check each route against the expected result.
   `hostenv-provider` or parses its output. Verify the changes to the
   accepted plan and servers for each request.
 
-Run the [CLI tests](../../packages/hostenv-provider/tests.nix) and
+Run the [CLI tests](../../packages/hostenv-provider/test/default.nix) and
 [service tests](../../tests/unit/hostenv-provider-service.nix) alongside
 the library tests. Exercise the [production package](../../packages/hostenv-provider-service/package.nix)
 used by the [service units](../../modules/features/hostenv-provider-service.nix)

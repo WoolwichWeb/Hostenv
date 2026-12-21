@@ -247,7 +247,7 @@ case put a deployment on hold for the settings permission.
   account led to one sign-in prompt. A temporary failure showed a retry
   time. During a stalled move the administrator could inspect both
   problems, but could neither grant access nor save a key.
-- **UX.06 and UX.09.** The [Chromium tests](../../packages/hostenv-provider-service/test-deployment-access.cjs)
+- **UX.06 and UX.09.** The [Chromium tests](../../packages/hostenv-provider-service/test/test-deployment-access.cjs)
   exercised the keyboard, Back, reload, changing a server address during
   comparison and a rejected stale approval. Reloading a completed check
   sent no second approval. In Firefox, forced colours initially marked
@@ -270,7 +270,7 @@ the effect of a decision or recognise when to stop.
 Both Cabal suites and the ten selected Nix checks listed in the
 [earlier review](#review-of-the-revised-criteria-18-december-2026)
 passed on x86_64 Linux. Nix reused some cached results. The
-[webhook queue](../../packages/hostenv-provider-service/test-webhook-queue.sh)
+[webhook queue](../../tests/README.md#deployment-access)
 ran afresh, including Chromium, the shared sign-in review and the
 separate retry decisions. The service rejected a retry with a missing
 or repeated scope. An obsolete provider retry left the failed project
@@ -301,7 +301,7 @@ passed. Some results came from the Nix cache. The packaged webhook
 queue, the Tack migration VM and both handover VMs ran afresh and
 passed with the revised layout.
 
-The [Chromium exercise](../../packages/hostenv-provider-service/test-deployment-access.cjs)
+The [Chromium exercise](../../packages/hostenv-provider-service/test/test-deployment-access.cjs)
 used the running service, a local PostgreSQL database, simulated GitLab
 and twenty simulated servers. It covered keyboard navigation, forced
 colours and a width of 320 CSS pixels. Cancelling the settings review
@@ -412,7 +412,7 @@ and both handover VMs also ran afresh and passed.
 
 **Implemented and verified.** The [review](../../packages/hostenv-provider-service/Hostenv/Provider/RepositoryAccess.hs)
 groups each repository's uses before evaluation. The
-[approval tests](../../packages/hostenv-provider-service/test-repository-access.sh)
+[approval tests](../../packages/hostenv-provider-service/test/test-repository-access.sh)
 covered bulk selection, an omitted use, a rejected selection and
 withdrawal. The shop and the museum used the same Tack pin name in
 different configurations. Both retained separate library permissions
@@ -431,7 +431,7 @@ This exercise simulated conversion and planning.
 **Implemented and verified.** The [database](../../packages/hostenv-provider-service/Hostenv/Provider/DB.hs)
 keeps the consuming project's repository and GitLab ID with each
 permission and pending approval. The worker checks both identities
-before use. The [queue scenarios](../../packages/hostenv-provider-service/test-webhook-queue.sh)
+before use. The [repository access scenarios](../../packages/hostenv-provider-service/test/test-repository-access.sh)
 cover registration, failed registration, revocation and recovery.
 Withdrawing read access stopped the worker while leaving the webhook
 registered. A second push stayed queued behind the published revision.
@@ -493,7 +493,7 @@ previous use of Hostenv tried the revised screens in Firefox. The
 exercise used the packaged service, local PostgreSQL, simulated GitLab
 and twenty simulated servers. The Hostenv frame was 1,347 CSS pixels
 wide with colour removed. The administrator used a pointer. The
-[automated Chromium checks](../../packages/hostenv-provider-service/test-deployment-access.cjs)
+[automated Chromium checks](../../packages/hostenv-provider-service/test/test-deployment-access.cjs)
 covered keyboard use and narrow screens separately.
 
 **Inspect the projects.** Before changing anything, the administrator
@@ -571,11 +571,11 @@ returned the expected production and test values. Both deliveries
 finished. The surrounding plan, SSH and activation commands were
 simulated.
 
-The [worker tests](../../packages/hostenv-provider-service/test-project-inputs.sh)
+The [worker tests](../../packages/hostenv-provider-service/test/test-project-inputs.sh)
 reused approval for a new revision. Withdrawal, a replacement GitLab ID
 at the same path and a change to a repository approved only for the
 museum each blocked the shop before download. Approving the shop left
-the museum's permission intact. The [preview tests](../../packages/hostenv-provider-service/test-repository-access.sh)
+the museum's permission intact. The [preview tests](../../packages/hostenv-provider-service/test/test-repository-access.sh)
 also stopped after withdrawal with the files already available.
 
 ## Findings before the corrections, 18 December 2026
@@ -626,7 +626,7 @@ No provider server was changed.
 On x86_64 Linux both Cabal suites passed. Eight Nix checks passed
 covering the core, service, CLI generations, node retirement, project
 updates, service module, provider plan paths and webhook queue. Some
-results came from the Nix cache. The [queue test](../../packages/hostenv-provider-service/test-webhook-queue.sh)
+results came from the Nix cache. The [queue test](../../tests/README.md#deployment-access)
 ran afresh, including Chromium, registration, deployment and recovery.
 Its first run exposed four missing dependencies in the sample provider.
 Adding the inputs used by newly registered projects allowed the full
@@ -647,7 +647,7 @@ An additional shared input used directly by the provider must be
 The [Tack migration VM](../../tests/integration/provider-tack-migration-vm.nix)
 opened both the active and fetched branch reviews before restart.
 The completed migration remained available for inspection.
-The [browser tests](../../packages/hostenv-provider-service/test-deployment-access.cjs)
+The [browser tests](../../packages/hostenv-provider-service/test/test-deployment-access.cjs)
 opened the selected project alone, then switched to the full review.
 The bulk option names the selected repositories and retains one-click
 approval for a new provider.
@@ -656,7 +656,7 @@ approval for a new provider.
 
 **Implemented and verified.** [RepositoryAccess.hs](../../packages/hostenv-provider-service/Hostenv/Provider/RepositoryAccess.hs)
 checks the source and the project using it before downloading.
-The [PostgreSQL fixture](../../packages/hostenv-provider-service/test-repository-access.sh)
+The [PostgreSQL fixture](../../packages/hostenv-provider-service/test/test-repository-access.sh)
 changed the GitLab ID from 709 to 710 between review and first approval.
 Hostenv refused the change and saved no permission. Replacing the shop
 at its original path also invalidated its library permission. Switching
@@ -690,7 +690,7 @@ Both pages reported the key result with provider permission alone
 when a private settings pin also served a project. Withdrawing that
 permission blocked the check. Moving the dependency to a test
 environment alone let both checks succeed without it.
-The [comparison tests](../../packages/hostenv-provider-service/test-repository-status.sh)
+The [comparison tests](../../packages/hostenv-provider-service/test/test-worker-status.sh)
 covered a successful deployment with a failed key evaluation. Both
 pages reported the branch as up to date, explained the failure and
 kept the previous key result marked as historical.
@@ -765,7 +765,7 @@ The worker ran with a fresh download cache. The fixture used real Git,
 Tack and Nix to read the private sources and evaluate the plan. It supplied
 the plan data and simulated SSH, signing the deployment outputs and
 remote activation. It queued branch checks in PostgreSQL. The
-[queue tests](../../packages/hostenv-provider-service/test-webhook-queue.sh)
+[queue tests](../../tests/README.md#deployment-access)
 use a simulated GitLab API and deployment tools. The migration and
 handoff VMs have their own local fixtures.
 
@@ -795,7 +795,7 @@ with local Git sources and exercised the local CLI.
 One sign-in and one approval with the list
 closed produced five permissions with connection ID 1 and no webhooks.
 Removing the shop's library permission kept the museum's. The
-[access tests](../../packages/hostenv-provider-service/test-repository-access.sh)
+[access tests](../../packages/hostenv-provider-service/test/test-repository-access.sh)
 selected two of three repositories. A simulated 404 left only the
 successful permission. Changing the shop revision kept the approval.
 Adding the museum as an image source for the shop prompted for just
@@ -824,7 +824,7 @@ key on server one and missing on two. With inline keys and shop access
 withdrawn, the shop request count in GitLab stayed at 146 during the
 check. The [provider evaluation test](../../tests/integration/provider-tooling.nix)
 applies a server override with a project that fails if evaluated.
-The [comparison tests](../../packages/hostenv-provider-service/test-repository-status.sh)
+The [comparison tests](../../packages/hostenv-provider-service/test/test-repository-status.sh)
 exercise both pages with automatic deployments on and off, compare
 checkout and database snapshots and race older and newer checks.
 
@@ -964,7 +964,7 @@ try this last wording. The retries show that the same person could
 complete the repository task after the changes. A first attempt by a
 second administrator remains untested.
 
-The [automated browser check](../../packages/hostenv-provider-service/test-deployment-access.cjs)
+The [automated browser check](../../packages/hostenv-provider-service/test/test-deployment-access.cjs)
 verified that the project settings were visible with the repository
 list closed, exercised both pages by keyboard at 320 CSS pixels and
 checked horizontal overflow. It also checked that changing the selection

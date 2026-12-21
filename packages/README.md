@@ -29,6 +29,12 @@ in
 with the supplied Nixpkgs package set. Consumers need not know where a
 package's `package.nix` file lives.
 
+## Testing a package
+
+Keep tests, scripts and fixtures in the package's `test/` directory.
+Use `test/Spec.hs` for the Cabal test suite. The [test guide](../tests/README.md#deployment-access)
+lists the individual provider checks and how to run them.
+
 ## Adding a package
 
 Add `packages/<name>/package.nix` as a Nix function that returns a

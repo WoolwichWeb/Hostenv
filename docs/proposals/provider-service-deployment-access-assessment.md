@@ -28,7 +28,7 @@ GitLab accounts were involved.
 
 ## Implemented and verified
 
-- **1b.01** The [two-server test](../../packages/hostenv-provider-service/test-deployment-access.sh)
+- **1b.01** The [two-server test](../../packages/hostenv-provider-service/test/test-deployment-access.sh)
   used an existing connection and imported the key list from `keys.nix`.
   The failed preview named the problem and counted two unverified servers.
   Both approvals were possible with the error still present. In Chromium,
@@ -37,7 +37,7 @@ GitLab accounts were involved.
   to the remaining identity checks.
 - **1b.02** The warning named `provider.deployPublicKeys` and the imported
   `keys.nix` file, including after a restart. The
-  [parser tests](../../packages/hostenv-provider-service/Test.hs) withheld
+  [parser tests](../../packages/hostenv-provider-service/test/Spec.hs) withheld
   file suggestions for computed and ambiguous lists and paths outside the
   flake. Chromium read the complete public key back from the clipboard.
   Confirmation appeared beside the focused button and the instructions
@@ -52,15 +52,16 @@ GitLab accounts were involved.
   A substitute for deploy-rs recorded the targets without contacting
   servers. The technical details retained the preview error. The simulated
   GitLab failure redacted the access token and encoded HTTP credential.
-- **1b.03** The [queue test](../../packages/hostenv-provider-service/test-webhook-queue.sh)
+- **1b.03** The [queue test](../../packages/hostenv-provider-service/test/test-webhook-queue.sh)
   preserved an existing identity and created a missing one once. Repeated
-  requests and a restart left the private key unchanged. Only the supported
-  edit offered publication, with the branch and both diffs. Existing,
-  restricted and overridden entries offered no push. Advancing the branch
-  prevented publication and left the new branch tip intact. After a
-  successful retry, the publication log identified the commit at the tip
-  of the test provider branch. A separate
-  check using Hostenv’s Nix plan generator with two synthetic servers
+  requests and a restart left the private key unchanged. In the
+  [publication test](../../packages/hostenv-provider-service/test/test-publication.sh),
+  only the supported edit offered publication, with the branch and both
+  diffs. Existing, restricted and overridden entries offered no push.
+  Advancing the branch prevented publication and left the new branch
+  tip intact. After a successful retry, the publication log identified
+  the commit at the tip of the test provider branch. A separate check
+  using Hostenv’s Nix plan generator with two synthetic servers
   confirmed that both read the external list after a manual edit. In the
   literal list the editor kept the operator key and refused to duplicate
   the service key with or without restrictions.
@@ -69,7 +70,7 @@ GitLab accounts were involved.
   Ed25519 command. Both a fingerprint and a complete console line revealed
   the named trust button. Comparison alone left `known_hosts` unchanged.
   In the VMs, each console’s output approved only the matching host.
-- **1b.05** [Comparison tests](../../packages/hostenv-provider-service/Test.hs)
+- **1b.05** [Comparison tests](../../packages/hostenv-provider-service/test/Spec.hs)
   and Chromium rejected truncated, multiple and internally altered
   fingerprints. Editing a match hid approval. With clipboard access
   blocked, manual comparison required ticking the confirmation box.
@@ -99,7 +100,7 @@ GitLab accounts were involved.
   named and queued only the single-server project. The second named and
   queued the two-server project. The waiting rows in PostgreSQL matched
   both results.
-- **1b.09** In the [20-server Chromium scenarios](../../packages/hostenv-provider-service/test-deployment-access.cjs),
+- **1b.09** In the [20-server Chromium scenarios](../../packages/hostenv-provider-service/test/test-deployment-access.cjs),
   only one comparison was open at a time. An unrelated sign-in update
   preserved keyboard focus, the expanded row, the pasted value and the
   match. When the destination changed, the page cleared the comparison

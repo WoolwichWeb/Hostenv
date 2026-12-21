@@ -45,7 +45,7 @@ git diff --no-ext-diff --no-textconv --no-color --full-index --binary \
 ## Test conditions
 
 The service build and [service and queue tests](../../tests/README.md#deployment-access)
-passed on x86-64 Linux. The [repository checks](../../packages/hostenv-provider-service/test-repository-status.sh)
+passed on x86-64 Linux. The [repository checks](../../packages/hostenv-provider-service/test/test-repository-status.sh)
 exercise the HTTP service with PostgreSQL and Git over HTTPS. The fixture
 simulates the GitLab API, SSH, Nix commands and deployment. It checks
 `main` from **Projects** and **Set up deployment access** with no provider

@@ -1,15 +1,41 @@
-# Sourced after setup and before the first webhook. GitLab hides one
-# repository and the administrator leaves a third one unselected.
+#!/usr/bin/env bash
+set -euo pipefail
+tests=$(dirname "${BASH_SOURCE[0]}")
+source "$tests/fixture.sh"
+source "$tests/provider.sh"
+
+for repository_filter in 'del(.repository)' '.repository = null'; do
+  jq "$repository_filter" "$scratch/config.json" > "$scratch/missing-repository.json"
+  expect_startup_error "$scratch/missing-repository.json" 'Set repository to the provider Git URL' "$scratch/missing-repository.log"
+done
+jq 'del(.initialAdmin)' "$scratch/config.json" > "$scratch/invalid-admin.json"
+expect_startup_error "$scratch/invalid-admin.json" 'Set initialAdmin to the GitLab account' "$scratch/invalid-admin.log"
+jq '.gitlabOAuthSecretsFile = null' "$scratch/config.json" > "$scratch/invalid-admin.json"
+expect_startup_error "$scratch/invalid-admin.json" 'Set gitlabOAuthSecretsFile to the GitLab OAuth secrets file' "$scratch/invalid-admin.log"
+jq '.initialAdmin.issuer = ("https://" + .gitlabHosts[1])' "$scratch/config.json" > "$scratch/invalid-admin.json"
+expect_startup_error "$scratch/invalid-admin.json" 'Set initialAdmin.issuer to the HTTPS origin of repository.identity.host.' "$scratch/invalid-admin.log"
+jq '.repository.identity.host = "https://gitlab.test"' "$scratch/config.json" > "$scratch/invalid-repository.json"
+expect_startup_error "$scratch/invalid-repository.json" 'Set repository.identity.host to the Git service hostname' "$scratch/invalid-repository.log"
+printf 'client_id=fixture\nclient_secret=\n' > "$scratch/empty-oauth"
+jq --arg file "$scratch/empty-oauth" '.gitlabOAuthSecretsFile = $file' "$scratch/config.json" > "$scratch/invalid-admin.json"
+expect_startup_error "$scratch/invalid-admin.json" 'Set client_id and client_secret' "$scratch/invalid-admin.log"
+for invalid_username in '' '@admin' 'https://gitlab.test/admin' 'admin name'; do
+  jq --arg username "$invalid_username" '.initialAdmin.username = $username' "$scratch/config.json" > "$scratch/invalid-admin.json"
+  expect_startup_error "$scratch/invalid-admin.json" 'Set initialAdmin.username to the GitLab username without the @ prefix.' "$scratch/invalid-admin.log"
+done
+
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=unrelated.test \
+  -keyout "$scratch/unrelated.key" -out "$scratch/unrelated.crt" >/dev/null 2>&1
+SSL_CERT_FILE="$scratch/unrelated.crt" start_service
+untrusted_state=$(new_oauth_state)
+[[ $(http "$callback?code=private-fixture-code&state=$untrusted_state") == 500 ]] &&
+  grep -Fq 'trusted certificates on this server' "$scratch/response" &&
+  ! grep -Eq 'private-fixture-code|client_secret|Try again shortly' "$scratch/response" ||
+  fail "The failed TLS handshake did not explain the trust problem or contained OAuth request details."
+stop_service
+connect_provider
+
 touch "$scratch/access-review"
-review_url=http://localhost/ui/repository-access?all
-review_access() {
-  http --cookie "hostenv_session=$admin_session" "$@" "$review_url"
-}
-read_access() {
-  [[ $(review_access) == 200 ]] || fail "Could not open the repository access review."
-  version=$(grep -o 'name="version" value="[^"]*"' "$scratch/response" | cut -d'"' -f4)
-  access_form="csrf=$admin_csrf&version=$version"
-}
 touch "$scratch/access-outage" "$scratch/hide-manual"
 read_access
 [[ $(grep -o 'name="use"' "$scratch/response" | wc -l) == 1 ]] &&
@@ -304,12 +330,8 @@ for pair in bd ce; do
     {root:"root",nodes:{root:{inputs:{myProjectDep:"data"}},
       data:{flake:false,locked:{type:"git",url:$url,rev:($n*40),narHash:("sha256-"+("A"*43)+"=")}}}}' > "$folder/flake.lock"
 done
-baseline=$(git -C "$candidate" rev-parse HEAD)
-publish_inputs() {
-  git -C "$candidate" -c user.name=Fixture -c user.email=fixture@example.test commit -qm "$1" -- .tack
-  git -C "$candidate" push -q "$scratch/provider-origin" HEAD:main
-}
-publish_inputs "Include both shop revisions."
+git -C "$candidate" -c user.name=Fixture -c user.email=fixture@example.test commit -qm "Include both shop revisions." -- .tack
+git -C "$candidate" push -q "$scratch/provider-origin" HEAD:main
 : > "$scratch/data-reads"
 (
 review_url=http://localhost/ui/repository-access?setup
@@ -404,14 +426,12 @@ remove=$(grep -o 'name="remove" value="[^"]*"' "$scratch/response" | cut -d'"' -
 preview
 grep -Fq 'fixture/shop-data' "$scratch/response" && [[ ! -s $scratch/data-reads ]] ||
   fail "The preview reused the withdrawn input."
-managed_db -c "DELETE FROM repository_permissions WHERE repo_id=709"
-git -C "$candidate" restore --source="$baseline" -- .tack
-publish_inputs "Restore the original pins."
-# Registration captured a baseline for the two temporary pins. The
-# deployment access tests start with a newly connected provider.
-rm "$profile" "$profile-1-link"
+[[ -L $profile && -L $profile-1-link ]] ||
+  fail "Registration did not capture the original provider plan."
 for revision in b c; do
-  rm "$scratch/project-inputs/$(printf "%0.s$revision" {1..40})/.hostenv/flake.lock"
+  [[ -f "$scratch/project-inputs/$(printf "%0.s$revision" {1..40})/.hostenv/flake.lock" ]] ||
+    fail "The preview removed the project lock for revision $revision."
 done
 )
-rm "$scratch/access-review"
+
+echo "Repository access tests passed."

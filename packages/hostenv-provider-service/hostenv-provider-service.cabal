@@ -81,8 +81,8 @@ executable hostenv-provider-service
 
 test-suite hostenv-provider-service-tests
   type: exitcode-stdio-1.0
-  main-is: Test.hs
-  hs-source-dirs: .
+  main-is: Spec.hs
+  hs-source-dirs: test, .
   other-modules:
     Hostenv.Provider.Service
     Hostenv.Provider.Fingerprint

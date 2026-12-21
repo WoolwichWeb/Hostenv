@@ -6,7 +6,11 @@
   providerTack ? null,
 }:
 let
-  raw = (import ../../lib/haskell-packages.nix pkgs).callCabal2nix "hostenv-provider-cli" sourceRoot {
+  cliSource = if sourceRoot == ./. then pkgs.lib.fileset.toSource {
+    root = ./.;
+    fileset = pkgs.lib.fileset.unions [ ./cli.hs ./hostenv-provider-cli.cabal ];
+  } else sourceRoot;
+  raw = (import ../../lib/haskell-packages.nix pkgs).callCabal2nix "hostenv-provider-cli" cliSource {
     hostenv-provider-core = pkgs.callPackage ../hostenv-provider-core/package.nix { };
   };
   unwrapped =

@@ -1,25 +1,15 @@
-# Sourced by test-webhook-queue.sh after connecting the provider and before
-# starting its deployment worker. Use the real HTTP service and queue.
-access_checkout=$scratch/managed-checkout
-cp "$scratch/provider-origin/generated/plan.json" "$scratch/before-access"
-cp "$HOME/.ssh/known_hosts" "$scratch/before-trust"
-access_plan() {
-  jq --argjson n "$1" '
-    .environments[].node = "node-1" |
-    .nodes = (reduce range(1;$n+1) as $i ({}; .["node-\($i)"] = {provider:{deployPublicKeys:[]}})) |
-    .nodeConnections = (.nodes | with_entries(.value = {hostname:(.key+".access.test"),sshOpts:["-p","2222"]}))' \
-    "$scratch/before-access" > "$scratch/access-plan"
-  cp "$scratch/access-plan" "$scratch/provider-origin/generated/plan.json"
-}
-sync_access_plan() {
-  commit_origin "$1"
-  git -C "$access_checkout" fetch -q "$scratch/provider-origin" main
-  git -C "$access_checkout" merge --quiet --ff-only FETCH_HEAD
-}
+#!/usr/bin/env bash
+set -euo pipefail
+tests=$(dirname "${BASH_SOURCE[0]}")
+source "$tests/fixture.sh"
+source "$tests/provider.sh"
+connect_provider
+enable_provider_webhook
+source "$tests/access.sh"
+source "$tests/comparison.sh"
+separate_keys
+
 access_plan 2
-sed -i '/provider.deployPublicKeys = \[/,/];/c\        provider.deployPublicKeys = import ./keys.nix;' "$scratch/provider-origin/flake.nix"
-echo '[ "ssh-ed25519 existing-operator" ]' > "$scratch/provider-origin/keys.nix"
-git_origin add keys.nix
 sync_access_plan 'Use a separate key list and two servers.'
 identity_before=$(cksum < "$managed_key")
 touch "$scratch/preview-unavailable"
@@ -65,8 +55,7 @@ SELECT id,true,CASE project WHEN 'single' THEN '[["node-1","deploy@node-1.access
   ELSE '[["node-1","deploy@node-1.access.test",["-p","2222"]],["node-2","deploy@node-2.access.test",["-p","2222"]]]'::jsonb END
 FROM projects WHERE org = 'example';
 SQL
-access_queue() { managed_db -c 'SELECT row_to_json(e) FROM webhook_events e ORDER BY id'; }
-source "$(dirname "${BASH_SOURCE[0]}")/test-repository-status.sh"
+source "$tests/test-repository-status.sh"
 before_queue=$(access_queue)
 stop_service
 start_service
@@ -151,19 +140,5 @@ prepare_key && wait_for key_page_shows 'The key has SSH options on node-1' &&
   fail "Hostenv offered an unrestricted copy of the restricted key."
 check_removed_keys
 rm "$scratch/private-shop"
-if [[ -n ${PLAYWRIGHT_CORE:-} ]]; then
-  access_plan 20
-  sync_access_plan 'Add twenty servers for browser checks.'
-  stop_service
-  start_service
-  node "$(dirname "${BASH_SOURCE[0]}")/test-deployment-access.cjs" "$scratch" "$admin_session" "$first"
-  [[ $(managed_db -c "SELECT consumer || '/' || repo_id FROM repository_permissions") == /727 ]] ||
-    fail "Reviewing the server settings should grant just the provider permission, with no project approvals."
-  managed_db -c 'DELETE FROM repository_permissions WHERE repo_id=727'
-fi
-cp "$scratch/before-trust" "$HOME/.ssh/known_hosts"
-cp "$scratch/before-access" "$scratch/provider-origin/generated/plan.json"
-cp "$scratch/original-key-flake" "$scratch/provider-origin/flake.nix"
-git_origin rm -q keys.nix
-sync_access_plan 'Restore the single deployment server.'
-rm "$scratch/access-plan"
+
+echo "Deployment access and repository status tests passed."

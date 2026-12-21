@@ -1,9 +1,11 @@
 {
   pkgs,
   # `src` would be filled from pkgs.src by callPackage.
-  sourceRoot ? builtins.path {
-    path = ./.;
-    name = "hostenv-provider-service-src";
+  sourceRoot ? pkgs.lib.fileset.toSource {
+    root = ./.;
+    fileset = pkgs.lib.fileset.unions [
+      ./hostenv-provider-service.cabal ./Main.hs ./Hostenv ./test/Spec.hs
+    ];
   },
   dependencyDocumentationEnabled ? true,
   haskellDeps ? [

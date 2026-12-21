@@ -9,16 +9,16 @@ confirms the provider commit before selecting the generation.
 
 ## Verification at 7fcad01
 
-The [generation tests](../../packages/hostenv-provider/test-generations.sh)
+The [generation tests](../../packages/hostenv-provider/test/test-generations.sh)
 started with `first` on server `a` (UID 2000) and `second` on `b` (UID 2001).
 They ran the CLI and the [library tests](../../packages/hostenv-provider-core/test/Spec.hs)
 in disposable Git repositories with isolated Nix stores. SSH, DNS,
 deploy-rs and application responses were simulated. The
-[project tests](../../packages/hostenv-provider/test-project-updates.sh)
+[project tests](../../packages/hostenv-provider/test/test-project-updates.sh)
 checked both the root and generated locks, including a project with
 applications on two processor architectures.
 
-The [queue tests](../../packages/hostenv-provider-service/test-webhook-queue.sh)
+The [queue tests](../../tests/README.md#deployment-access)
 ran the packaged service and worker with PostgreSQL, Git over HTTPS
 and a simulated GitLab server. Chromium exercised the deployment access
 screens. The [shared API assessment](provider-core-api-assessment.md)
@@ -101,16 +101,16 @@ prompted the changes to publication, deployment and recovery.
 
 ### Scope of the checks
 
-The [generation tests](../../packages/hostenv-provider/test-generations.sh)
+The [generation tests](../../packages/hostenv-provider/test/test-generations.sh)
 started with `first` on server `a` (UID 2000) and `second` on `b`
-(2001). The [project tests](../../packages/hostenv-provider/test-project-updates.sh)
+(2001). The [project tests](../../packages/hostenv-provider/test/test-project-updates.sh)
 placed alpha, beta and zeta on `node-x86` and a beta canary on `node-arm`.
 Both used Git and isolated Nix stores. The fixtures simulated SSH,
 deploy-rs, DNS and HTTP. The tables use the first eight characters
 of each hash to identify
 a [temporary store path](#store-paths-for-this-assessment).
 
-The [queue tests](../../packages/hostenv-provider-service/test-webhook-queue.sh)
+The [queue tests](../../tests/README.md#deployment-access)
 used the packaged service and worker, PostgreSQL and Git over HTTPS.
 The fixture supplied GitLab, Nix, Tack, SSH, DNS and application responses.
 The provider started with `main` (UID 2000) and a retired account (2100).
@@ -127,7 +127,7 @@ checkout returned the same previous plan and the same outstanding work.
 | 2.02 | Implemented and verified | Importing either file alone led to `ykvjgmp8`. The staged root file and generation kept the active and retired accounts, including UID 10042 and its hostname. Changes to the compatibility copy had no effect on allocation or the application pins. |
 | 2.03 | Implemented and verified | Combining both files reserved 10042 and 10043, so the allocator chose 10044 at `331iayhi`. An empty root file still preserved 10042 at `d1kirwnr`. UID and hostname conflicts stopped adoption. Retrying after an edit during registration kept both 2112 and 2050. |
 | 2.04 | Implemented and verified | The worker rejected the removal of `a` while `first` was assigned there. It compared the incoming revision with the imported plan at `v3mdk4qc` and, in a separate run, the selected plan at `y93r08h2`. Both selections survived. |
-| 2.05 | Implemented and verified | The [retirement tests](../../packages/hostenv-provider/tests.nix) blocked removal with a missing declaration, accounts, runtime files, moves or stale DNS. Unfinished deployments blocked removal too. After an interrupted first publication a failed DNS lookup kept the profile absent. Clean retirement allowed removal. |
+| 2.05 | Implemented and verified | The [retirement tests](../../packages/hostenv-provider/test/default.nix) blocked removal with a missing declaration, accounts, runtime files, moves or stale DNS. Unfinished deployments blocked removal too. After an interrupted first publication a failed DNS lookup kept the profile absent. Clean retirement allowed removal. |
 | 2.06 | Implemented and verified | Updating alpha advanced the selection from `ykvjgmp8` to `vxh0n6lr`. Both flakes evaluated the new provider revision. Beta kept its locked application revision. |
 | 2.07 | Implemented and verified | The incoming Tack revision had already removed the native deployment lock. Publication used the Tack pin and left the lock absent. The previous native generation still evaluated. |
 | 2.08 | Implemented and verified | When the ARM package was missing, the update accepted alpha, retained beta's configuration and both application pins and returned an error without deploying. A combined health check failure left both proposed updates unpublished and Git clean. |
@@ -308,15 +308,15 @@ generations used in each comparison. For Nix store paths, the tables
 show the first eight characters of each hash. The [full paths](#store-paths)
 appear below.
 
-- The [generation tests](../../packages/hostenv-provider/test-generations.sh)
+- The [generation tests](../../packages/hostenv-provider/test/test-generations.sh)
   used Git, a submodule and an isolated Nix store (`G`). The starting
   plan assigned `first` (UID 2000) to `a` and `second` (2001) to `b`.
   The fixture supplied SSH, DNS, deploy-rs and HTTP responses.
-- The [project tests](../../packages/hostenv-provider/test-project-updates.sh)
+- The [project tests](../../packages/hostenv-provider/test/test-project-updates.sh)
   used local Git repositories and a second Nix store (`P`). The plan
   placed alpha, beta and zeta on `node-x86`, with a beta canary on
   `node-arm`.
-- The [queue tests](../../packages/hostenv-provider-service/test-webhook-queue.sh)
+- The [queue tests](../../tests/README.md#deployment-access)
   ran the service and worker with PostgreSQL and Git over HTTPS.
   `Q/` stands for `/tmp/hostenv-webhook.dRYwcV/`. The fixture simulated
   GitLab, Nix, Tack, SSH, DNS and application responses. Its initial
@@ -331,7 +331,7 @@ appear below.
 | 2.02 | Implemented and verified | With either reservation file alone, adoption staged the root file. The first generation, `P/yghfpg5s`, kept alpha's UID 2000, the retired UID 10042 and both hostnames. An edit claiming UID 10500 in the compatibility copy after adoption had no effect. The allocator used 10043 and all three application pins stayed fixed. |
 | 2.03 | Implemented and verified | The union of the two files reserved 10042 and 10043, so `P/bwpcdyar` allocated 10044. With an empty root file, `P/xh6ssrvh` kept 10042 and allocated 10043. Separate conflicts over 10042 and `reserved.test` named both claimants, left both files intact and prevented selection. An edit during registration stopped adoption before selection. Retrying kept UID 2112 from that edit and imported retired UID 2050. The staged file matched the first generation. |
 | 2.04 | Implemented and verified | The worker imported the publishing checkout as generation 1 (`G/46zk84hl`). When the incoming revision omitted server `a`, the library reported `first@a` and kept the imported plan selected. It rejected the same omission with `G/jpmrb1wa` selected. Neither attempt created deployment results. |
-| 2.05 | Implemented and verified | The [retirement fixture](../../packages/hostenv-provider/tests.nix) blocked removal without a retirement declaration and with remaining accounts, runtime files, moves or DNS records. Without a previous plan, a failed lookup and a CNAME to `lost` each stopped recovery. An unfinished deployment blocked removal of `a` at `G/1sq4pdp4`. Clean-up allowed `G/042afl53` with only `b`. DNS failures blocked retries after interrupted lock writes and after a failed backup left all proposed files staged. The first successful switch selected `G/3zh8bga4`. An unchanged plan then succeeded during a DNS outage. |
+| 2.05 | Implemented and verified | The [retirement fixture](../../packages/hostenv-provider/test/default.nix) blocked removal without a retirement declaration and with remaining accounts, runtime files, moves or DNS records. Without a previous plan, a failed lookup and a CNAME to `lost` each stopped recovery. An unfinished deployment blocked removal of `a` at `G/1sq4pdp4`. Clean-up allowed `G/042afl53` with only `b`. DNS failures blocked retries after interrupted lock writes and after a failed backup left all proposed files staged. The first successful switch selected `G/3zh8bga4`. An unchanged plan then succeeded during a DNS outage. |
 
 ## Preparing and accepting a plan
 

@@ -35,10 +35,10 @@ does not consume it.
 
 The [library suite](../../packages/hostenv-provider-core/test/Spec.hs)
 uses two projects on one server with a second server available. The
-[local generation tests](../../packages/hostenv-provider/test-generations.sh)
+[local generation tests](../../packages/hostenv-provider/test/test-generations.sh)
 start local and hosted library calls from clones of the same Git commit.
 They use real Nix stores and simulate remote checks and activation. The
-[queue test](../../packages/hostenv-provider-service/test-webhook-queue.sh)
+[queue test](../../tests/README.md#deployment-access)
 uses real Git, PostgreSQL, HTTP handlers and worker processes. It simulates
 GitLab, Nix, Tack, SSH, DNS, activation and the health endpoint. The
 [VM tests](../../tests/README.md#vm-tests) use NixOS guests. No production
@@ -47,7 +47,7 @@ server, live GitLab account or browser was used.
 | Criterion | Result | Observed behaviour |
 | --- | --- | --- |
 | 1a.01 | Implemented and verified | The call paths above and the worker traces agree. A failed external deployment with exit status 3 retained the original request. |
-| 1a.02 | Implemented and verified | Both the CLI and direct library calls planned, updated and published local Git projects, deployed an existing profile and recorded verification without a service or database. The [project update test](../../packages/hostenv-provider/test-project-updates.sh) preserved unrelated native locks. The migration VM compared the generated native and Tack plans, updated both site pins and confirmed just that profile on `node-a`. |
+| 1a.02 | Implemented and verified | Both the CLI and direct library calls planned, updated and published local Git projects, deployed an existing profile and recorded verification without a service or database. The [project update test](../../packages/hostenv-provider/test/test-project-updates.sh) preserved unrelated native locks. The migration VM compared the generated native and Tack plans, updated both site pins and confirmed just that profile on `node-a`. |
 | 1a.03 | Implemented and verified | A disposable checkout produced a preview containing UID 2055. The owner retained its reservations and selection. Missing authority, a second installation ID and an independent checkout all failed before activation. |
 | 1a.04 | Implemented and verified | Application changes selected only the named profile on its expected server. A wrong server, changed system settings and a new required secret stopped profile deployment. The library selected the affected server when authorised. |
 | 1a.05 | Implemented and verified | The CLI refused a server limit for both a move and removal. The selection, SSH log and activation log stayed unchanged. Fleet deployment included both system profiles and placed the moved application on the destination. The move ordering and retirement checks exercised source cleanup. |
@@ -66,7 +66,7 @@ server, live GitLab account or browser was used.
 - GHC 9.12.3 built the Cabal project offline with tests enabled.
   `cabal test hostenv-provider-core:operations` checked the library in
   isolation. `cabal test all` covered both test suites.
-- The [Nix CLI checks](../../packages/hostenv-provider/tests.nix)
+- The [Nix CLI checks](../../packages/hostenv-provider/test/default.nix)
   include 17 builds and tests. The
   [library and service checks](../../tests/unit/hostenv-provider-service.nix)
   include the packaged queue test. The

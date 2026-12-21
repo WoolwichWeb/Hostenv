@@ -19,8 +19,10 @@ async function run() {
   const proxy = http.createServer((req, res) => {
     const upstream = http.request({socketPath:dir+'/service.sock',path:req.url,
       method:req.method,headers:req.headers}, response => {
+      if (res.destroyed) return response.resume();
       res.writeHead(response.statusCode,response.headers);
       response.pipe(res);
+      res.once("close", () => { if (!res.writableFinished) response.resume(); });
     });
     req.pipe(upstream);
   });

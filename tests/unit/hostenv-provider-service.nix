@@ -9,6 +9,48 @@ let
   ghc = (haskellPackages.ghcWithPackages.override {
     installDocumentation = documentationEnabled;
   }) (p: [ core p.ram ] ++ map (name: p.${name}) service.haskellDeps);
+  tests = ../../packages/hostenv-provider-service/test;
+  serviceCheck = {
+    name, script ? "test-${name}.sh", fixtures,
+    standaloneWorker ? false, withOperations ? false, browser ? false
+  }:
+    let
+      suite = pkgs.lib.fileset.toSource {
+        root = tests;
+        fileset = pkgs.lib.fileset.unions (map (file: tests + "/${file}") (
+          [ script "fixture.sh" "ssh.sh" ] ++ fixtures
+        ));
+      };
+    in
+    pkgs.runCommand "provider-${name}" ({
+      HOSTENV_TEST_NIX = "${pkgs.nix}/bin/nix";
+      nativeBuildInputs = with pkgs; [ curl git jq nodejs openssh openssl postgresql util-linux ];
+    } // pkgs.lib.optionalAttrs browser {
+      PLAYWRIGHT_CORE = pkgs.playwright-driver;
+      CHROMIUM = "${pkgs.playwright-driver.components.chromium-headless-shell}/chrome-headless-shell-linux64/chrome-headless-shell";
+      FONTCONFIG_FILE = pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; };
+    }) ''
+      set -eu
+      for tool in ghc runghc hostenv-provider; do
+        if command -v "$tool"; then
+          echo "Remove $tool from the service test environment." >&2
+          exit 1
+        fi
+      done
+      # Limit the descriptors the evaluator has to close under strace.
+      limit=$(ulimit -Sn)
+      if [ "$limit" = unlimited ] || [ "$limit" -gt 512 ]; then ulimit -Sn 512; fi
+      ${pkgs.strace}/bin/strace -f --seccomp-bpf -e execve -s 512 -o trace \
+        bash ${suite}/${script} ${service}/bin/hostenv-provider-service ${pkgs.lib.optionalString withOperations (toString operations)}
+      ${pkgs.lib.optionalString standaloneWorker ''
+        grep -E 'execve\("${service}/bin/hostenv-provider-service".*"--worker"' trace
+      ''}
+      if grep -E 'execve\("[^"]*/(ghc|runghc|hostenv-provider)"|#hostenv-provider"' trace; then
+        echo "The service invoked a compiler or the provider CLI." >&2
+        exit 1
+      fi
+      touch "$out"
+    '';
 in
 {
   hostenv-provider-core = core;
@@ -58,7 +100,7 @@ in
   hostenv-provider-service-tests = pkgs.runCommand "hostenv-provider-service-tests" { } ''
     set -euo pipefail
     ${ghc}/bin/ghc -fno-code -i${src} ${src}/Main.hs
-    ${ghc}/bin/runghc -i${src} ${src}/Test.hs
+    ${ghc}/bin/runghc -i${src} ${src}/test/Spec.hs
     # Ask the packaged helper which credentials it would use, without
     # contacting a remote repository. The caller and system both disagree.
     mkdir -p bin system
@@ -91,31 +133,36 @@ in
       NIX_USER_CONF_FILES="$PWD/system/nix.conf" ${ghc}/bin/runghc TestFetch.hs
     echo ok > $out
   '';
-  provider-webhook-queue = pkgs.runCommand "provider-webhook-queue" ({
-    HOSTENV_TEST_NIX = "${pkgs.nix}/bin/nix";
-    nativeBuildInputs = with pkgs; [ curl git jq nodejs openssh openssl postgresql util-linux ];
-  } // pkgs.lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
-    PLAYWRIGHT_CORE = pkgs.playwright-driver;
-    CHROMIUM = "${pkgs.playwright-driver.components.chromium-headless-shell}/chrome-headless-shell-linux64/chrome-headless-shell";
-    FONTCONFIG_FILE = pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; };
-  }) ''
-    set -eu
-    for tool in ghc runghc hostenv-provider; do
-      if command -v "$tool"; then
-        echo "Remove $tool from the service test environment." >&2
-        exit 1
-      fi
-    done
-    # The process library closes each possible descriptor before starting
-    # the evaluator. Under strace a million close calls can stall the fixture.
-    limit=$(ulimit -Sn)
-    if [ "$limit" = unlimited ] || [ "$limit" -gt 512 ]; then ulimit -Sn 512; fi
-    ${pkgs.strace}/bin/strace -f --seccomp-bpf -e execve -s 512 -o trace bash ${src}/test-webhook-queue.sh ${service}/bin/hostenv-provider-service ${operations}
-    grep -E 'execve\("${service}/bin/hostenv-provider-service".*"--worker"' trace
-    if grep -E 'execve\("[^"]*/(ghc|runghc|hostenv-provider)"|#hostenv-provider"' trace; then
-      echo "The service invoked a compiler or the provider CLI." >&2
-      exit 1
-    fi
-    touch "$out"
-  '';
+  provider-webhook-queue = serviceCheck {
+    name = "webhook-queue";
+    fixtures = [ "test-project-inputs.sh" ];
+    standaloneWorker = true;
+    withOperations = true;
+  };
+  provider-publication = serviceCheck {
+    name = "publication";
+    fixtures = [ "provider.sh" "worker.sh" "access.sh" "comparison.sh" "test-worker-status.sh" ];
+    withOperations = true;
+  };
+  provider-handoff = serviceCheck {
+    name = "handoff";
+    fixtures = [ "provider.sh" "worker.sh" "access.sh" ];
+    standaloneWorker = true;
+  };
+  provider-repository-access = serviceCheck {
+    name = "repository-access";
+    fixtures = [ "provider.sh" ];
+    standaloneWorker = true;
+  };
+  provider-repository-status = serviceCheck {
+    name = "repository-status";
+    script = "test-deployment-access.sh";
+    fixtures = [ "provider.sh" "access.sh" "comparison.sh" "test-repository-status.sh" ];
+  };
+} // pkgs.lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
+  provider-service-browser = serviceCheck {
+    name = "service-browser";
+    fixtures = [ "provider.sh" "access.sh" "test-deployment-access.cjs" ];
+    browser = true;
+  };
 }
