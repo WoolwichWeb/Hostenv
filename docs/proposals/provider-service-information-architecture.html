@@ -1,0 +1,569 @@
+<!doctype html>
+<html lang="en-GB">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; form-action 'none'">
+<title>Projects · Hostenv preview</title>
+<style>
+* { box-sizing:border-box }
+:root { font:106.25%/1.5 system-ui,sans-serif; color:#142f38; background:#f6f8f8;
+        --teal:#005b62; --muted:#475f66; --line:#cedbdd;
+        --page-width:68rem; --gutter:clamp(1rem,4vw,3rem); --inset:1.4rem; --section-gap:1.55rem }
+body,h1,h2,h3,p,ul { margin:0 }
+body { overflow-wrap:anywhere }
+
+/* Page layout and navigation */
+.wrap { width:min(var(--page-width), 100% - 2 * var(--gutter)); margin-inline:auto }
+header { background:white; border-bottom:1px solid var(--line) }
+header .wrap,.brand,nav,.header,.row,.options,.actions { display:flex; align-items:center; flex-wrap:wrap; gap:1rem }
+.brand { gap:.5rem; margin-right:2rem; font-size:1.48rem; font-weight:800; letter-spacing:-.06em }
+nav { gap:1.5rem }
+nav a { text-decoration:none; color:var(--muted); padding:1.6rem 0 1.38rem; margin-bottom:4px }
+nav a[aria-current] { color:#142f38; margin-bottom:0; border-bottom:4px solid var(--teal) }
+main { padding:2rem 0 }
+h1 { font-size:clamp(1.7rem,4vw,2.23rem); line-height:1.13; letter-spacing:-.04em; margin-bottom:var(--section-gap) }
+h1:focus { outline:none }
+.header { justify-content:space-between; margin-bottom:var(--section-gap) }
+.header h1 { margin:0 }
+h2 { font-size:1.15rem; letter-spacing:-.015em }
+h3 { font-size:1rem }
+p { max-width:63ch }
+p+p,h2+p,summary+p { margin-top:.45rem }
+small,.muted { font-size:.91rem; color:var(--muted) }
+footer { border-top:1px solid var(--line); padding:1rem 0 2rem; font-size:.88rem; color:var(--muted) }
+footer details { flex-basis:100% }
+footer summary { width:fit-content }
+
+/* Controls and action groups */
+a,summary,button { color:var(--teal); font-weight:630; text-underline-offset:.19em; text-decoration-thickness:1px; cursor:pointer }
+a:hover,summary:hover,button.plain:hover { text-decoration:underline; text-decoration-thickness:2px }
+button,input,.btn { font:inherit; padding:.6rem .9rem; max-width:100%; min-width:0; border-radius:6px; border:1px solid #75888d }
+button,.btn { color:white; font-weight:640; background:var(--teal); border-color:var(--teal); text-decoration:none }
+button:hover,.btn:hover { background:#003b41; text-decoration:none }
+button.plain { padding:.2rem 0; color:var(--teal); background:none; border:0; text-decoration:underline; text-align:left }
+button:disabled { color:var(--muted); opacity:.6; cursor:default; text-decoration:none }
+.actions { gap:.75rem 1rem; margin-top:1rem }
+:focus-visible { outline:3px solid #1747b5; outline-offset:4px }
+input { display:block; width:min(100%,28rem); margin-top:.3rem }
+
+/* Cards and lists */
+.row { justify-content:space-between; gap:.6rem 1.4rem }
+.box { background:white; border:1px solid var(--line); border-radius:10px; margin-bottom:1rem; padding:1.15rem var(--inset) }
+.box.group { padding:0 }
+.cards { list-style:none; padding:0; display:grid; gap:1rem;
+         grid-template-columns:repeat(auto-fit,minmax(min(100%,20rem),1fr)) }
+.cards .box { margin:0 }
+.cards h2+p { margin-top:.1rem }
+.cards p a { display:inline-block }
+.counts { display:flex; flex-wrap:wrap; gap:.5rem 1rem; margin-top:1rem }
+.warn { color:#8e4106; font-weight:640 }
+.attention { border-left:4px solid #a64b07; background:#fffaf0 }
+.field { margin:1rem 0 }
+.field p { margin-top:.55rem }
+.options { gap:.6rem 1.2rem }
+.options a { display:inline-block; padding:.35rem 0; text-decoration:none; color:var(--muted); margin-bottom:3px }
+.options a[aria-current] { color:var(--teal); margin-bottom:0; border-bottom:3px solid currentColor }
+.line { padding:.85rem 0; border-top:1px solid var(--line) }
+.space,.box>details,.more details { margin-top:1rem }
+.line:last-child { padding-bottom:0 }
+.line summary { font-weight:600 }
+.line summary small { display:block; margin:.2rem 0 0 1rem; font-weight:400 }
+.line summary small.warn { font-weight:600 }
+#results .line p { margin-left:1rem }
+#checked a { display:inline-block }
+details>p,.note { margin:.6rem 0 }
+
+/* History and inventory */
+table { width:100%; text-align:left; border-spacing:0 }
+th,td { padding:.95rem var(--inset); vertical-align:top }
+thead th { background:#e9f0f0; font-size:.9rem; color:#365055 }
+thead th:first-child { border-top-left-radius:10px }
+thead th:last-child { border-top-right-radius:10px }
+tbody tr+tr>* { border-top:1px solid var(--line) }
+td small,th small { display:block; font-weight:440 }
+th button.plain { padding:0 }
+button[aria-expanded]::before { content:"▸ "; display:inline-block; width:1em }
+button[aria-expanded=true]::before { content:"▾ " }
+tr.more td { padding:1.15rem var(--inset); background:#f7fbfb; border-left:4px solid var(--teal) }
+[hidden] { display:none!important }
+@media(max-width:900px) {
+ header .wrap { padding-top:.8rem; display:block }
+ nav a { padding:.6rem 0 .45rem }
+}
+@media(max-width:725px) {
+ :root { font-size:100%; --inset:1rem; --section-gap:1rem }
+ main { padding:1.35rem 0 }
+ nav { display:grid; grid-template-columns:auto auto; gap:0 .5rem }
+ nav a { width:fit-content; font-size:.94rem }
+ .row { gap:.5rem 1rem }
+ table,tbody,tr,td,th { display:block }
+ thead { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%) }
+ th,td { padding:.3rem var(--inset) }
+ tbody tr { padding:.6rem 0 }
+ tbody tr+tr>* { border-top:none }
+ tbody tr+tr { border-top:1px solid var(--line) }
+ td[data-label]::before { display:block; content:attr(data-label); font-size:.88rem; font-weight:600; color:var(--muted) }
+ tr.more { padding:0 }
+}
+</style>
+<header><div class="wrap">
+  <div class="brand"><svg width="32" height="32" viewBox="0 0 32 32" aria-hidden="true"><rect fill="#005b62" width="32" height="32" rx="8"/><path d="M8 7v18m16-18v18M8 16h16" fill="none" stroke="#fff" stroke-width="3.2"/></svg>hostenv</div>
+  <nav aria-label="Main">
+    <a href="#projects">Projects</a><a href="#deployments">Deployments</a>
+    <a href="#servers">Servers</a><a href="#access">Repository access</a>
+  </nav>
+</div></header>
+<main class="wrap">
+<section id="projects">
+  <div class="header"><h1>Projects</h1><a class="btn" href="#add">Add project from GitLab</a></div>
+  <div id="project-filter" class="field" hidden>
+    <label for="find-project">Find a project by name or address</label>
+    <input type="search" id="find-project" autocomplete="off">
+    <p class="muted" id="matches" role="status"></p>
+  </div>
+  <ul id="cards" class="cards"></ul>
+</section>
+
+<section id="add" hidden>
+  <h1>Add project from GitLab</h1>
+  <div class="box" id="available">
+    <h2>example/museum</h2>
+    <p>Pushes to <strong>main</strong> will deploy the Museum website to museum.example.test.</p>
+    <div class="actions"><button id="add-museum">Add project</button><a href="#projects" data-cancel>Cancel</a></div>
+  </div>
+  <p id="added" hidden>All sample projects have been added. <a href="#projects">Back to projects</a></p>
+</section>
+
+<section id="project" hidden>
+  <p class="note"><a href="#projects">Projects</a></p>
+  <div class="header"><h1 id="project-name"></h1><a id="history-link" href="#deployments">View deployments</a></div>
+  <div id="project-block" class="box attention" hidden>Café needs access to example/menu. <a href="#review">Review access</a></div>
+  <div class="box">
+    <div class="options" id="lists"><a href="#shop">Environments (24)</a><a href="#previews">Previews (38)</a></div>
+    <h2 id="small-list">Environments</h2>
+    <div class="field" id="filter"><label for="search">Find an environment</label><input type="search" id="search" autocomplete="off"></div>
+    <div id="results"></div>
+    <div class="row space" id="pages">
+      <button class="plain" id="prev">Previous</button><span id="count" role="status" class="muted"></span><button class="plain" id="next">Next</button>
+    </div>
+  </div>
+  <details class="box" id="settings"><summary>Deployment settings</summary>
+    <p id="trigger"></p><p><a id="project-access" href="#access">Review repository access</a></p>
+  </details>
+</section>
+
+<section id="deployments" hidden>
+  <h1>Deployments</h1>
+  <p id="scope" class="note" hidden><strong></strong> · <a href="#deployments">All deployments</a></p>
+  <div id="waiting" class="row box attention" data-blocked>
+    <div><h2>Café · Update the lunch menu</h2><p>Waiting for access to example/menu.</p></div><a href="#review">Review access</a>
+  </div>
+  <div class="box group">
+    <table aria-label="Deployment history">
+      <thead><tr><th scope="col">Change</th><th scope="col">Source</th><th scope="col">Started (UTC)</th><th scope="col">Result</th></tr></thead>
+      <tbody id="history"></tbody>
+    </table>
+  </div>
+</section>
+
+<section id="servers" hidden>
+  <h1>Servers</h1>
+  <div class="box group">
+    <table aria-label="Servers">
+      <thead><tr><th scope="col">Server</th><th scope="col">Identity</th><th scope="col">Last sign-in</th><th scope="col">Last confirmed server configuration</th></tr></thead>
+      <tbody>
+        <tr><th scope="row">node-a<small>web-a.example.test</small></th><td data-label="Identity">Verified</td>
+          <td data-label="Last sign-in">Succeeded<small>20 Dec, 14:10 UTC</small></td><td data-label="Last confirmed server configuration" id="last-a"></td></tr>
+        <tr><th scope="row">node-b<small>web-b.example.test</small></th><td data-label="Identity">Verified</td>
+          <td data-label="Last sign-in">Succeeded<small>20 Dec, 14:11 UTC</small></td><td data-label="Last confirmed server configuration" id="last-b"></td></tr>
+      </tbody>
+    </table>
+  </div>
+  <section class="box">
+    <div class="row">
+      <div><h2 id="change"></h2><p id="check-time" class="muted"></p></div>
+      <button id="check">Check configuration</button>
+    </div>
+    <div id="checked" class="space" role="status"></div>
+    <details id="keys" hidden><summary>Deployment keys</summary>
+      <p>node-a · Key included</p><p>node-b · Key included</p>
+    </details>
+  </section>
+</section>
+
+<section id="changes" hidden>
+  <h1>Review server changes</h1>
+  <div class="box">
+    <h2 id="review-title"></h2>
+    <p class="muted">example/hosting · main · Commit <span id="revision"></span></p>
+    <p id="effect"></p>
+    <details id="review-keys"><summary>Deployment keys</summary>
+      <p>Both servers include Hostenv’s SSH key in the reviewed settings.</p>
+    </details>
+    <div id="apply">
+      <p class="space">This deploys the change once. Automatic deployments stay off for this branch.</p>
+      <div class="actions"><button id="deploy">Deploy changes</button><a href="#servers" data-cancel>Cancel</a></div>
+    </div>
+    <p id="done" class="space" hidden><a href="#servers" data-cancel>Back to servers</a></p>
+  </div>
+</section>
+
+<section id="access" hidden>
+  <h1>Repository access</h1>
+  <p class="note">Choose which GitLab repositories Hostenv can read for each project and for server configuration.</p>
+  <div class="row box attention" data-blocked>
+    <div><h2>Café needs access to example/menu</h2><p>The lunch menu deployment is waiting.</p></div>
+    <a href="#review">Review access</a>
+  </div>
+  <div id="granted" class="box" role="status" hidden>
+    <p>Hostenv can read example/menu for Café.</p>
+    <p>The lunch menu update is live on Production. <a href="#deployment-43">View deployment #43</a></p>
+  </div>
+  <div id="repositories"></div>
+</section>
+<section id="review" hidden>
+  <h1>Let Hostenv read example/menu for Café?</h1>
+  <div class="box">
+    <p>Café uses this repository for its lunch menu. Hostenv will read it as <strong>alex</strong> on gitlab.example.test.</p>
+    <p>Access continues until you remove it under Repository access.</p>
+    <p>Hostenv will check the waiting update again. If the checks pass, it will automatically publish the lunch menu on <strong>Café’s production site</strong>.</p>
+    <div class="actions"><button id="allow">Allow read access</button><a id="cancel" href="#access" data-cancel>Cancel</a></div>
+  </div>
+</section>
+</main>
+<footer class="wrap row">
+  <span>Design preview · Sample data only</span><button id="reset" class="plain">Reset preview</button>
+  <details><summary>Other examples</summary>
+    <div class="actions">
+      <a href="?example=push">New push</a>
+      <a href="?example=timeout">Key check timed out</a>
+      <a href="?example=unchanged">No server changes</a>
+      <a href="?example=partial">Partial deployment</a>
+      <a href="?example=large">Many projects</a>
+    </div>
+  </details>
+</footer>
+<script>
+const get = id => document.getElementById(id)
+const example = new URLSearchParams(location.search).get('example')
+const start = example==='partial' ? 'deployments' : ['timeout','unchanged'].includes(example) ? 'servers' : 'projects'
+const names = {shop:'Shop', cafe:'Café', studio:'Studio'}
+const environments = {
+  shop:['main', 'user-testing', 'demo', 'release/winter', 'staging-eu', 'staging-ca',
+    ...Array.from({length:18}, (_,i) => 'campaign/' + (i+1))],
+  cafe:['main','testing'], studio:['main']
+}
+const previews = Array.from({length:38}, (_,i) => {
+  const number = 312-i
+  const title = ['Improve the basket', 'Update delivery dates', 'Add gift cards', 'Show stock levels'][i] || 'Catalogue import ' + number
+  return ['!'+number+' · '+title, 'mr-'+number+'.shop.example.test', i===1 ? 'Building' : 'Ready', 'preview/'+number]
+})
+if (example==='large') {
+  delete names.cafe
+  for (const country of ['Canada','Ireland','France','Germany','Spain','Italy']) {
+    for (const site of ['Store','Support','News','Events','Careers','Partners']) {
+      const id = (site+'.'+country).toLowerCase()
+      names[id] = site+' '+country
+      environments[id] = ['main','user-testing']
+    }
+  }
+  names.cafe = 'Café'
+  get('project-filter').hidden = false
+}
+let allowed = false, offset = 0, list = []
+let change = example==='partial' ? 'partial' : example==='timeout' ? 'timeout' : 'unread'
+const perPage = 6
+
+function showCards() {
+  const query = get('find-project').value.trim().toLowerCase()
+  const matches = Object.entries(names).filter(([id,name]) =>
+    (name+' '+id+'.example.test').toLowerCase().includes(query))
+  get('matches').textContent = matches.length ? matches.length+' of '+Object.keys(names).length+' projects' : 'No matches. Try another name or address.'
+  get('cards').innerHTML = matches.map(([id,name]) => {
+    const n = environments[id].length
+    const count = n===1 ? '1 environment' : n+' environments'
+    return `<li class="box">
+      <h2><a href="#${id}">${name}</a></h2>
+      <p class="muted">${id}.example.test</p>
+      <div class="counts">
+        <a href="#${id}" aria-label="${count} for ${name}">${count}</a>
+        ${id==='shop' ? `<a href="#previews" aria-label="${previews.length} previews for Shop">${previews.length} previews</a>` : ''}
+      </div>
+      ${id==='cafe' && !allowed ? '<p class="space"><span class="warn">Deployment waiting for access to example/menu.</span> <a href="#review">Review access</a></p>' : ''}
+    </li>`
+  }).join('')
+}
+get('find-project').oninput = showCards
+get('add-museum').onclick = () => {
+  names.museum = 'Museum'
+  environments.museum = ['main']
+  get('available').hidden = true
+  get('added').hidden = false
+  visit('#museum')
+}
+
+function showProject(id, view) {
+  const preview = id==='previews'
+  const project = preview ? 'shop' : id
+  get('project-name').textContent = names[project]
+  get('history-link').href = '#history-'+project
+  get('project-access').href = '#access-'+project
+  get('project-block').hidden = project!=='cafe' || allowed
+  get('trigger').textContent = project==='studio'
+    ? 'This project uses the version recorded in example/hosting. Pushes to example/studio do not start deployments.'
+    : `Pushes to example/${project} update the environments that use the changed branch.`
+  get('lists').hidden = project!=='shop'
+  get('small-list').hidden = project==='shop'
+  get('filter').hidden = project!=='shop'
+  document.querySelectorAll('#lists a').forEach(a => {
+    if (a.hash==='#'+id) a.setAttribute('aria-current','page')
+    else a.removeAttribute('aria-current')
+  })
+  document.querySelector('#filter label').textContent = preview ? 'Find a preview by number or title' : 'Find an environment'
+  get('search').value = view.query || ''
+  list = preview ? previews : environments[project].map((name,i) => {
+    const address = (i===0 ? '' : name.replace('/','-')+'.')+project+'.example.test'
+    const release = i===0 ? {shop:41, cafe:allowed ? 43 : 38, studio:40}[project] : project==='shop' ? 37 : null
+    return [name, address, i===0 ? 'Production' : 'Testing', 'release-'+(90-i), release]
+  })
+  offset = view.offset || 0
+  showList()
+}
+function showList() {
+  const query = get('search').value.trim().toLowerCase()
+  const items = list.filter(([name,address]) => (name+' '+address).toLowerCase().includes(query))
+  get('results').innerHTML = items.slice(offset,offset+perPage).map(([name,address,status,version,release]) => {
+    const preview = list===previews
+    const confirmed = release===38 ? 'release-89' : version
+    const result = release ? 'Last confirmed · '+confirmed : 'Configured version · '+version+' · No deployment confirmed'
+    return `<details class="line" id="entry-${encodeURIComponent(name)}">
+      <summary>${name} · ${status}
+        ${preview ? '' : `<small>${result}</small>`}
+        ${release===38 ? `<small class="warn">Configured version · ${version} · Waiting for access</small>` : ''}
+      </summary>
+      <p>${address}</p>
+      ${preview ? `<p class="muted">${status==='Building'?'Building':'Version'} · ${version}</p>` : ''}
+      ${release ? `<p><a href="#deployment-${release}">View deployment #${release}</a></p>` : ''}
+    </details>`
+  }).join('') || '<p>No matches. Try another name or number.</p>'
+  get('pages').hidden = list.length<=perPage
+  get('count').textContent = items.length ? `${offset+1}–${Math.min(items.length,offset+perPage)} of ${items.length}` : '0 results'
+  get('prev').disabled = offset===0
+  get('next').disabled = offset+perPage>=items.length
+}
+get('search').oninput = () => { offset=0; showList() }
+get('prev').onclick = () => { offset-=perPage; showList() }
+get('next').onclick = () => { offset+=perPage; showList() }
+
+function showAccess(group) {
+  const sources = {
+    cafe:[['example/cafe','Website'],['example/menu','Lunch menu']],
+    shop:[['example/shop','Website'],['example/catalogue','Product catalogue']],
+    studio:[['example/studio','Website']],
+    provider:[['example/hosting','Server configuration']]
+  }
+  for (const id of Object.keys(names)) {
+    if (!sources[id]) sources[id] = [['example/'+id,'Website']]
+  }
+  get('repositories').innerHTML = Object.entries(sources).map(([id, repos]) =>
+    `<details class="box" id="repositories-${id}" ${group===id?'open':''}>
+      <summary>${names[id]||'Server configuration'} · ${repos.length===1?'1 repository':repos.length+' repositories'}</summary>
+      ${repos.map(([repo, purpose]) => `<div class="line row">
+        <div><strong>${repo}</strong><p class="muted">${purpose}</p></div>
+        ${repo==='example/menu' && !allowed ? '<a href="#review">Review access</a>' : 'Read as alex on gitlab.example.test'}
+      </div>`).join('')}
+    </details>`
+  ).join('')
+}
+get('allow').onclick = () => { allowed=true; visit('#access-cafe') }
+
+const serverChanges = {42:'Update web server settings',39:'Update caching rules'}
+function deploymentLink(id) {
+  return `<a href="#deployment-${id}">View deployment #${id}</a><small>${serverChanges[id]}</small>`
+}
+let checkedAt = 14 * 60 + 18
+const noChange = example==='unchanged'
+const latest = noChange ? 'Document the caching rules' : serverChanges[42]
+function hasRequest() {
+  return change==='partial' || change==='complete'
+}
+
+function showServers() {
+  get('last-a').innerHTML = deploymentLink(hasRequest() ? 42 : 39)
+  get('last-b').innerHTML = deploymentLink(change==='complete' ? 42 : 39)
+  if (change==='partial') {
+    get('last-b').innerHTML += '<small class="warn">Health check timed out on <a href="#deployment-42">deployment #42</a></small>'
+  }
+  const unread = change==='unread'
+  const timeout = change==='timeout'
+  get('change').textContent = unread ? 'Server configuration' : latest
+  const time = timeout ? '14:05' : new Date(checkedAt*60000).toISOString().slice(11,16)
+  get('check-time').textContent = 'example/hosting · main' + (unread ? '' :
+    ' · Found on GitLab at '+time+' UTC on 20 December')
+  get('check').textContent = timeout ? 'Check configuration again' : 'Check configuration'
+  get('check').classList.toggle('plain',!unread && !timeout)
+  get('keys').hidden = unread || timeout
+  get('checked').hidden = unread
+  get('checked').innerHTML = {
+    unread:'',
+    timeout:'<p class="warn">The automatic SSH key check timed out at 14:05 UTC.</p><p>Check again to give Hostenv more time to read the key settings for both servers.</p>',
+    found:'<p>Automatic deployments are off for this branch.</p><p><a href="#changes">Review changes</a> to see which servers need this update.</p>',
+    unchanged:'<p>Both servers already have these settings. No deployment needed.</p>',
+    partial:'<p>node-a succeeded. <strong class="warn">The health check on node-b timed out.</strong> <a href="#deployment-42">View deployment #42</a></p>',
+    complete:'<p>Deployed to both servers. <a href="#deployment-42">View deployment #42</a></p>'
+  }[change]
+}
+get('check').onclick = () => {
+  if (change==='unread' || change==='timeout') change='found'
+  else checkedAt++
+  showServers()
+}
+
+function showReview() {
+  get('review-title').textContent = latest
+  get('revision').textContent = noChange ? '8b41f62' : '29e6a34'
+  get('effect').textContent = noChange
+    ? 'Only the documentation changed. Both servers already have these settings. No deployment needed.'
+    : 'Increase the upload limit from 8 MB to 32 MB on node-a and node-b.'
+  get('apply').hidden = noChange
+  get('done').hidden = !noChange
+  if (noChange) change='unchanged'
+}
+get('deploy').onclick = () => {
+  change='partial'
+  visit('#deployment-42')
+}
+
+function attempts() {
+  const failure = `<p>node-a succeeded. The health check on node-b timed out.</p>
+    <details id="output"><summary>Technical details</summary><p>node-b.example.test · HTTP health check · No response after 30 seconds.</p></details>`
+  if (change==='partial') return `<h2>Deployment #42 · First attempt</h2>${failure}
+    <button class="space" id="retry">Retry node-b only</button>`
+  return `<h2>Deployment #42 · Attempt history</h2>
+    <p>14:26 UTC · Retry 1 · node-b passed its health check.</p>
+    <details id="original"><summary>14:20 UTC · First attempt · node-b failed</summary>${failure}</details>`
+}
+function showHistory(scope, expanded) {
+  const jobs = [
+    [41, 'Publish the winter catalogue', 'shop', 'Production · main', '20 Dec 13:10', 'Succeeded', 'Shop · Production · release-90 passed its health check on node-a.'],
+    [40, 'Update studio hours', 'studio', 'Production · main', '19 Dec 12:00', 'Succeeded', 'Studio · Production · release-90 passed its health check on node-b.'],
+    [39, serverChanges[39], 'provider', 'example/hosting · main', '19 Dec 11:00', 'Succeeded', 'Both servers passed their health checks.'],
+    [38, 'Publish opening hours', 'cafe', 'Production · main', '19 Dec 10:10', 'Succeeded', 'Café · Production · release-89 passed its health check on node-a.'],
+    [37, 'Set up the testing sites', 'shop', 'Testing', '18 Dec 14:15', 'Succeeded', 'Shop · All 23 testing environments passed their health checks on node-b.']
+  ]
+  if (hasRequest()) jobs.unshift([42, serverChanges[42], 'provider', 'example/hosting · main', '20 Dec 14:20',
+    change==='complete' ? 'Succeeded after 1 retry' : 'node-b failed', attempts()])
+  if (allowed) jobs.unshift([43, 'Update the lunch menu', 'cafe', 'Production · main', '20 Dec 14:24', 'Succeeded', 'Café · Access restored. Production · release-90 passed its health check on node-a.'])
+  get('waiting').hidden = allowed || !!scope && scope!=='cafe'
+  get('scope').hidden = !scope
+  get('scope').querySelector('strong').textContent = names[scope]
+  get('history').innerHTML = jobs.filter(job => !scope || scope===job[2]).map(([id,title,project,source,time,status,detail]) =>
+    `<tr><th scope="row"><button class="plain" id="job-${id}" aria-expanded="${id===expanded}" aria-controls="details-${id}">Deployment #${id}</button><small>${title}</small></th>
+       <td data-label="Source">${names[project]||'Server configuration'}<small>${source}</small></td>
+       <td data-label="Started (UTC)">${time}</td><td data-label="Result" class="${status.includes('failed')?'warn':''}">${status}</td></tr>
+     <tr class="more" id="details-${id}" ${id===expanded?'':'hidden'}><td colspan="4">${detail}</td></tr>`
+  ).join('') || '<tr><td colspan="4">No deployments recorded for this project yet.</td></tr>'
+}
+get('history').onclick = event => {
+  const button = event.target.closest('button')
+  if (!button) return
+  if (button.id==='retry') {
+    change = 'complete'
+    showHistory(null,42)
+    get('job-42').focus()
+    return
+  }
+  const detail = get(button.getAttribute('aria-controls'))
+  detail.hidden = !detail.hidden
+  button.setAttribute('aria-expanded',String(!detail.hidden))
+}
+
+// Each history entry remembers the operator's place. Results always come from the current example.
+history.scrollRestoration = 'manual'
+history.replaceState(null,'')
+function visit(hash) {
+  history.pushState({fromPreview:true},'',hash)
+  render()
+}
+document.addEventListener('click', event => {
+  const link = event.target.closest('a[href^="#"]')
+  if (!link || event.defaultPrevented || event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
+  event.preventDefault()
+  if (link.hasAttribute('data-cancel') && history.state?.fromPreview) {
+    history.back()
+    return
+  }
+  const page = document.querySelector('main>section:not([hidden])')
+  const view = {
+    query:get('search').value, offset, filter:get('find-project').value,
+    expanded:Array.from(page.querySelectorAll('details[open],button[aria-expanded=true]'), el => el.id),
+    parent:link.closest('[id]')?.id, href:link.hash, label:link.textContent, scroll:scrollY
+  }
+  history.replaceState({...history.state,view},'')
+  visit(link.hash)
+})
+
+function render() {
+  const [route, item] = (location.hash.slice(1) || start).split('-')
+  const project = Object.hasOwn(names,route) || route==='previews'
+  let page = project ? 'project' : ['deployments','history','deployment'].includes(route) ? 'deployments'
+    : ['servers','changes','access','review','add'].includes(route) ? route : 'projects'
+  if (page==='review' && allowed) page='access'
+  if (page==='changes' && !['found','unchanged'].includes(change)) page='servers'
+  const area = project || page==='add' ? 'projects' : page==='review' ? 'access' : page==='changes' ? 'servers' : page
+  document.querySelectorAll('nav a').forEach(a => {
+    if (a.hash==='#'+area) a.setAttribute('aria-current','page')
+    else a.removeAttribute('aria-current')
+  })
+  document.querySelectorAll('main>section').forEach(section => section.hidden=section.id!==page)
+  const view = history.state?.view || {}
+  if (page==='projects') {
+    get('find-project').value = view.filter || ''
+    showCards()
+  }
+  if (page==='servers') showServers()
+  if (page==='changes') showReview()
+  document.querySelectorAll('[data-blocked]').forEach(box => box.hidden=allowed)
+  get('granted').hidden = !allowed || item!=='cafe'
+  if (project) showProject(route,view)
+  if (page==='deployments') showHistory(route==='history' && Object.hasOwn(names,item) ? item : null,route==='deployment' ? Number(item) : null)
+  if (page==='access') showAccess(item)
+  const section = get(page)
+  const title = section.querySelector('h1')
+  document.title = title.textContent+' · Hostenv preview'
+  for (const detail of section.querySelectorAll('details')) {
+    if (view.expanded) detail.open = view.expanded.includes(detail.id)
+    else if (page!=='access') detail.open = false
+  }
+  if (view.expanded) {
+    for (const button of section.querySelectorAll('button[aria-expanded]')) {
+      const open = view.expanded.includes(button.id)
+      get(button.getAttribute('aria-controls')).hidden = !open
+      button.setAttribute('aria-expanded',String(open))
+    }
+    const origin = [...document.links].find(a => a.hash===view.href && a.textContent===view.label
+      && a.closest('[id]')?.id===view.parent && a.getClientRects().length)
+    if (origin) {
+      origin.focus({preventScroll:true})
+      window.scrollTo(0,view.scroll)
+      return
+    }
+  }
+  const record = route==='deployment' && get('job-'+item)
+  if (record) {
+    record.focus({preventScroll:true})
+    record.scrollIntoView({block:'center'})
+    return
+  }
+  title.tabIndex = -1
+  title.focus({preventScroll:true})
+  window.scrollTo(0,0)
+}
+get('reset').onclick = () => {
+  history.replaceState(null,'',location.href.split('#')[0])
+  location.reload()
+}
+window.addEventListener('popstate',render)
+render()
+</script>
+</html>

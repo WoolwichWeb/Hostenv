@@ -137,9 +137,11 @@ and identify which one needs attention.
 
 **Set up automatic updates** opens a separate review for creating a
 project webhook, which tells GitLab where to send push notifications.
-Changing read access leaves
-the webhook setting alone. A project with updates enabled can therefore
-show an update waiting for access.
+Changing read access leaves the webhook setting alone. A project with
+updates enabled can therefore have an update waiting for access.
+The [stage 5 review](provider-service-information-architecture.md#repository-access)
+names the affected environment beside the approval button and shows
+whether the waiting deployment can proceed after the checks run.
 
 ### When a repository cannot be read
 
@@ -164,9 +166,12 @@ as historical.
 
 ### Check configuration
 
-**Check configuration** shows its results under **Server configuration**
-on both **Projects** and **Servers**. It first compares
+In stage 1d, **Check configuration** shows its results under **Server
+configuration** on both **Projects** and **Servers**. It first compares
 the provider branch on GitLab with Hostenv's working copy.
+[Stage 5](provider-service-information-architecture.md#follow-a-change-from-gitlab)
+keeps the check on Servers and shows the latest change alongside the
+inventory.
 
 The provider service uses an SSH key, called its **deployment key**,
 to sign in to servers. The service keeps the private key. During setup,
@@ -406,7 +411,7 @@ on both pages with a missed webhook notification.
 | 1d.07 | — | — | Keep the same connection through renewal and recovery. |
 | 1d.08 | Report the failed input and revision. | — | Identify the cause and next action. |
 | 1d.09 | Limit credentials to the intended commands. | — | Protect credentials throughout the operation. |
-| 1d.10 | — | — | Verify the setup with an unfamiliar operator. |
+| 1d.10 | — | — | [Done](provider-service-repository-access-assessment.md#decision-on-1d10). Record the walkthrough and the tasks that need further work. |
 | 1d.11 | Resolve a project's own locked inputs, including `follows`. | — | Review newly discovered uses and enforce access for each project. |
 
 - **1d.01** Make the first Nix evaluation depend on a private source.
@@ -510,7 +515,14 @@ on both pages with a missed webhook notification.
   appear in process arguments, output, logs, saved sources or build
   inputs. Temporary files are removed after success, failure and
   cancellation.
-- **1d.10** In the [browser scenarios](provider-service-setup.md#usability-acceptance-tests),
+- **1d.10** Record how administrators use the running service and
+  where they need help. The [assessment](provider-service-repository-access-assessment.md#decision-on-1d10)
+  closes this exercise. Verification of the original outcomes below
+  with an unfamiliar administrator continues in
+  [5.11](provider-service-setup.md#stage-5-acceptance-criteria), once
+  the operator can review and deploy a change.
+
+  In the [browser scenarios](provider-service-setup.md#usability-acceptance-tests),
   ask the operator to identify which projects the provider uses, which
   Hostenv can read and which receive automatic updates. They can resolve
   a blocked check without enabling updates or opening a technical log.

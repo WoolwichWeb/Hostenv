@@ -27,7 +27,7 @@ dependencies and acceptance criteria of each stage.
 | `[x]` 2a | [Simplify the shared provider API](#2a-simplify-the-shared-provider-api) | `refactor/provider-core-api` |
 | `[ ]` 3 | [Deploy locally or through the hosted service](#3-deploy-locally-or-through-the-hosted-service) | `feature/provider-local-and-hosted-cli` |
 | `[ ]` 4 | [Move the hosted service between servers](#4-move-the-hosted-service-between-servers) | `feature/provider-service-handoff` |
-| `[ ]` 5 | [Complete automatic setup](#5-complete-automatic-setup) | `feature/provider-service-setup` |
+| `[ ]` 5 | [Complete automatic setup](#5-complete-automatic-setup) and [organise the administrator screens](provider-service-information-architecture.md) | `feature/provider-service-setup` |
 | `[ ]` 6 | [Deploy Tack providers from the root flake](#6-deploy-tack-providers-from-the-root-flake) | `refactor/tack-deployment-entrypoint` |
 
 ## Assessing a stage
@@ -167,7 +167,14 @@ cover new and existing providers, unattended renewal and the limits on
 where Hostenv can use each account. Exercise Git, Nix and Tack with
 private repositories and empty download caches.
 The [stage 1d assessment](provider-service-repository-access-assessment.md)
-records the results for each criterion.
+records the results for each criterion. [1d.10 is complete](provider-service-repository-access-assessment.md#decision-on-1d10).
+The operator struggled to follow a change through to deployment.
+The existing pages can share [layout and action placement](provider-service-information-architecture.md#layout-and-actions)
+in stage 1d. Moving the configuration check to Servers and following
+a deployment through its history are part of stage 5.
+The [stage 5 exercise](provider-service-information-architecture.md#how-to-test-the-design)
+will verify the outstanding outcomes once the review and deployment
+controls are available.
 
 ### 2. Save deployment plans as generations
 
@@ -227,7 +234,9 @@ Test [local and hosted operation](provider-operation.md#stage-3-acceptance-crite
 separately. Use the CLI to repair a failed service without contacting
 it. Push a change to local deployment and check that the worker pauses
 even when other requests are waiting. Disconnect during a hosted
-deployment and retrieve the original request on reconnection.
+deployment and retrieve the original request on reconnection. Check
+that **Deployments** shows the same request, attempts and results as
+the CLI.
 
 ### 4. Move the hosted service between servers
 
@@ -244,6 +253,17 @@ which worker can resume and account for every acknowledged request.
 
 ### 5. Complete automatic setup
 
+Stage 3 records hosted deployments and stage 4 preserves their history
+during a move. Stage 5 uses those records to [organise the administrator screens](provider-service-information-architecture.md).
+**Projects** distinguishes each environment's configured version from
+its last confirmed release. **Deployments** shows each request and its
+attempts. **Servers** shows the last confirmed configuration on each
+server and [what happened to the latest push](provider-service-information-architecture.md#follow-a-change-from-gitlab).
+**Repository access** identifies which deployments could resume when
+an administrator grants access.
+The [design preview](provider-service-information-architecture.html)
+uses sample data.
+
 Connect the [GitLab registration and deployment controls](provider-service-setup.md#connect-the-provider-repository)
 to the hosted deployment history. Let an operator review a revision,
 update the working copy or deploy the reviewed changes. Preserve the
@@ -255,6 +275,14 @@ setup from the CLI. Confirm that waiting work resumes only when the
 branch selects the service and the required servers are accessible.
 Deliver a delayed GitLab notification and check that the worker
 recognises completed deployments and leaves them in place.
+
+Run the [5.11 walkthrough](provider-service-setup.md#usability-acceptance-tests)
+on the running service when setup, review and deployment work end to
+end. Start with a push Hostenv can read but has yet to deploy. Check
+whether the administrator can explain each server's status before
+asking them to apply that one change. Earlier usability checks can
+cover individual tasks that an operator can finish independently.
+Stage 6 is independent of this walkthrough.
 
 ### 6. Deploy Tack providers from the root flake
 

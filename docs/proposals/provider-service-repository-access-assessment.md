@@ -1,9 +1,28 @@
 # Stage 1d assessment
 
-**In progress.** The [earlier usability exercise](#1d10-usability)
-led to a [revised design](provider-service-usability.md). The results
-below distinguish the running service from the
-[interactive mock-up](provider-service-usability.html).
+**Stage 1d is in progress.** The results below distinguish the running
+service from the [interactive mock-up](provider-service-usability.html).
+
+## Decision on 1d.10
+
+**[x] 1d.10. Walkthrough complete, 20 December 2026.** The
+[earlier exercises](#1d10-usability) and the [repeat walkthrough](#repeat-walkthrough-20-december-2026)
+identified where administrators needed help. We have closed the exercise
+and moved verification of the outstanding outcomes to
+[5.11](provider-service-setup.md#stage-5-acceptance-criteria).
+
+The original unaided test did not pass. The same operator took part
+in both rounds on 20 December. They recovered from a timeout, but
+could not tell whether Hostenv had picked up a change or what to do
+next. Projects and Servers repeated the same information. The operator
+looked for deployment history and tried to enable automatic deployments
+to bring in a single change. Reviewing and deploying that change from
+the browser requires features scheduled for stage 5.
+
+The [new proposal](provider-service-information-architecture.md)
+addresses both the navigation and the missing actions. Test the
+complete workflow with an unfamiliar administrator once those actions
+work. The dated results below record what each version demonstrated.
 
 ## Server configuration walkthrough, 20 December 2026
 
@@ -137,9 +156,9 @@ the service.
 
 ## Review follow-up, 18 December 2026
 
-**1d.10 remains open.** The checks below used the running service with
-test data. An administrator unfamiliar with Hostenv still needs to try
-the [unaided exercise](provider-service-usability.md#acceptance-tests).
+**1d.10 was open at this review.** The checks below used the running
+service with test data. They did not cover the
+[unaided exercise](provider-service-usability.md#acceptance-tests).
 
 The base revision was `9c6ef7d7a839c5e5590e75812adb86b28071ce09`.
 The SHA-256 of `git diff --binary --diff-algorithm=histogram HEAD`,
@@ -183,10 +202,10 @@ GitLab sign-in or deploy to either server.
 
 ## Task screens, 18 December 2026
 
-**1d.10 remains open.** No new administrator took part in this check.
+**1d.10 was open at this review.** No new administrator took part in this check.
 The [previous participant](#1d10-exercise-with-the-revised-screens)
 had used the Hostenv CLI. The [unaided exercise](provider-service-usability.md#acceptance-tests)
-still needs an administrator unfamiliar with Hostenv.
+still needed an administrator unfamiliar with Hostenv.
 
 This review covers the working changes at
 `0dcdf9c36949908be9c65ed2f4ddd51a80525114`. The SHA-256 of

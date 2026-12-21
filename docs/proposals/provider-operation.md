@@ -374,7 +374,7 @@ review the branch version or publish the intended changes through
 the provider's usual Git workflow. The CLI preserves local edits and
 explains whether a push would start a deployment.
 
-For requests from the CLI and the [Projects page](provider-service-setup.md#check-review-and-apply-changes),
+For requests from the CLI and the [browser](provider-service-setup.md#check-review-and-apply-changes),
 the hosted service records the generation and requested targets. The
 service manages approvals and passes the generation and permitted
 scope to `hostenv-provider-core`. The library checks the placement and
@@ -397,9 +397,10 @@ The operator decides whether to switch.
 An operator needs to know what is available, what Hostenv has accepted
 and what each server has received. For example, GitLab might have a
 newer revision while one server is still waiting for approval to deploy
-the current generation. Show these facts separately in `status` and on
-**Projects**. For the hosted repository, include the time of the last
-successful check.
+the current generation. Show these facts separately in `status` and in
+the hosted service. [Servers](provider-service-information-architecture.md#follow-a-change-from-gitlab)
+shows the most recent configuration check and the time of the last
+successful check. **Deployments** shows the requests and their results.
 
 The [repository controls](provider-service-setup.md#check-for-provider-updates)
 let an operator fetch and review changes on demand. **Update working
@@ -419,8 +420,14 @@ For each hosted attempt, record the generation and source, requested targets,
 completed stages and verification results for the affected servers and
 environments. If an environment passes its health checks but the DNS
 update fails, show both results and keep the previous deployment as
-the last confirmed one. A single commit can cover several servers at
-different stages of deployment.
+the last confirmed one. Show the later failure alongside it. A single
+commit can cover several servers at different stages of deployment.
+
+Use the confirmed targets to distinguish an environment's release from
+a server's configuration. Deploying Café alone changes its release on
+`node-a`. If the same request also updates the web server, report that
+result separately. The source of the request alone cannot tell the
+operator which settings changed.
 
 When a CLI request and a notification refer to the same work, use the
 running operation or its confirmed result for the targets it covers.
@@ -578,7 +585,7 @@ the caller, including when some work succeeded.
   The operator sees the revision difference before proceeding. No local
   files are uploaded, discarded or pushed automatically.
 - **3.09** Disconnect after the service accepts a deployment. Retry the
-  request and inspect `status` and **Projects** after one target fails.
+  request and inspect `status` and **Deployments** after one target fails.
   Both identify the same request, generation, successful target and
   outstanding work. Reconnecting causes no duplicate activation.
   Retry a request approved for one server. The service preserves that

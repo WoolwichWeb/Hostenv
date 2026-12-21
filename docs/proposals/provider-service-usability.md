@@ -1,5 +1,11 @@
 # Finding and resolving problems in the provider service
 
+This is the stage 1d design. The [stage 5 proposal](provider-service-information-architecture.md)
+revises the four pages after the [repeat walkthrough](provider-service-repository-access-assessment.md#repeat-walkthrough-20-december-2026).
+It moves the configuration check to Servers and sets out how to
+[repeat these tests](provider-service-information-architecture.md#how-to-test-the-design)
+with the new layout.
+
 [Open the interactive design](provider-service-usability.html) in a browser.
 If the repository viewer shows the HTML source, save the file and open it
 locally. Choose a scenario at the top. Reset restores the sample data.
