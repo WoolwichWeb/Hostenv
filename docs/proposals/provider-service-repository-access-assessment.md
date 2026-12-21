@@ -1,6 +1,6 @@
 # Stage 1d assessment
 
-**Stage 1d is in progress.** The results below distinguish the running
+**Stage 1d is complete.** The results below distinguish the running
 service from the [interactive mock-up](provider-service-usability.html).
 
 ## Decision on 1d.10
