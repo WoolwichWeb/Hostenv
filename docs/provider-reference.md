@@ -15,6 +15,7 @@ them to. For a first deployment, see the
   - [Shared NixOS configuration](#shared-nixos-configuration)
   - [Deployment health checks](#deployment-health-checks)
 - [Run and maintain the provider](#run-and-maintain-the-provider)
+  - [Choose where to deploy](#choose-where-to-deploy)
   - [Planning and deployment](#planning-and-deployment)
     - [Deploy one existing environment](#deploy-one-existing-environment)
   - [Update project revisions](#update-project-revisions)
@@ -80,7 +81,7 @@ For a one-off remote build on that node, use an up-to-date plan and run this
 from the provider flake directory:
 
 ```bash
-nix run .#hostenv-provider -- deploy --node=node-b --remote-build
+nix run .#provider-cli -- deploy --node=node-b --remote-build
 ```
 
 ### Client projects
@@ -233,9 +234,98 @@ Use `[[:space:]]` and `[[:word:]]` for whitespace and word characters.
 ## Run and maintain the provider
 
 Run provider commands from the directory containing the provider's
-`flake.nix`. If you are working in the clone used by the provider service,
+`flake.nix`. Use `nix run .#provider-cli -- status` to check the current
+deployment. In the provider's development shell, the same command is
+`hostenv status`. A project's development shell supplies its own
+`hostenv` command. Check `hostenv --help` for the heading
+`Hostenv provider CLI` before deploying from a shell.
+
+If your scripts use `nix run .#hostenv-provider`, change the app name to
+`provider-cli`. In scripts that run inside the provider shell, replace
+the `hostenv-provider` command with `hostenv`.
+
+If you are working in the clone used by the provider service,
 stop the service before editing the clone or deploying by hand.
 [Stop the service for manual work](provider-service-reference.md#stop-the-service-for-manual-work)
+
+### Choose where to deploy
+
+`hostenv status` shows where deployments run, the selected generation and any
+generations you have prepared for review. By default the workstation
+prepares the plan and connects to the servers. Local status compares
+their installed profiles with the selected generation and reports any
+unfinished migrations. A matching profile tells you which build was
+installed. Check the deployment output for the result of its health checks.
+
+To work in a browser, run `nix run .#provider-cli -- serve`. Open
+the private link in the terminal on that computer. Keep the link to
+yourself. In **Projects**, choose a server or environment, preview the
+changes or prepare a generation. You can use its identifier in the
+[deployment commands](#planning-and-deployment) below. Press Ctrl+C
+to end the session. Allow active local work to finish. If the process
+was interrupted, run `status` again and check any unknown results by
+restoring SSH access before you retry.
+
+#### Deploy through the service
+
+[Set up the provider service](provider-service-quickstart.md) using
+local deployment. Once `status` reports that the worker is ready,
+add the following setting in the provider module that defines
+`provider.nodeSystems`.
+
+```nix
+provider.deployment.publisher = "service";
+```
+
+Commit and push the change to the branch configured for the service.
+If automatic deployment is enabled, a push can start a fleet deployment.
+Check the service address, repository and branch printed by `status`
+before confirming the destination. Follow the link from your terminal,
+sign in as a Hostenv administrator and approve this workstation.
+Run `status` again. Access renews while you use it and expires after
+30 days of inactivity. To withdraw it, open **Workstation access** on
+the service’s Projects page. Match the identifier at the end of the
+approval link and select **Revoke access**.
+
+The CLI and `serve` now send requests to the service. Its worker uses
+the provider branch, its own deployment keys and its own saved
+generations. You can also sign in on the service and choose **Prepare
+and deploy a generation** on **Projects**. Check the branch revision
+shown there before submitting a request. The managed checkout can
+still be on an earlier revision. Selecting a prepared generation lists
+the servers and environments from its plan.
+
+If the branch and your workstation checkout differ, compare the
+reported commits with `git log` and review `git status`. Bring your
+checkout up to date or publish the intended changes through your
+usual review process.
+
+If the connection closes during deployment, the worker can still
+finish the request. Use the identifier printed by the CLI or shown in
+**Recent requests** on **Deployments** to retrieve the result.
+
+```sh
+nix run .#provider-cli -- status --request ID
+```
+
+Replace `ID` with the request identifier. In the browser, paste the same
+identifier into **Request progress** and choose **Follow request**.
+Check completed targets and the last failed step before starting
+another deployment. A second `deploy` command starts a new request.
+
+#### Return to local deployment
+
+Set `provider.deployment.publisher = "local";` in the same module.
+For a planned change, push it first and wait for current work to finish.
+The worker keeps queued requests and checks the branch before starting
+more work. If the service is unavailable, stop its worker or otherwise
+prevent it from deploying concurrently. An unpublished edit affects
+only your checkout.
+
+Check your reservations and dependency locks against the last
+publication. You can now repair or disable the service with the local
+deployment commands below. Once the service is available, check the
+branch and any waiting requests before choosing the service again.
 
 ### Planning and deployment
 
@@ -250,12 +340,12 @@ Check any local edits before updating. The service checks out the pinned
 commits in its managed worktrees. Its account needs read access to each
 submodule.
 
-- For a **new fleet**, run `nix run .#hostenv-provider -- initialise`.
+- For a **new fleet**, run `nix run .#provider-cli -- initialise`.
   This creates an empty `state.json`. Stage new configuration files and
   encrypted secrets with Git so Nix can read them.
 - To **adopt an existing provider**, compare the plan, locks and root
   `state.json` with your last deployment. Run
-  `nix run .#hostenv-provider -- adopt` on the publishing machine.
+  `nix run .#provider-cli -- adopt` on the publishing machine.
   Hostenv checks that accounts in the plan have the reserved names and
   UIDs. It stages the reservations and selects the existing plan with
   its locks as the first generation. Adoption leaves the servers untouched.
@@ -267,13 +357,15 @@ submodule.
   as the starting generation. You can then deploy from this checkout
   with your usual SSH and signing keys.
 
-Choose one of the following commands to preview a plan, publish it
-without deploying, or prepare and deploy in a single operation.
+For local deployment, choose one of the following commands to preview
+a plan, publish it without deploying, or prepare and deploy in a single
+operation. The service also accepts previews and deployments. Use
+`--publish-only` in a local checkout when you need to commit a plan.
 
 ```sh
-nix run .#hostenv-provider -- plan --dry-run
-nix run .#hostenv-provider -- plan
-nix run .#hostenv-provider -- deploy
+nix run .#provider-cli -- deploy --dry-run
+nix run .#provider-cli -- deploy --publish-only
+nix run .#provider-cli -- deploy
 ```
 
 Each publication prints the generation and Nix store path. Review
@@ -291,7 +383,7 @@ clone with an existing plan, Hostenv first selects that plan for comparison.
 The generation you prepare remains unselected until you deploy it.
 
 ```sh
-nix run .#hostenv-provider -- deploy --prepare-only
+nix run .#provider-cli -- deploy --prepare-only
 ```
 
 Check the source, account moves, removals and locked revisions. Replace
@@ -299,7 +391,7 @@ Check the source, account moves, removals and locked revisions. Replace
 plan. Omitting the target requests a fleet deployment.
 
 ```sh
-nix run .#hostenv-provider -- deploy --generation ID --node node-a
+nix run .#provider-cli -- deploy --generation ID --node node-a
 ```
 
 The first deployment publishes the generation. While it remains selected,
@@ -375,8 +467,8 @@ before the copy or a checkout reset removed a known allocation, Hostenv
 names the missing UID or hostname and the generation
 that recorded it. Compare that generation's `state.json` with your backup
 and use `recover` below to review and restore the missing reservations.
-Once the reservations and locks are in order, check `plan --dry-run`
-before repeating `plan`.
+Once the reservations and locks are in order, check `deploy --dry-run`
+before repeating `deploy --publish-only`.
 
 Set `HOSTENV_PROVIDER_BACKUP` to a writable directory on a separate volume
 to copy reservations and locks there before switching the profile. Check
@@ -390,25 +482,29 @@ printf '%s\n' "$generation"
 nix copy --to file:///mnt/backup/cache "$generation"
 ```
 
-If a profile link breaks, run `hostenv-provider repair` in the provider
-checkout. If only the `provider-plan` link is missing, Hostenv verifies
-the newest numbered generation before selecting it again. To fetch a
-missing store path from your backup, supply the cache URL.
+Local and hosted dry runs report a missing selection and leave the
+profile links untouched. After an interrupted switch, compare the
+newest numbered generation with the last publication before repairing
+the selection.
+
+To restore a broken link, run `hostenv repair` in the affected provider
+checkout. If the service uses that checkout,
+[stop the service first](provider-service-reference.md#stop-the-service-for-manual-work).
+When only the `provider-plan` link is missing, Hostenv verifies the
+newest numbered generation before selecting it again. Local planning
+and deployment make the same repairs automatically. To fetch a missing
+store path from your backup, supply the cache URL.
 
 ```sh
-HOSTENV_PROVIDER_ARCHIVE=file:///mnt/backup/cache hostenv-provider repair
+HOSTENV_PROVIDER_ARCHIVE=file:///mnt/backup/cache hostenv repair
 ```
-
-Planning and deployment make the same repairs automatically. A dry run
-reports a missing selection without changing it. After an interrupted
-switch, check which store path the profile selects before repairing it.
 
 The newest generation may contain reservations made after the selected
 plan. If it is missing, Hostenv stops allocation and lists the generations
 it can still read. Restore the exact path from the cache. If the selected
 generation itself was lost, you can also recover from its reservation
 backup. Set `HOSTENV_PROVIDER_BACKUP` to the original backup directory and
-run `hostenv-provider recover`. Hostenv checks that the backup belongs to
+run `hostenv recover`. Hostenv checks that the backup belongs to
 this checkout and generation, then combines its reservations with
 those in the surviving generations. Review the placements, accounts and
 locks before repeating the command with `--confirm`. This selects a new
@@ -418,8 +514,8 @@ Hostenv reports broken links to older generations separately. If it
 offers to remove one, replace `2` below with the number it reported.
 
 ```sh
-hostenv-provider repair --remove 2
-hostenv-provider repair --remove 2 --confirm
+hostenv repair --remove 2
+hostenv repair --remove 2 --confirm
 ```
 
 The second command checks the link again and removes it only if it is
@@ -435,11 +531,11 @@ Use the installed CLI and replace `STORE_PATH` with the recorded store path.
 
 ```sh
 nix copy --from file:///mnt/backup/cache STORE_PATH
-hostenv-provider recover --archive STORE_PATH
-hostenv-provider recover --archive STORE_PATH --confirm
+hostenv recover --archive STORE_PATH
+hostenv recover --archive STORE_PATH --confirm
 ```
 
-Without an archive, run `hostenv-provider recover` in the provider checkout.
+Without an archive, run `hostenv recover` in the provider checkout.
 If the plan is missing, Hostenv evaluates the tracked configuration using
 the restored reservations. If a lock is missing, the preview shows the
 revisions Hostenv resolved in a temporary checkout. Compare those revisions
@@ -457,12 +553,12 @@ Check the source and destination of each outstanding migration. Use
 name in the plan. The name and UID must match the reservation. For an
 unrelated account, supply `--unmanaged node-a=account` with its actual
 server and account names. Repeat the command with `--confirm`, review the
-restored files and run `plan`. If the profile was lost, Hostenv selects
+restored files and run `deploy --publish-only`. If the profile was lost, Hostenv selects
 a generation containing the plan you reviewed. The hosted service keeps
 its deployment history and pending requests in PostgreSQL.
 
 To compare a retained generation with the current plan, run
-`nix run .#hostenv-provider -- restore 1`, replacing `1` with the number in
+`nix run .#provider-cli -- restore 1`, replacing `1` with the number in
 a retained `provider-plan-1-link`. Review the changes to the source,
 placements and locks. If the earlier plan would remove a server, Hostenv
 checks its accounts against the current reservations. Keep the server in
@@ -495,8 +591,8 @@ From the provider checkout, find the environment's profile name in the
 `PROFILE`. Preview the target, then deploy the profile to its assigned node.
 
 ```sh
-nix run .#hostenv-provider -- deploy --environment PROFILE --dry-run
-nix run .#hostenv-provider -- deploy --environment PROFILE
+nix run .#provider-cli -- deploy --environment PROFILE --dry-run
+nix run .#provider-cli -- deploy --environment PROFILE
 ```
 
 Add `--expected-node NODE` if the profile must be on a particular node. Use
@@ -510,11 +606,11 @@ full provider deployment for new accounts, system changes or moves.
 ### Update project revisions
 
 From the provider directory, use the following command after preparing an
-initial plan with the current project revisions. The existing
-`plan --update-projects` command also accepts these input names.
+initial plan with the current project revisions. Omit the input names
+to check every project.
 
 ```sh
-nix run .#hostenv-provider -- update
+nix run .#provider-cli -- update
 ```
 
 Hostenv tries each project input separately and checks its configuration
@@ -528,12 +624,14 @@ uses `--dry-run` to preview the changes without saving them. Run the same
 command without `--dry-run` when you are ready to save the update.
 
 ```sh
-nix run .#hostenv-provider -- update --dry-run acme__website
+nix run .#provider-cli -- update --dry-run acme__website
 ```
 
 If some projects are rejected, the command reports them and exits with an
-error after saving any accepted updates. Check the staged plan and locked
-revisions before deploying. With ordinary flake inputs, Hostenv stages
+error after saving any accepted updates. When the service publishes
+updates it pushes a commit to the provider branch. Review that commit
+and update your checkout. For a local update, check the staged plan
+and locked revisions before deploying. With ordinary flake inputs, Hostenv stages
 any unstaged changes to `flake.lock` that the plan used.
 
 ```sh
@@ -557,7 +655,7 @@ The number of environments Hostenv will check at once is determined by Nix's
 `max-jobs` setting.
 
 To check your current limit, run `nix config show max-jobs` on the machine
-where you run `plan`.
+that prepares the plan.
 
 A positive value limits how many checks Hostenv can run at once for a project.
 It also limits how many local builds Nix can run at once. Hostenv uses four
@@ -620,11 +718,11 @@ environment's destination in `generated/plan.json`. Then deploy
 across all nodes.
 
 ```sh
-nix run .#hostenv-provider -- plan
+nix run .#provider-cli -- deploy --publish-only
 ```
 
 ```sh
-nix run .#hostenv-provider -- deploy
+nix run .#provider-cli -- deploy
 ```
 
 If Hostenv finds more than one possible source, replace `ENVIRONMENT`
@@ -633,7 +731,7 @@ and `NODE` with the source name from `provider.nodeSystems`. Choose
 the source that holds the data you want to move.
 
 ```bash
-nix run .#hostenv-provider -- deploy --migration-source ENVIRONMENT=NODE
+nix run .#provider-cli -- deploy --migration-source ENVIRONMENT=NODE
 ```
 
 If verification fails while the source is still running, a retry can take
@@ -666,13 +764,13 @@ moved and the old accounts have been removed.
    provider.nodeStatus.old-node = "retiring";
    ```
 
-3. Run `plan`, check where its environments will move, then deploy
+3. Run `deploy --dry-run`, check where its environments will move, then deploy
    across all nodes.
 4. If Hostenv reports a migration or DNS problem, fix it and retry the
    deployment.
 5. Once Hostenv finishes moving the environments and removing the old
    accounts, remove the node from `nodeSystems` and `nodeStatus`, remove
-   its directory under `nodes/`, then run `plan` again.
+   its directory under `nodes/`, then run `deploy --dry-run` again.
 
 A retiring node remains managed and reachable for migration and clean-up, but Hostenv will not schedule new environments onto it.
 
@@ -704,7 +802,7 @@ For Let's Encrypt, the provider's nixpkgs revision must include the
 [separate ACME account service](https://github.com/NixOS/nixpkgs/commit/e4a7457d347eb86ef0d8c55e455a4a64436fe65d).
 If Hostenv reports a missing account service, update the provider's
 `nixpkgs` input. From the provider directory, run
-`nix run .#hostenv-provider -- plan --dry-run` and review the changes
+`nix run .#provider-cli -- deploy --dry-run` and review the changes
 before [publishing the plan](#planning-and-deployment).
 
 Hostenv no longer requests a certificate for the server hostname.
@@ -774,18 +872,18 @@ ordinary flake inputs, use this command.
 
 ```sh
 nix flake update INPUT &&
-  nix run .#hostenv-provider -- plan
+  nix run .#provider-cli -- deploy --publish-only
 ```
 
 For Tack, use `tack update -- INPUT` and stage the updated Tack files
-before running `nix run .#hostenv-provider -- plan`.
+before running `nix run .#provider-cli -- deploy --publish-only`.
 [Client projects](#client-projects)
 
 If you already have a saved plan and Nix can evaluate the locked revision,
 retry the project update.
 
 ```sh
-nix run .#hostenv-provider -- plan --update-projects INPUT
+nix run .#provider-cli -- update INPUT
 ```
 
 If an update is rejected, Hostenv keeps the previously accepted
@@ -851,7 +949,7 @@ If you cannot establish what was deployed, fix the health check first.
 
    ```sh
    nix flake update acme__website &&
-     nix run .#hostenv-provider -- plan --dry-run
+     nix run .#provider-cli -- deploy --dry-run
    ```
 
    The preview compares with the current `generated/plan.json`. Review the
@@ -861,7 +959,7 @@ If you cannot establish what was deployed, fix the health check first.
 4. **Generate the plan and verify the pins.**
 
    ```sh
-   nix run .#hostenv-provider -- plan &&
+   nix run .#provider-cli -- deploy --publish-only &&
      locked_rev generated/flake.lock acme-prod &&
      locked_rev generated/flake.lock acme-test
    ```
@@ -872,7 +970,7 @@ If you cannot establish what was deployed, fix the health check first.
    changes are expected and each hash matches its pin.
 
 When the fix lands, restore the project's branch in its `url` and remove
-the temporary app pins. Then update the project input and run `plan` again.
+the temporary app pins. Then update the project input and run `deploy --publish-only` again.
 
 Note: the above is a temporary workaround. Future versions of Hostenv will
 automatically roll back to a known-good revision rather than making providers
@@ -890,11 +988,11 @@ Use these options when a deployment needs an explicit operator decision.
 - `--skip-migrations ENV` deliberately skips migration for an environment for that run. Hostenv preserves the source rather than finalising its removal.
 - `--skip-verification` bypasses post-deployment verification checks.
 - `--ignore-migration-errors` continues after migration errors and may deploy with stale data. Use it only when you have deliberately accepted that risk.
-- `--node NODE` restricts activation to one server. Hostenv still needs SSH
-  access to the other servers to check for accounts, runtime files and
-  unfinished moves. If a move or removal is outstanding, review the full
-  plan and run `nix run .#hostenv-provider -- deploy` without `--node`.
-  This also applies if you have already published the plan.
+- `--node NODE` restricts activation to one server. Both the preview and
+  the deployment need SSH access to the other servers to check for
+  accounts, runtime files and unfinished moves. If a move or removal is
+  outstanding, review the full plan and run `nix run .#provider-cli -- deploy`
+  without `--node`. This also applies if you have already published the plan.
 
 During recovery, keep both nodes in `provider.nodeSystems` and retain
 the saved state and environment accounts. Rerun `deploy` across all

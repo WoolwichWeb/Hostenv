@@ -1,5 +1,12 @@
 # Tests layout
 
+Keep each package's tests and fixtures in its `test/` directory, such as
+[`packages/provider/cli/test/`](../packages/provider/cli/test/) or
+[`packages/server-runtime/test/`](../packages/server-runtime/test/).
+Use `Spec.hs` as the entry point for a Cabal test suite. Each package's
+`test/default.nix` defines its flake checks. Register them in
+[`tests/unit/default.nix`](unit/default.nix).
+
 `tests/integration/` holds the full-stack suites that exercise the provider/plan
 pipeline or real environment builds (`drupal*/`, `provider-*.nix`,
 `public-env-json.nix`, `socket-contract.nix`, `hostname.nix`). These typically use `makeHostenv` and
@@ -43,8 +50,8 @@ nix develop --command haskell-language-server --version
 nix develop --command cabal test all --offline
 ```
 
-Check that the language server reports its version and both Cabal test
-suites pass.
+Check that the language server reports its version and that the core,
+operations and service suites pass.
 
 ## Deployment access
 
@@ -60,14 +67,14 @@ table. CI runs all of these checks.
 
 | Check | Where to add tests |
 | --- | --- |
-| `hostenv-provider-service-tests` | [Fingerprint comparisons, review expiry and other service decisions](../packages/hostenv-provider-service/test/Spec.hs) |
-| `provider-service-browser` | [Browser interactions](../packages/hostenv-provider-service/test/test-deployment-access.cjs) with a temporary Chromium profile |
-| `provider-repository-access` | [Repository approvals, withdrawals and recovery](../packages/hostenv-provider-service/test/test-repository-access.sh) |
-| `provider-repository-status` | [Provider branch comparisons and concurrent checks](../packages/hostenv-provider-service/test/test-repository-status.sh), [deployment access and restarts](../packages/hostenv-provider-service/test/test-deployment-access.sh) |
-| `provider-webhook-queue` | [Push notifications, retries and recovery](../packages/hostenv-provider-service/test/test-webhook-queue.sh), [changes to private project inputs](../packages/hostenv-provider-service/test/test-project-inputs.sh) |
-| `provider-publication` | [Publishing keys, project updates and provider changes](../packages/hostenv-provider-service/test/test-publication.sh), [automatic repository checks during deployment](../packages/hostenv-provider-service/test/test-worker-status.sh) |
-| `provider-handoff` | [Moving the service and its pending work to another server](../packages/hostenv-provider-service/test/test-handoff.sh) |
-| `provider-project-inputs` | [Project locks and Tack overrides](integration/provider-project-inputs.py) with real Nix downloads from a local GitLab archive fixture |
+| `hostenv-provider-service-tests` | [Fingerprint comparisons, review expiry and other service decisions](../packages/provider/service/test/Spec.hs) |
+| `provider-service-browser` | [Browser interactions](../packages/provider/service/test/test-deployment-access.cjs) with a temporary Chromium profile |
+| `provider-repository-access` | [Repository approvals, withdrawals and recovery](../packages/provider/service/test/test-repository-access.sh) |
+| `provider-repository-status` | [Provider branch comparisons and concurrent checks](../packages/provider/service/test/test-repository-status.sh), [deployment access and restarts](../packages/provider/service/test/test-deployment-access.sh) |
+| `provider-webhook-queue` | [Push notifications, retries and recovery](../packages/provider/service/test/test-webhook-queue.sh), [changes to private project inputs](../packages/provider/service/test/test-project-inputs.sh) |
+| `provider-publication` | [Publishing keys, project updates and provider changes](../packages/provider/service/test/test-publication.sh), [automatic repository checks during deployment](../packages/provider/service/test/test-worker-status.sh) |
+| `provider-handoff` | [Moving the service and its pending work to another server](../packages/provider/service/test/test-handoff.sh) |
+| `provider-project-inputs` | [Project locks and Tack overrides](../packages/provider/service/test/provider-project-inputs.py) with real Nix downloads from a local GitLab archive fixture |
 
 To run all six service integration checks, pass them to one command.
 Nix can run them in parallel and reuse unchanged results.
@@ -83,9 +90,9 @@ nix build --no-link -L \
 ```
 
 Each service integration check starts its own PostgreSQL instance and
-local Git repositories. The [shared fixture](../packages/hostenv-provider-service/test/fixture.sh)
+local Git repositories. The [shared fixture](../packages/provider/service/test/fixture.sh)
 simulates GitLab, SSH and deployment commands. When adding a script, include
-it in the [check that uses it](unit/hostenv-provider-service.nix).
+it in the [check that uses it](../packages/provider/service/test/default.nix).
 
 Use the [handoff VM test](#vm-tests) for OpenSSH connections to two
 servers. Compare the running service with the
@@ -101,7 +108,7 @@ Changes to how the verifier reads check settings or decides whether a
 check passes belong in the unit tests. Changes that depend on curl's
 behaviour belong in the loopback tests, which use a local HTTP server.
 Both are in
-[TestDeployVerification.hs](../packages/hostenv-provider/test/TestDeployVerification.hs).
+[TestDeployVerification.hs](../packages/provider/operations/test/TestDeployVerification.hs).
 
 The following command runs the unit and loopback tests from the repository
 root on x86-64 Linux.
@@ -112,30 +119,48 @@ nix build --no-link -L .#checks.x86_64-linux.provider-cli-deploy-verification
 
 Changes to defaults supplied by a service module belong in its Nix
 configuration tests. Changes to what `plan` or `deploy` does when a check
-fails belong in the [provider CLI tests](../packages/hostenv-provider/test/default.nix).
+fails belong in the [provider CLI tests](../packages/provider/cli/test/default.nix).
 
 ## Provider plans and deployment access
 
-Add shared planning, deployment and retry decisions to
-[the library tests](../packages/hostenv-provider-core/test/Spec.hs).
-Run them on their own with `cabal test hostenv-provider-core:operations`
-from the repository root in the development shell.
+Add protocol tests to [the core suite](../packages/provider/core/test/Spec.hs)
+and tests for planning, deployment and retries to
+[the operations suite](../packages/provider/operations/test/Spec.hs).
+Run both from the repository root in the development shell.
+
+```sh
+cabal test hostenv-provider-core:core hostenv-provider-operations:operations
+```
 
 Add publication, recovery and deployment scope tests to
-[test-generations.sh](../packages/hostenv-provider/test/test-generations.sh).
-Use [test-project-updates.sh](../packages/hostenv-provider/test/test-project-updates.sh)
+[test-generations.sh](../packages/provider/cli/test/test-generations.sh).
+Use [test-project-updates.sh](../packages/provider/cli/test/test-project-updates.sh)
 for changes to project selection and pinned revisions. Both use an isolated
-Nix store. Choose the [service checks](#deployment-access) for any
-affected HTTP handlers or workers.
+Nix store. Add service-specific tests to
+[Spec.hs](../packages/provider/service/test/Spec.hs) and exercise the
+HTTP handlers, Git operations and queue in
+[test-webhook-queue.sh](../packages/provider/service/test/test-webhook-queue.sh).
+
+Add browser tests for the private session to
+[test-browser.cjs](../packages/provider/ui/test/test-browser.cjs). Use
+[test-provider-api.cjs](../packages/provider/service/test/test-provider-api.cjs)
+for hosted subscriptions and permissions through the public and environment
+Nginx proxies. Add tests for interactive requests and automatic deliveries to
+[test-provider-requests.cjs](../packages/provider/service/test/test-provider-requests.cjs).
+Both use the webhook queue’s PostgreSQL fixture.
 
 Run the checks from the repository root on x86-64 Linux.
 
 ```sh
 nix build --no-link -L \
+  .#checks.x86_64-linux.provider-service-api \
+  .#checks.x86_64-linux.provider-cli-browser \
   .#checks.x86_64-linux.hostenv-provider-core \
   .#checks.x86_64-linux.provider-cli-generations \
   .#checks.x86_64-linux.provider-cli-node-retirement-plan \
-  .#checks.x86_64-linux.provider-cli-project-updates
+  .#checks.x86_64-linux.provider-cli-project-updates \
+  .#checks.x86_64-linux.hostenv-provider-service-tests \
+  .#checks.x86_64-linux.provider-webhook-queue
 ```
 
 ## VM tests

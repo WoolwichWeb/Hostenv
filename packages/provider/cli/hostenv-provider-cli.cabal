@@ -1,0 +1,26 @@
+cabal-version: 2.4
+name: hostenv-provider-cli
+version: 0.1.0.0
+synopsis: Hostenv provider CLI
+license: LicenseRef-OtherLicense
+build-type: Simple
+
+executable hostenv
+  main-is: cli.hs
+  hs-source-dirs: .
+  -- Let the verification runner drain curl's pipes while waiting for it to exit.
+  ghc-options: -threaded
+  build-depends:
+    base >=4.14 && <5,
+    hostenv-provider-core,
+    hostenv-provider-operations,
+    aeson,
+    bytestring,
+    containers,
+    optparse-applicative,
+    directory,
+    unix,
+    transformers,
+    text
+  default-language: GHC2021
+  default-extensions: OverloadedStrings

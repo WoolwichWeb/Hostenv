@@ -183,12 +183,12 @@ still working on improvements to Provider support.
 
 5. **Prepare the provider plan**
 
-   For a new fleet, run `nix run .#hostenv-provider -- initialise` once.
+   For a new fleet, run `nix run .#provider-cli -- initialise` once.
    For an existing fleet, check that the root `state.json` contains the
    current UID and hostname reservations before planning.
 
    ```bash
-   nix run .#hostenv-provider -- plan
+   nix run .#provider-cli -- deploy --publish-only
    ```
 
    Review and commit `state.json`, the files under `generated/` and the
@@ -198,7 +198,7 @@ still working on improvements to Provider support.
 6. **Deploy**
 
    ```bash
-   nix run .#hostenv-provider -- deploy
+   nix run .#provider-cli -- deploy
    ```
 
    Hostenv deploys the configuration in `generated/plan.json`. It then updates

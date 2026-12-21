@@ -71,14 +71,9 @@ in
             installDocumentation = config.documentation.haskell.dependencies.enable;
           })
             providerHsDeps;
-        hostenvProviderCLI = (packagesFor pkgs).hostenv-provider.override {
+        hostenvProviderCLI = (packagesFor pkgs).provider.cli.override {
           documentationEnabled = config.documentation.haskell.haddock.enable;
           providerTack = config.packages.hostenv-provider-tack;
-        };
-        hostenvProviderApp = {
-          type = "app";
-          program = "${hostenvProviderCLI}/bin/hostenv-provider";
-          meta.description = "Hostenv provider CLI";
         };
         providerService = config.packages.hostenv-provider-service;
 
@@ -106,10 +101,9 @@ in
         };
       in
       {
-        packages.hostenv-provider = hostenvProviderCLI;
+        packages.provider-cli = hostenvProviderCLI;
         packages.default = lib.mkDefault hostenvProviderCLI;
-        apps.hostenv-provider = hostenvProviderApp;
-        apps.default = lib.mkDefault hostenvProviderApp;
+        apps.default = lib.mkDefault config.apps.provider-cli;
         apps.hostenv-provider-service = {
           type = "app";
           program = "${providerService}/bin/hostenv-provider-service";
@@ -155,6 +149,7 @@ in
         };
       };
 
+    flake.lib.provider.deployment = cfg.deployment;
     flake.lib.provider.planPaths = lib.genAttrs config.systems (
       system: config.allSystems.${system}.provider.planPaths
     );

@@ -19,9 +19,9 @@ should pick up where it left off and show the result for `node-b`.
 
 ## What will change
 
-Today the provider service assembles [the administration pages](../../packages/hostenv-provider-service/Hostenv/Provider/UI/Dashboard.hs)
+Today the provider service assembles [the administration pages](../../packages/provider/service/Hostenv/Provider/UI/Dashboard.hs)
 on the server. To keep the server access results up to date, the browser
-[fetches another copy of the page](../../packages/hostenv-provider-service/Hostenv/Provider/UI/Access.hs)
+[fetches another copy of the page](../../packages/provider/service/Hostenv/Provider/UI/Access.hs)
 every few seconds and replaces sections of the open page. The operator
 has to wait for the next refresh to see a new result. The code that
 keeps a review open during a refresh depends on the layout of the page.
@@ -62,7 +62,7 @@ The *publisher* is the workstation or service responsible for preparing
 plans and carrying out deployments. The provider chooses it with
 `provider.deployment.publisher`, which defaults to `"local"`. To open a
 private browser session on a workstation, the operator runs
-`hostenv-provider serve` from the directory containing the provider's
+`hostenv serve` from the directory containing the provider's
 `flake.nix` and follows the link printed in the terminal.
 
 | How the operator opens the interface | How Hostenv handles a deployment |
@@ -107,7 +107,7 @@ failure. This works in a tab as well as in the installed application.
 If the browser cannot save the files, the operator can still use
 Hostenv online.
 
-The temporary interface opened by `hostenv-provider serve` uses the
+The temporary interface opened by `hostenv serve` uses the
 same Miso build in an ordinary browser tab. Its address belongs to a
 private session. The temporary service omits the manifest and the
 application skips service worker registration.
@@ -249,7 +249,7 @@ that have disappeared from the new snapshot.
 
 The provider cursor covers changes such as a new project or a failed
 server sign-in, which can happen between deployments. A deployment
-has its own sequence of events. The hosted service [records each step](../../packages/hostenv-provider-service/Hostenv/Provider/Publication.hs)
+has its own sequence of events. The hosted service [records each step](../../packages/provider/service/Hostenv/Provider/Publication.hs)
 in PostgreSQL. To resume following one deployment, the client supplies
 its request identifier and the sequence number of the last event it
 received.
@@ -281,7 +281,7 @@ generation to another server requires a separate request and permission
 to deploy to that server.
 
 Local deployments can also stop part-way through. When the operator
-runs `hostenv-provider serve` again, Hostenv checks the generation
+runs `hostenv serve` again, Hostenv checks the generation
 selected in the checkout and inspects the software installed on each
 server. If a server is unreachable, its current state remains unknown
 and the page labels any saved result with its date.
@@ -386,7 +386,7 @@ administrator can finish setting up automatic deployments.
 Use a provider with two projects and two servers. Test with an
 administrator and an account without administrative access. Open the
 packaged application on the hosted service and through
-`hostenv-provider serve`. Compare the browser's results with the
+`hostenv serve`. Compare the browser's results with the
 command line, the service's records and the software installed on
 each server.
 

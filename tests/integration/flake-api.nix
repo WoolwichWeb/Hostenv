@@ -46,13 +46,13 @@ let
 
   packages = inputs.self.lib.hostenv.packagesFor pkgs;
   providerOverrideSource = builtins.path {
-    path = ../../packages/hostenv-provider;
+    path = ../../packages/provider/cli;
     name = "hostenv-provider-override-source";
   };
-  overriddenProvider = packages.hostenv-provider.override {
+  overriddenProvider = packages.provider.cli.override {
     sourceRoot = providerOverrideSource;
   };
-  overriddenService = packages.hostenv-provider-service.override {
+  overriddenService = packages.provider.service.override {
     sourceRoot = ./fixtures/flake-api;
     haskellDeps = [ ];
     dependencyDocumentationEnabled = false;
@@ -70,7 +70,7 @@ let
     };
   } ]) "main";
   moduleService = serviceEnvironment.config.services.hostenv-provider.package;
-  names = [ "hostenv-provider" "hostenv-provider-service" "hostenv-runtime" ];
+  names = [ "provider-cli" "hostenv-provider-service" "hostenv-runtime" ];
   packageOutputsEvaluate = lib.all (name:
     lib.isDerivation inputs.self.packages.${system}.${name}
     && builtins.seq inputs.self.packages.${system}.${name}.drvPath true
@@ -95,7 +95,20 @@ let
       message = "Project environment metadata must retain its existing public shape."; }
     { assertion = packageOutputsEvaluate;
       message = "All standalone software outputs must remain buildable derivations."; }
-    { assertion = packages.hostenv-provider.src == ../../packages/hostenv-provider
+    { assertion = lib.all lib.isDerivation [
+        packages.provider.cli
+        packages.provider.core
+        packages.provider.operations
+        packages.provider.service
+        packages.provider.ui
+      ];
+      message = "Check the five provider packages under packages/provider/ and their package.nix files."; }
+    { assertion = packages.server-runtime.drvPath == inputs.self.packages.${system}.hostenv-runtime.drvPath;
+      message = "The hostenv-runtime output must build the helpers from packages/server-runtime/."; }
+    { assertion = inputs.self.apps.${system}.provider-cli.program
+        == "${inputs.self.packages.${system}.provider-cli}/bin/hostenv";
+      message = "The provider-cli app must run the packaged hostenv command."; }
+    { assertion = packages.provider.cli.src == ../../packages/provider/cli
         && overriddenProvider.src == providerOverrideSource
         && overriddenService.src == ./fixtures/flake-api
         && overriddenService.haskellDeps == [ ];

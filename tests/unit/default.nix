@@ -9,8 +9,15 @@
   // (import ./cli-command-names.nix { inherit pkgs makeHostenv; })
   // (import ./cli-flags.nix { inherit pkgs makeHostenv; })
   // (import ./cli-spinner.nix { inherit pkgs; })
-  // (import ./hostenv-provider-service.nix { inherit pkgs hostenv documentationEnabled; })
-  // (import ./provider-cli.nix { inherit pkgs documentationEnabled; })
+  // (import ../../packages/provider/core/test { inherit pkgs documentationEnabled; })
+  // (import ../../packages/provider/operations/test { inherit pkgs documentationEnabled; })
+  // (import ../../packages/provider/cli/test { inherit pkgs documentationEnabled; })
+  // (import ../../packages/provider/service/test { inherit pkgs hostenv documentationEnabled; })
+  // (import ../../packages/provider/ui/test { inherit pkgs documentationEnabled; })
+  // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux (import ../../packages/server-runtime/test {
+    inherit pkgs;
+    runtime = (hostenv.lib.hostenv.packagesFor pkgs).server-runtime;
+  })
   // (import ./backups-repo-host.nix { inherit pkgs makeHostenv; })
   // (import ./mysql-backups.nix { inherit pkgs hostenv; })
   // (import ./mysql-programs.nix { inherit pkgs hostenv; })

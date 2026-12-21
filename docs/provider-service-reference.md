@@ -1,7 +1,7 @@
 # Hostenv provider service reference
 
-The Hostenv provider service deploys projects when GitLab tells it about
-changes. It uses the provider repository, which records the servers,
+The Hostenv provider service accepts deployment requests from the CLI,
+the browser and GitLab webhooks. It uses the provider repository, which records the servers,
 projects and versions to deploy. Use this page to configure the service,
 manage deployments and resolve problems.
 [Set up the provider service](provider-service-quickstart.md)
@@ -68,8 +68,11 @@ local PostgreSQL connection on both servers.
 The service keeps the accepted project revision and permitted targets in
 `provider_publication`. For a provider branch deployment,
 `provider_branch_deployment` identifies the revision to deploy to the fleet.
-An outstanding request prevents removal of the affected servers, even
-before the first attempt.
+An outstanding automatic delivery prevents removal of the affected
+servers, even before the first attempt. For requests from the CLI and
+**Projects**, `provider_request` records the operator, branch revision,
+requested targets and result. **Deployments** shows the generation,
+including any targets confirmed by another deployment for that request.
 
 Each run has a separate row in `provider_attempt` identifying the delivery
 and revision it tried. Its `provider_progress` events record the intended
@@ -77,12 +80,31 @@ generation and individual targets before selection, then activation,
 verification and completion. A retry can run more than once for the same
 request.
 
-After an interruption, the worker compares the intended store path with
-the Nix profile. If they match, the targets remain pending until deployment
-completes. Otherwise the request still needs its selection. Check the
-installed profiles and the last reported step before retrying. A successful
-application check alone cannot finish a server deployment that still needs
-DNS or migration work.
+If you request a deployment while another is running, the worker
+checks which targets the running deployment confirms for the same
+revision and generation. Suppose you ask to deploy `node1` during a
+fleet deployment. If the fleet deployment succeeds on `node1` and
+fails on `node2`, your request completes without activating `node1`
+again. The fleet retry deploys `node2`. To redeploy `node1`, submit
+a new request after the first deployment finishes.
+
+When the worker restarts, it checks the publisher on the provider
+branch before resuming a deployment. For a CLI or browser request, it
+also checks the operator’s access and the requested revision. If the
+branch has advanced, review the new revision before submitting again.
+
+The worker compares the intended store path with the selected Nix
+profile and inspects installed profiles before attempting activation.
+If the worker stopped before it could record the result, activation
+may run again. A successful application check alone cannot finish a
+server deployment that still needs DNS or migration work. Follow the
+[original request](provider-reference.md#deploy-through-the-service)
+to check its progress before starting another deployment.
+
+If the worker stopped while pushing a project update, check the commit
+shown in the request against the provider branch. The worker keeps the
+record of the proposed push so its webhook can recognise the update.
+Review the branch and any rejected projects before repeating `update`.
 
 ### Change the service hostname
 
@@ -241,7 +263,7 @@ Replace `settings` with the pin name and `example/server-settings`
 with the GitLab path. Move the existing declaration, keeping its
 other settings. Run `tack update -- settings` in your provider checkout
 with the actual pin name. Review the lock, stage both Tack files and
-run `nix run .#hostenv-provider -- plan`. Review the plan before
+run `nix run .#provider-cli -- deploy --publish-only`. Review the plan before
 publishing the change. Approve the provider's use separately. A
 cached copy of a project's input does not allow the server configuration
 to use it through Tack.
@@ -273,7 +295,7 @@ key. To see whether Hostenv can connect, open **Servers** and check
   `.tack/pins.lock.json`. From your local provider checkout,
   check that `.tack/pins.toml` selects a branch or release containing
   that output. Run `tack update -- hostenv`, stage both Tack files and
-  run `nix run .#hostenv-provider -- plan`. Review the lock and generated
+  run `nix run .#provider-cli -- deploy --publish-only`. Review the lock and generated
   changes before committing and pushing to the provider branch. Select
   **Check configuration again**.
 - If GitLab replaces a project at the same path, check the new ID
@@ -302,6 +324,25 @@ key. To see whether Hostenv can connect, open **Servers** and check
   locally, push the correction and select **Check configuration again**.
 
 ## Run and maintain the service
+
+The worker checks `provider.deployment.publisher` on the configured
+branch before starting a deployment. The service can report that it is
+ready once the worker has checked the current revision, even if the
+publisher is still `local`. This lets you check readiness before
+[switching to the service](provider-reference.md#deploy-through-the-service).
+
+A local setting pauses the queue. If the worker cannot check the
+branch or evaluate the setting, the queue also pauses and the publisher
+appears as `unknown`. Review the cause on **Projects** under **Prepare
+and deploy a generation**. Correct the branch or restore access and
+check the waiting requests.
+
+The CLI and browser use a secure WebSocket at `/api/v1` on the service's
+canonical host. The Nginx module forwards it to the same Unix socket as
+the administration pages. If you use an additional reverse proxy, forward
+`/api/` to that host and allow WebSocket upgrades. Keep this route when
+changing `uiBasePath`. The browser uses its signed-in administrator
+session. Each workstation needs [separate authorisation](provider-reference.md#deploy-through-the-service).
 
 ### Add a project
 
@@ -471,7 +512,7 @@ To control when changes go live, prepare them on a separate branch. Before
 preparing a release, bring in any project updates Hostenv has committed to
 the deployment branch. In your working copy, change to the directory
 containing the provider's `flake.nix` and run
-`nix run .#hostenv-provider -- plan`. Review `generated/plan.json` to check
+`nix run .#provider-cli -- deploy --publish-only`. Review `generated/plan.json` to check
 which environments will run on each server. Commit the configuration,
 project revisions and generated files together, then merge into the
 deployment branch when ready.
@@ -726,11 +767,14 @@ you to resume deployments.
    abandoned account, its runtime files and its local database on the
    skipped server. Avoid deploying by hand during recovery. A separate
    checkout cannot see the worker's record of cancelled moves.
-3. Once the copy is gone, open **Retry deployment…** on **Deployments**.
-   Check the affected deployments and confirm the retry.
-   Hostenv can redeploy servers that already succeeded. If the provider
-   branch has advanced, Hostenv checks the latest revision first.
-   Check **Deployments** for the result.
+3. Once the copy is gone, open **Deployments**. For an automatic
+   deployment, choose **Retry deployment…**, check the affected servers
+   and confirm the retry. Hostenv checks the latest branch revision and
+   may redeploy servers that already succeeded.
+4. If the page names a failed request from the CLI or **Projects**, check
+   the request identifier and choose **Resume deployments**. This releases
+   the queue. Check which targets are still outstanding before submitting
+   a new request for them.
 
 #### Disable the service and keep its environment
 
@@ -750,14 +794,14 @@ restore the setting and push the correction to the same branch.
    before publishing or deploying.
 3. If the change came from a project webhook,
    Hostenv stopped before publishing the project update. Run
-   `nix run .#hostenv-provider -- plan --update-projects INPUT`, replacing
+   `nix run .#provider-cli -- update INPUT`, replacing
    `INPUT` with the service environment's `providerInput` in
    `generated/plan.json`. If the change is already on the provider branch,
    check out that revision.
 4. Review `generated/plan.json`. The service environment should still be
    on its original server and should no longer have a
    `providerServiceRepository` entry. Check for other changes before
-   running `nix run .#hostenv-provider -- deploy`. Confirm that deployment
+   running `nix run .#provider-cli -- deploy`. Confirm that deployment
    succeeded from the command output.
 
 #### Remove the service
@@ -777,7 +821,7 @@ account that runs the service.
    `inputs.projects` in `.tack/pins.toml`. Generate the plan and check
    `generated/plan.json` to confirm that it now omits that environment.
    [Generate and review the deployment plan](provider-reference.md#planning-and-deployment)
-3. From that checkout, run `nix run .#hostenv-provider -- deploy` in the
+3. From that checkout, run `nix run .#provider-cli -- deploy` in the
    directory containing the provider's `flake.nix`. Check the deployment
    result to confirm that Hostenv removed the old account.
 
@@ -839,7 +883,7 @@ Use the error in the log to decide what to check next.
   `state.json` beside the provider's `flake.nix`. Restore
   missing state from the last deployment to keep the existing environment
   accounts and hostname reservations. If the plan is missing, run
-  `nix run .#hostenv-provider -- plan` from that directory as the service
+  `nix run .#provider-cli -- deploy --publish-only` from that directory as the service
   account.
 - **Database connection failed.** With the quickstart configuration, check
   `systemctl --user status postgresql.service`. If PostgreSQL is running,
@@ -993,6 +1037,10 @@ own console for the next comparison. The page updates automatically.
 To check a server you’ve already approved, return to **Server identities**
 and expand **Verified identities**.
 
+For a request from the CLI or **Projects**, check the provider revision
+and submit the deployment again after approving the keys. The service
+retains the original request and its result on **Deployments**.
+
 If **Projects** reports a changed key, follow **Review key for** the
 named server. Check the address. If several keys changed, expand the list
 first. Check the saved and new fingerprints. If you only need to check
@@ -1104,8 +1152,8 @@ plan and keep existing accounts. Keep a copy of `flake.lock` and
    changes, then run the conversion.
 
    ```sh
-   nix run gitlab:woolwichweb/hostenv#hostenv-provider -- migrate-tack --dry-run
-   nix run gitlab:woolwichweb/hostenv#hostenv-provider -- migrate-tack
+   nix run gitlab:woolwichweb/hostenv#provider-cli -- migrate-tack --dry-run
+   nix run gitlab:woolwichweb/hostenv#provider-cli -- migrate-tack
    ```
 
    The preview shows the changes to `flake.nix` and the new `.tack` files.
@@ -1163,10 +1211,10 @@ plan and keep existing accounts. Keep a copy of `flake.lock` and
    git rm --ignore-unmatch flake.lock
    ```
 
-   Stage any new module files, such as `provider.nix`, then run the plan.
+   Stage any new module files, such as `provider.nix`, then publish the plan.
 
    ```sh
-   nix run .#hostenv-provider -- plan
+   nix run .#provider-cli -- deploy --publish-only
    ```
 
    Check that `generated/plan.json` lists the expected projects and

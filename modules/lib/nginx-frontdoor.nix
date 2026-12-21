@@ -110,6 +110,7 @@ let
                 if (vhost.globalRedirect or null) == null then {
                   "/" = {
                     recommendedProxySettings = true;
+                    proxyWebsockets = env ? providerServiceRepository;
                     proxyPass = "http://${user}_upstream";
                   };
                 } else { }

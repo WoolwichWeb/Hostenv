@@ -1,3 +1,4 @@
-packages: ./packages/hostenv-provider-core
-          ./packages/hostenv-provider
-          ./packages/hostenv-provider-service
+packages: ./packages/provider/operations
+          ./packages/provider/core
+          ./packages/provider/cli
+          ./packages/provider/service

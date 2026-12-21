@@ -93,7 +93,7 @@ in
 
       # The Haskell helper checks socket paths and manages forwarding into
       # the owning service's private network namespace.
-      runtime = "${(packagesFor pkgs).hostenv-runtime}/bin/hostenv-system endpoint";
+      runtime = "${(packagesFor pkgs).server-runtime}/bin/hostenv-system endpoint";
 
       makeUnits = endpoint:
         let

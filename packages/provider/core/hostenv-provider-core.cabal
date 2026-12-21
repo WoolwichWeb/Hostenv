@@ -1,0 +1,43 @@
+cabal-version: 2.4
+name: hostenv-provider-core
+version: 0.1.0.0
+synopsis: Hostenv provider decisions and protocol
+license: LicenseRef-OtherLicense
+build-type: Simple
+
+library
+  exposed-modules:
+    Hostenv.Provider.Decision
+    Hostenv.Provider.DeployGuidance
+    Hostenv.Provider.DnsBackoff
+    Hostenv.Provider.DnsTransition
+    Hostenv.Provider.EnvironmentState
+    Hostenv.Provider.MigrationHandoff
+    Hostenv.Provider.Reservations
+    Hostenv.Provider.SigningTarget
+    Hostenv.Provider.Progress
+    Hostenv.Provider.Protocol.V1
+  build-depends: base >=4.14 && <5, containers, aeson, bytestring, scientific, text
+  default-language:
+    GHC2021
+  default-extensions:
+    BlockArguments
+    DuplicateRecordFields
+    LambdaCase
+    NoFieldSelectors
+    OverloadedLabels
+    OverloadedRecordDot
+    OverloadedStrings
+
+test-suite core
+  type: exitcode-stdio-1.0
+  hs-source-dirs: test
+  main-is: Spec.hs
+  other-modules:
+    TestDnsBackoff
+    TestDnsTransition
+    TestEnvironmentState
+    TestMigrationHandoff
+    TestSigningTargets
+  build-depends: base, hostenv-provider-core, aeson, containers, text
+  default-language: GHC2021

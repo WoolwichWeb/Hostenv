@@ -48,6 +48,8 @@
       ];
 
       provider = {
+        # Once the provider service is ready, choose "service" to deploy through it.
+        # deployment.publisher = "local";
         hostenvHostname = "hosting.example.com";
         deployPublicKeys = [ "ssh-ed25519 AAAA..." ];
         nodeSystems.node-a = "x86_64-linux";

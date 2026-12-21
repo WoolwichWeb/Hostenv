@@ -1,0 +1,18 @@
+:root { color: #162e31; background: #f4f6f4; font: 16px/1.5 system-ui,sans-serif }
+body { margin: 0 }
+main, #loading { max-width: 76rem; margin: auto; padding: 2rem 5%; overflow-wrap: anywhere }
+header { display:flex; gap: 2rem; border-bottom: 1px solid #bccccc; padding-bottom: 1rem }
+strong { letter-spacing: .14em; color: #006b56 }
+h1 { margin-bottom: 0; font-size: 2.4rem; letter-spacing: -.04em }
+h2 { font-size: 1.15rem; margin-top: 0 }
+.columns { display:grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,23rem),1fr)); gap: 0 1rem }
+section { background:white; padding:1.3rem; margin-top:1rem; border-radius:.5rem; border:1px solid #d6dfdd; min-width:0 }
+pre { white-space:pre-wrap; max-height:24rem; overflow:auto }
+label { display:inline-block; max-width:100% }
+input { width: min(36rem, 100%); box-sizing: border-box }
+input,select,button { background:white; color:inherit; font:inherit; padding:.48rem .75rem; margin:.5rem .8rem .5rem 0; border:1px solid #829c97; border-radius:.32rem; max-width:100% }
+button { cursor:pointer; font-weight:550 }
+button:last-child { background:#006b56; color:white }
+button:disabled { opacity:.55; cursor:default }
+ul { list-style:none; margin:0; padding:0 }
+li { border-top:1px solid #e3eae8; padding:.56rem 0; white-space:pre-wrap }

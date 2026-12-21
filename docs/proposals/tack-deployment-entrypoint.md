@@ -61,8 +61,8 @@ keeps existing revisions locked. If the declarations and lock conflict,
 Hostenv identifies the affected inputs for review.
 
 From the directory containing the provider's `flake.nix`, the operator
-can preview project updates with `hostenv-provider update --dry-run`
-and save them with `hostenv-provider update`. Both commands work in
+can preview project updates with `hostenv update --dry-run`
+and save them with `hostenv update`. Both commands work in
 a temporary copy of the repository. For a single project update, Hostenv
 checks that the other projects keep their effective dependencies and
 deployment profiles. A rejected project keeps its previous configuration

@@ -221,7 +221,7 @@ let
               (plan._tackLock or null) == builtins.hashFile "sha256" (tackDir + "/pins.lock.json")
               && (plan._tackManifest or null) == builtins.hashFile "sha256" (tackDir + "/pins.toml")
             )
-            "The Tack pins differ from the accepted deployment plan. Review the pins and run hostenv-provider plan before deploying.";
+            "The Tack pins differ from the accepted deployment plan. Review the pins and run hostenv deploy --publish-only before deploying.";
           config.flake.lib.provider.deployOutputs (
             config.flake.lib.provider.nodeSettings plan
             // {

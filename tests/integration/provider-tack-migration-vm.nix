@@ -372,24 +372,24 @@ pkgs.testers.runNixOSTest {
           --dry-run) other_mode=--json ;;
           --json) other_mode=--dry-run ;;
         esac
-        if hostenv-provider migrate-tack --import-only "$mode" "$other_mode" >/root/mixed-modes.out 2>/root/mixed-modes.log; then
+        if hostenv migrate-tack --import-only "$mode" "$other_mode" >/root/mixed-modes.out 2>/root/mixed-modes.log; then
           echo "Migration accepted both $mode and $other_mode." >&2
           exit 1
         fi
         test ! -s /root/mixed-modes.out
         test ! -e .tack
       done
-      hostenv-provider migrate-tack --import-only --dry-run >/root/import.diff 2>/root/import-preview.log
+      hostenv migrate-tack --import-only --dry-run >/root/import.diff 2>/root/import-preview.log
       grep -F 'diff --git a/.tack/pins.toml b/.tack/pins.toml' /root/import.diff
       grep -F 'fixture__site.inputs.nixpkgs.url' /root/import-preview.log
       test ! -e .tack
-      if hostenv-provider migrate-tack >/root/custom-import.log 2>&1; then
+      if hostenv migrate-tack >/root/custom-import.log 2>&1; then
         echo 'Migration accepted a custom flake without --import-only.' >&2
         exit 1
       fi
       grep -F -- '--import-only' /root/custom-import.log
       test ! -e .tack
-      hostenv-provider migrate-tack --import-only 2>/root/import.log
+      hostenv migrate-tack --import-only 2>/root/import.log
       grep -F 'fixture__site.inputs.nixpkgs.url' /root/import.log
       nix eval --impure --json --expr '(builtins.fromTOML (builtins.readFile /root/gitlab-provider/.tack/pins.toml)).inputs' |
         jq -e '
@@ -401,7 +401,7 @@ pkgs.testers.runNixOSTest {
       cd /root/linked-provider
       touch actual.nix
       ln -s actual.nix flake.nix
-      if hostenv-provider migrate-tack >/root/linked-import.log 2>&1; then
+      if hostenv migrate-tack >/root/linked-import.log 2>&1; then
         echo 'Migration rewrote a symlinked flake.nix.' >&2
         exit 1
       fi
@@ -460,7 +460,7 @@ pkgs.testers.runNixOSTest {
       nix flake lock
       git add flake.lock
       git status --porcelain >/root/before-preview.status
-      hostenv-provider migrate-tack --dry-run >/root/provider.diff
+      hostenv migrate-tack --dry-run >/root/provider.diff
       git status --porcelain >/root/after-preview.status
       cmp /root/before-preview.status /root/after-preview.status
       cmp flake.nix ${fixtureFiles}/native-flake.nix
@@ -468,8 +468,8 @@ pkgs.testers.runNixOSTest {
       grep -F 'diff --git a/flake.nix b/flake.nix' /root/provider.diff
       grep -F 'diff --git a/.tack/pins.toml b/.tack/pins.toml' /root/provider.diff
       git apply --check /root/provider.diff
-      hostenv-provider initialise
-      hostenv-provider plan
+      hostenv initialise
+      hostenv deploy --publish-only
       jq -e '.projectInputs == ["fixture__other", "fixture__site"]' generated/plan.json
       cp generated/plan.json /root/native-plan.json
       git init -qb main /root/declarations
@@ -646,7 +646,7 @@ pkgs.testers.runNixOSTest {
       set -eu
       cd /root/provider
       systemctl stop provider-fixture.service
-      if grep -E '/(hostenv-provider|runghc|ghc)"|#hostenv-provider"' /root/service.trace; then
+      if grep -E '/(hostenv|runghc|ghc)"|#provider-cli"' /root/service.trace; then
         echo 'The migration started a provider command or compiler.' >&2
         exit 1
       fi
@@ -656,12 +656,12 @@ pkgs.testers.runNixOSTest {
       cd provider
       git config submodule.declarations.url /root/declarations
       git -c protocol.file.allow=always submodule update --init --recursive
-      hostenv-provider adopt
+      hostenv adopt
       cp .tack/pins.lock.json /root/initial-pins.json
       sha256sum flake.nix .tack/pins.toml .tack/pins.lock.json generated/* > /root/accepted.sha256
       printf 'throw "Broken Tack project fixture."\n' > /root/projects/other/.hostenv/hostenv.nix
       git -C /root/projects/other commit -qam 'Create a broken project revision.'
-      if hostenv-provider plan --update-projects fixture__other --webhook-project fixture__other >/root/rejected.log 2>&1; then
+      if hostenv update fixture__other --webhook-project fixture__other >/root/rejected.log 2>&1; then
         echo 'The provider accepted the broken project revision' >&2
         exit 1
       fi
@@ -675,7 +675,7 @@ pkgs.testers.runNixOSTest {
       fi
       grep -F 'differ from the accepted deployment plan' /root/stale.log
       export TACK_DIR=/root/unrelated-tack
-      hostenv-provider plan --update-projects fixture__site --webhook-project fixture__site
+      hostenv update fixture__site --webhook-project fixture__site
       git diff --cached --exit-code -- .tack/pins.toml
       grep -Fq '# Unstaged provider edit.' .tack/pins.toml
       test ! -e "$TACK_DIR"
@@ -692,7 +692,7 @@ pkgs.testers.runNixOSTest {
       cmp generated/flake.nix /root/deployment-flake.nix
       export PROFILE="''${app#env-}"
       export PATH="${lib.makeBinPath deploymentTools}:$PATH"
-      hostenv-provider deploy --environment "$PROFILE" --expected-node node-a | tee /root/deployment
+      hostenv deploy --environment "$PROFILE" --expected-node node-a | tee /root/deployment
       selected=$(readlink -f .hostenv-provider/provider-plan)
       grep -Fx "path:$selected?dir=generated#\\"node-a\\".\\"$PROFILE\\"" /root/activated
       grep -Fx "Confirmed node-a.$PROFILE." /root/deployment
@@ -702,7 +702,7 @@ pkgs.testers.runNixOSTest {
       git add .tack/pins.toml
       printf '{ environments.main.enable = false; }\n' > /root/projects/site/.hostenv/hostenv.nix
       git -C /root/projects/site commit -qam 'Disable the last site environment.'
-      hostenv-provider plan --update-projects fixture__site --webhook-project fixture__site
+      hostenv update fixture__site --webhook-project fixture__site
       jq -e --arg app "$app" 'has($app) == false and (."$declared" | has($app) == false)' .tack/pins.lock.json
       jq -e 'all(.environments[]; .providerInput != "fixture__site")' generated/plan.json
       nix eval --offline --json --no-update-lock-file ./generated#deploy.nodes --apply builtins.attrNames

@@ -73,7 +73,7 @@ including other moves. It also pauses changes to the managed checkout,
 publication of generations and changes to registrations. The pause
 survives a restart.
 
-**Projects** and `hostenv-provider status` show which server is
+**Projects** and `hostenv status` show which server is
 responsible and how far the move has progressed. Read-only branch
 checks can continue. If a CLI or web request would change the provider
 during the pause, the service explains when to retry it.

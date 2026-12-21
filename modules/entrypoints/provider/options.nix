@@ -509,6 +509,12 @@ in
       default = { default = null; };
     };
 
+    deployment.publisher = mkOption {
+      type = types.enum [ "local" "service" ];
+      default = "local";
+      description = "Choose whether the workstation or the hosted provider service prepares and deploys generations.";
+    };
+
     nodeSystems = mkOption {
       type = types.attrs;
       default = { };

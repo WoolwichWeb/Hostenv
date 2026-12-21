@@ -1,0 +1,108 @@
+cabal-version: 2.4
+name: hostenv-provider-service
+version: 0.1.0.0
+synopsis: Hostenv provider service (webhooks + admin UI)
+license: LicenseRef-OtherLicense
+build-type: Simple
+
+executable hostenv-provider-service
+  main-is: Main.hs
+  ghc-options: -threaded
+  hs-source-dirs: .
+  other-modules:
+    Hostenv.Provider.API
+    Hostenv.Provider.Command
+    Hostenv.Provider.Config
+    Hostenv.Provider.DB
+    Hostenv.Provider.Gitlab
+    Hostenv.Provider.Handoff
+    Hostenv.Provider.HandoffCredentials
+    Hostenv.Provider.HandoffReservation
+    Hostenv.Provider.HandoffSnapshot
+    Hostenv.Provider.Http
+    Hostenv.Provider.HostKeys
+    Hostenv.Provider.Migration
+    Hostenv.Provider.Migration.Checkout
+    Hostenv.Provider.Migration.DeploymentKey
+    Hostenv.Provider.Project
+    Hostenv.Provider.Publication
+    Hostenv.Provider.Queue
+    Hostenv.Provider.Repo
+    Hostenv.Provider.RepositoryCheck
+    Hostenv.Provider.RepositoryAccess
+    Hostenv.Provider.Server
+    Hostenv.Provider.Service
+    Hostenv.Provider.Fingerprint
+    Hostenv.Provider.Util
+    Hostenv.Provider.Webhook
+    Hostenv.Provider.WebhookHost
+    Hostenv.Provider.UI.Access
+    Hostenv.Provider.UI.Layout
+    Hostenv.Provider.UI.Dashboard
+    Hostenv.Provider.UI.Repository
+    Hostenv.Provider.UI.Permissions
+    Hostenv.Provider.UI.Helpers
+    Hostenv.Provider.UI.Handlers
+    Hostenv.Provider.UI.Router
+    Hostenv.Provider.UI.Views
+  default-language: Haskell2010
+  build-depends:
+    hostenv-provider-core,
+    hostenv-provider-operations,
+    base >=4.14 && <5,
+    aeson,
+    async,
+    bytestring,
+    containers,
+    cookie,
+    cryptonite,
+    directory,
+    filelock,
+    filepath,
+    hnix,
+    http-client,
+    http-client-tls,
+    http-types,
+    lucid,
+    memory,
+    network,
+    network-uri,
+    postgresql-libpq,
+    postgresql-simple,
+    process,
+    servant,
+    servant-server,
+    temporary,
+    text,
+    time,
+    tls,
+    transformers,
+    typed-process,
+    unix,
+    wai,
+    websockets,
+    wai-websockets,
+    warp
+
+test-suite hostenv-provider-service-tests
+  type: exitcode-stdio-1.0
+  main-is: Spec.hs
+  hs-source-dirs: test, .
+  other-modules:
+    Hostenv.Provider.Service
+    Hostenv.Provider.Fingerprint
+    Hostenv.Provider.Migration.DeploymentKey
+  default-language: Haskell2010
+  build-depends:
+    hostenv-provider-core,
+    hostenv-provider-operations,
+    base >=4.14 && <5,
+    aeson,
+    bytestring,
+    cryptonite,
+    directory,
+    filepath,
+    hnix,
+    memory,
+    text,
+    transformers

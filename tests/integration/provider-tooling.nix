@@ -90,6 +90,7 @@ let
     systems = [ system ];
     provider = {
       hostenvHostname = "hosting.test";
+      deployment.publisher = "service";
       secretsFile = "secrets/secrets.yaml";
     };
 
@@ -113,11 +114,11 @@ let
     };
   };
   perSystem = evaluation.config.allSystems.${system};
-  providerPackage = perSystem.packages.hostenv-provider;
+  providerPackage = perSystem.packages.provider-cli;
   tack = perSystem.packages.hostenv-provider-tack;
   tackEnv = lib.filter (entry: entry.name == "TACK_NIX_CONF_TOKENS") perSystem.devshells.default.env;
   defaultPackage = perSystem.packages.default;
-  providerApp = perSystem.apps.hostenv-provider;
+  providerApp = perSystem.apps.provider-cli;
   defaultApp = perSystem.apps.default;
   toolingDerivations = [
     providerPackage
@@ -128,6 +129,10 @@ let
     (drv: lib.isDerivation drv && builtins.seq drv.drvPath true)
     toolingDerivations;
 in
+assert lib.assertMsg (
+  keyProvider.deployment.publisher == "local"
+  && evaluation.config.provider.deployment.publisher == "service"
+) "The provider must deploy locally by default and honour its chosen publisher.";
 assert lib.assertMsg (
   keys.nodes.one.provider.deployPublicKeys == [ "restricted key" ]
   && keys.nodes.two.provider.deployPublicKeys == [ "new key" ]
@@ -142,6 +147,8 @@ assert lib.assertMsg (
   perSystem.provider.planPaths.plan == expectedPlan
   && defaultPackage.outPath == providerPackage.outPath
   && defaultApp.program == providerApp.program
+  && providerApp.program == "${providerPackage}/bin/hostenv"
+  && builtins.elem providerPackage perSystem.devshells.default.devshell.packages
   && builtins.elem tack providerPackage.runtimeInputs
   && builtins.elem tack perSystem.devshells.default.devshell.packages
   && toolingDerivationsEvaluate

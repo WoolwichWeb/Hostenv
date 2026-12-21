@@ -12,24 +12,24 @@ original request and the outcome of each attempt from PostgreSQL.
 
 ## Requests and progress
 
-The [CLI](../../packages/hostenv-provider/cli.hs) translates options in
+The [CLI](../../packages/provider/cli/cli.hs) translates options in
 `requestFor` and calls `runLocalWith`. The
-[worker](../../packages/hostenv-provider-service/Hostenv/Provider/Publication.hs)
+[worker](../../packages/provider/service/Hostenv/Provider/Publication.hs)
 previews changes with `proposal`. It passes the authorised targets to
 `apply` or `applyGeneration`. Both deployment routes reach
-[`runDeploy`](../../packages/hostenv-provider-core/Hostenv/Provider/Operation.hs)
-with a [typed request](../../packages/hostenv-provider-core/Hostenv/Provider/Request.hs)
+[`runDeploy`](../../packages/provider/operations/Hostenv/Provider/Operation.hs)
+with a [typed request](../../packages/provider/operations/Hostenv/Provider/Request.hs)
 and separate access credentials.
 
-The [library tests](../../packages/hostenv-provider-core/test/Spec.hs)
-and [generation tests](../../packages/hostenv-provider/test/test-generations.sh)
+The [library tests](../../packages/provider/operations/test/Spec.hs)
+and [generation tests](../../packages/provider/cli/test/test-generations.sh)
 used Git repositories and isolated Nix stores. The fixtures simulated
 SSH, deploy-rs, DNS and application responses. The
 [queue tests](../../tests/README.md#deployment-access)
 ran the service with PostgreSQL, Git over HTTPS and a simulated GitLab
 server.
 
-The [packaged service tests](../../tests/unit/hostenv-provider-service.nix)
+The [packaged service tests](../../packages/provider/service/test/default.nix)
 traced the processes the web service and worker started. The trace
 included key setup, registration, project updates, provider pushes,
 failed deployments and retries. Chromium exercised the deployment
@@ -84,7 +84,7 @@ simulated activation. PostgreSQL triggers also refused
 A failed inspection on retry left the request intact and did not change
 services. Once inspection succeeded the worker completed the request.
 
-The [migration tests](../../packages/hostenv-provider/test/default.nix)
+The [migration tests](../../packages/provider/cli/test/default.nix)
 recorded the order of events on the destination. Hostenv checked the
 restored snapshot after activation and before accepting the migration.
 When a migration record named a missing destination account, deployment

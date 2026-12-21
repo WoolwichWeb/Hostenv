@@ -33,7 +33,7 @@ rules must also hold when a failed request is retried against a newer plan.
 
 Extract the deployment operations into `hostenv-provider-core`, a library
 in the [Cabal project](../../cabal.project). The `hostenv-provider-cli`
-package builds the `hostenv-provider` command. The `hostenv-provider-service`
+package builds the `hostenv` command. The `hostenv-provider-service`
 package builds the executable used by the web service and its worker.
 Both executables declare a direct Cabal dependency on the library.
 Calling it directly lets the service run every provider operation
@@ -180,12 +180,12 @@ decisions. Check each route against the expected result.
   push, project update, failed deployment and retry through the service
   with the provider CLI absent from its search path. Trace the commands
   it starts, including Nix applications. No route invokes
-  `hostenv-provider` or parses its output. Verify the changes to the
+  `hostenv` or parses its output. Verify the changes to the
   accepted plan and servers for each request.
 
-Run the [CLI tests](../../packages/hostenv-provider/test/default.nix) and
-[service tests](../../tests/unit/hostenv-provider-service.nix) alongside
-the library tests. Exercise the [production package](../../packages/hostenv-provider-service/package.nix)
+Run the [CLI tests](../../packages/provider/cli/test/default.nix) and
+[service tests](../../packages/provider/service/test/default.nix) alongside
+the library tests. Exercise the [production package](../../packages/provider/service/package.nix)
 used by the [service units](../../modules/features/hostenv-provider-service.nix)
 and check the [package override](../../tests/integration/flake-api.nix).
 Include the call paths for 1a.01 and the observed results for each
@@ -205,12 +205,12 @@ hosted service. With the proposed CLI, an operator can deploy from
 the directory containing the provider's `flake.nix`.
 
 ```sh
-hostenv-provider deploy
+hostenv deploy
 ```
 
-These examples assume `hostenv-provider` is on the command search
-path. The equivalent command using the provider flake is
-`nix run .#hostenv-provider -- deploy`.
+These examples use `hostenv` from the provider's development shell.
+The equivalent command using the provider flake is
+`nix run .#provider-cli -- deploy`.
 
 Hostenv prepares and validates the plan as part of deployment. It saves
 the plan together with the exact configuration and dependency versions
@@ -224,13 +224,13 @@ to review before deploying.
 
 | Task | Proposed command | Result |
 | --- | --- | --- |
-| See what would change | `hostenv-provider deploy --dry-run` | Show the proposed changes and targets. Leave the selected plan, reservations, repository and servers untouched. |
-| Prepare a generation for review | `hostenv-provider deploy --prepare-only` | Save the complete plan and its inputs. Show the proposed changes and the generation identifier. |
-| Deploy a saved generation to one server | `hostenv-provider deploy --generation ID --node node-a` | Use the identifier from preparation or `status` and a server name from the saved plan. |
-| Update project revisions | `hostenv-provider update` | Check all project updates and save the accepted revisions without deploying them. |
-| Preview one project update | `hostenv-provider update --dry-run acme__website` | Show the proposed revisions and effects for the named project. Use its input name from the provider configuration. Omit `--dry-run` to save the update. |
-| Check progress | `hostenv-provider status` | Show the publisher, prepared and selected generations and installed profiles. For hosted deployments, include pending requests and previous results. |
-| Open a temporary local interface | `hostenv-provider serve` | Start `hostenv-provider-service` in local mode and print how to open the private session. |
+| See what would change | `hostenv deploy --dry-run` | Show the proposed changes and targets. Leave the selected plan, reservations, repository and servers untouched. |
+| Prepare a generation for review | `hostenv deploy --prepare-only` | Save the complete plan and its inputs. Show the proposed changes and the generation identifier. |
+| Deploy a saved generation to one server | `hostenv deploy --generation ID --node node-a` | Use the identifier from preparation or `status` and a server name from the saved plan. |
+| Update project revisions | `hostenv update` | Check all project updates and save the accepted revisions without deploying them. |
+| Preview one project update | `hostenv update --dry-run acme__website` | Show the proposed revisions and effects for the named project. Use its input name from the provider configuration. Omit `--dry-run` to save the update. |
+| Check progress | `hostenv status` | Show the publisher, prepared and selected generations and installed profiles. For hosted deployments, include pending requests and previous results. |
+| Open a temporary local interface | `hostenv serve` | Start `hostenv-provider-service` in local mode and print how to open the private session. |
 
 A normal deployment keeps locked revisions. Hostenv resolves newly
 declared inputs and shows any changes needed to their locks. Refreshing
@@ -242,9 +242,9 @@ covers partial project updates, publication and recovery.
 ### Choose what to deploy
 
 By default a provider deployment covers all its servers. To deploy just
-one, use `hostenv-provider deploy --node=node-a`, replacing `node-a` with
+one, use `hostenv deploy --node=node-a`, replacing `node-a` with
 a name from `provider.nodeSystems`. To deploy an existing application
-profile, use `hostenv-provider deploy --environment site-test`, replacing
+profile, use `hostenv deploy --environment site-test`, replacing
 `site-test` with the profile name shown by `status`. Add
 `--expected-node node-a` to stop if the profile is assigned elsewhere.
 
@@ -261,7 +261,7 @@ for the whole provider. Run this command from the directory containing
 the provider's `flake.nix`.
 
 ```sh
-hostenv-provider deploy --prepare-only
+hostenv deploy --prepare-only
 ```
 
 Hostenv prints the generation identifier and shows which environments
@@ -273,7 +273,7 @@ with the printed identifier and `node-a` with the server's name in
 the saved plan.
 
 ```sh
-hostenv-provider deploy --generation ID --node node-a
+hostenv deploy --generation ID --node node-a
 ```
 
 Before publishing the generation, Hostenv checks that the
@@ -341,7 +341,7 @@ After an interruption they can repeat the command. The library checks
 the servers and [migration evidence](provider-plan-generations.md#keeping-track-of-deployments)
 before repeating work.
 
-For an operator who prefers a browser, `hostenv-provider serve` starts
+For an operator who prefers a browser, `hostenv serve` starts
 the packaged `hostenv-provider-service` executable in local mode for
 the chosen provider. It uses the same checkout lock, generations and
 deployment access as the CLI. It starts no hosted worker, registers
@@ -405,9 +405,9 @@ to show changes made by other operators while a page is open.
 
 The [stage 2a library](provider-core-api.md) combines decisions such as
 whether a move needs two servers with operations such as reading the
-plan and connecting to those servers. Its [Cabal dependencies](../../packages/hostenv-provider-core/hostenv-provider-core.cabal)
-include native process and file handling even for a caller that imports
-only the type definitions.
+plan and connecting to those servers. In that layout a caller that imports only
+the type definitions also needs the [native dependencies](../../packages/provider/operations/hostenv-provider-operations.cabal)
+for process and file handling.
 
 Stage 3 separates that code into two libraries so the web application
 can use the same Haskell types and calculations as the CLI and service.
