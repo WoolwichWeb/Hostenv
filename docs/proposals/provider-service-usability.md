@@ -35,9 +35,28 @@ comparison.
 | **Servers** | Which servers list Hostenv’s deployment key in the latest settings and which accept connections now. | Review a changed identity, compare fingerprints or set up deployment access. |
 | **Repository access** | GitLab accounts and the repositories each project and the provider can read. | Review or remove a permission, inspect dependencies or deliberately review all repositories. |
 
-Projects is the landing page. Keep the provider branch comparison, latest
-commit and **Check for updates** on Projects and Servers even if the
-server configuration check fails. Lead with **Server configuration**.
+Projects is the landing page. Under **Server configuration**, show the
+GitLab project and branch first. Offer **Check configuration** on both
+Projects and Servers. Keep the result and any risk to existing access
+visible on both pages. On Projects, link to **View server details**.
+On Servers, offer **View individual server results**. For each server,
+show whether the latest settings authorise Hostenv’s SSH deployment key
+and whether Hostenv can sign in now.
+
+Say when the check is complete and whether it needs any further action.
+If Hostenv reads the branch but cannot check the key, say which part
+succeeded and keep the problem visible. After a timeout, explain what
+remains unknown and why **Check configuration again** gives Hostenv more
+time. Keep commit counts, revisions, historical results and diagnostic
+output under **Check details**.
+
+On **Deployments**, compare the last successful server deployment from
+this branch with the revision Hostenv checked. Say if there is no record
+of a successful deployment. Before offering **Enable automatic deployments**
+or **Refresh provider webhook**, name the branch and repository. Explain
+that outstanding changes can deploy to all servers immediately and offer
+a way to inspect the configuration without changing the setting.
+
 Keep links to individual reviews beside the affected task. These layouts
 replace the placement of detailed controls on Projects in the
 [setup](provider-service-setup.md) and [repository access](provider-service-repository-access.md)
@@ -143,10 +162,12 @@ visit and a return after a decision.
 | UX.05 | Repeat with waiting work and with an empty queue. | Before approval, tell whether a deployment could resume. Distinguish successful access from a completed deployment. |
 | UX.06 | Use the keyboard, a 320-pixel viewport and a desktop viewport without colour. Reload after completion. | Reach every decision, read identifiers and return without losing the confirmed state or submitting twice. |
 | UX.07 | Start at the changed server key while trying to resolve a blocked configuration check. | Reach the repository review without comparing or approving a key. Cancelling leaves both issues open. Approving the settings alone leaves the saved key untouched. |
-| UX.08 | Visit all four destinations with a blocked check and several unverified servers. | Projects shows the issues, project table and compact branch comparison in that order. Servers distinguishes the configuration from current sign-in. No comparison form, command or publication action opens automatically. Deployments shows the queue before optional settings. Repository access groups permissions by who uses them. |
+| UX.08 | Visit all four destinations with a blocked check and several unverified servers. | Projects shows the issues, project table and server configuration summary in that order. Servers distinguishes the configuration from current sign-in. No comparison form, command or publication action opens automatically. Deployments shows the queue before optional settings. Repository access groups permissions by who uses them. |
 | UX.09 | Open a changed key directly, then use Back, reload the review and return to Servers. | Only the named server's review is visible. The address and both fingerprints are readable. No other server opens and no key changes. A change of destination invalidates the old comparison. |
 | UX.10 | Review one permission, then deliberately open a full review from Repository access. | Only the full review offers bulk selection. The individual decision offers no path that changes the scope in place. A successful check confirms which repository Hostenv can read and for whom. Any unrelated problem is explicitly separate. |
-| UX.11 | Inspect deployment settings, then cancel. Inspect the provider revision and individual project inputs. | The administrator can reach details on request. No webhook, retry or deployment starts during inspection. A review of automatic deployments names the branch, the possible effect on outstanding changes and a way back. |
+| UX.11 | Inspect deployment settings, then cancel. Inspect the provider revision and individual project inputs. | Identify the branch and explain that enabling or refreshing automatic deployments can deploy outstanding changes to all servers immediately. Return to the configuration without changing the webhook, retrying or deploying. |
+| UX.12 | After a push to GitLab, check the server configuration from Projects and find the individual results. | Identify the branch and whether Hostenv has seen the change. Find each server’s result without repeating the check. Recognise when the check is complete without trying to fetch changes or enable automatic deployments. |
+| UX.13 | Return to Servers after an automatic check times out. Repeat the check successfully. | Explain what remains unknown, why a manual check helps and whether it deploys changes. Recognise when to stop. Distinguish the settings on GitLab, current sign-in and the last recorded deployment without opening technical details. |
 
 Ask an administrator unfamiliar with Hostenv to think aloud without a
 tour or prompts identifying controls. Ask what they expect before acting,

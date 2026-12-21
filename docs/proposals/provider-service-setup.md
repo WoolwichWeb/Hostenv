@@ -79,13 +79,13 @@ for manual repairs. Show only actions available in the installed version.
 
 ### Stage 1c. Repository status
 
-Add [Check for updates](#check-for-provider-updates) to **Projects** and
-the access page. Show the branch, the last successful check, how the
-service's copy compares with GitLab and whether automatic deployments
-are enabled. When an administrator pushes a change to the provider
-configuration, show which servers list Hostenv's public SSH key in
-that revision. Report separately whether Hostenv can sign in to each
-server.
+Add [Check configuration](#check-for-provider-updates) to **Projects** and
+**Servers**. Show the branch. Under **Check details**, show the last
+successful check, how the service's copy compares with GitLab and
+whether automatic deployments are enabled. When an administrator pushes
+a change to the provider configuration, show which servers list Hostenv's
+public SSH key in that revision. Report separately whether Hostenv can
+sign in to each server.
 
 The check works with or without a webhook. It leaves the working copy,
 deployment records, queue and GitLab settings unchanged. The
@@ -110,7 +110,7 @@ to show what is ready to apply. The administrator can review and deploy
 changes from GitLab. Hostenv registers the webhook during connection
 and resumes eligible work once the service has access and the provider
 has chosen it to run deployments. Until then, the existing option to
-enable automatic deployments remains on **Projects**.
+enable automatic deployments remains on **Deployments**.
 
 ## Connect the provider repository
 
@@ -143,7 +143,7 @@ Hostenv checks the branch again after registration to catch any
 changes made during setup. An unchanged branch leaves the servers
 alone. Administrators who want to choose when to deploy can select
 **Connect without automatic deployments**. This skips registration
-and offers [Check for updates](#check-for-provider-updates). Each
+and offers [Check configuration](#check-for-provider-updates). Each
 project's own notifications still control updates for that project.
 Upgrading an existing service preserves these choices.
 
@@ -429,7 +429,7 @@ A successful sign-in can precede the Git push that preserves the key for
 future deployments. Check the latest provider configuration when access
 changes. If the proposed plan omits the generated key, explain which
 servers could lose access on the next deployment. If GitLab is unavailable,
-say when the branch was last checked and offer **Check for updates**.
+say when the branch was last checked and offer **Check configuration**.
 Keep any unresolved registration or publication error visible.
 
 ### Resume each deployment when its servers are ready
@@ -461,7 +461,7 @@ nothing waiting, a successful check simply updates the page.
 As results arrive, update the page without losing keyboard focus,
 collapsing a row under review or clearing a pasted fingerprint. Once all
 required connections work, show **Deployment access verified** and a
-link to **Projects**. There, **Deployment status** should distinguish
+link to **Deployments**. There, **Deployment status** should distinguish
 waiting, queued, running, failed and successful deployments and identify
 the affected revision. For each server blocking a deployment, link
 directly to the relevant check or key review from **Projects**.
@@ -470,24 +470,35 @@ directly to the relevant check or key review from **Projects**.
 
 After setup, an operator may change the configuration on a workstation
 and push it to GitLab while notifications are unavailable. The service's
-copy can then be several commits behind. Give the operator the same
-**Provider repository** controls on **Projects** and on the deployment
-access page. The operator can then check a fix without signing in
+copy can then be several commits behind. Offer **Check configuration**
+under **Server configuration** on both **Projects** and **Servers**.
+Keep the result on Projects brief and link to Servers for individual
+server checks. The operator can then check a fix without signing in
 to the server or editing the service's working copy by hand.
 
 For example, a provider that manages deployments manually might see this
 after a check.
 
-> **Provider repository**
+> **Server configuration**
 >
-> **example/hosting** · Branch **main** · Checked a minute ago
+> **example/hosting** · Branch **main**
 >
-> GitLab has two newer commits. Automatic deployments are off.
+> **Server configuration checked.**
 >
-> **Review changes** · **Check for updates** · **Enable automatic deployments**
+> The latest settings on GitLab authorise Hostenv’s SSH deployment key for both servers.
+>
+> No further action is needed for this check.
+>
+> **Check configuration** · **View server details**
+>
+> ▸ Check details
 
-Show a short description of the most recent change. The operator can
-expand it to compare the revision on GitLab with Hostenv's working
+Under **Check details**, describe the latest change and show how many
+commits separate GitLab and Hostenv's working copy. On **Deployments**,
+show whether the last successful server deployment from this branch
+used the revision Hostenv checked. Say if there is no record of one.
+
+In stage 5, compare the revision on GitLab with Hostenv's working
 copy, the selected [generation](provider-plan-generations.md) and the
 last confirmed deployment on each affected server.
 For example, after updating the working copy, the page might say
@@ -495,17 +506,18 @@ For example, after updating the working copy, the page might say
 
 ### Check, review and apply changes
 
-1. **Check for updates** fetches the configured branch and compares it
+1. **Check configuration** fetches the configured branch and compares it
    with Hostenv's copy. Report the last successful check, whether the
    copy is current and any work already queued. Reading the branch
    leaves the working copy, selected generation, webhook and deployment
    queue unchanged.
 
-   Show the branch comparison as soon as it succeeds. During setup,
+   Report a successful branch read even if the key check fails. Keep
+   the branch comparison under **Check details**. During setup,
    evaluate the fetched configuration in a separate directory to see
    which servers list Hostenv's public SSH key as authorised. If a required
    repository is unavailable, keep the comparison visible and offer
-   [Review repository access](provider-service-repository-access.md#check-for-updates).
+   [Review repository access](provider-service-repository-access.md#check-configuration).
    As soon as Hostenv confirms the key is present for a server, clear
    the failed preview and the instructions to add it for that server.
    Apply the same rule when Hostenv checks the branch automatically.
@@ -562,13 +574,13 @@ deployment and cause it to pause.
 | Situation | What the operator sees |
 | --- | --- |
 | The branch selects local deployment | Show the revision that paused deployments, any active operation and requests waiting for hosted deployment. |
-| Automatic deployments enabled with the service selected | Show the latest notification and deployment status. Keep **Check for updates** available if a push appears to have been missed. |
-| Automatic deployments off | Give **Check for updates** priority. Offer **Enable automatic deployments** separately, with the same explanation of scope as on first connection. |
+| Automatic deployments enabled with the service selected | Show the latest notification and deployment status. Keep **Check configuration** available if a push appears to have been missed. |
+| Automatic deployments off | Give **Check configuration** priority. Offer **Enable automatic deployments** separately, with the same explanation of scope as on first connection. |
 | Registration failed or GitLab could not confirm it | Keep manual checks available whenever repository access works. Show **Retry GitLab setup** and explain what failed. |
 | A deployment is queued or running | Show its progress and link to the affected revision. A second request for the same work follows the existing deployment. |
 | Access is missing or the service is moving | Explain the hold and link to the outstanding task. Allow inspection while keeping any conflicting changes paused. |
 
-Keep **Check for updates** available even when the last check found
+Keep **Check configuration** available even when the last check found
 no changes. A saved webhook address alone cannot confirm delivery. If
 the check finds an outstanding change, let the operator review and deploy
 it without recreating the webhook. Before enabling or repairing automatic
@@ -677,10 +689,11 @@ Keep a deployment waiting so that a change to the queue is observable.
 | 1c.06 | Keep inspection read-only. | — | Isolate the check from publication and queue changes. |
 
 - **1c.01** Compare an unchanged branch, a newer remote commit, a local
-  commit missing from GitLab and divergent histories. Both pages show
-  the correct relationship, branch, compared revisions, last successful
-  check and automatic deployment setting. With automatic deployments
-  off, checking for updates is the primary repository action.
+  commit missing from GitLab and divergent histories. Both pages name
+  the branch. **Check details** shows the correct relationship, compared
+  revisions, last successful check and automatic deployment setting.
+  With automatic deployments off, **Check configuration** is the primary
+  repository action.
 - **1c.02** Push a correction for one of two servers while SSH still
   refuses sign-in. Checking either page removes the obsolete advice for
   that server on both pages without requiring a review. The second server

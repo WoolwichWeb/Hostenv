@@ -80,7 +80,7 @@ data Problem = ConfigurationFailed Comparison Text | PermissionRequired Comparis
 data Result = Unchecked | Historical Comparison | Latest Comparison
 
 data RepositoryStatus = RepositoryStatus
-  { checkout :: Maybe Text, automatic :: Bool, result :: Result, problem :: Maybe Problem
+  { checkout :: Maybe Inputs, automatic :: Bool, result :: Result, problem :: Maybe Problem
   , lastCheckForInputs :: Maybe UTCTime, retryAt :: Maybe Text }
 
 keyConnection :: ServerKey -> Connection
@@ -147,11 +147,11 @@ repositoryStatus cfg identity = do
               lastCheck = case saved of
                 Just success | Right success.inputs == now -> Just success.checked
                 _ -> Nothing
-          in RepositoryStatus (either (const Nothing) (Just . (.working)) now) automatic result problem lastCheck retry
+          in RepositoryStatus (either (const Nothing) Just now) automatic result problem lastCheck retry
     pure $ case rows of
       [(success, failure, old, retry)] -> case (traverse decode success, traverse decode failure) of
         (Right saved, Right problem) -> showStatus saved problem old retry
-        _ -> RepositoryStatus Nothing automatic Unchecked (Just (LocalFailure "Could not read the saved comparison. Check for updates again.")) Nothing Nothing
+        _ -> RepositoryStatus Nothing automatic Unchecked (Just (LocalFailure "Could not read the saved comparison. Check the configuration again.")) Nothing Nothing
       _ -> showStatus Nothing Nothing False Nothing
 
 data CheckMode = Manual | Worker
@@ -206,7 +206,7 @@ advisory stage fallback action = do
     Left err -> do
       void $ tryIOError $ TIO.hPutStrLn stderr $
         "Could not " <> stage <> " the automatic repository check. " <> serviceFailure err
-          <> " Select Check for updates to refresh the comparison."
+          <> " Select Check configuration to refresh the comparison."
       pure fallback
 
 checkForUpdates :: AppConfig -> CheckMode -> IO (Either Text CheckedBranch)
@@ -257,7 +257,7 @@ branchFailure cfg problem = case problem of
   ConfigurationFailed _ why -> why
   PermissionRequired _ _ why -> why
   RetryConfiguration _ why -> why
-  CheckTimedOut _ -> "The repository check timed out. Check for updates again."
+  CheckTimedOut _ -> "The repository check timed out. Check the configuration again."
   InputsChanged -> "The working copy changed. Check the branch again."
 
 -- A retry has no deployment fetch to reuse. Bound the lookup and fetch
@@ -385,7 +385,7 @@ fetchBranch cfg directory source = do
   withExceptT (FetchFailed tip) $ do
     void $ git cfg directory ["fetch","--no-tags","--",source,ref]
     actual <- git cfg directory ["rev-parse","--verify","FETCH_HEAD^{commit}"]
-    unless (actual == tip) $ throwE "The branch moved during the check. Check for updates again."
+    unless (actual == tip) $ throwE "The branch moved during the check. Check the configuration again."
   pure (tip, observed)
 
 compareBranch :: AppConfig -> CheckMode -> Inputs -> FilePath -> (Text, UTCTime) -> ExceptT Problem IO Comparison

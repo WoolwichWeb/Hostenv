@@ -13,6 +13,7 @@ import Data.Maybe (isJust, isNothing)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Database.PostgreSQL.Simple (FromRow, query, query_)
+import Database.PostgreSQL.Simple.Types (Only(..), (:.)(..))
 import GHC.Generics (Generic)
 import Lucid
 import Lucid.Base (makeAttribute)
@@ -45,7 +46,7 @@ data Deployment = Deployment
 instance FromRow Deployment
 
 data Queue = Queue
-  { fleet :: [Deployment], projects :: [Deployment]
+  { fleet :: [Deployment], lastDeployed :: Maybe Text, projects :: [Deployment]
   , notices :: [(Int64, Int64, Text)], moves :: [(Int64, Int64, Text, Text)] }
 
 loadQueue :: AppConfig -> IO Queue
@@ -54,14 +55,19 @@ loadQueue cfg = withDb cfg $ \conn -> do
   -- Source failures wait indefinitely. A scope (including the empty scope
   -- for a joint review) identifies a permission request. Other source
   -- failures need a corrected pin. A retry clears the hold.
-  fleet <- query conn
+  branch <- query conn
     "SELECT status, COALESCE(attempted_commit, deployed_commit, seen_commit), details, \
     \(waiting_for_cleanup OR COALESCE(retry_at > now(), false)), \
     \CASE WHEN retry_at='infinity' THEN access_scope END, \
     \COALESCE(retry_at='infinity' AND access_scope IS NULL, false), \
-    \CASE WHEN isfinite(retry_at) THEN to_char(retry_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS UTC') END \
-    \FROM provider_branch_deployment WHERE (provider_url, provider_branch) = (?, ?) AND status <> ''"
+    \CASE WHEN isfinite(retry_at) THEN to_char(retry_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS UTC') END, deployed_commit \
+    \FROM provider_branch_deployment WHERE (provider_url, provider_branch) = (?, ?)"
     (repo.url, repo.branch)
+  -- The worker can clear a temporary error while retaining the last deployment.
+  let fleet = [job | job :. _ <- branch, not (T.null job.status)]
+      deployed = case branch of
+        [_ :. Only revision] -> revision
+        _ -> Nothing
   -- A later push can share the active event ID. Show it as queued until
   -- the worker starts its generation. A failure already describes its job.
   projects <- query_ conn
@@ -83,7 +89,7 @@ loadQueue cfg = withDb cfg $ \conn -> do
   moves <- query_ conn
     "SELECT e.id, e.generation, p.org || '/' || p.project, e.cancelled_destination FROM webhook_events e \
     \JOIN projects p ON p.id = e.project_id WHERE e.generation = e.move_review_generation AND e.cancelled_destination IS NOT NULL"
-  pure (Queue fleet (map separateOutput projects) notices moves)
+  pure (Queue fleet deployed (map separateOutput projects) notices moves)
   where
     -- A scheduled retry can include the original command output after
     -- its summary. Keep that output in the deployment details.
@@ -297,8 +303,18 @@ deploymentPanel cfg open progress publication webhookUpdates repository queue = 
   section_ [class_ "panel", id_ "deployment-status"] $ do
     h2_ "Deployment status"
     forM_ publication (p_ . toHtml)
-    when (null jobs && isNothing publication && null queue.moves && null queue.notices) $
-      p_ "No deployment result has been recorded yet."
+    -- A successful sign-in or a matching checkout cannot confirm deployment.
+    case repository.result of
+      Latest comparison -> do
+        p_ [class_ "note"] $ toHtml cfg.appRepository.projectPath >> " · Branch " >> toHtml comparison.inputs.branch
+        p_ $ case queue.lastDeployed of
+          Nothing -> "Hostenv has no record of a successful server deployment from this branch."
+          Just revision | revision == comparison.remote ->
+            "The last successful server deployment used the revision Hostenv checked on GitLab."
+          Just _ -> "The last successful server deployment used a different revision from the one Hostenv checked on GitLab."
+        link cfg "/host-keys#repository" "View server configuration"
+      _ -> when (null jobs && isNothing publication && null queue.moves && null queue.notices) $
+        p_ "No deployment result has been recorded yet."
     forM_ jobs $ \d -> div_ [class_ "row"] $ div_ $ do
       deploymentStatus d
       when open $ forM_ d.scheduled $ \date ->
@@ -385,14 +401,20 @@ deploymentReview cfg csrf open repository queue decision =
         AutomaticDeployments -> do
           let repo = cfg.appRepository
           p_ $ do
-            "A GitLab webhook tells Hostenv when someone pushes to "
+            "Each push to "
             strong_ (toHtml repo.branch)
             " in "
             strong_ (toHtml repo.projectPath)
+            " can start a deployment to all servers."
+          p_ [class_ "inset"] $ strong_ $ if repository.automatic
+            then "If you refresh the webhook, Hostenv can deploy outstanding changes to all servers immediately."
+            else "If you enable automatic deployments, Hostenv can deploy outstanding changes to all servers immediately."
+          p_ $ do
+            "If you only want to inspect the settings, "
+            link cfg "/host-keys#repository" "view the server configuration"
             "."
-          p_ [class_ "inset"] $ strong_ "Setting up or refreshing the webhook checks this branch immediately. Outstanding changes can deploy to all servers."
           submit "setup-provider-webhook" mempty $
-            if repository.automatic then "Refresh provider webhook" else "Set up provider webhook"
+            if repository.automatic then "Refresh provider webhook" else "Enable automatic deployments"
         RetryDeployment -> do
           let fleet = filter (.retry) queue.fleet
               affected = if null fleet then filter (.retry) queue.projects else fleet

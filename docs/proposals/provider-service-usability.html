@@ -64,6 +64,20 @@ details p{margin-top:.6rem}
 .narrow{max-width:42rem;margin:auto}
 .narrow .panel{padding:1.45rem}
 .actions{gap:1.4rem;margin-top:1.3rem}
+.configuration .actions{gap:.5rem 1.1rem;margin-top:.85rem}
+.configuration .actions .note{flex-basis:100%}
+.configuration .link{padding:.15rem 0}
+.configuration .result{margin-top:.85rem}
+.configuration .result:empty{display:none}
+.configuration details{margin-top:.55rem}
+.configuration summary{font-size:.9rem;font-weight:500}
+.configuration .timeout{color:#8a4009}
+@media(min-width:726px){
+.configuration.overview{display:grid;grid-template-columns:minmax(0,1fr) auto;column-gap:1rem}
+.configuration.overview>:not(.actions){grid-column:1}
+.configuration.overview .actions{grid-area:1 / 2 / 4;margin:0;max-width:16rem;align-content:center}
+.configuration.overview>details{grid-column:1/-1}
+}
 dl{margin:1.3rem 0}
 dl div{display:grid;grid-template-columns:9rem 1fr;padding:.7rem 0;border-top:1px solid var(--line);gap:1rem}
 dl div:last-child{border-bottom:1px solid var(--line)}
@@ -98,6 +112,8 @@ dl div{grid-template-columns:1fr;gap:.25rem}
 <option value="check">Only the check is blocked</option>
 <option value="ready">Approval may start a deployment</option>
 <option value="account">One account affects three projects</option>
+<option value="push">After a push to GitLab</option>
+<option value="timeout">Automatic check timed out</option>
 <option value="retry">GitLab is temporarily unavailable</option>
 <option value="move">Stalled move and changed key</option>
 <option value="clear">No outstanding issues</option>
@@ -110,10 +126,10 @@ dl div{grid-template-columns:1fr;gap:.25rem}
 <script>
 const get=id=>document.getElementById(id), picker=get('case'), main=get('view')
 const menu={projects:'Projects',deployments:'Deployments',servers:'Servers',access:'Repository access'}
-const sub={key:'servers',review:'access',account:'access',finished:'servers',move:'deployments',cafe:'access',reconnected:'access',allowed:'access'}
+const sub={key:'servers',review:'access',account:'access',finished:'servers',move:'deployments',automatic:'deployments',cafe:'access',reconnected:'access',allowed:'access'}
 let state
 function initial(mode){
-  return {mode,need:['two','check','ready'].includes(mode),key:['two','move'].includes(mode),
+  return {mode,need:['two','check','ready'].includes(mode),key:['two','move'].includes(mode),automatic:mode==='timeout',
     waiting:mode==='ready',account:mode==='account',cafe:!['two','check','ready'].includes(mode),retry:mode==='retry',move:mode==='move'}
 }
 function save(){
@@ -121,7 +137,7 @@ function save(){
 }
 function reset(){
   previous='projects';state=initial(picker.value)
-  save();history.replaceState(null,'','#projects');render()
+  save();history.replaceState(null,'',state.mode==='timeout'?'#servers':'#projects');render()
 }
 picker.onchange=reset;get('reset').onclick=reset
 try{const x=JSON.parse(sessionStorage.getItem('hostenvDemo'));if(x&&[...picker.options].some(o=>o.value===x.mode))state=x}catch{}
@@ -147,11 +163,43 @@ function attention(){
   const issues=[state.move&&moveRow(),state.key&&keyRow(),state.need&&checkRow(),state.account&&accountRow()].filter(Boolean)
   return issues.length?panel(issues.length===1?'One issue needs your attention':issues.length+' issues need your attention',issues.join(''),'warning'):''
 }
-const latest=()=>state.retry?'Last comparison at 14:05 · GitLab had one newer commit on main (a1b2c3d).':state.mode==='clear'?'Hostenv and GitLab have the same commit on main (a1b2c3d).':'GitLab has one newer commit on main (a1b2c3d).'
-const checked='All 20 servers list Hostenv’s deployment key in the latest settings.'
-function comparison(){
-  const detail=state.retry?'GitLab is unavailable. Hostenv will try again at 14:32. You don’t need to do anything.':state.need?'':checked
-  return '<section class="panel split"><div><h2>Server configuration</h2>'+(detail?'<p>'+detail+'</p>':'')+'<p class="note">example/hosting · '+latest()+'</p></div><div style="flex:0 1 auto">'+(state.retry?'': '<button class="link" data-do="refresh">Check for updates</button>')+'</div><p class="note" id="checkNote" hidden style="flex-basis:100%"></p></section>'
+const twoServers=()=>['push','timeout'].includes(state.mode)
+const checked=()=>'The latest settings on GitLab authorise Hostenv’s SSH deployment key for '+(twoServers()?'both servers.':'all 20 servers.')
+const automation=()=>state.automatic?'Automatic deployments are enabled.':'Automatic deployments are off.'
+function comparison(overview=false){
+  const timedOut=state.mode==='timeout'&&!state.refreshed
+  const first=state.mode==='push'&&!state.refreshed
+  const current=state.mode==='clear'
+  const remote=current?'ef034b78':'a1b2c3d4'
+  const relationship=current?'Hostenv’s copy is up to date.':'GitLab is one commit ahead of Hostenv.'
+  let result='',hint='',revision=''
+  if(timedOut){
+    result='<p class="timeout"><strong>The automatic check took too long.</strong></p><p>Hostenv couldn’t tell whether the settings on GitLab include its SSH deployment key.</p>'
+    hint='Checking manually gives Hostenv more time.'
+    revision='<p>GitLab commit Hostenv tried to check · '+remote+'</p>'
+  }else if(first){
+    result='<p>Check whether the settings on GitLab include the SSH key Hostenv uses to sign in to your servers.</p>'
+  }else if(state.retry){
+    result='<p>The repository service is temporarily unavailable.</p><p>Hostenv will retry at 14:32.</p>'
+    revision='<p>Historical result. Last successful check · 14:05</p><p>GitLab commit · '+remote+'</p>'
+  }else{
+    if(state.need){
+      result='<p>Hostenv read the latest change on GitLab.</p>'
+    }else{
+      result='<p><strong>Server configuration checked.</strong></p><p>'+checked()+'</p><p>No further action is needed for this check.</p>'
+      if(!overview){
+        const rows=Array.from({length:twoServers()?2:20},(_,i)=>'<li>web-'+String(i+1).padStart(2,'0')+' · Key configured · '+(i===6&&state.key?'Review the changed key before reconnecting.':'SSH sign-in successful.')+'</li>')
+        result+='<details><summary>View individual server results</summary><ul>'+rows.join('')+'</ul></details>'
+      }
+    }
+    revision='<p>'+relationship+'</p><p>Latest change · Update deployment keys</p><p>GitLab commit · '+remote+'</p>'
+  }
+  const action=timedOut?button('refresh','Check configuration again'):'<button class="link" data-do="refresh">Check configuration</button>'
+  return '<section class="panel configuration'+(overview?' overview':'')+'"><h2>Server configuration</h2>'+
+    '<p class="note">example/hosting · Branch main</p><div class="result">'+result+'</div>'+
+    '<div class="actions">'+action+(hint?'<span class="note">'+hint+'</span>':'')+(overview?link('servers','View server details'):'')+'</div>'+
+    '<details id="check-details"><summary>Check details</summary>'+revision+
+    '<p>Hostenv’s working copy · ef034b78</p><p>'+automation()+'</p><p>Hostenv checks the settings in a temporary copy. See '+link('deployments','Deployments')+' for deployment results.</p></details></section>'
 }
 function inventory(){
   const items=state.mode==='account'?['cafe','studio','library']:['cafe','studio']
@@ -162,14 +210,30 @@ function inventory(){
     return '<tr><th scope="row">example/'+name+'</th><td data-label="Hostenv read access">'+access+'</td><td data-label="Automatic updates">'+updates+'</td></tr>'
   }).join('')+'</tbody></table></div>'
 }
-function projects(){return heading('Projects')+attention()+inventory()+comparison()}
+function projects(){return heading('Projects')+attention()+inventory()+comparison(true)}
 function deployment(){
   const pending=state.move?moveRow()+keyRow():state.account?accountRow():state.key?keyRow():state.waiting?checkRow():''
   const queue=state.resumed?'<p>Hostenv is checking '+(state.mode==='account'?'the two waiting deployments':'the waiting deployment')+' again. Work can start automatically once the checks pass.</p>':'<p>No deployments are waiting.</p>'
-  return heading('Deployments')+panel(pending?'On hold':'Queue',pending||queue,pending?'warning':'')+panel('Last completed deployment','<p>example/hosting · 13:50 · All 20 servers updated.</p>')
+  const record=twoServers()
+    ?panel('Deployment status',state.refreshed?'<p class="note">example/hosting · Branch main</p><p>Hostenv has no record of a successful server deployment from this branch.</p>'+link('servers','View server configuration'):'<p>No deployment result has been recorded yet.</p>')
+    :panel(pending?'On hold':'Queue',pending||queue,pending?'warning':'')+panel('Last completed deployment','<p>example/hosting · 13:50 · All 20 servers updated.</p>')
+  return heading('Deployments')+record+panel('Automatic deployments','<p>'+automation()+'</p>'+
+    (state.queued?'<p>Hostenv has queued a check of the main branch.</p>':'')+(state.move?'':link('automatic','Manage automatic deployments')))
+}
+function automatic(){
+  if(state.move)return deployment()
+  const action=state.automatic?'refresh the webhook':'enable automatic deployments'
+  return intro('Deployments','Automatic deployments')+
+    '<section class="panel"><p>Each push to <strong>main</strong> in <strong>example/hosting</strong> can start a deployment to all servers.</p>'+
+    '<p class="inset"><strong>If you '+action+', Hostenv can deploy outstanding changes to all servers immediately.</strong></p>'+
+    '<p>If you only want to inspect the settings, '+link('servers','view the server configuration')+'.</p>'+
+    '<div class="actions">'+button('enable',state.automatic?'Refresh provider webhook':'Enable automatic deployments')+'</div>'+
+    '<p class="actions">'+link('deployments','Back without changes')+'</p></section>'
 }
 function servers(){
-  return heading('Servers')+(state.key||state.need?panel('Needs attention',(state.key?keyRow():'')+(state.need?checkRow():''),'warning'):'')+comparison()+panel('Server sign-in','<p>'+(state.key?'Hostenv signed in to 19 servers. It paused the connection to web-07.':'Hostenv last signed in to all 20 servers at 13:50.')+'</p>')
+  const signIn=state.key?'<p>Hostenv signed in to 19 servers. It paused the connection to web-07.</p>':
+    '<h3>Deployment access verified</h3><p>Hostenv can connect to every server.</p>'+link('deployments','View deployment status')
+  return heading('Servers')+(state.key||state.need?panel('Needs attention',(state.key?keyRow():'')+(state.need?checkRow():''),'warning'):'')+comparison()+panel('Server sign-in',signIn)
 }
 function access(){
   const pending=(state.account?accountRow():'')+(state.need?checkRow():'')
@@ -180,7 +244,7 @@ function review(){
   if(!state.need)return finished()
   const impact=state.waiting?'One deployment is waiting for this permission. It may start automatically once the other checks pass.':state.key?'The deployment to web-07 will stay on hold. Its identity still needs checking.':'No deployment is waiting. This check won’t deploy anything.'
   return intro('Server configuration','Allow access to the server settings?')+
-    '<section class="panel"><p>Hostenv needs to see which servers list its deployment key in the latest settings. This check won’t sign in to any server.</p>'+
+    '<section class="panel"><p>Hostenv needs to read these settings to see which servers authorise its SSH deployment key. Server sign-in is checked separately.</p>'+
     facts([['Repository','example/server-settings'],['For','The hosting provider (example/hosting) only'],['GitLab account','@hosting on gitlab.example.org'],['Duration','Until you remove access under Repository access']])+
     '<div class="inset"><h2>What happens next</h2><p>Hostenv will repeat the check automatically. Project permissions and automatic updates stay the same.</p><p><b>'+impact+'</b></p></div>'+
     primary('grant','Allow read access to server-settings')+'</section>'
@@ -188,7 +252,7 @@ function review(){
 function finished(){
   if(state.need)return review()
   return intro('Server configuration','Server configuration checked')+
-    panel('This check is complete','<p>'+checked+'</p><p>Hostenv can now read <b>example/server-settings</b> for the provider. No further action is needed for this check.</p>','success')+
+    panel('This check is complete','<p>'+checked()+'</p><p>Hostenv can now read <b>example/server-settings</b> for the provider. No further action is needed for this check.</p>','success')+
     (state.key?panel('One separate issue remains',keyRow(),'warning'):state.resumed?panel('Deployment status','<p>Hostenv is checking the waiting deployment again. It may start automatically.</p><p>'+link('deployments','View deployment')+'</p>'):'<p>No deployment was waiting. Nothing was deployed.</p>')+
     '<div class="actions">'+link('projects','Back to projects')+'</div>'
 }
@@ -235,7 +299,7 @@ function allowed(){
     '<p>Automatic updates are still enabled.</p><div class="actions">'+link('projects','Back to projects')+'</div>'
 }
 function render(focus=true){
-  const pages={projects,deployments:deployment,servers,access,review,finished,key,move,account,reconnected,cafe,allowed}
+  const pages={projects,deployments:deployment,servers,access,review,finished,key,move,automatic,account,reconnected,cafe,allowed}
   const path=location.hash.slice(1)
   const current=Object.hasOwn(pages,path)?path:'projects'
   document.querySelector('nav').innerHTML=Object.entries(menu).map(([k,v])=>'<a href="#'+k+'" '+(k===(sub[current]||current)?'aria-current="page"':'')+'>'+v+'</a>').join('')
@@ -252,13 +316,19 @@ main.onclick=e=>{
   const act=e.target.dataset.do
   if(!act)return
   if(act==='refresh'){
-    const msg=latest()+' '+(state.need?'The server configuration check still needs permission to read example/server-settings.':'Hostenv checked the settings again. No changes found.')
-    get('live').textContent=msg
-    get('checkNote').textContent=msg
-    get('checkNote').hidden=false
+    state.refreshed=true
+    save()
+    const expanded=get('check-details').open
+    const section=e.target.closest('.configuration')
+    section.outerHTML=comparison(section.classList.contains('overview'))
+    get('check-details').open=expanded
+    document.querySelector('[data-do=refresh]').focus({preventScroll:true})
+    get('live').textContent=state.need?'Hostenv still needs permission to read example/server-settings.':document.querySelector('.result').innerText
+    if(state.need)main.querySelector('a[href="#review"]').focus()
     return
   }
   let target='projects'
+  if(act==='enable'&&!state.move){state.automatic=true;state.queued=true;target='deployments'}
   if(act==='grant'&&state.need){state.need=false;state.resumed=state.waiting;state.waiting=false;target='finished'}
   if(act==='allow'){state.cafe=true;target='allowed'}
   if(act==='reconnect'){state.account=false;state.resumed=true;target='reconnected'}

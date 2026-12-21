@@ -132,14 +132,17 @@ pageStyles = """
   #permissions .panel .inset { margin-top:1rem }
   #permissions .card label { font-weight:500 }
   #permissions .card > div + div { border-top:1px solid var(--line); padding-top:.75rem }
-  .repository > form { margin-top:1rem; padding-top:.85rem; border-top:1px solid var(--line);
-                      display:flex; flex-wrap:wrap; gap:.25rem 1rem; align-items:baseline }
-  .repository > form span.note { margin:0; font-size:.88rem }
-  .repository > form button { padding:0 }
+  .repository > form { display:flex; flex-wrap:wrap; gap:.5rem 1.1rem; align-items:center; margin-top:.85rem }
+  .repository > form .note { margin:0; flex-basis:100% }
+  .repository > form button.link { padding:.15rem 0 }
+  .repository .check-warning { color:#8a4009 }
+  .repository .branch + div:not(:empty),#check-details h3 { margin-top:.85rem }
+  #check-details[open] { border-top:1px solid var(--line); padding-top:.75rem }
   @media(min-width:726px) {
-    .repository.overview { display:grid; grid-template-columns:minmax(0,1fr) auto; column-gap:1rem; align-items:center }
+    .repository.overview { display:grid; grid-template-columns:minmax(0,1fr) auto; column-gap:1rem }
     .repository.overview > :not(form) { grid-column:1 }
-    .repository.overview > form { grid-area:1 / 2 / 3; margin:0; padding:0; border:0; max-width:13rem }
+    .repository.overview > form { grid-area:1 / 2 / 4; margin:0; max-width:16rem; align-content:center }
+    .repository.overview > details { grid-column:1/-1 }
   }
   .repository .check-result { margin:0; border:0; padding:0; background:none }
   .repository details { margin-top:.55rem }

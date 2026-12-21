@@ -1897,6 +1897,12 @@ setup_provider_webhook() {
   http --show-error --max-time 30 --cookie "hostenv_session=$admin_session" \
     --data "csrf=$1&action=setup-provider-webhook" "$deployment_url"
 }
+[[ $(http --cookie "hostenv_session=$admin_session" 'http://localhost/ui/deployments?automatic') == 200 ]] &&
+  grep -Fq 'Enable automatic deployments</button>' "$scratch/response" &&
+  grep -Fq 'outstanding changes to all servers immediately' "$scratch/response" &&
+  grep -Fq '/ui/host-keys#repository' "$scratch/response" &&
+  [[ $(managed_db -c 'SELECT count(*) FROM webhooks WHERE provider_url IS NOT NULL') == 0 ]] ||
+  fail "Before enabling automatic deployments, explain the immediate effect and offer a way to inspect the settings alone."
 touch "$scratch/reject-provider-lookup"
 [[ $(setup_provider_webhook wrong) == 403 &&
    $(setup_provider_webhook "$admin_csrf") == 409 ]] &&
@@ -2462,6 +2468,12 @@ push_delivery refs/heads/main "$proposal" "$published"
   fail "A push notification for Hostenv's own commit changed the pending delivery."
 rm "$scratch/fail"
 resume_managed
+# The retry and the newer push run in sequence. Wait for each delivery
+# separately, even if the worker has already saved the newer publication.
+saved_delivery_finished() {
+  [[ $(managed_db -c "SELECT count(*) FROM provider_publication WHERE generation < $generation") == 0 ]]
+}
+wait_for saved_delivery_finished
 wait_for managed_empty
 [[ $(wc -l < "$scratch/deployment-commits") == "$((attempts_before + 3))" &&
    $(tail -n 3 "$scratch/deployment-commits" | sort -u) == "$published" ]] ||
@@ -2739,6 +2751,12 @@ retry_timed_out() {
   [[ $(managed_db -c "SELECT failure->1->>'tag' FROM provider_repository_check") == CheckTimedOut ]]
 }
 wait_for retry_timed_out
+[[ $(http --cookie "hostenv_session=$admin_session" "$keys_url") == 200 ]] &&
+  grep -Fq 'The automatic check took too long.' "$scratch/response" &&
+  grep -Fq 'Checking manually gives Hostenv more time.' "$scratch/response" &&
+  ! grep -Fq 'won’t deploy changes' "$scratch/response" &&
+  ! grep -Fq 'GitLab commit Hostenv tried to check' "$scratch/response" ||
+  fail "A scheduled timeout lost its recovery step or attributed the failure to an unknown revision."
 [[ ! -d $(cat "$scratch/comparison-plan") ]] ||
   fail "A scheduled retry left its checkout behind after timing out."
 rm "$scratch/comparing"
@@ -2772,7 +2790,9 @@ rm "$scratch/probing"
 wait_for branch_seen "$next_fleet"
 check_timeout_visible() {
   [[ $(http --cookie "hostenv_session=$admin_session" "$1") == 200 ]] &&
-    grep -Fq "The automatic check timed out at commit <code>$next_fleet</code>" "$scratch/response"
+    grep -Fq 'The automatic check took too long.' "$scratch/response" &&
+    grep -Fq 'Check configuration again' "$scratch/response" &&
+    grep -Fq "GitLab commit Hostenv tried to check · <code>$next_fleet</code>" "$scratch/response"
 }
 for url in http://localhost/ui "$keys_url"; do
   wait_for check_timeout_visible "$url"
@@ -3535,6 +3555,12 @@ confirm_move() {
 [[ $(confirm_move "$((move_generation - 1))") == 409 ]] && waiting_to_repeat_move &&
   [[ $(confirm_move "$move_generation") == 302 ]] ||
   fail "Retry move must require administrator confirmation for the current saved push."
+worker_handoff_started() {
+  [[ $(managed_db -c "
+    SELECT phase = 'preparing' AND trigger_event = $move_event AND trigger_generation = $move_generation
+    FROM provider_handoff_source") == t ]]
+}
+wait_for worker_handoff_started
 worker_handoff_staged() {
   [[ -d "$scratch/imported-checkout" ]] &&
     [[ $(managed_db -c "

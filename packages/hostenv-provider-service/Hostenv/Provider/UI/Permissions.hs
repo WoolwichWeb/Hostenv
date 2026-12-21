@@ -320,7 +320,7 @@ accessReview cfg sess suffix projects impact mode review = do
       p_ [class_ "eyebrow"] (if checking then "Server configuration" else "Repository access")
       h1_ (toHtml title)
       div_ [class_ "panel"] $ do
-        when checking $ p_ "Hostenv needs to see which servers list its deployment key in the latest settings. This check won’t sign in to any server."
+        when checking $ p_ "Hostenv needs to read these settings to see which servers authorise its SSH deployment key. Server sign-in is checked separately."
         when (primary e && updates projects e == Enabled && not (readable e)) $
           p_ "GitLab can already notify Hostenv of changes. Hostenv needs read access to download them."
         dl_ $ do

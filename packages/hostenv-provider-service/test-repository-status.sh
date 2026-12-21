@@ -32,7 +32,7 @@ compare_branch() {
   for url in http://localhost/ui "$keys_url"; do
     [[ $(http --cookie "hostenv_session=$admin_session" "$url") == 200 ]] ||
       fail "Could not load $url after checking the repository."
-    for fact in "$automation" 'Branch <code>main</code>' 'Last successful check' 'Check for updates' "$@"; do
+    for fact in "$automation" 'Branch <code>main</code>' 'Last successful check' 'Check configuration' 'Check details' "$@"; do
       grep -Fq "$fact" "$scratch/response" ||
         fail "$url did not show '$fact' after the check from $page ($automation)."
     done
@@ -41,7 +41,7 @@ compare_branch() {
         fail "A temporary download failure replaced the historical key result."
     elif [[ $1 == 'Historical result.' ]]; then
       [[ $(comparison) == "$previous_success" ]] &&
-        ! grep -Fq 'Repository up to date.' "$scratch/response" &&
+        ! grep -Fq 'Hostenv’s copy is up to date.' "$scratch/response" &&
         ! grep -Fqf "$scratch/preview-token" "$scratch/response" ||
         fail "The failed check replaced the last comparison, claimed success or exposed a credential."
     else
@@ -50,6 +50,13 @@ compare_branch() {
         grep -Fq "$(git_origin rev-parse main)" "$scratch/response" ||
         fail "The comparison omitted a revision or retained an obsolete error."
     fi
+  done
+}
+# compare_branch leaves the Servers page in response. Projects only shows the summary.
+server_details() {
+  local fact
+  for fact in "$@"; do
+    grep -Fq "$fact" "$scratch/response" || fail "Servers omitted '$fact' after checking from $page."
   done
 }
 pause_comparison() {
@@ -109,7 +116,7 @@ check_config=$(cat "$scratch/comparison-gitconfig")
   fail "The key check renewed or exposed an unrelated project credential."
 rm "$scratch/comparing"
 wait "$delayed_pid"
-grep -q '^302 ' "$scratch/delayed-response" && key_page_shows 'Repository up to date.' &&
+grep -q '^302 ' "$scratch/delayed-response" && key_page_shows 'Hostenv’s copy is up to date.' &&
   [[ $(shared_git_files) == "$before_credentials" ]] ||
   fail "The manual check failed or replaced the worker's Git files."
 managed_db -c "DELETE FROM projects WHERE repo_id = 910"
@@ -120,14 +127,16 @@ rm -f "$scratch/oauth-current-refresh" "$scratch/oauth-current-access" "$scratch
 for automation in 'Automatic deployments are off' 'Automatic deployments are enabled'; do
   for page in projects access; do
     echo "Checking the provider repository from $page. $automation."
-    compare_branch 'Repository up to date.' 'Key missing' 'SSH sign-in refused.'
+    compare_branch 'Hostenv’s copy is up to date.' 'Deployment key missing on node-1, node-2.'
+    server_details 'Key missing' 'SSH sign-in refused.'
     previous_success=$(comparison)
     touch "$scratch/temporary-source"
-    compare_branch 'Repository up to date.' 'Historical result.' 'Hostenv will retry at'
+    compare_branch 'Hostenv’s copy is up to date.' 'Historical result.' 'Hostenv will retry at'
     [[ $(managed_db -c 'SELECT retry_at > now() FROM provider_repository_check') == t ]] ||
       fail "An anonymous repository outage did not schedule a new comparison."
     rm "$scratch/temporary-source"
-    compare_branch 'Repository up to date.' 'Key missing' 'SSH sign-in refused.'
+    compare_branch 'Hostenv’s copy is up to date.' 'Deployment key missing on node-1, node-2.'
+    server_details 'Key missing' 'SSH sign-in refused.'
     git_origin -c user.name=Fixture -c user.email=fixture@example.test commit --allow-empty -qm 'Advance only GitLab.'
     compare_branch 'GitLab is one commit ahead' 'Advance only GitLab.'
     git_origin reset -q --hard "$initial"
@@ -143,7 +152,12 @@ for automation in 'Automatic deployments are off' 'Automatic deployments are ena
         restricted) key_config "from=\"office\" $public" ''; advice='Key configured with restrictions' ;;
         both) key_config "from=\"office\" $public" "$public"; advice='Key configured with restrictions' ;;
       esac
-      compare_branch 'node-1</strong> · Key configured' "$advice" 'SSH sign-in refused.'
+      if [[ $kind == partial ]]; then
+        compare_branch 'Deployment key missing on node-2.'
+      else
+        compare_branch 'Some keys have restrictions.'
+      fi
+      server_details 'node-1</strong> · Key configured' "$advice" 'SSH sign-in refused.'
       ! grep -Eq 'couldn’t add the key automatically|Could not find a single literal|Add the key for node-1' "$scratch/response" ||
         fail "The corrected first server retained obsolete setup advice."
       if [[ $kind == both ]]; then
@@ -169,12 +183,13 @@ for automation in 'Automatic deployments are off' 'Automatic deployments are ena
 
     git_origin reset -q --hard "$initial"
     touch "$scratch/allow-node-1.access.test"
-    compare_branch 'node-1</strong> · Key missing · SSH sign-in successful.' 'The next deployment could remove access.'
+    compare_branch 'The next deployment could remove SSH access to node-1.'
+    server_details 'node-1</strong> · Key missing · SSH sign-in successful.' 'The next deployment could remove access.'
     rm "$scratch/allow-node-1.access.test"
 
     prepare_key || fail "Could not preview the missing key again."
     wait_for key_page_shows 'couldn’t add the key automatically'
-    compare_branch 'Repository up to date.' 'Key missing'
+    compare_branch 'Hostenv’s copy is up to date.' 'Deployment key missing on'
     for failure in missing lookup evaluation; do
       previous_success=$(comparison)
       case $failure in
@@ -200,7 +215,8 @@ for automation in 'Automatic deployments are off' 'Automatic deployments are ena
           compare_branch 'Historical result.' 'Could not evaluate the provider configuration' "$(git_origin rev-parse main)"
           git_origin reset -q --hard "$initial" ;;
       esac
-      compare_branch 'Repository up to date.' 'SSH sign-in refused.'
+      compare_branch 'Hostenv’s copy is up to date.' 'Deployment key missing on node-1, node-2.'
+      server_details 'SSH sign-in refused.'
       grep -Fq 'couldn’t add the key automatically' "$scratch/response" ||
         fail "A successful retry dismissed an unresolved preview warning."
     done
@@ -226,16 +242,16 @@ for automation in 'Automatic deployments are off' 'Automatic deployments are ena
         key)
           mv "$managed_key.pub" "$scratch/saved-key.pub"
           cp "$scratch/alternate-key.pub" "$managed_key.pub"
-          compare_branch 'Repository up to date.' 'Key missing' ;;
+          compare_branch 'Hostenv’s copy is up to date.' 'Deployment key missing on' ;;
         working)
           local_git commit -qm 'Change HEAD during a check.' --allow-empty
-          compare_branch 'Hostenv has one commit missing from GitLab.' 'Key missing' ;;
+          compare_branch 'Hostenv has one commit missing from GitLab.' 'Deployment key missing on' ;;
         failure)
           previous_success=$(comparison)
           touch "$scratch/preview-unavailable"
           compare_branch 'Historical result.' 'Could not look up the branch'
           rm "$scratch/preview-unavailable" ;;
-        tip) compare_branch 'Repository up to date.' 'Key missing' ;;
+        tip) compare_branch 'Hostenv’s copy is up to date.' 'Deployment key missing on' ;;
       esac
       finish_comparison
       case $changed in
@@ -280,7 +296,21 @@ for newer in success failure; do
     fail "An older preview invalidated a newer repository $newer."
   [[ $(managed_db -c 'SELECT count(*) FROM provider_key_advice') == 0 ]] ||
     fail "An older preview saved obsolete instructions after a newer $newer."
-  if [[ $newer == success ]]; then git_origin reset -q --hard "$initial"; else rm "$scratch/preview-unavailable"; fi
+  if [[ $newer == success ]]; then
+    for url in http://localhost/ui "$keys_url"; do
+      [[ $(http --cookie "hostenv_session=$admin_session" "$url") == 200 ]] &&
+        grep -Fq 'SSH deployment key for both servers.' "$scratch/response" &&
+        grep -Fq 'No further action is needed for this check.' "$scratch/response" &&
+        grep -Eq '<details id="check-details">.*GitLab is one commit ahead' "$scratch/response" ||
+        fail "The completed check on $url should confirm both keys and keep commit counts in Check details."
+    done
+    [[ $(http --cookie "hostenv_session=$admin_session" http://localhost/ui/deployments) == 200 ]] &&
+      grep -Fq 'no record of a successful server deployment' "$scratch/response" ||
+      fail "Checking the pushed settings should not count as a successful deployment."
+    git_origin reset -q --hard "$initial"
+  else
+    rm "$scratch/preview-unavailable"
+  fi
 done
 
 # A local preview failure cannot resolve the preceding GitLab lookup error.
@@ -298,7 +328,8 @@ done
 jq -n --arg key "$public" '{"node-1":[("from=\"office\" " + $key),$key],"node-2":[]}' > "$scratch/provider-origin/keys.json"
 git_origin add keys.json
 commit_origin 'Add an unrestricted copy of a restricted key.'
-compare_branch 'Unrestricted copy of the same key' 'office' 'can bypass the SSH options'
+compare_branch 'Review the unrestricted key on node-1.' 'can bypass the SSH options'
+server_details 'Unrestricted copy of the same key' 'office'
 ! grep -Fq 'Key configured with restrictions' "$scratch/response" ||
   fail "The unrestricted copy was described as restricted."
 
@@ -306,7 +337,8 @@ compare_branch 'Unrestricted copy of the same key' 'office' 'can bypass the SSH 
 key_config "$public" ''
 for setting in '.nodeConnections["node-1"].hostname="new.access.test"' '.deployUser="other"' '.nodeConnections["node-1"].sshOpts=["-p","2223"]'; do
   jq "$setting" "$scratch/provider-origin/generated/plan.json" > "$scratch/access-plan"
-  compare_branch 'No matching connection was confirmed.'
+  compare_branch 'Deployment key missing on node-2.'
+  server_details 'No matching connection was confirmed.'
   grep -Fq 'GitLab lists a different SSH connection' "$scratch/response" &&
     ! grep -Fq 'Check that the configuration on GitLab has been deployed' "$scratch/response" ||
     fail "The proposed $setting was applied to an existing SSH connection."
@@ -351,6 +383,9 @@ check_during_deployment() {
       repository_snapshot > "$scratch/worker-released"
       diff -u "$scratch/worker-finished" "$scratch/worker-released" ||
         fail "Finishing the old check from $page changed the worker's result."
+      [[ $(http --cookie "hostenv_session=$admin_session" http://localhost/ui/deployments) == 200 ]] &&
+        grep -Fq 'last successful server deployment used the revision Hostenv checked' "$scratch/response" ||
+        fail "Deployments did not recognise the worker’s successful deployment of the checked revision."
     done
   done
   managed_db -c "DELETE FROM webhook_events WHERE project_id IN (SELECT id FROM projects WHERE org='acme' AND project='site')"
@@ -374,7 +409,7 @@ SQL
   wait_for provider_queue_empty
   for url in http://localhost/ui "$keys_url"; do
     [[ $(http --cookie "hostenv_session=$admin_session" "$url") == 200 ]] &&
-      grep -Fq 'Repository up to date.' "$scratch/response" &&
+      grep -Fq 'Hostenv’s copy is up to date.' "$scratch/response" &&
       grep -Fq 'The pinned Hostenv version lacks' "$scratch/response" &&
       grep -Fq 'Historical result.' "$scratch/response" ||
       fail "After deployment $url lost the key failure or showed the old branch comparison."
@@ -399,7 +434,7 @@ SQL
   done
 
   # Keep HEAD unchanged so only the new request can retire the old success.
-  [[ $(repository_post service projects) == '302 '* ]] && key_page_shows 'Repository up to date.' ||
+  [[ $(repository_post service projects) == '302 '* ]] && key_page_shows 'Hostenv’s copy is up to date.' ||
     fail "Could not establish a current comparison before rejecting the failed lookup."
   previous=$(comparison)
   managed_db -c 'CREATE TRIGGER reject_comparison BEFORE UPDATE OF failure ON provider_repository_check
@@ -414,11 +449,11 @@ SQL
   for url in http://localhost/ui "$keys_url"; do
     [[ $(http --cookie "hostenv_session=$admin_session" "$url") == 200 ]] &&
       grep -Fq 'Historical result.' "$scratch/response" &&
-      ! grep -Fq 'Repository up to date.' "$scratch/response" ||
+      ! grep -Fq 'Hostenv’s copy is up to date.' "$scratch/response" ||
       fail "$url treated the previous comparison as current after the worker could not save the lookup error."
   done
   queue_provider_deployment
   wait_for provider_queue_empty
-  key_page_shows 'Repository up to date.' || fail "The successful retry did not restore the current comparison."
+  key_page_shows 'Hostenv’s copy is up to date.' || fail "The successful retry did not restore the current comparison."
   managed_db -c 'DROP FUNCTION reject_comparison()'
 }

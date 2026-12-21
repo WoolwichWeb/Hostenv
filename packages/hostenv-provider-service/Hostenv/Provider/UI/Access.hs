@@ -255,7 +255,7 @@ hostKeysPage cfg csrf sign message result identity change repository =
       | useComparison && not (null missing) = "Add the key for " <> T.intercalate ", " missing <> "."
       | useComparison = "Key configured on GitLab"
       | Just _ <- permission, AwaitingPreview "" <- change = "Waiting for the configuration check"
-      | needsRefresh = "Check for updates on GitLab."
+      | needsRefresh = "Check the configuration on GitLab."
       | complete && keyDone = "Access verified"
       | keyDone && onlyIdentitiesLeft = "Hostenv can connect to every server you’ve verified."
       | keyDone = "Configured · check sign-in"
@@ -411,7 +411,7 @@ hostKeysPage cfg csrf sign message result identity change repository =
               a_ [href_ "#identities"] "verify the server identities"
               ". "
             "After pushing your changes, "
-            a_ [href_ "#repository"] "check for updates"
+            a_ [href_ "#repository"] "check the configuration"
             " to see which servers have the key on GitLab."
           p_ $ do
             "This page updates automatically. When Hostenv can connect to every server, you’ll see "
@@ -447,7 +447,7 @@ hostKeysPage cfg csrf sign message result identity change repository =
         _ | needsRefresh -> do
           p_ $ do
             "Hostenv couldn’t confirm the current deployment keys. "
-            a_ [href_ "#repository"] "Check for updates"
+            a_ [href_ "#repository"] "Check configuration"
             " before changing any keys."
           if planFailed then manual else showKey
         KeySetup KeyProblem{} _ -> manual
@@ -882,7 +882,8 @@ accessScript = """
       if (id !== 'key-setup') {
         const previous = old.querySelectorAll('details');
         fresh.querySelectorAll('details').forEach((item, i) => {
-          if (previous[i]?.querySelector('summary').textContent === item.querySelector('summary').textContent) item.open = previous[i].open;
+          const prior = item.id ? document.getElementById(item.id) : previous[i];
+          if (prior?.querySelector('summary').textContent === item.querySelector('summary').textContent) item.open = prior.open;
         });
       }
       if (id === 'key-setup') {
@@ -931,7 +932,11 @@ accessScript = """
   });
   async function refresh(body, repository) {
     const current = ++request;
-    if (repository) document.querySelector('#repository button').textContent = 'Checking GitLab…';
+    const check = repository && document.querySelector('#repository button');
+    if (check) {
+      check.dataset.label ||= check.textContent;
+      check.textContent = 'Checking GitLab…';
+    }
     else if (body) notice.textContent = 'Checking deployment access…';
     try {
       const response = await fetch(repository || root.dataset.path + (body ? '' : '?status'), {
@@ -951,7 +956,7 @@ accessScript = """
     } catch {
       if (current !== request) return;
       notice.dataset.offline = 'yes';
-      if (repository) document.querySelector('#repository button').textContent = 'Check for updates';
+      if (check) check.textContent = check.dataset.label;
       notice.textContent = 'Could not refresh access. Reload the page to check your session and try again.';
     }
     timer = setTimeout(refresh, 3000);

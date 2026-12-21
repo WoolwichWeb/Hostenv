@@ -251,11 +251,15 @@ Commit and push any manual changes with the updated plan and locks.
 If you already have a provider webhook for automatic deployments, a push
 can deploy all servers.
 
-On **Servers** or **Projects**, select **Check for updates** under
-**Server configuration**. On **Servers**, open **View server checks**
-to see which servers include the key. You can do this before setting
-up a webhook. The check leaves the working copy and waiting deployments
-alone.
+On **Servers** or **Projects**, select **Check configuration** under
+**Server configuration**. Hostenv checks the latest settings on GitLab
+for the SSH key it uses to sign in. If every server includes the key
+and there are no restrictions to review, the check is complete.
+You can leave automatic deployments off.
+
+From **Projects**, follow **View server details** to **Servers**.
+Open **View individual server results** to compare the settings on
+GitLab with the current SSH connection to each server.
 [Check the provider branch](provider-service-reference.md#check-the-provider-branch)
 
 Hostenv tries to connect over SSH to each server whose identity you’ve
@@ -273,9 +277,9 @@ to see which deployments have finished and which still need attention.
 
 To deploy all servers when the provider branch changes, open **Deployments**
 and select **Manage automatic deployments**. Check the repository and
-branch. Setting up or refreshing this webhook can deploy outstanding
-changes to all servers. When you are ready, select **Set up provider
-webhook** with a GitLab account that can manage the repository’s webhooks.
+branch. **Enabling automatic deployments can deploy outstanding changes
+to all servers immediately.** When you are ready, select **Enable automatic
+deployments** with a GitLab account that can manage the repository’s webhooks.
 [Deploy changes to the provider branch](provider-service-reference.md#deploy-changes-to-the-provider-branch)
 
 If the project already appears on **Projects**, find its

@@ -5,6 +5,136 @@ led to a [revised design](provider-service-usability.md). The results
 below distinguish the running service from the
 [interactive mock-up](provider-service-usability.html).
 
+## Server configuration walkthrough, 20 December 2026
+
+The operator ran both checks without help but
+could not reliably tell when to stop. This exercise covered
+[UX.12 and UX.13](provider-service-usability.md#acceptance-tests) on the
+running service with the server configuration changes based on
+`dbbf4728`. The two sessions used separate local repositories and
+databases, simulated GitLab and SSH, and two servers each. The facilitator
+asked the operator to explain their choices without pointing out controls.
+
+### UX.12. Find a colleague’s change
+
+**Failed.** Starting on Projects, the operator went straight to Servers.
+They guessed that the deployment key was an SSH key and ran
+**Check configuration**. “This won’t deploy changes” made them wonder
+whether the same button could sometimes deploy.
+
+They read “GitLab is one commit ahead” as a task to fetch the change.
+They compared the revisions under **Check details** and followed
+**View deployment results**. They did not name the branch or report the
+individual server results. Finding no deployment result, they asked
+whether they could try the webhook. The facilitator said they could try
+any button. The operator selected **Set up provider webhook** hoping to
+bring in the change, then reported being stuck.
+
+The exercise blocked that submission before it reached Hostenv. The
+[service](../../packages/hostenv-provider-service/Hostenv/Provider/Project.hs)
+queues a branch check after successfully setting up the webhook.
+Outstanding changes can then deploy to all servers.
+
+### UX.13. Recover from a timeout
+
+**Retry succeeded. Understanding remained incomplete.** The operator
+recognised the simulated timeout, understood that retrying gave Hostenv
+more time and chose **Check configuration again** unaided. They found
+the explanation about deployments inconsistent with the automatic
+deployment settings they had just seen.
+
+They correctly reported that both servers had the key in GitLab and
+that Hostenv could connect to both. They took the missing warning as a
+sign of success. They remained unsure whether they had finished or
+what the outstanding commit meant for deployment.
+
+### Saved results
+
+In both sessions Hostenv had read the latest commit on the `main` branch
+of `example/provider`. The saved check found the key for `node-1` and `node-2`.
+SSH sign-in already worked on both before the exercise. Each working
+copy stayed at its original revision, one commit behind GitLab.
+Neither session registered a webhook, queued a deployment or recorded
+a deployment attempt.
+
+### Changes after the walkthrough
+
+Projects and Servers now lead with what the latest settings on GitLab
+allow. When every server authorises the SSH key and there are no
+restrictions to review, the result says the check needs no further
+action. Commit counts are under **Check details**. The timeout explains
+what remains unknown and why a manual check helps.
+
+**Deployments** compares the checked revision with the last successful
+server deployment from the same branch. The review for **Enable automatic
+deployments** warns that outstanding changes can deploy to all servers
+immediately. It also offers a way back to the server configuration.
+
+**Automated follow-up.** Chromium repeated the two paths against the
+packaged service with simulated GitLab and SSH. Both checks found the
+two servers. Opening the deployment review and returning to Servers
+submitted no changes. With test deployment records, the service
+distinguished a matching revision, a different revision and no successful
+deployment. It ignored a record from another branch.
+
+The service build, unit tests and webhook queue suite passed on
+`x86_64-linux`. The queue suite ran directly and with command tracing
+under Nix. It covered both pages with automatic deployments on and off,
+including a check that finished after a deployment. Earlier traced runs
+timed out while waiting for two deliveries and later during a provider
+move. The tests now wait separately for each delivery and verify the
+approved move on the source before checking the destination. The
+service time limits are unchanged.
+
+### Repeat walkthrough, 20 December 2026
+
+The same operator tried the revised service in two fresh sessions.
+This tested a return visit. The facilitator asked the operator to
+think aloud and decide when to stop.
+
+**UX.12. Find a colleague’s change.** The operator was asked whether
+Hostenv had picked up a GitLab change and what it meant for each server.
+They ran the check on Projects, read that the SSH key was authorised
+and inferred that the key probably had not changed. The latest commit
+was actually called “Update the deployment keys for both web servers.”
+Its title was under **Check details**.
+
+On Servers the operator repeated the check. They found the commit
+count and tried to work out how to bring the change into Hostenv and
+deploy it. They expected Deployments to show the history of project
+deployments. The message about “this branch” left them unsure which
+project and branch it meant. They followed links from Deployments to
+Servers and back, then tried automatic deployments. They did not report
+the individual server results or recognise that Hostenv had already
+read the change. **The task failed.**
+
+**UX.13. Recover from a timeout.** Returning to Servers, the operator
+understood the retry button and the explanation about allowing more
+time. They looked for the failure time and inferred that the download
+had failed. The exercise simulated a timeout after fetching the branch.
+Hostenv records the affected revision in this case but no failure time.
+
+The operator retried once and recognised success. They still expected
+a deployment and questioned what a project could do with automatic
+updates off. They tried other controls and described seeing the same
+options in different places. The facilitator restated this observation
+before the operator elaborated. **Recovery succeeded, but the operator
+could not explain what would happen next.**
+
+**Saved results and exercise limits.** After the rehearsal we reset the
+visible results and recorded the starting request counts. The counts
+increased by two in the first session and one in the second. Both saved
+results matched the latest commit on `main` in `example/provider`. Both
+listed the key for `node-1` and `node-2`. SSH sign-in already worked.
+Each working copy stayed one commit behind. Neither session registered
+a webhook or recorded a queued or attempted deployment.
+
+The exercise allowed navigation and configuration checks. It blocked
+other submissions, including enabling automatic deployments and manually
+testing SSH access. The operator’s attempts tell us where they looked
+for a next step. They cannot establish whether those actions work in
+the service.
+
 ## Review follow-up, 18 December 2026
 
 **1d.10 remains open.** The checks below used the running service with

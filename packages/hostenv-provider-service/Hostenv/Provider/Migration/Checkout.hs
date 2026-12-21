@@ -380,7 +380,7 @@ publishCheckout cfg change reviewedTree = runWork $ do
       case invalidated of
         Right _ -> pure []
         Left err -> do
-          let warning = "The repository comparison may be out of date. Select Check for updates before changing any keys. " <> serviceFailure err
+          let warning = "The repository comparison may be out of date. Select Check configuration before changing any keys. " <> serviceFailure err
           logStep warning
           pure [warning]
   either throwE pure publication

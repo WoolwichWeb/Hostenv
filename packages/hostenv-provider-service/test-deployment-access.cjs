@@ -119,12 +119,16 @@ async function run() {
       assert.equal(await page.locator('main form').count(),0);
       await page.getByRole('link',{name:'Manage automatic deployments'}).press('Enter');
       await page.getByRole('heading',{level:1,name:'Automatic deployments'}).waitFor();
-      assert.match(await page.locator('main').innerText(),/main[\s\S]*Outstanding changes can deploy to all servers/);
+      assert.match(await page.locator('main').innerText(),/main[\s\S]*example\/provider[\s\S]*outstanding changes to all servers immediately/);
+      assert.ok(await page.getByRole('button',{name:'Refresh provider webhook'}).isVisible());
       assert.equal(await page.locator('main form button').count(),1);
       await noOverflow();
       await cancel();
       await page.waitForURL(origin+'/ui/deployments');
-      await navigate('Servers');
+      await page.getByRole('link',{name:'Manage automatic deployments'}).press('Enter');
+      await page.getByRole('link',{name:'view the server configuration'}).press('Enter');
+      await page.waitForURL(origin+'/ui/host-keys#repository');
+      assert.deepEqual(posts,[]);
       assert.equal(await page.locator('.task:visible, #access textarea:visible, .copy:visible').count(),0);
       await navigate('Repository access');
       assert.equal(await page.locator('[name=use],#allow').count(),0);
@@ -375,7 +379,7 @@ async function run() {
       const configured = JSON.parse(accessPlan);
       for (const node of Object.values(configured.nodes)) node.provider.deployPublicKeys = [publicKey];
       fs.writeFileSync(dir+'/access-plan',JSON.stringify(configured));
-      await page.locator('#repository').getByRole('button',{name:'Check for updates'}).press('Enter');
+      await page.locator('#repository').getByRole('button',{name:'Check configuration'}).press('Enter');
       await page.waitForURL(origin+'/ui#configuration-issue');
       const issues = page.locator('.attention');
       const changedKey = issues.getByRole('link',{name:/Review key for node-17/});
@@ -383,7 +387,11 @@ async function run() {
       await changedKey.waitFor();
       await reviewSettings.waitFor();
       assert.equal(await issues.count(),1);
-      assert.match(await page.locator('#repository').innerText(), /Repository up to date/);
+      const partial = page.locator('#repository');
+      assert.match(await partial.innerText(), /Hostenv read the latest change on GitLab/);
+      assert.doesNotMatch(await partial.innerText(), /Server configuration checked|copy is up to date/);
+      await partial.getByText('Check details').press('Enter');
+      assert.match(await partial.innerText(), /Hostenv’s copy is up to date/);
       await noOverflow();
       // A changed identity has its own review. Anyone who starts there
       // can still reach the configuration check without trusting a key.
@@ -453,7 +461,7 @@ async function run() {
         if (reload) await page.reload();
         await page.getByRole('heading',{level:1,name:'Server configuration checked'}).waitFor();
         const result = await page.locator('#repository .check-result').innerText();
-        assert.match(result,/20 servers list Hostenv’s deployment key/);
+        assert.match(result,/settings on GitLab authorise Hostenv’s SSH deployment key for all 20 servers/);
         assert.match(await page.locator('#repository').innerText(),/Hostenv can now read .*fixture\/env-extra for the hosting provider/);
         assert.equal(await page.locator('.attention h2').innerText(),'One separate issue remains');
         assert.match(result,/No further action is needed for this check/);
@@ -465,6 +473,11 @@ async function run() {
         await noOverflow();
       }
       await navigate('Servers');
+      const checked = page.locator('#repository');
+      assert.match(await checked.innerText(), /Server configuration checked[\s\S]*all 20 servers[\s\S]*No further action is needed for this check/);
+      assert.doesNotMatch(await checked.innerText(), /copy is up to date|won’t deploy changes/);
+      await checked.getByText('View individual server results').press('Enter');
+      assert.match(await checked.innerText(), /node-17 · Key configured · Review the changed key/);
       await inspectKey();
       assert.equal(decisions(),1);
       assert.deepEqual(fs.readFileSync(trust),beforeReview);
@@ -504,20 +517,26 @@ async function run() {
       await page.goto(origin+path);
       const repository = page.locator('#repository');
       const checked = page.waitForResponse(r => r.url().endsWith('/ui/deployment') && r.status() === 302);
-      await repository.getByRole('button',{name:'Check for updates'}).press('Enter');
+      await repository.getByRole('button',{name:'Check configuration'}).press('Enter');
       await checked;
-      await repository.getByText('Repository up to date.',{exact:true}).waitFor();
       assert.equal(new URL(page.url()).pathname,path);
       if (path === '/ui') await page.waitForURL(origin+'/ui#repository');
       // The original settings omit the key. Current sign-in still works.
-      await repository.getByText('Server configuration checked.',{exact:true}).waitFor();
-      assert.match(await repository.locator('.check-result').innerText(), /Server sign-in is a separate check/);
-      assert.match(await repository.innerText(), /Deployment key missing on 20 servers/);
-      await repository.getByText('View server checks').press('Enter');
+      await repository.getByText(/Deployment key missing on 20 servers/).waitFor();
+      assert.match(await repository.innerText(), /next deployment could remove SSH access/);
+      assert.doesNotMatch(await repository.innerText(), /[0-9a-f]{40}|working copy|copy is up to date|No further action|won’t deploy changes/);
+      const rows = repository.getByText('View individual server results');
+      if (path === '/ui') {
+        assert.equal(await rows.count(),0);
+        await repository.getByRole('link',{name:'View server details'}).press('Enter');
+        await page.waitForURL(origin+'/ui/host-keys#repository');
+      }
+      await rows.press('Enter');
       assert.match(await repository.innerText(), /node-1 · Key missing · SSH sign-in successful/);
       assert.ok(await repository.getByText(/Provider checkout/).isHidden());
-      await repository.getByText('Comparison details').press('Enter');
+      await repository.getByText('Check details').press('Enter');
       await repository.getByText(/Provider checkout/).waitFor();
+      assert.match(await repository.innerText(), /Hostenv’s copy is up to date/);
       await noOverflow();
     }
     assert.deepEqual(errors,[]);

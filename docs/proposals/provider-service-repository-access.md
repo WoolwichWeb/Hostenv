@@ -144,8 +144,8 @@ show an update waiting for access.
 ### When a repository cannot be read
 
 Show the affected repository and the next action beside the failure.
-Keep the original error under **Show technical details**, with secrets
-removed.
+Keep the original error under **Check details** for server configuration
+and **Show technical details** for access reviews. Remove secrets.
 
 | What happened | What the operator sees or can do |
 | --- | --- |
@@ -162,9 +162,9 @@ directory or using a cached copy cannot confirm that the account can
 still read it. If a check is inconclusive, keep the last result marked
 as historical.
 
-### Check for updates
+### Check configuration
 
-**Check for updates** shows its results under **Server configuration**
+**Check configuration** shows its results under **Server configuration**
 on both **Projects** and **Servers**. It first compares
 the provider branch on GitLab with Hostenv's working copy.
 
@@ -194,17 +194,19 @@ The comparison remains available separately.
 
 > **Server configuration**
 >
-> GitLab has three newer commits on `main` in **example/hosting**.
-> The latest is `a1b2c3d`.
+> **example/hosting** · Branch **main**
 >
-> **Comparison details** · **Check for updates**
+> Hostenv read the latest change on GitLab.
+>
+> **Check configuration** · **View server details**
+>
+> ▸ Check details
 
-Hostenv currently generates a full deployment plan to read each server's
-list of authorised keys. Generating the plan can require Nix to fetch
-`example/shop` even when the provider defines the entire list in
-`example/hosting`.
+Open **Check details** to see the latest commit on GitLab, the revision
+in Hostenv’s working copy and how many commits separate them. Reading
+the branch alone cannot confirm which servers authorise the key.
 
-In stage 1d, Hostenv evaluates each server's `provider.deployPublicKeys`
+Hostenv evaluates each server's `provider.deployPublicKeys`
 setting in a separate copy of the fetched configuration. It looks for
 its public key after applying any overrides and reports any restrictions
 on the key. If the list is independent of `example/shop`, Hostenv checks
@@ -440,7 +442,7 @@ on both pages with a missed webhook notification.
   The upgrade and both changes to read access leave the accounts and
   webhooks for the provider and the shop unchanged. They also preserve
   all pinned revisions and pending deliveries.
-- **1d.04** In the [example above](#check-for-updates), the latest
+- **1d.04** In the [example above](#check-configuration), the latest
   commit in `example/hosting` selects a new list of authorised keys
   from `example/server-settings`. The list adds Hostenv's public SSH
   key for one of two servers. If Hostenv cannot read the list, both

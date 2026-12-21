@@ -42,105 +42,128 @@ repositoryPanel cfg csrf view access status = section_ [id_ "repository", class_
         "Hostenv can now read "
         strong_ (toHtml repoName)
         " for the hosting provider."
-    _ -> h2_ "Server configuration"
+    _ -> do
+      h2_ "Server configuration"
+      p_ [class_ "note branch"] $ toHtml repo.projectPath >> " · Branch " >> code_ (toHtml repo.branch)
   div_ [role_ "status"] $ do
-    case status.problem of
-      Just (ConfigurationFailed comparison reason) -> do
-        div_ [class_ "alert"] $ do
-          h3_ "Hostenv couldn’t check the server configuration"
-          p_ (toHtml (T.takeWhile (/= '\n') reason))
-          details_ $ do
-            summary_ "Show technical details"
-            p_ $ "Could not evaluate the provider configuration at " >> code_ (toHtml comparison.remote)
-            pre_ (toHtml reason)
-        branch comparison
-      Just (RetryConfiguration comparison reason) -> do
-        p_ "The repository service is temporarily unavailable."
-        forM_ status.retryAt $ \date -> p_ $ toHtml ("Hostenv will retry at " <> date)
-        details_ $ summary_ "Show technical details" >> pre_ (toHtml reason)
-        branch comparison
-      Just (PermissionRequired comparison _ _) -> branch comparison
-      _ -> forM_ status.problem showProblem
+    forM_ status.problem showProblem
     case status.result of
-      Unchecked | Just PermissionRequired {} <- status.problem -> pure ()
-      Unchecked -> do
-        p_ "No successful check yet."
-        forM_ status.checkout $ \revision -> details_ $
-          summary_ "Hostenv’s working copy" >> code_ (toHtml revision)
-      Historical comparison -> details_ $ do
-        summary_ (toHtml ("Historical result. Last successful check · " <> checkedAt comparison))
-        p_ $ toHtml (comparison.inputs.url <> " · Branch " <> comparison.inputs.branch)
-        revisions comparison
-        automation
-        keyList False comparison.keys
-      Latest comparison -> do
-        when (isJust comparison.inputs.publicKey) $ div_ [class_ "check-result"] $ do
-          let total = length comparison.keys
-          if total > 0 && all ((== Configured) . (.state)) comparison.keys
-            then do
-              p_ $ if total == 1 then "The latest settings include Hostenv’s deployment key for this server."
-                else toHtml ("All " <> T.pack (show total) <> " servers list Hostenv’s deployment key in the latest settings.")
-              when receipt $ p_ "No further action is needed for this check."
-            else if total == 0 then p_ "There are no servers in these settings."
-              else unless receipt $ strong_ "Server configuration checked."
-          when (receipt || any ((/= Configured) . (.state)) comparison.keys) $
-            p_ [class_ "note"] "Server sign-in is a separate check."
-        unless receipt $ branch comparison
-        unless (receipt && all ((== Configured) . (.state)) comparison.keys) $
-          keyList True comparison.keys
+      Unchecked | Nothing <- status.problem ->
+        p_ $ if checksKey then "Check whether the settings on GitLab include the SSH key Hostenv uses to sign in to your servers."
+             else "Compare the branch on GitLab with Hostenv’s working copy."
+      Historical _ | Nothing <- status.problem ->
+        p_ "The previous result is out of date. Check the latest settings on GitLab."
+      Latest comparison | isJust comparison.inputs.publicKey -> do
+        let keys = comparison.keys
+            configured = not (null keys) && all ((== Configured) . (.state)) keys
+        div_ [class_ "check-result"] $ do
+          unless receipt $ strong_ "Server configuration checked."
+          if configured then do
+            p_ $ do
+              "The latest settings on GitLab authorise Hostenv’s SSH deployment key for "
+              case length keys of
+                1 -> "this server."
+                2 -> "both servers."
+                n -> toHtml ("all " <> T.pack (show n) <> " servers.")
+            p_ "No further action is needed for this check."
+          else when (null keys) $ p_ "There are no servers in these settings."
+          when receipt $ p_ [class_ "note"] "Server sign-in is a separate check."
+        unless (receipt && configured) $ keyList True keys
+      Latest _ -> p_ $ strong_ "GitLab branch checked."
+      _ -> pure ()
+    unless receipt $ forM_ current $ \comparison -> do
+      when (isJust status.problem) $ p_ "Hostenv read the latest change on GitLab."
   unless receipt $ do
-    case status.problem of
-      Just PermissionRequired {} -> pure ()
-      Just ConfigurationFailed {} -> pure ()
-      Just RetryConfiguration {} -> pure ()
-      _ -> case status.result of
-        Latest _ -> pure ()
-        _ -> p_ [class_ "note"] $ toHtml repo.projectPath >> " · Branch " >> code_ (toHtml repo.branch)
     form_ [method_ "post", action_ (uiPath cfg "/deployment")] $ do
       input_ [type_ "hidden", name_ "csrf", value_ csrf]
       input_ [type_ "hidden", name_ "action", value_ "check-repository"]
       input_ [type_ "hidden", name_ "return", value_ returnTo]
-      button_ [class_ "link", type_ "submit"] "Check for updates"
-      span_ [class_ "note"] "Checks the provider branch on GitLab without deploying."
-    when (returnTo == "projects") $
+      button_ [class_ (if recovering then "btn" else "link"), type_ "submit"] $
+        if recovering then "Check configuration again" else "Check configuration"
+      case status.problem of
+        Just CheckTimedOut {} -> span_ [class_ "note"] "Checking manually gives Hostenv more time."
+        _ -> pure ()
+      when projects $ a_ [href_ (uiPath cfg "/host-keys#repository")] "View server details"
+    details_ [id_ "check-details"] $ do
+      summary_ "Check details"
+      forM_ status.problem diagnostics
+      case current of
+        Just comparison -> do
+          p_ $ toHtml (describe comparison.relationship)
+          case comparison.relationship of
+            NewerLocal _ -> reviewLocalChanges
+            Diverged _ _ -> reviewLocalChanges
+            _ -> pure ()
+          p_ $ "Latest change · " >> toHtml comparison.summary
+          unless (isJust status.problem) $ p_ $ "Last successful check · " >> toHtml (checkedAt comparison)
+          revisions comparison
+        Nothing -> forM_ status.checkout $ \inputs ->
+          p_ ("Hostenv’s working copy · " >> code_ (toHtml inputs.working))
+      automation
+      case status.result of
+        Historical comparison -> do
+          h3_ (toHtml ("Historical result. Last successful check · " <> checkedAt comparison))
+          p_ $ toHtml (comparison.inputs.url <> " · Branch " <> comparison.inputs.branch)
+          revisions comparison
+          keyList False comparison.keys
+        _ -> pure ()
+      p_ $ do
+        "Hostenv checks the settings in a temporary copy. See "
+        a_ [href_ (uiPath cfg "/deployments")] "Deployments"
+        " for deployment results."
+    when projects $
       script_ ("document.querySelector('#repository form').addEventListener('submit', event => { event.target.querySelector('button').textContent = 'Checking GitLab…'; });" :: Text)
   where
     receipt = case view of CheckResult _ -> True; _ -> False
+    projects = case view of ProjectOverview -> True; _ -> False
     returnTo = case view of ServerOverview -> "access"; _ -> "projects"
     panelClass
       | receipt = "repository panel success"
-      | returnTo == "projects" = "repository panel overview"
+      | projects = "repository panel overview"
       | otherwise = "repository panel"
+    checksKey = isJust (status.checkout >>= (.publicKey))
+    recovering = case status.problem of
+      Just PermissionRequired {} -> False
+      Just RetryConfiguration {} -> False
+      other -> isJust other
+    reviewLocalChanges :: Html ()
+    reviewLocalChanges = p_ "Review the changes in Hostenv’s working copy before updating either copy."
+    -- Reading the branch can succeed even when the key check fails.
+    current = case status.problem of
+      Just (PermissionRequired c _ _) -> Just c
+      Just (ConfigurationFailed c _) -> Just c
+      Just (RetryConfiguration c _) -> Just c
+      _ -> case status.result of
+        Latest c -> Just c
+        _ -> Nothing
+    showProblem :: Problem -> Html ()
+    showProblem problem = case problem of
+      PermissionRequired {} -> pure () -- The task summary offers the scoped permission review.
+      RetryConfiguration {} -> do
+        p_ "The repository service is temporarily unavailable."
+        forM_ status.retryAt $ \date -> p_ $ toHtml ("Hostenv will retry at " <> date)
+      CheckTimedOut _ -> do
+        p_ [class_ "check-warning"] $ strong_ "The automatic check took too long."
+        p_ $ if checksKey then "Hostenv couldn’t tell whether the settings on GitLab include its SSH deployment key."
+             else "Hostenv couldn’t compare the branch on GitLab with its working copy."
+      ConfigurationFailed _ reason -> do
+        p_ [class_ "check-warning"] $ strong_ "Hostenv couldn’t check the deployment key."
+        p_ $ toHtml (T.takeWhile (/= '\n') reason)
+      MissingBranch -> p_ "GitLab has no branch with this name. Check the configured branch or restore it, then try again."
+      LookupFailed _ -> p_ "Could not look up the branch on GitLab. Check the connection and repository permissions, then try again."
+      FetchFailed {} -> p_ "Hostenv couldn’t compare the settings on GitLab with its copy. Open Check details to review the Git error."
+      EvaluationFailed {} -> p_ "Hostenv couldn’t read the server settings. Open Check details to see which change to review."
+      LocalFailure _ -> p_ "Hostenv couldn’t complete the configuration check. Open Check details to see what went wrong."
+      InputsChanged -> p_ "The working copy or deployment settings changed. Check the configuration again."
     automation :: Html ()
     automation = p_ $ if status.automatic then "Automatic deployments are enabled." else "Automatic deployments are off."
-    branch :: Comparison -> Html ()
-    branch comparison = do
-      p_ [class_ "note branch"] $ do
-        toHtml repo.projectPath
-        " · Branch "
-        code_ (toHtml repo.branch)
-        " · "
-        span_ (toHtml (describe comparison.relationship))
-        " ("
-        code_ (toHtml (T.take 8 comparison.remote))
-        ")"
-      details_ $ do
-        summary_ "Comparison details"
-        p_ $ "Latest change · " >> toHtml comparison.summary
-        automation
-        case status.problem of
-          Just (PermissionRequired _ _ why) ->
-            details_ $ summary_ "Show technical details" >> pre_ (toHtml why)
-          Nothing -> p_ $ "Last successful check · " >> toHtml (checkedAt comparison)
-          _ -> pure ()
-        revisions comparison
     repo = cfg.appRepository
     checkedAt :: Comparison -> Text
     checkedAt comparison = T.pack (formatTime defaultTimeLocale "%F %T UTC" comparison.checked)
     revisions :: Comparison -> Html ()
     revisions comparison = do
       p_ ("Provider checkout · " >> code_ (toHtml cfg.appDataDir))
-      p_ ("GitLab · " >> code_ (toHtml comparison.remote))
+      p_ ("GitLab commit · " >> code_ (toHtml comparison.remote))
       p_ ("Hostenv’s working copy · " >> code_ (toHtml comparison.inputs.working))
       forM_ comparison.inputs.publicKey $ \key -> p_ ("Deployment key · " >> code_ (toHtml key))
     affected :: [Text] -> Text
@@ -170,8 +193,10 @@ repositoryPanel cfg csrf view access status = section_ [id_ "repository", class_
                 when (key.state == Missing) $ strong_ " The next deployment could remove access. Add the key before deploying."
               [Refused _] -> " · SSH sign-in refused."
               [ConnectionProblem _] -> " · Server unreachable."
-              [NeedsReview _] -> " · Verify the server identity to check access."
-              [ReviewKey {}] -> " · Verify the server identity to check access."
+              [NeedsReview True] -> " · Review the changed key before reconnecting."
+              [ReviewKey _ (_:_) _] -> " · Review the changed key before reconnecting."
+              [NeedsReview False] -> " · Verify the server identity to check access."
+              [ReviewKey _ [] _] -> " · Verify the server identity to check access."
               _ -> " · Check the server address. No matching connection was confirmed."
       let duplicates = [key.node | key <- keys, UnrestrictedDuplicate _ <- [key.state]]
       when (live && not (null duplicates)) $ div_ [class_ "alert"] $ do
@@ -181,8 +206,8 @@ repositoryPanel cfg csrf view access status = section_ [id_ "repository", class_
         let atRisk = [key.node | live, key <- keys, key.state == Missing, [Connected] <- [connection key]]
         unless (null atRisk) $ p_ $ strong_ $ toHtml $
           "The next deployment could remove SSH access to " <> affected atRisk <> "."
-        details_ $ do
-          summary_ "View server checks"
+        unless projects $ details_ $ do
+          summary_ "View individual server results"
           rows
       when live $ do
         let missing = [key.node | key <- keys, key.state == Missing]
@@ -197,7 +222,7 @@ repositoryPanel cfg csrf view access status = section_ [id_ "repository", class_
 
 describe :: Relationship -> Text
 describe relationship = case relationship of
-  Current -> "Repository up to date."
+  Current -> "Hostenv’s copy is up to date."
   NewerRemote n -> "GitLab is " <> commits n <> " ahead of Hostenv."
   NewerLocal n -> "Hostenv has " <> commits n <> " missing from GitLab."
   Diverged local remote -> "The histories have diverged. Hostenv has " <> commits local <>
@@ -206,36 +231,22 @@ describe relationship = case relationship of
     commits 1 = "one commit"
     commits n = T.pack (show n) <> " commits"
 
-showProblem :: Problem -> Html ()
-showProblem problem = div_ [class_ "alert"] $ do
-  h3_ "Repository check failed"
-  problemDetails problem
-
-problemDetails :: Problem -> Html ()
-problemDetails problem = case problem of
-  ConfigurationFailed _ reason -> details reason
-  PermissionRequired _ _ reason -> details reason
-  RetryConfiguration _ reason -> details reason
-  MissingBranch -> "GitLab has no branch with this name. Check the configured branch or restore it, then check for updates."
-  LookupFailed reason -> do
-    "Could not look up the branch on GitLab. Check the connection and repository permissions, then try again."
-    details reason
-  FetchFailed revision reason -> do
-    "Could not compare GitLab commit "
-    code_ (toHtml revision)
-    ". Check the Git error and try again."
-    details reason
-  CheckTimedOut revision -> do
-    "The automatic check timed out"
-    forM_ revision $ \tip -> " at commit " >> code_ (toHtml tip)
-    ". Select Check for updates to try again. See Deployments for the deployment result."
-  EvaluationFailed revision reason -> do
-    "Could not evaluate the provider configuration at "
-    code_ (toHtml revision)
-    ". Check the plan for this revision and try again."
-    details reason
-  LocalFailure reason -> "Could not check the provider repository. Check the service configuration and try again." >> details reason
-  InputsChanged -> "The working copy or deployment settings changed. Check for updates again."
+diagnostics :: Problem -> Html ()
+diagnostics problem = case problem of
+  ConfigurationFailed comparison reason -> evaluation comparison.remote reason
+  PermissionRequired _ _ reason -> pre_ (toHtml reason)
+  RetryConfiguration _ reason -> pre_ (toHtml reason)
+  LookupFailed reason -> pre_ (toHtml reason)
+  FetchFailed revision reason -> revisionTried revision >> pre_ (toHtml reason)
+  CheckTimedOut revision -> forM_ revision revisionTried
+  EvaluationFailed revision reason -> evaluation revision reason
+  LocalFailure reason -> pre_ (toHtml reason)
+  MissingBranch -> pure ()
+  InputsChanged -> pure ()
   where
-    details :: Text -> Html ()
-    details reason = details_ (summary_ "Show technical details" >> pre_ (toHtml reason))
+    evaluation :: Text -> Text -> Html ()
+    evaluation revision reason = do
+      p_ $ "Could not evaluate the provider configuration at " >> code_ (toHtml revision)
+      pre_ (toHtml reason)
+    revisionTried :: Text -> Html ()
+    revisionTried revision = p_ $ "GitLab commit Hostenv tried to check · " >> code_ (toHtml revision)
