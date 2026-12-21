@@ -105,6 +105,7 @@ extend the checks on both pages to cover missing access and recovery.
 
 ### Completing setup in stage 5
 
+<<<<<<< HEAD
 The [stage 5 layout](provider-service-information-architecture.md#what-each-page-shows)
 keeps the project list on **Projects**. **Servers** shows the inventory
 and the configuration check. **Deployments** lists current work and past
@@ -114,6 +115,13 @@ servers it affects and follow the resulting deployment.
 If the administrator chooses automatic deployments, Hostenv registers
 the webhook during connection. Eligible work resumes once the service
 has access and the provider has chosen it to run deployments.
+Stage 5 builds on the [web application from stage 3a](provider-ui.md).
+The two setup screens use the [deployment records](provider-operation.md#keep-the-repository-and-deployment-records-distinct)
+to show what is ready to apply. The administrator can review and deploy
+changes from GitLab. Hostenv registers the webhook during connection
+and resumes eligible work once the service has access and the provider
+has chosen it to run deployments. Until then, the existing option to
+enable automatic deployments remains on **Deployments**.
 
 ## Connect the provider repository
 
@@ -731,11 +739,11 @@ Keep a deployment waiting so that a change to the queue is observable.
 
 ### Stage 5 acceptance criteria
 
-Start after stages 1b, 1c, 1d and 4. Use a test GitLab project and two
+Start after stages 1b, 1c, 1d, 3a and 4. Use a test GitLab project and two
 disposable servers for the complete connection and deployment. Simulate
 failures separately and record which checks used a substitute for GitLab.
 
-| Criterion | provider-core | provider-cli | provider-service |
+| Criterion | Core and operations | provider-cli | provider-service and hostenv-ui |
 | --- | --- | --- | --- |
 | 5.01 | Check any required migration. | — | Connect the repository and register the webhook. |
 | 5.02 | — | — | Preserve the operator's automatic deployment preferences. |
