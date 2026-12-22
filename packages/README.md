@@ -1,17 +1,23 @@
 # Hostenv packages
 
-Hostenv's software packages live in this directory. Each package has its own
-directory and a `package.nix` file that defines how to build it:
+The five provider packages live under `provider/`. The server runtime
+supplies helpers for both the hosting system and individual environments.
+Each package has a Cabal file and a `package.nix` file that defines how
+Nix builds it.
 
-- `hostenv-provider-core`: shared planning, publication, deployment and verification operations.
-- `hostenv-provider`: the provider's command-line tool.
-- `hostenv-provider-service`: the provider's web service and development launcher.
-- `hostenv-runtime`: system helpers for HTTPS certificates and private network
-  endpoints.
+| Directory | Cabal package | Purpose |
+| --- | --- | --- |
+| [provider/cli](provider/cli/) | `hostenv-provider-cli` | Builds the provider's `hostenv` command. |
+| [provider/core](provider/core/) | `hostenv-provider-core` | Defines provider decisions and the versioned JSON protocol. |
+| [provider/operations](provider/operations/) | `hostenv-provider-operations` | Reads provider files and runs Git, Nix and SSH for the CLI and service. |
+| [provider/service](provider/service/) | `hostenv-provider-service` | Serves the web interface and API and runs the deployment worker. |
+| [provider/ui](provider/ui/) | `hostenv-ui` | Builds the Projects page in Miso for WebAssembly. |
+| [server-runtime](server-runtime/) | `hostenv-runtime` | Manages HTTPS certificates and private network endpoints. |
 
 ## Using a package
 
-Modules obtain packages by name through `config.flake.lib.hostenv.packagesFor`:
+Use `config.flake.lib.hostenv.packagesFor` to look up a package in a
+module. This example adds the runtime helpers to an environment.
 
 ```nix
 { config, ... }:
@@ -20,14 +26,14 @@ let
 in
 {
   flake.modules.hostenv.example = { pkgs, ... }: {
-    profile = [ (packagesFor pkgs).hostenv-runtime ];
+    profile = [ (packagesFor pkgs).server-runtime ];
   };
 }
 ```
 
-`packagesFor pkgs` discovers the packages automatically and builds them
-with the supplied Nixpkgs package set. Consumers need not know where a
-package's `package.nix` file lives.
+Nix follows the directory structure under `packages/`. For example,
+`(packagesFor pkgs).provider.cli` builds the command in `provider/cli/`
+with the supplied Nixpkgs package set.
 
 ## Testing a package
 
@@ -37,9 +43,14 @@ lists the individual provider checks and how to run them.
 
 ## Adding a package
 
-Add `packages/<name>/package.nix` as a Nix function that returns a
-derivation. The package will be available as
-`(packagesFor pkgs).<name>` without adding it to a central list.
+Create a directory for the package and add a `package.nix` file containing
+a Nix function that returns a derivation. For a new provider component,
+use `packages/provider/<name>/package.nix`. Nix discovers it automatically
+as `(packagesFor pkgs).provider.<name>`.
+
+Put the package's tests and fixtures in `test/`. Define its Nix checks in
+`test/default.nix` and import them in [the test registry](../tests/unit/default.nix).
+See the [test guide](../tests/README.md) for how to run the checks.
 
 Environment activation scripts and generated service configuration stay
 with the feature modules that produce them, because their contents depend

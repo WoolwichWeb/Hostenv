@@ -50,7 +50,7 @@ any button. The operator selected **Set up provider webhook** hoping to
 bring in the change, then reported being stuck.
 
 The exercise blocked that submission before it reached Hostenv. The
-[service](../../packages/hostenv-provider-service/Hostenv/Provider/Project.hs)
+[service](../../packages/provider/service/Hostenv/Provider/Project.hs)
 queues a branch check after successfully setting up the webhook.
 Outstanding changes can then deploy to all servers.
 
@@ -247,7 +247,7 @@ case put a deployment on hold for the settings permission.
   account led to one sign-in prompt. A temporary failure showed a retry
   time. During a stalled move the administrator could inspect both
   problems, but could neither grant access nor save a key.
-- **UX.06 and UX.09.** The [Chromium tests](../../packages/hostenv-provider-service/test/test-deployment-access.cjs)
+- **UX.06 and UX.09.** The [Chromium tests](../../packages/provider/service/test/test-deployment-access.cjs)
   exercised the keyboard, Back, reload, changing a server address during
   comparison and a rejected stale approval. Reloading a completed check
   sent no second approval. In Firefox, forced colours initially marked
@@ -301,7 +301,7 @@ passed. Some results came from the Nix cache. The packaged webhook
 queue, the Tack migration VM and both handover VMs ran afresh and
 passed with the revised layout.
 
-The [Chromium exercise](../../packages/hostenv-provider-service/test/test-deployment-access.cjs)
+The [Chromium exercise](../../packages/provider/service/test/test-deployment-access.cjs)
 used the running service, a local PostgreSQL database, simulated GitLab
 and twenty simulated servers. It covered keyboard navigation, forced
 colours and a width of 320 CSS pixels. Cancelling the settings review
@@ -410,9 +410,9 @@ and both handover VMs also ran afresh and passed.
 
 ### 1d.01 and 1d.02. Review and approval
 
-**Implemented and verified.** The [review](../../packages/hostenv-provider-service/Hostenv/Provider/RepositoryAccess.hs)
+**Implemented and verified.** The [review](../../packages/provider/service/Hostenv/Provider/RepositoryAccess.hs)
 groups each repository's uses before evaluation. The
-[approval tests](../../packages/hostenv-provider-service/test/test-repository-access.sh)
+[approval tests](../../packages/provider/service/test/test-repository-access.sh)
 covered bulk selection, an omitted use, a rejected selection and
 withdrawal. The shop and the museum used the same Tack pin name in
 different configurations. Both retained separate library permissions
@@ -428,10 +428,10 @@ This exercise simulated conversion and planning.
 
 ### 1d.03 and 1d.06. Independent settings and enforcement
 
-**Implemented and verified.** The [database](../../packages/hostenv-provider-service/Hostenv/Provider/DB.hs)
+**Implemented and verified.** The [database](../../packages/provider/service/Hostenv/Provider/DB.hs)
 keeps the consuming project's repository and GitLab ID with each
 permission and pending approval. The worker checks both identities
-before use. The [repository access scenarios](../../packages/hostenv-provider-service/test/test-repository-access.sh)
+before use. The [repository access scenarios](../../packages/provider/service/test/test-repository-access.sh)
 cover registration, failed registration, revocation and recovery.
 Withdrawing read access stopped the worker while leaving the webhook
 registered. A second push stayed queued behind the published revision.
@@ -458,10 +458,10 @@ The check reads configuration and does not test SSH sign-in.
 
 ### 1d.05 and 1d.09. Downloads and credentials
 
-**Implemented and verified.** The [download tests](../../tests/unit/hostenv-provider-service.nix)
+**Implemented and verified.** The [download tests](../../packages/provider/service/test/default.nix)
 cover conflicting system credentials and authenticated downloads.
 The helper selected only the approved marker. The evaluator received
-an empty token map. The [core tests](../../packages/hostenv-provider-core/test/Spec.hs)
+an empty token map. The [core tests](../../packages/provider/operations/test/Spec.hs)
 accept an HTTPS clone URL with a port and reject the unsupported
 `gitlab:` archive form during review. The earlier credential isolation,
 redirect, cleanup and local operation checks are recorded below.
@@ -479,7 +479,7 @@ and a separate HTTP 404, Chromium found only the identifiable repository
 selected. Advancing the browser clock after recovery made the other
 two available for review. Neither had been approved.
 
-The [worker](../../packages/hostenv-provider-service/Hostenv/Provider/Webhook.hs)
+The [worker](../../packages/provider/service/Hostenv/Provider/Webhook.hs)
 paused after Tack produced an invalid hash. A corrected push resumed
 the update. An HTTP 403 required access and an HTTP 503 scheduled a
 retry. With a newer push waiting, a denied download and an incorrect
@@ -493,7 +493,7 @@ previous use of Hostenv tried the revised screens in Firefox. The
 exercise used the packaged service, local PostgreSQL, simulated GitLab
 and twenty simulated servers. The Hostenv frame was 1,347 CSS pixels
 wide with colour removed. The administrator used a pointer. The
-[automated Chromium checks](../../packages/hostenv-provider-service/test/test-deployment-access.cjs)
+[automated Chromium checks](../../packages/provider/service/test/test-deployment-access.cjs)
 covered keyboard use and narrow screens separately.
 
 **Inspect the projects.** Before changing anything, the administrator
@@ -551,12 +551,12 @@ is finished. Record any help they need separately from their answers.
 
 ### 1d.11. Private inputs declared by the project
 
-**Implemented and verified.** The [inventory](../../packages/hostenv-provider-core/Hostenv/Provider/Sources.hs)
+**Implemented and verified.** The [inventory](../../packages/provider/operations/Hostenv/Provider/Sources.hs)
 reads the lock beside the project's flake at each selected revision.
 The review grouped two `myProjectDep` pins under one shop permission.
 No data revision was downloaded before the second approval.
 
-The [archive test](../../tests/integration/provider-project-inputs.py)
+The [archive test](../../packages/provider/service/test/provider-project-inputs.py)
 used real Nix, Tack and the packaged download helper with a simulated
 HTTPS GitLab archive. Production and test read their distinct
 `client-list.json` files with cold and warm caches. With `follows`
@@ -571,11 +571,11 @@ returned the expected production and test values. Both deliveries
 finished. The surrounding plan, SSH and activation commands were
 simulated.
 
-The [worker tests](../../packages/hostenv-provider-service/test/test-project-inputs.sh)
+The [worker tests](../../packages/provider/service/test/test-project-inputs.sh)
 reused approval for a new revision. Withdrawal, a replacement GitLab ID
 at the same path and a change to a repository approved only for the
 museum each blocked the shop before download. Approving the shop left
-the museum's permission intact. The [preview tests](../../packages/hostenv-provider-service/test/test-repository-access.sh)
+the museum's permission intact. The [preview tests](../../packages/provider/service/test/test-repository-access.sh)
 also stopped after withdrawal with the files already available.
 
 ## Findings before the corrections, 18 December 2026
@@ -596,7 +596,7 @@ both cases.
 
 ### 1d.11. A project's own private input
 
-**Outstanding.** [The inventory](../../packages/hostenv-provider-core/Hostenv/Provider/Sources.hs)
+**Outstanding.** [The inventory](../../packages/provider/operations/Hostenv/Provider/Sources.hs)
 reads the provider's Tack files and plan. It misses a private input
 recorded only in the shop's `.hostenv/flake.lock`.
 
@@ -635,7 +635,7 @@ and both service handover VMs also ran successfully.
 
 ### 1d.01 and 1d.02. Inventory and approval
 
-**Implemented and verified.** [Sources.hs](../../packages/hostenv-provider-core/Hostenv/Provider/Sources.hs)
+**Implemented and verified.** [Sources.hs](../../packages/provider/operations/Hostenv/Provider/Sources.hs)
 traces provider dependencies independently of projects and follows
 each environment's dependencies from its project. Provider revision
 `d7699ac` yielded 37 pins across 16 repositories. The Hostenv library
@@ -647,16 +647,16 @@ An additional shared input used directly by the provider must be
 The [Tack migration VM](../../tests/integration/provider-tack-migration-vm.nix)
 opened both the active and fetched branch reviews before restart.
 The completed migration remained available for inspection.
-The [browser tests](../../packages/hostenv-provider-service/test/test-deployment-access.cjs)
+The [browser tests](../../packages/provider/service/test/test-deployment-access.cjs)
 opened the selected project alone, then switched to the full review.
 The bulk option names the selected repositories and retains one-click
 approval for a new provider.
 
 ### 1d.03 and 1d.06. Independent settings and permission boundaries
 
-**Implemented and verified.** [RepositoryAccess.hs](../../packages/hostenv-provider-service/Hostenv/Provider/RepositoryAccess.hs)
+**Implemented and verified.** [RepositoryAccess.hs](../../packages/provider/service/Hostenv/Provider/RepositoryAccess.hs)
 checks the source and the project using it before downloading.
-The [PostgreSQL fixture](../../packages/hostenv-provider-service/test/test-repository-access.sh)
+The [PostgreSQL fixture](../../packages/provider/service/test/test-repository-access.sh)
 changed the GitLab ID from 709 to 710 between review and first approval.
 Hostenv refused the change and saved no permission. Replacing the shop
 at its original path also invalidated its library permission. Switching
@@ -690,14 +690,14 @@ Both pages reported the key result with provider permission alone
 when a private settings pin also served a project. Withdrawing that
 permission blocked the check. Moving the dependency to a test
 environment alone let both checks succeed without it.
-The [comparison tests](../../packages/hostenv-provider-service/test/test-worker-status.sh)
+The [comparison tests](../../packages/provider/service/test/test-worker-status.sh)
 covered a successful deployment with a failed key evaluation. Both
 pages reported the branch as up to date, explained the failure and
 kept the previous key result marked as historical.
 
 ### 1d.05 and 1d.09. Private downloads and credential selection
 
-**Implemented and verified.** [Fetch.hs](../../packages/hostenv-provider-core/Hostenv/Provider/Fetch.hs)
+**Implemented and verified.** [Fetch.hs](../../packages/provider/operations/Hostenv/Provider/Fetch.hs)
 sets the complete Nix token map for the download. The packaged helper
 selected only the approved marker despite conflicting system settings
 for both the host and the exact repository. The service clears the
@@ -721,7 +721,7 @@ exercise removed the administrator role before the retry. The worker
 cancelled the decision without granting access. Signing out also
 cancels a pending approval by deleting the session.
 
-The [worker](../../packages/hostenv-provider-service/Hostenv/Provider/Webhook.hs)
+The [worker](../../packages/provider/service/Hostenv/Provider/Webhook.hs)
 distinguishes a temporary failure from a missing permission or a pin
 that needs correction. The comparison tests simulate an anonymous
 probe returning `HTTP error 503` and check the retry message on both
@@ -781,7 +781,7 @@ the Nix service build and tests and the packaged browser scenarios.
 
 #### 1d.01. Review before evaluation
 
-[Sources.hs](../../packages/hostenv-provider-core/Hostenv/Provider/Sources.hs)
+[Sources.hs](../../packages/provider/operations/Hostenv/Provider/Sources.hs)
 reads the TOML declarations, lock and environment ownership directly.
 The connection review listed four repositories and six pins. Restarting
 the service retained the review. A truncated JSON lock and a changed
@@ -795,7 +795,7 @@ with local Git sources and exercised the local CLI.
 One sign-in and one approval with the list
 closed produced five permissions with connection ID 1 and no webhooks.
 Removing the shop's library permission kept the museum's. The
-[access tests](../../packages/hostenv-provider-service/test/test-repository-access.sh)
+[access tests](../../packages/provider/service/test/test-repository-access.sh)
 selected two of three repositories. A simulated 404 left only the
 successful permission. Changing the shop revision kept the approval.
 Adding the museum as an image source for the shop prompted for just
@@ -824,7 +824,7 @@ key on server one and missing on two. With inline keys and shop access
 withdrawn, the shop request count in GitLab stayed at 146 during the
 check. The [provider evaluation test](../../tests/integration/provider-tooling.nix)
 applies a server override with a project that fails if evaluated.
-The [comparison tests](../../packages/hostenv-provider-service/test/test-repository-status.sh)
+The [comparison tests](../../packages/provider/service/test/test-repository-status.sh)
 exercise both pages with automatic deployments on and off, compare
 checkout and database snapshots and race older and newer checks.
 
@@ -842,7 +842,7 @@ and named the library, shop and museum. Local operations use
 
 #### 1d.06. Enforce permissions
 
-[RepositoryAccess.hs](../../packages/hostenv-provider-service/Hostenv/Provider/RepositoryAccess.hs)
+[RepositoryAccess.hs](../../packages/provider/service/Hostenv/Provider/RepositoryAccess.hs)
 reconstructs the reviewed uses, selects the signed-in administrator's
 connection and rechecks the session and role before saving. The queue
 fixture rejected a non-administrator, an unknown selection, a bad form
@@ -886,7 +886,7 @@ Hostenv named the unsupported host without sending it a credential.
 
 #### 1d.09. Restrict credentials
 
-[Fetch.hs](../../packages/hostenv-provider-core/Hostenv/Provider/Fetch.hs)
+[Fetch.hs](../../packages/provider/operations/Hostenv/Provider/Fetch.hs)
 runs downloads in separate private directories. Concurrent downloads
 with two GitLab accounts matched each Git and Nix invocation to the
 approved repository, despite a conflicting host token and Git URL
@@ -896,7 +896,7 @@ evaluation and build commands received no credential settings.
 A similarly named repository had no permission. Git refused a redirect.
 With an HTTPS fixture and a synthetic token, Nix 2.35.6 followed an
 HTTP 302 to another repository on the same host and repeated the
-header. The [private download command](../../packages/hostenv-provider-service/prefetch.nix)
+header. The [private download command](../../packages/provider/service/prefetch.nix)
 stopped at the 302. The fixture recorded just the approved request.
 The packaged worker then completed the GitLab CE deployment with a
 fresh cache and all six pins.
@@ -916,10 +916,10 @@ reached the service. Repeating the requests in Firefox reproduced the
 failure. Using the same origin for the exercise and retaining the
 origin on form submissions allowed both actions to complete.
 
-[Projects](../../packages/hostenv-provider-service/Hostenv/Provider/UI/Permissions.hs)
+[Projects](../../packages/provider/service/Hostenv/Provider/UI/Permissions.hs)
 now shows read access and automatic updates for each project above
 the provider details. The review explains the selection count. The
-[failed check](../../packages/hostenv-provider-service/Hostenv/Provider/UI/Repository.hs)
+[failed check](../../packages/provider/service/Hostenv/Provider/UI/Repository.hs)
 names the repository, explains what approval will do and keeps the
 revision hashes under expandable headings.
 
@@ -964,7 +964,7 @@ try this last wording. The retries show that the same person could
 complete the repository task after the changes. A first attempt by a
 second administrator remains untested.
 
-The [automated browser check](../../packages/hostenv-provider-service/test/test-deployment-access.cjs)
+The [automated browser check](../../packages/provider/service/test/test-deployment-access.cjs)
 verified that the project settings were visible with the repository
 list closed, exercised both pages by keyboard at 320 CSS pixels and
 checked horizontal overflow. It also checked that changing the selection

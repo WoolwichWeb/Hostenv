@@ -9,7 +9,7 @@ let
   orphanUid = 2100;
   snapshotId = "0123456789abcdef";
 
-  providerCliPackage = pkgs.callPackage ../../packages/hostenv-provider/package.nix { };
+  providerCliPackage = pkgs.callPackage ../../packages/provider/cli/package.nix { };
   cliPkg = providerCliPackage.unwrapped;
 
   sshOpts = [
@@ -383,7 +383,7 @@ pkgs.testers.runNixOSTest {
             "PATH=/root/fake-bin:$PATH "
             "NIX_LOG=/tmp/orphan-nix.log "
             "FAKE_MODE=orphan "
-            "${cliPkg}/bin/hostenv-provider deploy "
+            "${cliPkg}/bin/hostenv deploy "
             "--remote-build --skip-verification"
         )
         orphan_status, orphan_output = controller.execute(orphan_command)
@@ -407,7 +407,7 @@ pkgs.testers.runNixOSTest {
             "PATH=/root/fake-bin:$PATH "
             "NIX_LOG=/tmp/move-nix.log "
             "FAKE_MODE=move "
-            "${cliPkg}/bin/hostenv-provider deploy "
+            "${cliPkg}/bin/hostenv deploy "
             "--remote-build --skip-verification"
         )
         controller.fail(
@@ -463,7 +463,7 @@ pkgs.testers.runNixOSTest {
         controller.succeed("git init -q /root/recovery && mkdir /root/recovery/generated")
         recovery = (
             "cd /root/recovery && PATH=/root/fake-bin:$PATH "
-            "${cliPkg}/bin/hostenv-provider recover"
+            "${cliPkg}/bin/hostenv recover"
         )
         for machine, node in [(old, "old-node"), (new, "new-node")]:
             builders = machine.succeed("getent passwd | cut -d: -f1 | grep -E '^nixbld[0-9]+$'")
@@ -509,7 +509,7 @@ pkgs.testers.runNixOSTest {
             "PATH=/root/fake-bin:$PATH "
             "NIX_LOG=/tmp/fresh-nix.log "
             "FAKE_MODE=fresh "
-            "${cliPkg}/bin/hostenv-provider deploy "
+            "${cliPkg}/bin/hostenv deploy "
             "--remote-build --skip-verification"
         )
         controller.succeed(fresh_command)

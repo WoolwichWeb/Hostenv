@@ -26,7 +26,7 @@ dependencies and acceptance criteria of each stage.
 | `[x]` 1d | [Repository access](#1d-repository-access) | `feature/provider-service-repository-access` |
 | `[x]` 2 | [Save deployment plans as generations](#2-save-deployment-plans-as-generations) | `feature/provider-plan-generations` |
 | `[x]` 2a | [Simplify the shared provider API](#2a-simplify-the-shared-provider-api) | `refactor/provider-core-api` |
-| `[ ]` 3 | [Deploy locally or through the hosted service](#3-deploy-locally-or-through-the-hosted-service) | `feature/provider-local-and-hosted-cli` |
+| `[x]` 3 | [Deploy locally or through the hosted service](#3-deploy-locally-or-through-the-hosted-service) | `feature/provider-local-and-hosted-cli` |
 | `[ ]` 3a | [Move provider administration into a separate web application](#3a-move-provider-administration-into-a-separate-web-application) | `feature/provider-ui` |
 | `[ ]` 4 | [Move the hosted service between servers](#4-move-the-hosted-service-between-servers) | `feature/provider-service-handoff` |
 | `[ ]` 5 | [Complete automatic setup](#5-complete-automatic-setup) and [organise the administrator screens](provider-service-information-architecture.md) | `feature/provider-service-setup` |
@@ -239,7 +239,7 @@ generation, deploy it and follow the results from either client.
 Introduce the [proposed commands](provider-operation.md#deploy-from-the-command-line).
 Make planning part of `deploy`. Migrate existing callers before removing
 the separate `plan` command. Update both provider templates, command
-help and setup instructions together. The `hostenv-provider serve`
+help and setup instructions together. The `hostenv serve`
 command starts the provider service in [local mode](provider-operation.md#local-operation).
 New providers default to [local deployment](provider-operation.md#where-the-work-runs).
 The CLI suggests switching `provider.deployment.publisher` to
@@ -253,12 +253,14 @@ deployment and retrieve the original request on reconnection. Check
 that **Deployments** shows the same request, attempts and results as
 the CLI.
 
+[Stage 3 assessment](provider-stage-3-assessment.md)
+
 ### 3a. Move provider administration into a separate web application
 
 Move the remaining administration pages into [`hostenv-ui`](provider-ui.md).
 Offer the hosted interface as a [progressive web application](provider-ui.md#opening-the-application)
 that operators can install on a computer or phone. Use the same build
-in a browser tab for temporary sessions opened by `hostenv-provider serve`.
+in a browser tab for temporary sessions opened by `hostenv serve`.
 
 Keep the application files and a copy of projects, servers and
 deployment results in the browser. Display saved results while the

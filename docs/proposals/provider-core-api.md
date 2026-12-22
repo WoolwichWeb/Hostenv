@@ -16,8 +16,8 @@ and skipping verification. Swapping them could disable verification
 when the caller meant to request a remote build. GHC accepted either order.
 
 [Stage 2a](README.md#2a-simplify-the-shared-provider-api) gives the
-[CLI](../../packages/hostenv-provider/cli.hs) and
-[worker](../../packages/hostenv-provider-service/Hostenv/Provider/Publication.hs)
+[CLI](../../packages/provider/cli/cli.hs) and
+[worker](../../packages/provider/service/Hostenv/Provider/Publication.hs)
 distinct types for those settings. Both callers receive the result of
 each step as it finishes. In [stage 3](provider-operation.md#deploy-from-the-command-line)
 the operator can choose where to run a deployment. The library applies
@@ -39,7 +39,7 @@ the same checks in either case.
 
 The CLI owns `Command`, `DeploymentCommand` and their option parsers.
 It translates a command into a
-[provider operation](../../packages/hostenv-provider-core/Hostenv/Provider/Request.hs).
+[provider operation](../../packages/provider/operations/Hostenv/Provider/Request.hs).
 The service authenticates each request and translates it into an
 operation with the scope the user authorised. Both callers check for
 missing or conflicting options before making changes.
@@ -72,7 +72,7 @@ data DeploymentRequest = DeploymentRequest
     }
 ```
 
-[`Gen.Scope`](../../packages/hostenv-provider-core/Hostenv/Provider/Generation.hs)
+[`Gen.Scope`](../../packages/provider/operations/Hostenv/Provider/Generation.hs)
 can cover one application, a non-empty list of servers or the whole
 fleet. Both callers can start with the usual settings for one server
 and change just the build mode.
@@ -109,7 +109,7 @@ uses `Change` to preview a registration, a project push or a configuration
 change in a temporary checkout. Once the worker confirms the Git
 revision, `PublishPlan` selects the generation and `PublishAndDeploy`
 also deploys the requested targets.
-Both callers use [`UpdateRequest`](../../packages/hostenv-provider-core/Hostenv/Provider/ProjectUpdates.hs)
+Both callers use [`UpdateRequest`](../../packages/provider/operations/Hostenv/Provider/ProjectUpdates.hs)
 to distinguish a manual update from a GitLab notification.
 
 ### From a request to a decision
@@ -121,7 +121,7 @@ and inspects the installed profiles. If the operator named an expected
 server, the library checks that placement too. For a hosted deployment,
 the worker supplies the progress of any outstanding requests.
 
-The result uses [`Decision.Targets`](../../packages/hostenv-provider-core/Hostenv/Provider/Decision.hs)
+The result uses [`Decision.Targets`](../../packages/provider/core/Hostenv/Provider/Decision.hs)
 to identify the profiles to activate. For this request it might be
 `OneProfile "shop" "node-a"`. If deploying `shop` would also require
 a system change, the library explains why the request needs wider
@@ -130,11 +130,11 @@ permission. The worker keeps the original scope on retry.
 ## Reporting progress
 
 The library returns a
-[`Report`](../../packages/hostenv-provider-core/Hostenv/Provider/Operation.hs).
+[`Report`](../../packages/provider/operations/Hostenv/Provider/Operation.hs).
 Its `Outcome` says how the operation ended. For example,
 `Held (Failure Dns reason)` identifies the failed step and the
 underlying error. `Progress` includes the generation, targets and
-[events](../../packages/hostenv-provider-core/Hostenv/Provider/Events.hs)
+[events](../../packages/provider/operations/Hostenv/Provider/Events.hs)
 in the order they occurred. The caller receives each event through a
 handler as the operation runs.
 

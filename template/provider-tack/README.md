@@ -40,8 +40,8 @@ Stage the configuration and generate the first plan for a new fleet.
 
 ```sh
 git add flake.nix nodes/ .tack/ .sops.yaml secrets/secrets.yaml
-nix run .#hostenv-provider -- initialise
-nix run .#hostenv-provider -- plan
+nix run .#provider-cli -- initialise
+nix run .#provider-cli -- deploy --publish-only
 ```
 
 Install direnv, then run `direnv allow` from the provider directory.

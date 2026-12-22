@@ -105,7 +105,7 @@ extend the checks on both pages to cover missing access and recovery.
 
 ### Completing setup in stage 5
 
-<<<<<<< HEAD
+Stage 5 builds on the [web application from stage 3a](provider-ui.md).
 The [stage 5 layout](provider-service-information-architecture.md#what-each-page-shows)
 keeps the project list on **Projects**. **Servers** shows the inventory
 and the configuration check. **Deployments** lists current work and past
@@ -115,13 +115,7 @@ servers it affects and follow the resulting deployment.
 If the administrator chooses automatic deployments, Hostenv registers
 the webhook during connection. Eligible work resumes once the service
 has access and the provider has chosen it to run deployments.
-Stage 5 builds on the [web application from stage 3a](provider-ui.md).
-The two setup screens use the [deployment records](provider-operation.md#keep-the-repository-and-deployment-records-distinct)
-to show what is ready to apply. The administrator can review and deploy
-changes from GitLab. Hostenv registers the webhook during connection
-and resumes eligible work once the service has access and the provider
-has chosen it to run deployments. Until then, the existing option to
-enable automatic deployments remains on **Deployments**.
+Until then, the option to enable automatic deployments remains on **Deployments**.
 
 ## Connect the provider repository
 
@@ -224,7 +218,7 @@ configuration.
 > **3. Check deployment access** · Waiting for both servers
 >
 > Deployments still run locally. After deploying the key, run
-> `hostenv-provider status` in the provider directory to check whether
+> `hostenv status` in the provider directory to check whether
 > the service is ready.
 
 As setup progresses, the summary changes. Once the provider branch
@@ -303,7 +297,7 @@ servers and a deployment branch called `main`.
    in the list that supplies `provider.deployPublicKeys`. Stage any new
    configuration files with Git so Nix can read them.
 2. From the directory containing the provider's `flake.nix`, you can
-   preview the change with `nix run .#hostenv-provider -- deploy --dry-run`.
+   preview the change with `nix run .#provider-cli -- deploy --dry-run`.
    Check that each intended server includes the public key. Resolve any
    unexpected changes, such as a project moving to a different server
    or an account being removed.
@@ -311,11 +305,11 @@ servers and a deployment branch called `main`.
    This command prepares the plan and deploys to **all servers**.
 
    ```sh
-   nix run .#hostenv-provider -- deploy
+   nix run .#provider-cli -- deploy
    ```
 
    To apply the key to one server first, use
-   `nix run .#hostenv-provider -- deploy --node=node-a`. Replace `node-a`
+   `nix run .#provider-cli -- deploy --node=node-a`. Replace `node-a`
    with the server name shown on the access page. The other server will
    still need the change. If deployment fails, check
    [which stages completed](../provider-reference.md#a-plan-or-deployment-failed)
@@ -620,7 +614,7 @@ deployment pending for the second server.
 
 Update the [quickstart](../provider-service-quickstart.md) and
 [service reference](../provider-service-reference.md) as the screens
-change. Use the [service tests](../../packages/hostenv-provider-service/test/Spec.hs)
+change. Use the [service tests](../../packages/provider/service/test/Spec.hs)
 for comparisons and the [service integration tests](../../tests/README.md#deployment-access)
 for requests, Git operations and restarts. Include both the visible
 outcome and the resulting trust, repository or queue records in the

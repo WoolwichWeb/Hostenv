@@ -74,14 +74,14 @@ using SOPS and age on NixOS or Ubuntu with Nix installed.
 ## 5. Generate the plan
 
 If you have yet to initialise the provider repository, run `git init`.
-Stage the configuration and encrypted secrets before running the plan so
+Stage the configuration and encrypted secrets before generating the plan so
 Nix can read them from the Git checkout. Use `initialise` only for a new
 fleet. For an existing provider, [import its reservations](provider-reference.md#planning-and-deployment).
 
 ```bash
 git add flake.nix nodes/ .sops.yaml secrets/secrets.yaml
-nix run .#hostenv-provider -- initialise
-nix run .#hostenv-provider -- plan
+nix run .#provider-cli -- initialise
+nix run .#provider-cli -- deploy --publish-only
 ```
 
 Hostenv selects a read-only generation under
@@ -94,7 +94,7 @@ Review `generated/plan.json` to check that your project will go to the
 server you chose. Then run the deployment.
 
 ```bash
-nix run .#hostenv-provider -- deploy
+nix run .#provider-cli -- deploy
 ```
 
 If you have yet to set up a Nix signing key, add `--remote-build` to build

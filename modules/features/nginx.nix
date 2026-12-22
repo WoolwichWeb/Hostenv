@@ -39,6 +39,11 @@ in
     
             ${lib.optionalString (cfg.config == "") ''
               http {
+                map $http_upgrade $connection_upgrade {
+                  default upgrade;
+                  "" close;
+                }
+
                 ${cfg.commonHttpConfig}
     
                 ${lib.optionalString cfg.recommendedOptimisation ''

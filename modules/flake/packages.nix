@@ -19,7 +19,7 @@ in
   perSystem = { pkgs, config, system, ... }:
     let
       tack = tackPackage system;
-      service = (packagesFor pkgs).hostenv-provider-service.override {
+      service = (packagesFor pkgs).provider.service.override {
         dependencyDocumentationEnabled = config.documentation.haskell.dependencies.enable;
       };
     in
@@ -27,17 +27,24 @@ in
       {
         packages.hostenv-provider-tack = tack;
       }
+      (lib.mkIf (providerEnabled || !(inputs ? hostenv)) {
+        apps.provider-cli = {
+          type = "app";
+          program = "${config.packages.provider-cli}/bin/hostenv";
+          meta.description = "Hostenv provider CLI";
+        };
+      })
       (lib.mkIf (providerEnabled || (!(inputs ? hostenv) && pkgs.stdenv.hostPlatform.isLinux)) {
         packages.hostenv-provider-service = service;
       })
       (lib.mkIf (!(inputs ? hostenv)) {
-        packages.hostenv-provider = (packagesFor pkgs).hostenv-provider.override {
+        packages.provider-cli = (packagesFor pkgs).provider.cli.override {
           documentationEnabled = config.documentation.haskell.haddock.enable;
           providerTack = tack;
         };
       })
       (lib.mkIf (!(inputs ? hostenv) && pkgs.stdenv.hostPlatform.isLinux) {
-        packages.hostenv-runtime = (packagesFor pkgs).hostenv-runtime;
+        packages.hostenv-runtime = (packagesFor pkgs).server-runtime;
       })
     ];
 }

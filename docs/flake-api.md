@@ -150,15 +150,23 @@ let
 in
 {
   flake.modules.hostenv.example = { pkgs, ... }: {
-    profile = [ (packagesFor pkgs).hostenv-runtime ];
+    profile = [ (packagesFor pkgs).server-runtime ];
   };
 }
 ```
 
-The library flake provides `packages.<system>.hostenv-provider`. On Linux
+The library flake provides `packages.<system>.provider-cli` and the
+`provider-cli` app. Run `nix run .#provider-cli -- --help` from the
+library or a provider checkout to see the available commands. On Linux
 it also provides `packages.<system>.hostenv-provider-service` and
 `packages.<system>.hostenv-runtime`. See
 [the packages README](../packages/README.md) for their purposes.
+
+If your module uses `packagesFor`, update its lookups to follow the
+directory structure. For example, replace `(packagesFor pkgs).hostenv-provider`
+with `(packagesFor pkgs).provider.cli`. The service is available as
+`(packagesFor pkgs).provider.service` and the runtime as
+`(packagesFor pkgs).server-runtime`. The Cabal package names stay the same.
 
 ## Where to look in the repository
 

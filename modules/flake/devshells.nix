@@ -36,7 +36,7 @@ in
         devshells.default = {
           devshell = {
             packages =
-              (lib.optional providerEnabled config.packages.hostenv-provider)
+              (lib.optional providerEnabled config.packages.provider-cli)
               ++ [
                 pkgs.jq
                 pkgs.sops

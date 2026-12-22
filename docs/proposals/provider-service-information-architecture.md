@@ -29,7 +29,7 @@ inside a full-width panel. Opening a review and returning to its result
 should leave the heading and panel edges in the same place.
 
 Keep the page width, gutters, panel padding and action spacing in the
-[shared stylesheet](../../packages/hostenv-provider-service/Hostenv/Provider/UI/Layout.hs).
+[shared stylesheet](../../packages/provider/service/Hostenv/Provider/UI/Layout.hs).
 Use the same three arrangements throughout the service.
 
 - Put a page action such as **Add project from GitLab** to the right
@@ -254,7 +254,7 @@ The provider webhook controls which pushes start work. Turning it off
 does not prevent a project update from changing a server. For example, an
 application change may need only its own environment, a redirect can
 require the web server and moving an environment can involve the whole
-fleet. The [shared library](../../packages/hostenv-provider-core/Hostenv/Provider/Decision.hs)
+fleet. The [shared library](../../packages/provider/core/Hostenv/Provider/Decision.hs)
 determines the scope. If applying a project update would include
 unrelated work or exceed the authorised scope, hold it and identify
 what needs review. A failed attempt never grants wider permission.

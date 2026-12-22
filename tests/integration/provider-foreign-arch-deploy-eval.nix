@@ -6,7 +6,7 @@ let
   # This test runs on x86_64-linux; the deployment target is aarch64-linux.
   targetSystem = "aarch64-linux";
   targetPkgs = import inputs.nixpkgs { system = targetSystem; };
-  runtime = (inputs.self.lib.hostenv.packagesFor targetPkgs).hostenv-runtime;
+  runtime = (inputs.self.lib.hostenv.packagesFor targetPkgs).server-runtime;
 in
 # deploy-rs evaluates the system profile derivation before starting the remote
 # build. Force the same runtime derivation's drvPath here: using callCabal2nix

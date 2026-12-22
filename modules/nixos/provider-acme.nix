@@ -40,7 +40,7 @@ in
         unitsByHost = lib.zipAttrsWith (_: values: lib.unique (lib.concatLists values))
           (certificateHosts ++ nginxHosts);
       });
-      runtime = (packagesFor pkgs).hostenv-runtime;
+      runtime = (packagesFor pkgs).server-runtime;
       acmeRuntimeDir = "${config.provider.plan.runtimeRoot}/acme";
       acmeRuntimeRule = "d ${acmeRuntimeDir} 0700 root root -";
       # On the first deployment the installed generation may have no ACME

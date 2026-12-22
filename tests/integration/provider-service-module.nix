@@ -72,7 +72,7 @@ let
   handoff = lib.findFirst (pkg: lib.getName pkg == "hostenv-provider-handoff")
     (throw "The provider service profile must include the handoff command.") env.config.profile;
   tackOnPath = lib.any (pkg: (pkg.pname or "") == "tack") servicePath;
-  providerOnPath = lib.any (pkg: lib.getName pkg == "hostenv-provider") servicePath;
+  providerOnPath = lib.any (pkg: lib.getName pkg == "hostenv") servicePath;
   worker = env.config.systemd.services.hostenv-provider-worker;
   tackCredentialsMatch = evaluatedEnv: expected:
     let units = evaluatedEnv.config.systemd.services;
@@ -99,6 +99,9 @@ let
     && fallbackServerName.value == "example.test"
     && nginxPreStart.success
     && locations."/ui".proxyPass == proxySocket
+    && locations."/api/".proxyPass == proxySocket
+    && locations."/api/".proxyWebsockets
+    && canonicalEnv.config.services.nginx.virtualHosts."console.example.test".locations."/api/".proxyWebsockets
     && locations."~ ^/webhook/".proxyPass == proxySocket
     && canonicalEnv.config.services.nginx.virtualHosts."console.example.test".locations."/ui".proxyPass == proxySocket
     && canonicalEnv.config.services.nginx.virtualHosts."console.example.test".locations."~ ^/webhook/".proxyPass == proxySocket

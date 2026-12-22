@@ -13,7 +13,7 @@ in
     }:
     let
       cfg = config.services.hostenv-provider;
-      providerService = (packagesFor pkgs).hostenv-provider-service;
+      providerService = (packagesFor pkgs).provider.service;
       workerGenerationFile = "${config.hostenv.stateDir}/hostenv-provider/worker-generation";
       databaseName = "hostenv-provider";
       databaseUnits = lib.optional config.services.postgresql.enable "postgresql.service";
@@ -208,9 +208,16 @@ in
             };
           }) webhookHosts)
           {
-            "${webhookHost}".locations."${cfg.uiBasePath}" = {
-              recommendedProxySettings = true;
-              proxyPass = "http://unix:${cfg.listenSocket}:";
+            "${webhookHost}".locations = {
+              "/api/" = {
+                recommendedProxySettings = true;
+                proxyWebsockets = true;
+                proxyPass = "http://unix:${cfg.listenSocket}:";
+              };
+              "${cfg.uiBasePath}" = {
+                recommendedProxySettings = true;
+                proxyPass = "http://unix:${cfg.listenSocket}:";
+              };
             };
           }
         ];

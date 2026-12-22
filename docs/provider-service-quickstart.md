@@ -87,7 +87,7 @@ continue with deployment below.
 For an existing provider that uses Tack, run
 `tack update -- ORGANISATION__PROJECT` from the provider repository, using
 the name you added to `.tack/pins.toml`. For any existing provider,
-generate a fresh plan with `nix run .#hostenv-provider -- plan`.
+generate a fresh plan with `nix run .#provider-cli -- deploy --publish-only`.
 
 ### Deploy the service environment
 
@@ -236,15 +236,15 @@ Run the following commands from the directory containing the provider’s
 [recover the latest reservations](provider-reference.md#recover-a-provider)
 before continuing. Compare the plan, locks and reservations with the last
 deployment. To select that plan as the first generation in a fresh checkout,
-run `nix run .#hostenv-provider -- adopt`.
+run `nix run .#provider-cli -- adopt`.
 
-Preview the changes with `nix run .#hostenv-provider -- plan --dry-run`. Check that
+Preview the changes with `nix run .#provider-cli -- deploy --dry-run`. Check that
 the key appears on the intended servers. Resolve any unexpected changes,
 such as a site moving to another server. Then run this once in the same
 directory to [deploy to all servers](provider-reference.md#planning-and-deployment).
 
 ```sh
-nix run .#hostenv-provider -- plan && nix run .#hostenv-provider -- deploy
+nix run .#provider-cli -- deploy
 ```
 
 Commit and push any manual changes with the updated plan and locks.
@@ -273,7 +273,20 @@ select **Retry ready deployments** when available.
 Once setup is complete, select **View deployment status** on **Servers**
 to see which deployments have finished and which still need attention.
 
-## 6. Check your first automatic deployment
+## 6. Choose the service for deployment
+
+Run `nix run .#provider-cli -- status` from your provider checkout.
+When it reports that the worker is ready for the intended repository
+and branch, set `provider.deployment.publisher = "service";` alongside
+`provider.nodeSystems`. Commit and push that change. Keep the default
+local setting if you want to continue deploying from your workstation.
+With local deployment selected the service holds incoming requests.
+
+Run `status` again and [authorise your workstation](provider-reference.md#deploy-through-the-service).
+You can now request deployments from the terminal or from **Projects**.
+Continue below if you also want deployments to start when you push.
+
+## 7. Check your first automatic deployment
 
 To deploy all servers when the provider branch changes, open **Deployments**
 and select **Manage automatic deployments**. Check the repository and

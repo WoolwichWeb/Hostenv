@@ -229,7 +229,7 @@ Resetting the checkout in Git cannot make this UID available again.
 An operator compares the checkout, the index and the selected generation
 before retrying. A difference in a lock may be deliberate, particularly
 after a restore. Hostenv does not copy the old locks back simply because
-the files differ. The operator can check the next plan with `plan --dry-run`.
+the files differ. The operator can check the next plan with `hostenv deploy --dry-run`.
 
 If the reply to a Git push was lost, the worker checks the remote branch
 before repeating the push. A competing revision requires review.

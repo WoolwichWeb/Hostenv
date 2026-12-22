@@ -9,12 +9,12 @@ reviewed files, excluding this report, is
 
 ## 1a.01. Where each decision is made
 
-The [CLI](../../packages/hostenv-provider/cli.hs) parses options, calls
+The [CLI](../../packages/provider/cli/cli.hs) parses options, calls
 `Operation.runLocal` and translates the result to output and an exit
-status. The [service](../../packages/hostenv-provider-service/Hostenv/Provider)
+status. The [service](../../packages/provider/service/Hostenv/Provider)
 authenticates requests, maintains the queue, carries out Git operations
 and reports progress. The following paths lead from those entry points
-to [the library](../../packages/hostenv-provider-core/Hostenv/Provider).
+to [the library](../../packages/provider/core/Hostenv/Provider).
 
 | Route | Call path and decision |
 | --- | --- |
@@ -33,9 +33,9 @@ does not consume it.
 
 ## Evidence
 
-The [library suite](../../packages/hostenv-provider-core/test/Spec.hs)
+The [library suite](../../packages/provider/operations/test/Spec.hs)
 uses two projects on one server with a second server available. The
-[local generation tests](../../packages/hostenv-provider/test/test-generations.sh)
+[local generation tests](../../packages/provider/cli/test/test-generations.sh)
 start local and hosted library calls from clones of the same Git commit.
 They use real Nix stores and simulate remote checks and activation. The
 [queue test](../../tests/README.md#deployment-access)
@@ -47,7 +47,7 @@ server, live GitLab account or browser was used.
 | Criterion | Result | Observed behaviour |
 | --- | --- | --- |
 | 1a.01 | Implemented and verified | The call paths above and the worker traces agree. A failed external deployment with exit status 3 retained the original request. |
-| 1a.02 | Implemented and verified | Both the CLI and direct library calls planned, updated and published local Git projects, deployed an existing profile and recorded verification without a service or database. The [project update test](../../packages/hostenv-provider/test/test-project-updates.sh) preserved unrelated native locks. The migration VM compared the generated native and Tack plans, updated both site pins and confirmed just that profile on `node-a`. |
+| 1a.02 | Implemented and verified | Both the CLI and direct library calls planned, updated and published local Git projects, deployed an existing profile and recorded verification without a service or database. The [project update test](../../packages/provider/cli/test/test-project-updates.sh) preserved unrelated native locks. The migration VM compared the generated native and Tack plans, updated both site pins and confirmed just that profile on `node-a`. |
 | 1a.03 | Implemented and verified | A disposable checkout produced a preview containing UID 2055. The owner retained its reservations and selection. Missing authority, a second installation ID and an independent checkout all failed before activation. |
 | 1a.04 | Implemented and verified | Application changes selected only the named profile on its expected server. A wrong server, changed system settings and a new required secret stopped profile deployment. The library selected the affected server when authorised. |
 | 1a.05 | Implemented and verified | The CLI refused a server limit for both a move and removal. The selection, SSH log and activation log stayed unchanged. Fleet deployment included both system profiles and placed the moved application on the destination. The move ordering and retirement checks exercised source cleanup. |
@@ -66,9 +66,9 @@ server, live GitLab account or browser was used.
 - GHC 9.12.3 built the Cabal project offline with tests enabled.
   `cabal test hostenv-provider-core:operations` checked the library in
   isolation. `cabal test all` covered both test suites.
-- The [Nix CLI checks](../../packages/hostenv-provider/test/default.nix)
+- The [Nix CLI checks](../../packages/provider/cli/test/default.nix)
   include 17 builds and tests. The
-  [library and service checks](../../tests/unit/hostenv-provider-service.nix)
+  [library and service checks](../../packages/provider/service/test/default.nix)
   include the packaged queue test. The
   [service module check](../../tests/integration/provider-service-module.nix)
   traces the configured handoff command and the

@@ -1,0 +1,12 @@
+cabal-version: 2.4
+name: hostenv-ui
+version: 0.1.0.0
+license: LicenseRef-OtherLicense
+build-type: Simple
+
+executable hostenv-ui
+  main-is: Main.hs
+  build-depends: base, aeson, bytestring, text, miso, hostenv-provider-core
+  ghc-options: -no-hs-main -optl-mexec-model=reactor "-optl-Wl,--export=hs_start"
+  default-language: GHC2021
+  default-extensions: OverloadedStrings OverloadedRecordDot DuplicateRecordFields LambdaCase

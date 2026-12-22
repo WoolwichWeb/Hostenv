@@ -4,7 +4,7 @@ let
   targetSystem = targetPkgs.stdenv.hostPlatform.system;
   deployPackage = deploy-rs.packages.${system}.deploy-rs;
   targetDeployPackage = deploy-rs.packages.${targetSystem}.deploy-rs;
-  provider = pkgs.callPackage ../../packages/hostenv-provider/package.nix { };
+  provider = pkgs.callPackage ../../packages/provider/cli/package.nix { };
   apps = { a-broken = 2000; z-healthy = 2001; };
   node = "test-node";
   domain = "hosting.test";
@@ -203,7 +203,7 @@ pkgs.testers.runNixOSTest {
     controller.succeed("cp ${plan} /root/provider/generated/plan.json")
     controller.succeed("cp ${state} /root/provider/state.json")
 
-    deploy = "cd /root/provider && hostenv-provider deploy --skip-verification"
+    deploy = "cd /root/provider && hostenv deploy --skip-verification"
 
     def profile_path(user):
         if user == "a-broken":
