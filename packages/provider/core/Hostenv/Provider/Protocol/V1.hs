@@ -1,13 +1,16 @@
 {-# LANGUAGE DeriveAnyClass #-}
-module Hostenv.Provider.Protocol.V1 where
+module Hostenv.Provider.Protocol.V1 (module Hostenv.Provider.Protocol.V1, validNodeName) where
 
 import Control.Monad (unless)
 import Data.Aeson
 import Data.Char (isHexDigit)
+import Data.List.NonEmpty (NonEmpty(..))
 import Data.Text (Text)
 import Data.Text qualified as T
 import GHC.Generics (Generic)
 import Hostenv.Provider.Reservations (validProfileName)
+import Hostenv.Provider.Decision (validNodeName)
+import Hostenv.Provider.Decision qualified as D
 
 -- Only the service supplies credentials, cancelled moves and verification policy.
 data Target = Fleet | Server Text | Environment Text (Maybe Text)
@@ -37,24 +40,31 @@ data Frame = Frame Text Reply deriving (Eq, Show, Generic, FromJSON, ToJSON)
 strict :: Options
 strict = defaultOptions { rejectUnknownFields = True }
 
-validNodeName :: Text -> Bool
-validNodeName = all validProfileName . T.splitOn "."
+scope :: Target -> D.Scope
+scope Fleet = D.Fleet
+scope (Server name) = D.Nodes (pure name)
+scope (Environment name expected) = D.Profile name expected
+
+targetFor :: D.Scope -> Either Text Target
+targetFor requested = do
+    D.checkScopeNames requested
+    case requested of
+        D.Fleet -> Right Fleet
+        D.Nodes (name :| []) -> Right (Server name)
+        D.Nodes _ -> Left "Choose one server or the whole fleet."
+        D.Profile name node -> Right (Environment name node)
 
 instance FromJSON Target where
     parseJSON value = do
         target <- genericParseJSON strict value
-        case target of
-            Fleet -> pure ()
-            Server name -> unless (validNodeName name) (fail "Choose a server name from status.")
-            Environment name node -> unless (validProfileName name && name /= "system" && all validNodeName node)
-                (fail "Choose an environment profile and its assigned server from status.")
+        either (fail . T.unpack) pure (D.checkScopeNames (scope target))
         pure target
 
 instance FromJSON Task where
     parseJSON value = do
         task <- genericParseJSON strict value
         case task of
-            Deploy (Just name) _ -> unless (validProfileName name && "-hostenv-provider" `T.isSuffixOf` name)
+            Deploy (Just name) _ -> unless (D.validGenerationName name)
                 (fail "Use the generation identifier from preparation or status.")
             Update _ names -> unless (all validProfileName names)
                 (fail "Specify project input names from the provider configuration.")

@@ -5,11 +5,14 @@ import Control.Monad (forM_, unless)
 import Data.Aeson qualified as A
 import Data.ByteString.Lazy.Char8 qualified as BL
 import Data.Aeson.KeyMap qualified as KM
+import Data.Either (isLeft)
 import Data.List.NonEmpty (NonEmpty(..))
 import Data.Text qualified as T
 import Hostenv.Provider.Decision qualified as D
 import Hostenv.Provider.Operation qualified as Core
 import Hostenv.Provider.Events qualified as E
+import Hostenv.Provider.Protocol.V1 qualified as V
+import Hostenv.Provider.Publisher qualified as Publisher
 import Hostenv.Provider.Request qualified as R
 import TestDeployVerification qualified
 import TestDnsObservationCache qualified
@@ -185,8 +188,33 @@ repositoryInventory = do
     [dep] <- either (die . T.unpack) pure (Sources.projectDependencies prod (projectLock https))
     expect "Customer clone source" (Sources.Git,"localhost:7443/example/archive") (dep.source,Sources.address dep.repo)
 
+requestConversions :: IO ()
+requestConversions = do
+    let saved = Just "reviewed-hostenv-provider"
+        targets = [V.Fleet, V.Server "east.one", V.Environment "app" Nothing, V.Environment "app" (Just "west")]
+        tasks = [V.Prepare, V.Update True [], V.Update False ["project"]] <>
+            [task target | target <- targets, task <- [V.Preview, V.Deploy Nothing, V.Deploy saved]]
+    forM_ tasks $ \task ->
+        expect "Hosted request round trip" (Right task) (Publisher.hostedTask (Publisher.localRequest task))
+    let localOnly op = expect "Keep local options on the workstation" True (isLeft (Publisher.hostedTask op))
+        request = R.deployment Gen.Fleet
+        access = R.defaultAccess
+    forM_ [access{R.token = Just "token"}, access{R.zone = Just "zone"}, access{R.signingKey = Just "key"}] $ \custom ->
+        localOnly (R.Deploy R.WorkingTree custom request)
+    forM_ [ request{R.scope = Gen.Nodes ("east" :| ["west"])}
+          , request{R.buildMode = R.ForceRemoteBuild}
+          , request{R.verification = R.SkipChecks}
+          , request{R.migrationChoices = Map.singleton "app" R.SkipMigration}
+          , request{R.onMigrationFailure = R.ContinueOnFailure}
+          , request{R.cancelledMoves = [R.CancelledMove "app" "east"]}
+          ] $ \custom -> do
+        localOnly (R.PreviewDeployment access custom)
+        localOnly (R.Deploy R.WorkingTree access custom)
+    localOnly R.Initialise
+
 decisions :: IO ()
 decisions = do
+    requestConversions
     let system = E.Target "a" "system"
         application = E.Target "a" "site"
         deployed = foldl' E.advance E.emptyHistory

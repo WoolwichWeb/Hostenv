@@ -80,6 +80,14 @@ generation and individual targets before selection, then activation,
 verification and completion. A retry can run more than once for the same
 request.
 
+For a [move between servers](#move-between-servers), `provider_move`
+records the reviewed commit, the two servers, any initiating request and
+the generation paths needed on the new server. Before copying the
+database, the service saves a checksum of selected fields from the
+paused queue in `provider_move.queue_hash`. The destination compares it
+with the same fields in the restored database before taking over.
+The requests and their results stay in their original tables.
+
 If you request a deployment while another is running, the worker
 checks which targets the running deployment confirms for the same
 revision and generation. Suppose you ask to deploy `node1` during a
@@ -588,14 +596,11 @@ to upgrade the service code.
 
 #### Move between servers
 
-When you move the provider service, Hostenv copies its list of
-registered projects and any deployments waiting to run to the new
-server. Open **Move details and recovery** on **Projects** or **Deployments**
-to find the handoff ID you can use if the move stalls.
-
-Before you start, register the project that runs the service so GitLab
-notifies Hostenv when you push to that project's configuration branch.
-[Add a project](#add-a-project)
+Start a fleet deployment of a plan that assigns the provider service
+to the new server. Hostenv transfers the managed checkout, reservations,
+retained and prepared generations, registrations, deployment history
+and pending requests. You can follow a request at the same public
+address once the new server takes over.
 
 Keep `services.hostenv-provider.repository.url` and
 `services.hostenv-provider.repository.branch` the same on both servers.
@@ -619,6 +624,10 @@ notice on **Projects**.
 If you also need to move or remove another environment on either
 server, do that in a separate project update.
 
+To move the service through a project webhook, first
+[register the project](#add-a-project) that runs it. To deploy a change
+already on the provider branch, skip to step 3.
+
 1. Check the server assignments in the provider repository. In the
    service project's `.hostenv/hostenv.nix`, set the service environment's
    `type` to the type assigned to the new server in `provider.nodeFor`.
@@ -633,8 +642,29 @@ server, do that in a separate project update.
    and push it to the service project's configuration branch. If Hostenv
    asks you to review an SSH host key, verify it and approve it so the
    move can continue.
+   Once the move starts, continue at step 4.
    [Check and approve SSH host keys](#approve-a-deployment-nodes-ssh-host-key)
-3. Open **Move details and recovery** on **Projects**. Hostenv
+3. If you have already pushed the plan to the provider branch, check
+   **Projects** first. An automatic deployment may have started the move.
+   Otherwise, from a clean checkout of that commit configured for
+   [hosted deployment](provider-reference.md#deploy-through-the-service),
+   preview the fleet and save the plan for review.
+
+   ```sh
+   nix run .#provider-cli -- deploy --dry-run
+   nix run .#provider-cli -- deploy --prepare-only
+   ```
+
+   Both commands leave the service in place. Check the proposed
+   assignments and the store path. Replace `ID` with the generation
+   identifier printed by the second command. Deploy the whole fleet
+   so Hostenv can retire the old account.
+
+   ```sh
+   nix run .#provider-cli -- deploy --generation ID
+   ```
+
+4. Open **Move details and recovery** on **Projects**. Hostenv
    pauses deployments and gives the new server an hour to take over.
    The old server keeps accepting GitLab notifications. After the new
    server takes over and passes its required health checks, Hostenv
@@ -643,7 +673,7 @@ server, do that in a separate project update.
    which hostnames to point at the new server. While the DNS
    changes take effect, the old server forwards the notifications it
    saved and any it still receives.
-4. Open **Projects** at the service's main address once it points to
+5. Open **Projects** at the service's main address once it points to
    the new server. Before removing the old service account, Hostenv
    checks DNS and any Let's Encrypt certificates for the main hostname
    and any old hostnames you kept for webhooks. It also makes sure the
@@ -652,6 +682,22 @@ server, do that in a separate project update.
    checks. When the notice confirms removal of the old account, the
    new server can finish the deployment that started the move, including
    updates to other environments in the project.
+
+Keep the request identifier printed by the CLI. If the connection
+closes, the CLI and browser try to follow the same request again. To
+retrieve the result later, replace `REQUEST` with that identifier.
+
+```sh
+nix run .#provider-cli -- status --request REQUEST
+```
+
+Earlier preparations keep their identifiers. Hostenv copies the prepared
+source and its starting inputs as separate Nix store objects and restores
+both [preparation links](provider-reference.md#planning-and-deployment) on
+the new server. If the selected generation, revision or starting files
+have changed, review a fresh preparation before deploying it. To return
+to the old server after a transfer, review a new plan and move the service
+again.
 
 If the move drops or redirects a hostname that GitLab still uses,
 Hostenv lists the affected hostnames on **Deployments** and stops before
@@ -676,6 +722,25 @@ branch set in `services.hostenv-provider.repository.branch`. Check the
 latest commit ID and use `generated/plan.json` in that commit to see
 which server the plan assigns to the service.
 
+The database copy includes the reviewed move and its list of generations.
+Each server keeps its own record of whether it may deploy. Keep the move
+files in place while recovering the transfer. Check `hostenv.stateDir`
+and `hostenv.runtimeDir` for the service account in `generated/plan.json`
+on each server. The state directory is normally `~/.local/state`.
+
+- The old server keeps the credential for continuing the move in
+  `hostenv-provider/handoff-reservation.json.source` under its state directory.
+- The new server uses `hostenv-provider/handoff-reservation.json` under
+  its state directory to recognise the move on startup, even after a reboot.
+  It holds the handoff ID, commit and credential hashes. The private ticket
+  lives in `hostenv-provider-handoff.json` under its runtime directory.
+
+If Hostenv refuses to read a move file, check its owner and permissions
+with `ls -l` before retrying. Each file must be a regular file owned by
+the service account, with no access for other users. If you find a
+symbolic link or an unexpected owner, check how the file was replaced
+and recover the original file for this move.
+
 To check the deployment log, run the following as the Linux account that
 runs the service on the server you are checking.
 [Find the service account](#the-sign-in-page-does-not-load)
@@ -684,6 +749,13 @@ runs the service on the server you are checking.
 journalctl --user -u hostenv-provider-worker.service -n 100
 ```
 
+- **The copy is incomplete.** Check the file, commit, approval or
+  generation named in the log against the source. Recover the exact
+  missing store path from the source or a trusted archive. If
+  `state.json` is missing, [recover the reservations](provider-reference.md#recover-a-provider)
+  before allocating any accounts. Keep both workers paused until the
+  destination has verified the copy. A failed transfer can leave files
+  and a restored database on the destination.
 - **Hostenv cancelled the move.** The old server has resumed deployments
   and kept the notifications it saved. Correct the problem reported in
   the notice. If the new server still holds a copy of the service set up
@@ -700,7 +772,13 @@ journalctl --user -u hostenv-provider-worker.service -n 100
   deployment log to see whether Hostenv published the commit. Leave
   deployments paused until you know which server is responsible.
 - **The new server is responsible for deployments.** Check the deployment
-  log on the new server. If the move is still in progress, check the old
+  log on the new server. If selection failed, compare the selected
+  `.hostenv-provider/provider-plan` link in its checkout with the store
+  path in the log. A new numbered link may already exist even if
+  `provider-plan` still selects the previous generation. Keep both links
+  in place. Restore any missing store path and let the new worker retry.
+  Leave the old worker paused even if the deadline has passed.
+  If the move is still in progress, check the old
   server's log for errors updating DNS or forwarding notifications. If the
   branch has changed, check that it still contains the commit in the
   notice. The latest plan must assign the service to the new server,
@@ -721,21 +799,48 @@ journalctl --user -u hostenv-provider-worker.service -n 100
   that still point to the old server. Check GitLab for failed deliveries
   and [resend them](#check-a-webhook-deployment) once DNS has converged.
 
+If the new account and database were set up but the copy failed,
+correct the reported problem before the deadline. While the notice
+still shows preparation, run this as the service account on the old
+server with `jq` available. Match the handoff ID, commit and destination
+to the notice first. Keep the ticket private. If the service uses a
+different state directory, replace `$HOME/.local/state` with that path.
+
+```sh
+ticket="$HOME/.local/state/hostenv-provider/handoff-reservation.json.source"
+jq '{handoff, revision, destination}' "$ticket"
+```
+
+If all three match, retry the copy. The command reads the credential
+from the ticket and sends it to the local command through a pipe.
+
+```sh
+jq -er .token "$ticket" | hostenv-provider-handoff --stage-handoff-data \
+  "$(jq -er .handoff "$ticket")" "$(jq -er .revision "$ticket")" \
+  "$(jq -er .destination "$ticket")"
+```
+
+Check **Projects** for confirmation that the new server has taken over.
 If the move is still paused after the deadline and the old server is
 still responsible for deployments, you can continue the move or keep the
 service there. Run the relevant command below as the service account on
 the old server.
 
-To continue the move, first check that the latest commit on the provider
-branch is the commit in the notice. Replace `HANDOFF_ID` and
-`REVIEWED_REVISION` with the handoff ID and full commit ID from the notice.
+To continue, first check that the latest commit on the provider branch
+is the commit in the notice. If the move is still in preparation, that
+commit must already have been on the branch when the move began.
+Replace `HANDOFF_ID` and `REVIEWED_REVISION` with the handoff ID and
+full commit ID from the notice.
 
 ```sh
 hostenv-provider-handoff --renew-published-handoff HANDOFF_ID REVIEWED_REVISION
 ```
 
-This gives the new server another hour to take over. Check the notice on
-**Projects** to see whether the move continues.
+Renewal gives the new server another hour to take over. Check the notice
+on **Projects**. If it still shows preparation, use the renewed ticket
+at the same path on the old server and repeat the copy command above.
+The first copy may have finished even if the old server lost the reply.
+The new server must still verify the copy before taking over.
 
 To keep the service on the old server, prepare and push a new commit to
 the provider branch with the service enabled on that server. Check that

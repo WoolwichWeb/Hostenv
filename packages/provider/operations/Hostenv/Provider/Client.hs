@@ -1,6 +1,8 @@
 module Hostenv.Provider.Client where
 
+import Control.Concurrent (threadDelay)
 import Control.Exception qualified as E
+import Data.IORef
 import Control.Monad (unless)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Except
@@ -101,6 +103,9 @@ ready dest = do
 remote :: Destination -> Bool -> V.Request -> (V.Reply -> IO ()) -> Planning ()
 remote dest interactive request send = do
     secret <- credential dest interactive
+    cursor <- lift $ newIORef $ case request.command of
+        V.Follow key n -> Just (key,n)
+        _ -> Nothing
     let login = "Sign in and authorise this workstation at https://" <> dest.host <>
             "/api/v1/authorise?device=" <> digest (TE.encodeUtf8 secret) <> " then repeat the command."
         receive socket = do
@@ -109,22 +114,41 @@ remote dest interactive request send = do
                 V.Refused why -> throwE (why <> if key == "access" then "\n" <> login else "")
                 _ | key /= request.identifier -> throwE "The service replied to another request. Check status before retrying."
                 _ -> lift (send reply) >> case reply of
-                    V.Accepted -> receive socket
-                    V.Progress{} -> receive socket
+                    V.Accepted -> do
+                        lift (writeIORef cursor (Just (request.identifier,0)))
+                        receive socket
+                    V.Progress n _ -> do
+                        lift (modifyIORef' cursor (fmap (\(key,_) -> (key,n))))
+                        receive socket
                     V.View{} | V.Subscribe{} <- request.command -> receive socket
                     V.Current{} | V.Subscribe{} <- request.command -> receive socket
                     _ -> pure ()
-    connect dest (V.Workstation dest.repository dest.branch secret) $ \socket -> runExceptT $ do
-        case request.command of
-            V.Submit revision _ -> do
-                lift (WS.sendTextData socket (A.encode (V.Request "branch" V.CheckBranch)))
-                V.Frame key answer <- ExceptT (readFrame socket)
-                case answer of
-                    V.Refused why -> throwE (why <> if key == "access" then "\n" <> login else "")
-                    V.Revision current | key == "branch" -> do
-                        checkRevision current
-                        unless (current == revision) (throwE "The provider revision changed. Refresh status before submitting.")
-                    _ -> throwE "Could not check the provider branch. Check the service version."
-            _ -> pure ()
-        lift (WS.sendTextData socket (A.encode request))
-        receive socket
+        exchange command socket = runExceptT $ do
+            case command of
+                V.Submit revision _ -> do
+                    lift (WS.sendTextData socket (A.encode (V.Request "branch" V.CheckBranch)))
+                    V.Frame key answer <- ExceptT (readFrame socket)
+                    case answer of
+                        V.Refused why -> throwE (why <> if key == "access" then "\n" <> login else "")
+                        V.Revision current | key == "branch" -> do
+                            checkRevision current
+                            unless (current == revision) (throwE "The provider revision changed. Refresh status before submitting.")
+                        _ -> throwE "Could not check the provider branch. Check the service version."
+                _ -> pure ()
+            lift (WS.sendTextData socket (A.encode (V.Request request.identifier command)))
+            receive socket
+        -- Only a transport failure can reopen an accepted request. Never
+        -- resubmit a deployment or retry a refusal from the service.
+        attempt delays command = do
+            result <- lift $ runExceptT $ connect dest (V.Workstation dest.repository dest.branch secret)
+                (fmap Right . exchange command)
+            case result of
+                Right reply -> either throwE pure reply
+                Left problem -> do
+                    progress <- lift (readIORef cursor)
+                    case (progress,delays) of
+                        (Just (key,n),seconds:rest) -> do
+                            lift (threadDelay (seconds * 1000000))
+                            attempt rest (V.Follow key n)
+                        _ -> throwE problem
+    attempt [1,2,4,8,15] request.command

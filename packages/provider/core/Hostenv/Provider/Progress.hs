@@ -82,10 +82,11 @@ data History = History
     , checkoutBase :: Maybe (FilePath, Text)
     , planned :: Maybe (FilePath, Maybe Text, [Target])
     , requests :: [Target]
+    , sinceLocalDeployment :: Maybe (Map Target Result)
     } deriving (Eq, Show)
 
 emptyHistory :: History
-emptyHistory = History M.empty Nothing Nothing []
+emptyHistory = History M.empty Nothing Nothing [] Nothing
 
 -- An interrupted switch can have taken effect even if the caller received
 -- no reply. The queue still owns the request in either case.
@@ -159,3 +160,23 @@ describeEvent event = case event of
     TargetConfirmed t -> "Confirmed " <> name t
   where
     name (Target server profile) = server <> "." <> profile
+
+-- A restore receipt is meaningful only with the matching backup. An
+-- accepted migration still needs the marker on the destination until
+-- source retirement has been confirmed.
+migrationEvidence :: [ProgressEvent] -> Either Text [(Target,Text)]
+migrationEvidence = go M.empty M.empty
+  where
+    missing (Target server user) = Left ("Check the migration evidence for " <> user <> " on " <> server <>
+        ". Restore the deployment history and matching snapshot receipt before moving the provider.")
+    go _ pending [] = Right (M.toList pending)
+    go backups pending (event:rest) = case event of
+        RestorePrepared t source snapshots -> go (M.insert t (source,snapshots,False) backups) pending rest
+        RestoreConfirmed t snapshots -> case M.lookup t backups of
+            Just (source,expected,_) | expected == snapshots -> go (M.insert t (source,snapshots,True) backups) pending rest
+            _ -> missing t
+        MigrationAccepted t source -> case M.lookup t backups of
+            Just (original,_,checked) | not checked || source /= original -> missing t
+            _ -> go backups (M.insert t source pending) rest
+        MigrationCompleted t _ -> go (M.delete t backups) (M.delete t pending) rest
+        _ -> go backups pending rest

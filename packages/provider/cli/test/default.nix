@@ -956,6 +956,7 @@ in
         "acme-prod": {
           "hostenv": {
             "userName": "acme-prod",
+            "stateDir": "/srv/provider state/acme-prod",
             "runtimeDir": "/run/hostenv/user/acme-prod",
             "hostname": "acme-prod.hosting.test"
           },
@@ -1053,6 +1054,11 @@ in
     fi
     if [[ "$target" == *hostenv-prepare-handoff* ]]; then
       [[ "$target" == *new-node.hosting.test* && "$target" == *StrictHostKeyChecking=yes* ]]
+      [[ "$target" == *"/srv/provider state/acme-prod/hostenv-provider/handoff-reservation.json"* &&
+         "$target" == *"/run/hostenv/user/acme-prod/hostenv-provider-handoff.json"* ]] || {
+        echo "Hostenv did not use the destination's state and runtime directories for the move." >&2
+        exit 1
+      }
       reservation="''${script%%$'\n'*}"
       ticket="''${script#*$'\n'}"
       printf '%s\n' "$reservation" | grep -q '"tokenHash"'
@@ -1538,6 +1544,23 @@ in
       (umask 077; printf '{"handoff":"%048d","revision":"%s","profile":"acme-prod","source":"old-node","destination":"new-node","token":"%064d","tokenHash":"%064d","ownershipHash":"%064d"}\n' 1 "$reviewed" 1 2 3 > "$ticket")
       : > "$nixLog"
       : > "$eventLog"
+      rejectTicket() {
+        local status=0
+        PATH="$fakeBin:$PATH" NIX_LOG="$nixLog" SSH_LOG="$sshLog" EVENT_LOG="$eventLog" \
+          timeout 10 ${cliPkg}/bin/hostenv deploy --remote-build --prepare-provider-handoff "$1" >ticket-error 2>&1 || status=$?
+        if [[ "$status" != 1 || -s "$eventLog" || -s "$nixLog" ]] || ! grep -Fq "$1" ticket-error; then
+          cat ticket-error >&2
+          echo "Hostenv must reject $1 before starting the deployment." >&2
+          exit 1
+        fi
+      }
+      chmod 0644 "$ticket"
+      rejectTicket "$ticket"
+      chmod 0600 "$ticket"
+      ln -s "$ticket" "$ticket.link"
+      rejectTicket "$ticket.link"
+      mkfifo -m 600 "$ticket.pipe"
+      rejectTicket "$ticket.pipe"
       if PATH="$fakeBin:$PATH" NIX_LOG="$nixLog" SSH_LOG="$sshLog" EVENT_LOG="$eventLog" \
         ${cliPkg}/bin/hostenv deploy --remote-build --skip-verification --prepare-provider-handoff "$ticket"; then
         echo "Preparing the provider service move accepted --skip-verification."

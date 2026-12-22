@@ -384,6 +384,176 @@ async function requests({dir,db,connect,repository,curl},restart) {
   assert.equal(activations('node1'),firstCount+2);
   console.log('Checked a request during a failed fleet deployment, fleet retry and a later redeployment.');
 
+  // A second failure leaves a real fleet retry pending during the local repair.
+  plan.nodes.node2.fixedSetting = 'repair';
+  const repair = publish(plan,'Update a second server before a local repair.');
+  write('node2-failure');
+  db("UPDATE provider_branch_deployment SET retry_at=now(),delivery_generation=delivery_generation+1");
+  await wait(()=>db("SELECT attempted_commit FROM provider_branch_deployment WHERE status LIKE '%failed%'")===repair,
+             'The worker did not retain the failed fleet request.');
+  const address = db("SELECT webhook_address FROM projects WHERE repo_id=700");
+  assert.equal(curl('-H','Content-Type: application/json','-H','X-Gitlab-Token: original-secret',
+                    '--data','{}','http://localhost/webhook/'+address),'202');
+  const later = db("SELECT e.id,e.generation FROM webhook_events e JOIN projects p ON p.id=e.project_id WHERE p.repo_id=700");
+  assert(later);
+  db("UPDATE webhook_events SET available_at=now()+interval '1 hour' WHERE project_id=(SELECT id FROM projects WHERE repo_id=700)");
+  write('publisher-local');
+  clear('node2-failure');
+  db("UPDATE provider_branch_deployment SET retry_at=now()");
+  await wait(()=>db('SELECT local_since FROM provider_worker'),'The worker ignored the switch to local.');
+  const received = db('SELECT delivery_generation FROM provider_branch_deployment');
+  const repaired = read('activated');
+  fs.mkdirSync(file('toplevel'));
+  const checkApplications = before => {
+    const activated = read('activated').slice(before.length).trim().split('\n');
+    assert.deepEqual(activated.sort(),Object.keys(plan.environments).map(name=>`"node1"."${name}"`).sort());
+    return read('activated');
+  };
+  await restart(()=>{
+    const web = Number(process.env.PROVIDER_WEB_PID);
+    process.kill(web,'SIGSTOP');
+    execFileSync('pg_ctl',['-D',file('db'),'-m','fast','stop']);
+    try {
+      clear('publisher-local');
+      const cwd = file('repair');
+      execFileSync('git',['clone','-q',file('repository'),cwd]);
+      const working = structuredClone(plan);
+      working.environments.main.canonicalHost='127.0.0.1';
+      write('repair/generated/plan.json',JSON.stringify(working));
+      const env = {...process.env,LOCAL_PROFILE_TEST:'repair',XDG_STATE_HOME:file('personal')};
+      const digest = value=>require('node:crypto').createHash('sha256').update(value).digest('hex');
+      const identity = repository.url+' ('+repository.branch+') at https://127.0.0.1';
+      fs.mkdirSync(file('personal/hostenv/workstations'),{recursive:true});
+      write('personal/hostenv/workstations/'+digest(identity),'private-fixture');
+      const cli = (...args)=>require('node:child_process').spawnSync(process.env.HOSTENV_TEST_CLI,args,
+        {cwd,env,encoding:'utf8',timeout:30000});
+      const outage=cli('deploy');
+      assert.equal(outage.status,1,outage.stderr);
+      assert.match(outage.stderr,/Could not communicate with 127.0.0.1/);
+      assert(!fs.existsSync(file('local-activations')));
+      assert(!fs.existsSync(file('repair/.hostenv-provider')));
+      fs.appendFileSync(file('repair/flake.nix'),'\n# publisher = "local"\n');
+      clear('repair/state.json');
+      const missing=cli('deploy','--node','node2');
+      assert.equal(missing.status,1,missing.stderr);
+      assert.match(missing.stderr,/state.json/);
+      assert(!fs.existsSync(file('local-activations')));
+      execFileSync('git',['restore','state.json'],{cwd});
+      const run=cli('deploy','--node','node2');
+      assert.equal(run.status,0,run.stderr);
+      assert.equal(read('local-activations').trim(),'"node2"."system"');
+      working.nodes.node2.settingAfterRepair=true;
+      write('repair-plan',JSON.stringify(working));
+      const next=cli('deploy','--node','node2');
+      assert.equal(next.status,0,next.stderr);
+      assert.equal(JSON.parse(read('repair/generated/plan.json')).nodes.node2.settingAfterRepair,true);
+      const ledger=JSON.parse(read('repair/state.json'));
+      assert.equal(ledger.retired.uid,2100);
+      assert.deepEqual(ledger.retired.virtualHosts,['retired.test']);
+      assert(!read('repair/state.json').includes('private-fixture'));
+      write('installed');
+      fs.symlinkSync('toplevel',file('current-system'));
+    } finally {
+      execFileSync('pg_ctl',['-D',file('db'),'-o',"-h '' -k "+dir+" -c dynamic_shared_memory_type=mmap",'-l',file('postgres.log'),'-w','start']);
+      process.kill(web,'SIGCONT');
+    }
+  });
+  await wait(()=>db('SELECT deployed_commit FROM provider_branch_deployment')===repair,'The restarted worker lost the repaired deployment.');
+  assert.equal(db('SELECT delivery_generation FROM provider_branch_deployment'),received);
+  const reactivated = checkApplications(repaired);
+  assert.equal(db("SELECT e.id,e.generation FROM webhook_events e JOIN projects p ON p.id=e.project_id WHERE p.repo_id=700"),later);
+  const latest = db("SELECT event FROM provider_progress WHERE attempt=(SELECT max(id) FROM provider_attempt) ORDER BY sequence");
+  for(const tag of ['ProfileInspected','VerificationFinished','TargetConfirmed']) assert(latest.includes(tag),latest);
+  assert(latest.includes('node1') && latest.includes('node2'),latest);
+  assert.equal(db('SELECT local_since FROM provider_worker'),'');
+  clear('installed');
+  clear('current-system');
+  console.log('Checked the repaired fleet and accounted for the saved delivery after restart.');
+
+  // A working edit affects the workstation immediately. The worker reads
+  // only the publisher in the Git revision it checked, even after a restart.
+  const localSetting = '{ provider.deployment.publisher = "local"; }\n';
+  const hostedSetting = read('repository/flake.nix');
+  write('repair/flake.nix',localSetting);
+  plan.environments.main.deploymentVerification={checks:[{request:{virtualHost:'health.test'}}]};
+  write('repair-plan',JSON.stringify(plan));
+  await restart(()=>db("UPDATE provider_worker SET check_requested=true,checked_at=NULL,recheck_at=NULL,publisher=NULL"));
+  await wait(()=>db("SELECT revision FROM provider_worker WHERE publisher='service'")===repair,
+             'A workstation edit changed the worker publisher.');
+  const deployLocally = extra => require('node:child_process').spawnSync(process.env.HOSTENV_TEST_CLI,['deploy','--node','node1'],
+    {cwd:file('repair'),env:{...process.env,LOCAL_PROFILE_TEST:'repair',XDG_STATE_HOME:file('personal'),...extra},encoding:'utf8',timeout:30000});
+  write('failed-check');
+  const failedCheck=deployLocally({});
+  assert.equal(failedCheck.status,1,failedCheck.stderr);
+  assert.match(failedCheck.stdout+failedCheck.stderr,/Health fixture unavailable/);
+  clear('failed-check');
+  write('repository/flake.nix',localSetting);
+  const localCommit=publish(plan,'Pause the worker for local verification.');
+  const notifyBranch=()=>db("UPDATE provider_branch_deployment SET retry_at=now(),delivery_generation=delivery_generation+1 RETURNING delivery_generation");
+  notifyBranch();
+  await wait(()=>db("SELECT revision FROM provider_worker WHERE publisher='local'")===localCommit,
+             'The worker missed the local publisher on the branch.');
+  assert.equal(read('activated'),reactivated);
+  write('installed');
+  fs.symlinkSync('toplevel',file('current-system'));
+  let resumed, delivery;
+  await restart(()=>{
+    write('repository/flake.nix',hostedSetting);
+    resumed=publish(plan,'Resume hosted deployment after a failed health check.');
+    delivery=notifyBranch();
+  });
+  await wait(()=>db("SELECT deployed_commit FROM provider_branch_deployment WHERE retry_at IS NULL")===resumed,
+             'The worker missed the publisher change during restart.');
+  assert.equal(db("SELECT delivery_generation FROM provider_branch_deployment"),delivery);
+  assert.equal(db("SELECT count(*) FROM provider_attempt WHERE revision='"+resumed+"'"),'1');
+  const checked=db("SELECT event FROM provider_progress WHERE attempt=(SELECT id FROM provider_attempt WHERE revision='"+resumed+"') ORDER BY sequence");
+  assert.match(checked,/ChecksPassed/);
+  assert.match(checked,/ProfileInspected/);
+  checkApplications(reactivated);
+  assert.equal(db("SELECT e.id,e.generation FROM webhook_events e JOIN projects p ON p.id=e.project_id WHERE p.repo_id=700"),later);
+  assert(!read('repository/state.json').includes('private-fixture'));
+  console.log('Rechecked a failed local health check and handled the saved publisher change once.');
+
+  // Leave automatic deployment idle. Check a second pause and a fresh
+  // deliberate redeployment of the very same generation.
+  write('publisher-local');
+  db("UPDATE provider_worker SET check_requested=true,checked_at=NULL,recheck_at=NULL");
+  await wait(()=>db("SELECT local_since FROM provider_worker"),'The worker missed the second local pause.');
+  clear('installed');
+  // Simulate disabled rollback. This profile has no mandatory health check.
+  assert(!plan.environments.manual.deploymentVerification);
+  const failedActivation=deployLocally({FAIL_LOCAL_ACTIVATION:'"node1"."manual"'});
+  assert.equal(failedActivation.status,1,failedActivation.stderr);
+  assert.match(failedActivation.stdout+failedActivation.stderr,/Activation failed after installing/);
+  assert(fs.existsSync(file('installed')));
+  clear('publisher-local');
+  const beforeManual=read('activated');
+  await submit('manual-repair',resumed,deploy());
+  await finish();
+  const afterManual=checkApplications(beforeManual);
+  await submit('repeat-manual',resumed,deploy());
+  await finish();
+  const repeated=read('activated').slice(afterManual.length);
+  for(const target of ['"node1"."system"','"node2"."system"','"node1"."main"']) assert(repeated.includes(target),repeated);
+  clear('current-system');
+  console.log('A fresh fleet request activated the reassessed targets again.');
+
+  // Another local pause must invalidate previous observations. The profile
+  // still matches, but the system is now running a different closure.
+  const previousPause=db("SELECT local_since FROM provider_worker");
+  write('publisher-local');
+  db("UPDATE provider_worker SET check_requested=true,checked_at=NULL,recheck_at=NULL");
+  await wait(()=>db("SELECT publisher FROM provider_worker")==='local' &&
+    db("SELECT local_since FROM provider_worker")!==previousPause,'The worker missed a later local pause.');
+  clear('publisher-local');
+  fs.symlinkSync('repair',file('current-system'));
+  const beforeMismatch=activations('node2');
+  await submit('different-running-system',resumed,deploy('node2'));
+  await finish();
+  assert.equal(activations('node2'),beforeMismatch+1);
+  clear('current-system');
+  clear('installed');
+
   plan.nodes.node3 = {};
   plan.nodeConnections.node3 = {hostname:'pending.test',sshOpts:['-p','2222']};
   const pending = publish(plan,'Add another server.');
@@ -396,5 +566,57 @@ async function requests({dir,db,connect,repository,curl},restart) {
   assert.match(await finish(false),/SSH host key/);
   assert(page('host-keys').includes('[pending.test]:2222'));
   console.log('Checked the prepared inventory and pending SSH connection.');
+  const movePlan = JSON.parse(read('repository/generated/plan.json'));
+  delete movePlan.nodes.node3;
+  delete movePlan.nodeConnections.node3;
+  movePlan.environments.main.node='node2';
+  const move = publish(movePlan,'Move the service to node2.');
+  candidate(movePlan);
+  const selectedBefore = (await view()).selected, deployedBefore = read('activated');
+  await submit('preview-move',move,{tag:'Preview',contents:{tag:'Fleet'}});
+  await finish();
+  await submit('save-move',move,{tag:'Prepare'});
+  await finish();
+  const output = db("SELECT message FROM provider_request_output WHERE request='save-move'");
+  const name = (await view()).prepared.find(g=>output.includes(g));
+  assert(name,'Missing prepared move.');
+  assert.equal(db('SELECT count(*) FROM provider_handoff_source'),'0');
+  assert.equal((await view()).selected,selectedBefore);
+  assert.equal(read('activated'),deployedBefore);
+  await restart(()=>{
+    const settings=JSON.parse(read('config.json'));
+    settings.handoffReservationFile=file('source-reservation.json');
+    write('config.json',JSON.stringify(settings));
+    write('test-worker-handoff');
+  });
+  const preparedBefore = (await view()).prepared;
+  const unchanged = structuredClone(movePlan);
+  unchanged.environments.main.node = 'node1';
+  write('access-plan',JSON.stringify(unchanged));
+  await submit('unprepared-mismatch',move,deploy());
+  assert.match(await finish(false),/evaluated plan differs/);
+  clear('access-plan');
+  assert.equal(db('SELECT count(*) FROM provider_move'),'0');
+  assert.deepEqual((await view()).prepared,preparedBefore);
+  assert.equal((await view()).selected,selectedBefore);
+  assert.equal(read('activated'),deployedBefore);
+  await submit('deploy-move',move,deploy(null,name));
+  await wait(()=>db("SELECT phase FROM provider_handoff_source")==='preparing','The reviewed service move did not start.');
+  await wait(()=>db('SELECT preparation_error FROM provider_handoff_source'),'The fixture did not interrupt the destination deployment.');
+  await restart(()=>{});
   client.ws.close();
+  const fresh=await open();
+  fresh.send('status',{tag:'Status'});
+  const [,response]=await fresh.next();
+  assert.equal(response.tag,'View',JSON.stringify(response));
+  const during=response.contents[1];
+  assert.equal(during.selected,selectedBefore);
+  assert(during.deployments.some(row=>row.includes('from node1 to node2')),JSON.stringify(during.deployments));
+  assert.equal(db("SELECT request_id FROM provider_move WHERE reviewed_commit='"+move+"'"),'deploy-move');
+  assert.equal(db("SELECT generations->>'proposed' FROM provider_move WHERE reviewed_commit='"+move+"'").split('/').pop(),name);
+  fresh.send('competing',{tag:'Submit',contents:[move,deploy()]});
+  assert.equal((await fresh.next())[1].tag,'Refused');
+  assert.equal(db("SELECT count(*) FROM provider_request WHERE id='competing'"),'0');
+  fresh.ws.close();
+  console.log('Preview and preparation left the selection unchanged. Deployment alone started a persistent move.');
 };

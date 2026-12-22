@@ -245,6 +245,11 @@ authorise :: AppConfig -> Application
 authorise cfg req respond = withAdmin cfg req respond $ \s -> do
   let device = maybe "" (TE.decodeUtf8With lenientDecode) (join (lookup "device" (queryString req)))
       owner = s.sessionUser.userId
+      change sql success = do
+        result <- withQueueSettings cfg $ \conn -> void (execute conn sql (device,owner))
+        case result of
+          Left why -> respond (responseLBS status503 [] (BL.fromStrict (TE.encodeUtf8 why)))
+          Right () -> respond (responseLBS status200 [] success)
       deny = respond (responseLBS status403 [] "Open the authorisation link printed by the CLI.")
   if T.null device && requestMethod req == "GET" then do
     grants <- withDb cfg $ \conn -> query conn
@@ -273,12 +278,10 @@ authorise cfg req respond = withAdmin cfg req respond $ \s -> do
       params <- parseForm <$> strictRequestBody req
       if lookupParam "csrf" params /= Just s.sessionCsrf then deny else
         case lookupParam "action" params of
-          Just "allow" -> do
-            withDb cfg $ \conn -> void $ execute conn "INSERT INTO provider_workstation (device,user_id,expires_at) VALUES (?,?,now()+interval '30 days') ON CONFLICT (device) DO UPDATE SET user_id=excluded.user_id,expires_at=excluded.expires_at" (device,owner)
-            respond (responseLBS status200 [] "Access granted. Repeat the command in your terminal.")
-          Just "revoke" -> do
-            withDb cfg $ \conn -> void $ execute conn "DELETE FROM provider_workstation WHERE device=? AND user_id=?" (device,owner)
-            respond (responseLBS status200 [] "Access revoked.")
+          Just "allow" -> change
+            "INSERT INTO provider_workstation (device,user_id,expires_at) VALUES (?,?,now()+interval '30 days') ON CONFLICT (device) DO UPDATE SET user_id=excluded.user_id,expires_at=excluded.expires_at"
+            "Access granted. Repeat the command in your terminal."
+          Just "revoke" -> change "DELETE FROM provider_workstation WHERE device=? AND user_id=?" "Access revoked."
           _ -> deny
     _ -> deny
 

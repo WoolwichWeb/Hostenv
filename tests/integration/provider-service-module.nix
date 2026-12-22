@@ -151,6 +151,7 @@ pkgs.runCommand "provider-service-module-eval" { } ''
   grep -F 'execve("${executable}"' trace
   grep -F 'Usage: hostenv-provider-service' output
   ${lib.getExe pkgs.jq} -e '
-    .uiBaseUrl == "https://console.example.test" and .uiBasePath == "/ui"
+    .uiBaseUrl == "https://console.example.test" and .uiBasePath == "/ui" and
+    .handoffDirectories == ${builtins.toJSON { inherit (canonicalEnv.config.hostenv) stateDir runtimeDir; }}
   ' ${lib.escapeShellArg canonicalServiceConfig} > "$out"
 ''

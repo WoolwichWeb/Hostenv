@@ -160,9 +160,24 @@ SELECT id, :'fixture_host', 'fixture-token', 'api read_repository' FROM users WH
 INSERT INTO provider_git_account (provider_url, user_id)
 SELECT 'https://' || :'fixture_host' || '/example/fixture.git', id FROM users WHERE username = 'admin';
 SQL
+install_health_fixture() {
+real_curl=$(command -v curl)
+printf '#!%s\n' "$BASH" > "$scratch/bin/curl"
+cat >> "$scratch/bin/curl" <<'MOCK'
+if [[ "$*" == *health.test* ]]; then
+  if [[ -e "$WEBHOOK_TEST_DIR/failed-check" ]]; then echo "Health fixture unavailable" >&2; exit 7; fi
+  printf 'ready\n__HOSTENV_PROVIDER_HTTP_STATUS__:200\n'
+else
+  exec "$WEBHOOK_TEST_DIR/http-client" "$@"
+fi
+MOCK
+ln -s "$real_curl" "$scratch/http-client"
+chmod +x "$scratch/bin/curl"
+}
 route_query="SELECT flake_input, webhook_address, secret FROM projects JOIN webhooks ON project_id = projects.id WHERE repo_id = 700"
 if [[ ${3:-} == --requests-only ]]; then
-  node "$tests/test-provider-api.cjs" "$scratch" --requests-only
+  install_health_fixture
+  PROVIDER_WEB_PID="$service_pid" node "$tests/test-provider-api.cjs" "$scratch" --requests-only
   exit
 fi
 if [[ ${3:-} == --api-only ]]; then
@@ -475,18 +490,7 @@ wait_for queued_for_retry
   fail "The worker accepted a truncated plan or failed to report the validation error."
 rm "$scratch/truncate"
 # A failed verification must leave the previous confirmation available.
-real_curl=$(command -v curl)
-printf '#!%s\n' "$BASH" > "$scratch/bin/curl"
-cat >> "$scratch/bin/curl" <<'MOCK'
-if [[ "$*" == *health.test* ]]; then
-  if [[ -e "$WEBHOOK_TEST_DIR/failed-check" ]]; then echo "Health fixture unavailable" >&2; exit 7; fi
-  printf 'ready\n__HOSTENV_PROVIDER_HTTP_STATUS__:200\n'
-else
-  exec "$WEBHOOK_TEST_DIR/http-client" "$@"
-fi
-MOCK
-ln -s "$real_curl" "$scratch/http-client"
-chmod +x "$scratch/bin/curl"
+install_health_fixture
 jq '.environments.main.deploymentVerification.checks = [{request:{virtualHost:"health.test"}}]' "$scratch/valid-plan" > "$scratch/candidate-plan.json"
 touch "$scratch/failed-check"
 # Reconstruct the same typed history as the worker from the database.

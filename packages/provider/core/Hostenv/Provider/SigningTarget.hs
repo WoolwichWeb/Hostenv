@@ -3,6 +3,7 @@
 module Hostenv.Provider.SigningTarget
     ( deployProfilePathInstallable
     , deployProfilePathInstallableAt
+    , systemToplevelAt
     )
 where
 
@@ -21,6 +22,10 @@ deployProfilePathInstallableAt flakeRef nodeName profileName =
         <> ".profiles."
         <> nixAttrToken profileName
         <> ".path"
+
+systemToplevelAt :: Text -> Text -> Text
+systemToplevelAt flakeRef nodeName =
+    flakeRef <> "#nixosConfigurations." <> nixAttrToken nodeName <> ".config.system.build.toplevel"
 
 nixAttrToken :: Text -> Text
 nixAttrToken token =

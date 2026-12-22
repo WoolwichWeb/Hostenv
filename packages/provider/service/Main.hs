@@ -133,13 +133,17 @@ runService = do
                 then Just (\file -> checkHandoffCutover cfg (T.pack revision) file True)
                 else Nothing) >>= either startupError pure
       [operation, handoff, revision, destination, "--config", path]
-        | operation `elem` ["--publish-handoff", "--transfer-handoff"]
+        | operation `elem` ["--publish-handoff", "--prepare-transfer", "--transfer-handoff", "--recover-handoff-receipt"]
         , validHandoff handoff, validRevision revision -> do
             cfg <- loadConfig path
             token <- privateSecret
-            if operation == "--publish-handoff"
-              then publishHandoff cfg (T.pack handoff) (T.pack revision) (T.pack destination) token >>= either startupError pure
-              else transferHandoff cfg (T.pack handoff) (T.pack revision) (T.pack destination) token >>= either startupError (BL.putStrLn . A.encode)
+            let publish = publishHandoff cfg (T.pack handoff) (T.pack revision) (T.pack destination) token
+            case operation of
+              "--publish-handoff" -> publish Nothing >>= either startupError (const (pure ()))
+              "--prepare-transfer" -> do
+                generation <- TIO.getLine
+                publish (Just (T.unpack generation)) >>= either startupError (BL.putStrLn . A.encode)
+              _ -> transferHandoff cfg (T.pack handoff) (T.pack revision) (T.pack destination) token (operation == "--recover-handoff-receipt") >>= either startupError (BL.putStrLn . A.encode)
       [operation, handoff, revision, "--config", path]
         | Just action <- lookup operation handoffCommands
         , validHandoff handoff, validRevision revision -> do

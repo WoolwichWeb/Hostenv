@@ -24,6 +24,8 @@ library
     Hostenv.Provider.ProjectUpdates
     Hostenv.Provider.Recovery
     Hostenv.Provider.Generation
+    Hostenv.Provider.GenerationTransfer
+    Hostenv.Provider.HandoffFiles
     Hostenv.Provider.TlsReadiness
     Hostenv.Provider.UserLifecycle
   other-modules:

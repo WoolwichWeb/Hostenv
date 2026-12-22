@@ -7,7 +7,7 @@ import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as M
 import Data.Text (Text)
 import Hostenv.Provider.Decision qualified as D
-import Hostenv.Provider.Generation (Scope(..))
+import Hostenv.Provider.Decision (Scope(..))
 
 data BuildMode = ConfiguredBuild | ForceRemoteBuild deriving (Eq, Show)
 data VerificationPolicy = RunChecks | SkipChecks deriving (Eq, Show)
@@ -47,13 +47,9 @@ deployment scope = DeploymentRequest
 data Publication = PublishPlan | PublishAndDeploy DeploymentRequest
 
 authorised :: D.Targets -> [CancelledMove] -> Publication
-authorised targets copies = case targets of
-    D.PublishOnly -> PublishPlan
-    D.WholeFleet -> request Fleet
-    D.Servers names -> request (Nodes names)
-    D.OneProfile name server -> request (Profile name (Just server))
-  where
-    request scope = PublishAndDeploy (deployment scope){cancelledMoves = copies}
+authorised targets copies = case D.requestedScope targets of
+    Nothing -> PublishPlan
+    Just scope -> PublishAndDeploy (deployment scope){cancelledMoves = copies}
 
 data Intent = Preview | Execute deriving Eq
 data Source = WorkingTree | SavedGeneration String

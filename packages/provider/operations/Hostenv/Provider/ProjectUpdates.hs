@@ -62,12 +62,12 @@ checked = withExceptT (E.Failure E.Validation)
 localPins :: UpdatePins
 localPins directory _ names = checked $ void $ run directory "tack" (["update","--"] <> map T.unpack names)
 
-data Ops = Ops
+data Ops a = Ops
     { checkout :: FilePath
     , updatePins :: UpdatePins
     , checkHealth :: KM.KeyMap A.Object -> ([Text], [Text])
     , startingFiles :: [(FilePath, Maybe BL.ByteString)]
-    , finish :: FilePath -> [FilePath] -> Planning ()
+    , finish :: FilePath -> [FilePath] -> Planning a
     , formatPlan :: BL.ByteString -> Planning BL.ByteString
     , report :: Text -> IO ()
     , reportError :: Text -> IO ()
@@ -193,7 +193,7 @@ owner env = case KM.lookup "providerInput" env of
     Just (A.String name) -> Just name
     _ -> Nothing
 
-activationEvaluationLimit :: Ops -> FilePath -> IO Int
+activationEvaluationLimit :: Ops a -> FilePath -> IO Int
 activationEvaluationLimit ops directory = do
     configured <- maxJobs []
     when (configured == Just 1) $ do
@@ -235,7 +235,7 @@ activationPaths slots directory environments = do
             let target = deployProfilePathInstallable node name <> ".drvPath"
             nix directory ["eval", "--raw", "--no-update-lock-file", "--no-write-lock-file", T.unpack target]
 
-prepareProject :: PinBackend -> Ops -> QSem -> FilePath -> String -> Candidate -> Text -> Updating Candidate
+prepareProject :: PinBackend -> Ops a -> QSem -> FilePath -> String -> Candidate -> Text -> Updating Candidate
 prepareProject backend ops slots directory system before project = do
     let unrelated = KM.filter ((/= Just project) . owner) . (.environments)
     previousPaths <- checked $ case backend of
@@ -524,12 +524,11 @@ withCandidate checkout original action = ExceptT $
         checked (initCandidate checkout directory original)
         action directory
 
-planProvider :: PinBackend -> Ops -> IO (Either E.Problem D.Targets)
+planProvider :: PinBackend -> Ops a -> IO (Either E.Problem a)
 planProvider backend ops =
     runExceptT $ withCandidate ops.checkout ops.startingFiles $ \directory -> do
         paths <- prepareProvider ops.updatePins backend ops.formatPlan ops.startingFiles directory
         checked (ops.finish directory paths)
-        pure D.PublishOnly
 
 -- Recovery evaluates the same flake and locks as ordinary planning,
 -- keeping them in the temporary checkout until the operator confirms.
@@ -545,9 +544,8 @@ prepareProvider update backend formatPlan startingFiles directory = do
             _ <- run directory "git" ["add", "--force", "flake.lock"]
             pure ()
         TackPins -> pure ()
-    raw <- checked (buildOutput directory system "plan")
     plan <- case backend of
-        NativePins -> checked (formatPlan raw)
+        NativePins -> checked (buildOutput directory system "plan" >>= formatPlan)
         TackPins -> do
             candidate <- checked (buildCandidate directory system)
             locked <- checked $ readBytes (directory </> tackLock) >>= either throwE pure . tackSources
@@ -597,7 +595,7 @@ readTackProjects directory = do
 data UpdateResult = UpdateResult
     { targets :: D.Targets, acceptedProjects :: [Text], rejectedProjects :: [Text] }
 
-updateProjects :: PinBackend -> Ops -> UpdateRequest -> IO (Either E.Problem UpdateResult)
+updateProjects :: PinBackend -> Ops () -> UpdateRequest -> IO (Either E.Problem UpdateResult)
 updateProjects backend ops request = runExceptT $ do
     let original = ops.startingFiles
     checked $ when (any (\path -> isNothing (lookup path original >>= id)) trialFiles) $

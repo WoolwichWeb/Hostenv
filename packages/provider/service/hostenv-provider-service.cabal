@@ -16,6 +16,7 @@ executable hostenv-provider-service
     Hostenv.Provider.DB
     Hostenv.Provider.Gitlab
     Hostenv.Provider.Handoff
+    Hostenv.Provider.HandoffRecords
     Hostenv.Provider.HandoffCredentials
     Hostenv.Provider.HandoffReservation
     Hostenv.Provider.HandoffSnapshot

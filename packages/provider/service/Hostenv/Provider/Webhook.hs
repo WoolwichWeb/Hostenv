@@ -25,7 +25,7 @@ import Data.Maybe (isJust)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
-import Database.PostgreSQL.Simple (Connection, Only(..), execute, query, query_, withTransaction)
+import Database.PostgreSQL.Simple (Connection, Only(..), execute, execute_, query, query_, withTransaction)
 import System.IO (stderr)
 import Servant
 
@@ -147,10 +147,12 @@ runWebhookWorker cfg = runWebhookWorkerWhile cfg (pure True)
 -- interrupts a deployment that this process is already recording.
 runWebhookWorkerWhile :: AppConfig -> IO Bool -> IO ()
 runWebhookWorkerWhile cfg keepRunning = do
-  running <- keepRunning
-  when running $ do
-    runWebhookIteration cfg
-    runWebhookWorkerWhile cfg keepRunning
+  withDb cfg $ \conn -> void (execute_ conn "UPDATE provider_worker SET recheck_at=NULL WHERE publisher='local'")
+  loop
+  where
+    loop = do
+      running <- keepRunning
+      when running (runWebhookIteration cfg >> loop)
 
 runWebhookIteration :: AppConfig -> IO ()
 runWebhookIteration cfg = do
@@ -229,11 +231,13 @@ runFleetIteration cfg checked = do
         (commit, "Deploying changes from the provider branch " <> repo.branch <> ".", repo.url, repo.branch)
       outcome <- trySynchronous (runExceptT (runFleetDeployment cfg repo commit targets))
       case outcome of
+        Right (Left (WebhookHandoffStarted message)) -> logOperator message
         Right (Right (FleetDeployed covered)) -> do
           proposals <- withDb cfg $ \conn -> withTransaction conn $ do
             _ <- execute conn
               "UPDATE provider_branch_deployment SET seen_commit = ?, deployed_commit = ?, attempted_commit = NULL, pending_ssh = NULL, status = 'Fleet deployment succeeded', details = '', retry_at = CASE WHEN delivery_generation = ? THEN NULL ELSE retry_at END WHERE (provider_url, provider_branch) = (?, ?)"
               (commit, commit, generation, repo.url, repo.branch)
+            void (execute_ conn "UPDATE provider_worker SET local_since=NULL")
             case covered of
               Nothing -> pure []
               Just (eventId, projectGeneration) -> do

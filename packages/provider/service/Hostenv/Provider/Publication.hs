@@ -19,7 +19,7 @@ module Hostenv.Provider.Publication
   , releaseProposal
   ) where
 
-import Control.Exception (finally, try)
+import Control.Exception (try)
 import Control.Monad (forM, forM_, unless, void, when)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Except (ExceptT(..), catchE, runExceptT, throwE, withExceptT)
@@ -33,11 +33,9 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.Text.IO as TIO
 import Database.PostgreSQL.Simple (fold, SqlError(..), Connection, Only(..), execute, query, withTransaction)
-import System.Directory (canonicalizePath, doesFileExist)
 import System.Exit (ExitCode(..))
-import System.FilePath (isAbsolute, makeRelative, normalise, takeFileName, (</>))
+import System.FilePath ( makeRelative, normalise, takeFileName, (</>))
 import System.IO (stderr)
-import System.IO.Temp (withSystemTempDirectory)
 
 import Hostenv.Provider.Command (commandErrorText, runProviderGit)
 import qualified Hostenv.Provider.Command as Command
@@ -51,14 +49,16 @@ import qualified Hostenv.Provider.Request as Request
 import qualified Hostenv.Provider.Decision as D
 import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..), appWorkDir, deploymentSigningKey)
 import Hostenv.Provider.DB (providerPushProjectId, recordProviderPush, withDb)
-import Hostenv.Provider.Handoff (continueHandoffCutover, continueHandoffRetirement, provisionQueuedHandoff)
+import Hostenv.Provider.Handoff (Trigger(..), continueHandoffCutover, continueHandoffRetirement, provisionQueuedHandoff)
+import qualified Hostenv.Provider.HandoffRecords as Records
+import qualified Hostenv.Provider.GenerationTransfer as Transfer
 import Hostenv.Provider.HostKeys (fleetHostKeysToApprove, projectHostKeysToApprove)
 import Hostenv.Provider.RepositoryCheck (CheckMode(Worker), CheckedBranch(..), checkForUpdates)
-import Hostenv.Provider.Repo (providerContext)
+import Hostenv.Provider.Repo (providerContext, webhookErrorText, withProviderWorktree)
 import qualified Hostenv.Provider.RepositoryAccess as Access
 import Hostenv.Provider.Service
   ( CommandError(..), CommandOutput(..), DeployResult(..)
-  , WebhookConfig(..), WebhookError(..), cleanupStatus, recoveryStatus, deploymentScope
+  , WebhookError(..), cleanupStatus, recoveryStatus, deploymentScope
   )
 
 type Publication = ExceptT WebhookError IO
@@ -73,7 +73,12 @@ loadProvider access cfg = do
   initial <- lift (providerContext cfg)
   (attempt, previous) <- ExceptT (withDb cfg (readHistory cfg))
   requests <- outstandingRequests cfg
-  let history = previous{E.requests = requests}
+  local <- lift $ withDb cfg $ \conn -> query conn "SELECT local_since IS NOT NULL FROM provider_worker" ()
+  recent <- if local == [Only True] then do
+    (_,current) <- ExceptT (withDb cfg (attemptHistory cfg True Nothing))
+    pure (Just current.latest)
+    else pure Nothing
+  let history = previous{E.requests = requests,E.sinceLocalDeployment = recent}
       provider = Core.observe history E.quiet initial
   case access of
     -- Generation.beginAt reconciles an interrupted switch in memory for a preview.
@@ -133,18 +138,19 @@ placement provider candidate = withExceptT WebhookExternalRunnerRequired $
 
 -- Keep the original delivery number even if GitLab sends a newer push
 -- while this attempt is running. The queue owns retries and acknowledgement.
-data Delivery = Interactive Text Text (Text -> IO ()) (Maybe Text) | FleetRevision Text | ProjectRevision Int64 Int64 Text
+data Delivery = Interactive Text Text (Text -> IO ()) (Maybe Text) | FleetRevision Text | ProjectRevision Int64 Int64 Text (Maybe D.Inputs)
 
 readHistory :: AppConfig -> Connection -> IO (Either WebhookError (Maybe Int64, E.History))
-readHistory cfg = attemptHistory cfg Nothing
+readHistory cfg = attemptHistory cfg False Nothing
 
-attemptHistory :: AppConfig -> Maybe Text -> Connection -> IO (Either WebhookError (Maybe Int64, E.History))
-attemptHistory cfg overlap conn = fold conn
+attemptHistory :: AppConfig -> Bool -> Maybe Text -> Connection -> IO (Either WebhookError (Maybe Int64, E.History))
+attemptHistory cfg currentOnly overlap conn = fold conn
   "SELECT p.attempt,p.event::text,COALESCE(a.request_id=r.id,false),COALESCE(a.finished_at>=r.submitted,false) \
   \FROM provider_progress p JOIN provider_attempt a ON a.id=p.attempt LEFT JOIN provider_request r ON r.id=? \
   \WHERE (a.provider_url,a.provider_branch)=(?,?) AND (?::text IS NULL OR r.revision=a.revision) \
+  \AND (NOT ? OR NOT EXISTS (SELECT FROM provider_worker w WHERE w.local_since > a.started_at)) \
   \ORDER BY p.sequence"
-  (overlap,cfg.appRepository.url,cfg.appRepository.branch,overlap) (Right (Nothing,E.emptyHistory)) apply
+  (overlap,cfg.appRepository.url,cfg.appRepository.branch,overlap,currentOnly) (Right (Nothing,E.emptyHistory)) apply
   where
     apply previous (_,_,own,concurrent)
       | Just _ <- overlap, not (D.canShare (D.Attempt own concurrent)) = pure previous
@@ -193,7 +199,7 @@ executeRequest delivery cfg candidate provider generation targets = do
   let (eventId,number,revision) = case delivery of
         Interactive commit _ _ _ -> (Nothing,Nothing,commit)
         FleetRevision commit -> (Nothing,Nothing,commit)
-        ProjectRevision event n commit -> (Just event,Just n,commit)
+        ProjectRevision event n commit _ -> (Just event,Just n,commit)
   let client = case delivery of
         Interactive _ identifier _ _ -> Just identifier
         _ -> Nothing
@@ -217,6 +223,7 @@ executeRequest delivery cfg candidate provider generation targets = do
         (Interactive{},Just store) -> Core.applyGenerationAt observed (appWorkDir candidate) store
         (Interactive _ _ _ (Just name),_) -> Core.applyPrepared observed (appWorkDir candidate) (T.unpack name)
         (_,Nothing) -> Core.apply observed (appWorkDir candidate)
+        (ProjectRevision _ _ revision (Just original), Just store) -> Core.applyTransferred observed store revision original
         (_,Just store) -> Core.applyGeneration observed store
   report@(Core.Report outcome _) <- lift (apply (Request.authorised targets copies) Request.defaultAccess{Request.signingKey = Just (T.pack key)})
   let failure = case outcome of
@@ -239,7 +246,7 @@ checkHandoffCutover :: AppConfig -> Text -> FilePath -> Bool -> IO (Either Text 
 checkHandoffCutover cfg reviewed ticket verifyOnly = do
   result <- runExceptT $ withProviderWorktree cfg reviewed $ \candidate ->
     do
-      provider <- authority cfg
+      provider <- lift (providerContext cfg)
       void (operation (Core.handoff provider (appWorkDir candidate) (Core.Cutover (T.pack ticket) verifyOnly)))
   pure $ case result of
     Right () -> Right ()
@@ -350,16 +357,18 @@ unfinished cfg revision requested overlap scope = do
   commit <- withExceptT WebhookPlanError (Gen.providerRevision selected)
   case selected of
     Just store | commit == Just revision, maybe True (== T.pack (takeFileName store)) requested -> do
-      (_,history) <- ExceptT (withDb cfg (readHistory cfg))
+      -- A confirmation before the publisher switched cannot describe a
+      -- subsequent local repair. Keep confirmations made after the pause.
+      (_,current) <- ExceptT (withDb cfg (attemptHistory cfg True Nothing))
       concurrent <- forM overlap $ \identifier ->
-        snd <$> ExceptT (withDb cfg (attemptHistory cfg (Just identifier)))
+        snd <$> ExceptT (withDb cfg (attemptHistory cfg True (Just identifier)))
       inventory <- case scope of
         D.WholeFleet -> do
           bytes <- withExceptT WebhookPlanError (readBytes (store </> Gen.plan))
           plan <- either stop pure (D.readPlan bytes)
           pure (map K.toText (KM.keys plan.machines))
         _ -> pure []
-      let (covered,remaining) = D.remainingTargets store history concurrent inventory scope
+      let (covered,remaining) = D.remainingTargets store current concurrent inventory scope
       forM_ overlap $ \identifier -> lift $ withDb cfg $ \conn -> withTransaction conn $ do
         let evidence = if null covered then Nothing else Just (json (store,covered))
         changed <- execute conn "UPDATE provider_request SET covered=?::jsonb WHERE id=? AND covered IS DISTINCT FROM ?::jsonb"
@@ -370,6 +379,21 @@ unfinished cfg revision requested overlap scope = do
           void (execute conn "INSERT INTO provider_request_output (request,message) VALUES (?,?)" (identifier,message))
       pure remaining
     _ -> pure (Just scope)
+
+-- Only a fleet deployment can authorise provisioning the new service and
+-- retiring the old account. The worker holds the checkout lock throughout.
+startMove :: AppConfig -> AppConfig -> Core.Provider -> Text -> Text -> Trigger -> D.Targets -> D.Placement -> Publication ()
+startMove _ _ _ _ _ _ _ D.Unchanged = pure ()
+startMove cfg candidate provider base revision trigger targets move = do
+  unless (targets == D.WholeFleet) $
+    stop "Moving the provider service requires a fleet deployment. Review both servers and deploy without a target filter."
+  case cfg.appHandoffReservationFile of
+    Nothing -> either (throwE . WebhookExternalRunnerRequired) pure (D.requireStationary move)
+    Just _ -> do
+      key <- lift (deploymentSigningKey cfg)
+      started <- lift $ provisionQueuedHandoff cfg base revision trigger $ \ticket ->
+        void . Core.describe <$> Core.handoff provider (appWorkDir candidate) (Core.Prepare (T.pack ticket) (Just (T.pack key)))
+      either stop (throwE . WebhookHandoffStarted) started
 
 runFleetDeployment :: AppConfig -> ProviderRepository -> Text -> D.Targets -> Publication FleetOutcome
 runFleetDeployment cfg repo commit targets = do
@@ -397,12 +421,12 @@ runFleetDeployment cfg repo commit targets = do
   -- revision has been checked and deployed from its temporary worktree.
   waiting <- withProviderWorktree cfg commit $ \candidate -> do
     move <- placement provider candidate
-    either (throwE . WebhookExternalRunnerRequired) pure (D.requireStationary move)
     let checkKeys = withExceptT WebhookPlanError (ExceptT (fleetHostKeysToApprove candidate))
     keys <- checkKeys
     case keys of
       Just _ -> pure keys
       Nothing -> do
+        startMove cfg candidate provider current commit BranchDeployment targets move
         lift (TIO.hPutStrLn stderr ("Deploying the fleet at provider revision " <> commit <> "."))
         remaining <- unfinished cfg commit Nothing Nothing targets
         (Nothing <$ forM_ remaining (executeRequest (FleetRevision commit) cfg candidate provider Nothing)) `catchE` \failure ->
@@ -418,23 +442,6 @@ runFleetDeployment cfg repo commit targets = do
       initialiseSubmodules cfg cfg.appDataDir
       lift (TIO.hPutStrLn stderr ("Fleet deployment succeeded at provider revision " <> commit <> "."))
       pure (FleetDeployed covered)
-
-withProviderWorktree :: AppConfig -> Text -> (AppConfig -> Publication a) -> Publication a
-withProviderWorktree cfg revision action = ExceptT $
-  withSystemTempDirectory "hostenv-provider-publication" $ \temporary -> do
-    let checkout = temporary </> "checkout"
-        directory = checkout </> cfg.appFlakeRoot
-        plan = WebhookConfig directory (directory </> "generated/plan.json")
-        command args = gitResult cfg cfg.appDataDir args
-    runExceptT $ do
-      void (git cfg cfg.appDataDir ["worktree", "add", "--detach", T.pack checkout, revision])
-      ExceptT $ flip finally (void (command ["worktree", "remove", "--force", T.pack checkout])) $ runExceptT $ do
-        root <- lift (canonicalizePath checkout)
-        work <- lift (canonicalizePath directory)
-        when (isAbsolute (makeRelative root work)) $
-          stop "flakeRoot points outside the temporary provider checkout. Check the provider repository and flakeRoot before retrying."
-        initialiseSubmodules cfg checkout
-        action cfg { appDataDir = checkout, appWebhookConfig = plan }
 
 prepareUpdate :: AppConfig -> ProviderRepository -> Text -> (AppConfig -> Publication a) -> Publication (Text, Text, a)
 prepareUpdate cfg repo message action = do
@@ -480,18 +487,6 @@ prepareRegistration cfg repo input action =
   withExceptT webhookErrorText $
     prepareUpdate cfg repo ("Register provider project " <> input <> ".") (withExceptT WebhookPlanError . action)
 
-webhookErrorText :: WebhookError -> Text
-webhookErrorText (WebhookCommandError failure) = commandErrorText failure
-webhookErrorText (WebhookPlanError message) = message
-webhookErrorText (WebhookNeedsAccess _ message) = message
-webhookErrorText (WebhookPinError message) = message
-webhookErrorText (WebhookProjectUnavailable message) = message
-webhookErrorText (WebhookExternalRunnerRequired message) = message
-webhookErrorText (WebhookPaused _ message) = message
-webhookErrorText (WebhookMoveConfirmation node) = "Confirm the move to " <> node <> " on Deployments."
-webhookErrorText (WebhookHandoffStarted message) = message
-webhookErrorText (WebhookWaitingForHostKeys _) = "Review the pending SSH host keys before retrying."
-
 -- Queue publication after webhook setup. Keep any project pushes already
 -- queued so they can deploy once the registration is published.
 queueRegistration :: Connection -> ProviderRepository -> Int -> Text -> Text -> D.Targets -> IO ()
@@ -533,9 +528,15 @@ runPublication cfg repo eventId generation input reportScope report = runExceptT
         (Just commit, Just store) | not registration -> do
           provider <- authority cfg
           current <- gitRoot ["rev-parse", "HEAD"]
-          unless (current == commit) $
-            stop "The checkout has changed since this generation was requested. Review the provider revision before retrying."
-          Just <$> runDeployment provider commit (Just store) targets
+          original <- if current == commit then pure Nothing else do
+            requested <- deploymentInputs cfg commit
+            active <- deploymentInputs cfg current
+            (baseline,paths) <- transferredInputs targets requested active
+            unless (store `elem` paths) $
+              stop "The checkout has changed since this generation was requested. Check its original path in the completed move."
+            _ <- withExceptT WebhookPlanError (ExceptT (Core.reassess provider input targets baseline active))
+            pure (Just requested)
+          Just <$> runDeployment provider commit (Just store) original targets
         _ -> stop "A generation was requested without a published deployment. Check the request in provider_publication before retrying."
     _ -> stop "Hostenv found conflicting records for the project update in the database table provider_publication. Check which commit reached the provider branch before resuming deployments."
   where
@@ -560,7 +561,7 @@ runPublication cfg repo eventId generation input reportScope report = runExceptT
         savePublication conn repo eventId generation base proposal targets
       pure (base, proposal, targets)
 
-    handoffIfMoved provider base proposal = withProviderWorktree cfg proposal $ \candidate -> do
+    handoffIfMoved provider base proposal targets = withProviderWorktree cfg proposal $ \candidate -> do
       move <- placement provider candidate
       case (cfg.appHandoffReservationFile, move) of
           (Just _, D.Move _ destination) -> do
@@ -569,10 +570,7 @@ runPublication cfg repo eventId generation input reportScope report = runExceptT
             when (cancelled == [Only eventId]) (throwE (WebhookMoveConfirmation destination))
             keys <- withExceptT WebhookPlanError (ExceptT (fleetHostKeysToApprove candidate))
             forM_ keys (throwE . WebhookWaitingForHostKeys)
-            key <- lift (deploymentSigningKey cfg)
-            started <- lift $ provisionQueuedHandoff cfg base proposal eventId generation $ \ticket ->
-              void . Core.describe <$> Core.handoff provider (appWorkDir candidate) (Core.Prepare (T.pack ticket) (Just (T.pack key)))
-            either stop (throwE . WebhookHandoffStarted) started
+            startMove cfg candidate provider base proposal (ProjectDelivery eventId generation) targets move
           _ -> either (throwE . WebhookExternalRunnerRequired) pure (D.requireStationary move)
 
     publish hasNewerDelivery (base, proposal, targets) = do
@@ -583,6 +581,7 @@ runPublication cfg repo eventId generation input reportScope report = runExceptT
       decision <- either stop pure (D.publication targets base proposal upstream forward included hasNewerDelivery)
       case decision of
         D.Confirm -> do
+          handoffIfMoved provider base proposal targets
           void (deploymentInputs cfg proposal)
           Just <$> recordAndDeploy base proposal targets
         D.Superseded -> pure Nothing
@@ -592,7 +591,7 @@ runPublication cfg repo eventId generation input reportScope report = runExceptT
           lift (releaseProposal cfg proposal)
           stop "The provider branch changed while Hostenv was preparing the plan. Hostenv will prepare the project update again from the new commit."
         D.Push -> do
-          handoffIfMoved provider base proposal
+          handoffIfMoved provider base proposal targets
           void (gitRoot ["push", "--no-follow-tags", "--force-with-lease=" <> target <> ":" <> base, "--", "origin", proposal <> ":" <> target])
           confirmed <- fetchTarget cfg repo
           containsProposal <- ancestor proposal confirmed
@@ -606,6 +605,17 @@ runPublication cfg repo eventId generation input reportScope report = runExceptT
         recordProviderPush conn repo target base commit
         void (execute conn "UPDATE provider_publication SET deploy_commit = ? WHERE event_id = ?" (commit, eventId))
       deploy False commit targets
+
+    transferredInputs targets original current = do
+      moves <- lift $ withDb cfg $ \conn -> query conn
+        "SELECT m.handoff_id,m.reviewed_commit,m.source_node,m.destination_node FROM provider_move m JOIN provider_handoff_destination d USING (handoff_id,reviewed_commit) WHERE d.owned AND d.retired" ()
+      case (moves,cfg.appServiceProfile) of
+        ([(key,revision,source,destination)],Just name) -> do
+          let move = D.CompletedMove (D.Service name repo.url repo.branch) source destination
+          baseline <- either stop pure (D.afterHandoff move targets original current)
+          manifest <- withExceptT WebhookPlanError (Records.manifestFor cfg key revision)
+          pure (baseline,Transfer.paths manifest)
+        _ -> pure (original,[])
 
     deploy retrying commit targets = do
       headCommit <- gitRoot ["rev-parse", "HEAD"]
@@ -623,7 +633,8 @@ runPublication cfg repo eventId generation input reportScope report = runExceptT
       request <- if retrying || selection == D.Reassess then do
           requested <- deploymentInputs cfg commit
           current <- if revision == commit then pure requested else deploymentInputs cfg revision
-          withExceptT WebhookPlanError (ExceptT (Core.reassess provider input targets requested current))
+          (baseline,_) <- transferredInputs targets requested current
+          withExceptT WebhookPlanError (ExceptT (Core.reassess provider input targets baseline current))
         else pure targets
       when (selection == D.Proposed) $ do
         withExceptT WebhookPlanError (ExceptT (Core.captureBaseline provider))
@@ -637,12 +648,12 @@ runPublication cfg repo eventId generation input reportScope report = runExceptT
       remaining <- if manual == [Only True] then unfinished cfg revision Nothing Nothing request else pure (Just request)
       case remaining of
         Nothing -> lift (reportScope ("Confirmed by a deployment at " <> revision <> ".")) >> pure request
-        Just scope -> runDeployment provider revision Nothing scope
+        Just scope -> runDeployment provider revision Nothing Nothing scope
 
-    runDeployment provider revision requested request = do
+    runDeployment provider revision requested original request = do
       lift (reportScope ("Provider revision " <> revision <> ". " <> deploymentScope request))
       lift (TIO.hPutStrLn stderr ("Provider revision " <> revision <> " for " <> input <> "."))
-      result <- executeRequest (ProjectRevision eventId generation revision) cfg cfg provider requested request `catchE` \failure -> do
+      result <- executeRequest (ProjectRevision eventId generation revision original) cfg cfg provider requested request `catchE` \failure -> do
         case failure of
           WebhookPlanError details -> do
             lift (report (DeployFailed input details))
@@ -748,28 +759,23 @@ runInteractive cfg identifier revision task send = do
       V.Prepare -> review candidate Gen.Prepare Nothing Nothing
       V.Preview target -> do
         copies <- cancelledMoves cfg
-        let request = (Request.deployment (Publisher.scope target)){Request.cancelledMoves = copies}
+        let request = (Request.deployment (V.scope target)){Request.cancelledMoves = copies}
         review candidate Gen.Preview (Just request) Nothing
       V.Update _ names -> review candidate Gen.Preview Nothing (Just names)
       V.Deploy saved target -> do
         plan <- lift (BL.readFile (appWorkDir candidate </> "generated/plan.json")) >>= either stop pure . D.readPlan
-        targets <- case target of
-          V.Fleet -> pure D.WholeFleet
-          V.Server node -> pure (D.Servers (pure node))
-          V.Environment profile expected -> do
-            node <- maybe (stop "Review the profile name on Projects.") pure (KM.lookup (K.fromText profile) plan.assignments)
-            unless (maybe True (==node) expected) (stop ("The requested profile is assigned to " <> node <> ". Review its placement."))
-            pure (D.OneProfile profile node)
+        targets <- either stop pure (D.resolveScope plan.environments (V.scope target))
         -- Check the requested names against the provider inventory before
         -- looking up a connection or inspecting a server.
         either stop pure (D.checkScope targets plan plan)
         move <- placement provider candidate
-        either stop pure (D.requireStationary move)
         pending <- withExceptT WebhookPlanError (ExceptT (projectHostKeysToApprove candidate targets))
         lift $ withDb cfg $ \conn -> withTransaction conn $ do
-          void $ execute conn "UPDATE provider_request SET pending_ssh=NULL WHERE (provider_url,provider_branch)=(?,?) AND revision<>? AND pending_ssh IS NOT NULL" (repo.url,repo.branch,revision)
+          when (move == D.Unchanged) $
+            void $ execute conn "UPDATE provider_request SET pending_ssh=NULL WHERE (provider_url,provider_branch)=(?,?) AND revision<>? AND pending_ssh IS NOT NULL AND success IS NOT NULL" (repo.url,repo.branch,revision)
           forM_ pending $ \keys -> void $ execute conn "UPDATE provider_request SET pending_ssh=?::jsonb WHERE id=?" (keys,identifier)
         forM_ pending $ \_ -> stop "Review the pending SSH host keys on Servers, then submit the deployment again."
+        startMove cfg candidate provider current revision (OperatorRequest identifier saved) targets move
         -- A fresh identifier submitted after an attempt finished asks for a
         -- redeployment. Work already in flight at submission can satisfy it.
         started <- startedGeneration cfg identifier

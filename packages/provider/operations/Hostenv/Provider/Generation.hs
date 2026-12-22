@@ -1,7 +1,7 @@
 {-# LANGUAGE RecordWildCards #-}
 {-# LANGUAGE DeriveGeneric #-}
 
-module Hostenv.Provider.Generation where
+module Hostenv.Provider.Generation (module Hostenv.Provider.Generation, Scope(..)) where
 
 import Control.Monad (filterM, foldM, forM, forM_, unless, void, when)
 import Control.Monad.Trans.Class (lift)
@@ -11,7 +11,7 @@ import Data.Aeson.Key qualified as K
 import Data.Aeson.KeyMap qualified as KM
 import Data.Map.Strict qualified as M
 import Data.ByteString.Lazy qualified as BL
-import Data.List (nub, sortOn)
+import Data.List (nub, sort, sortOn)
 import Data.Maybe (fromMaybe, isJust, isNothing)
 import Hostenv.Provider.Events qualified as E
 import Data.Text (Text)
@@ -20,6 +20,7 @@ import Data.Text.Encoding qualified as TE
 import Data.Text.IO qualified as TIO
 import GHC.Generics (Generic)
 import Text.Read (readMaybe)
+import Hostenv.Provider.Decision (Scope(..))
 import Hostenv.Provider.Decision qualified as D
 import Data.List.NonEmpty qualified as NE
 import Hostenv.Provider.PlanTransition qualified as Transition
@@ -38,10 +39,6 @@ say output = output.message . T.pack
 type Files = [(FilePath, Maybe BL.ByteString)]
 
 data Mode = Publish | Preview | Prepare | Export deriving Eq
-data Scope = Fleet | Nodes (NE.NonEmpty Text) | Profile Text (Maybe Text) deriving (Eq, Show, Generic)
-instance A.FromJSON Scope
-instance A.ToJSON Scope
-
 data Context = Context
     { root :: FilePath
     , checkout :: FilePath
@@ -65,8 +62,18 @@ data Preparation = Preparation
     { selected :: Maybe FilePath, revision :: Text
     , hashes :: [(FilePath, Maybe Text)], files :: [FilePath]
     , store :: FilePath
-    } deriving Generic
-instance A.FromJSON Preparation
+    } deriving (Eq, Show, Generic)
+instance A.FromJSON Preparation where
+    parseJSON value = do
+        saved <- A.genericParseJSON A.defaultOptions value
+        let name = takeFileName saved.store
+            allowed path = path `elem` records || (notElem ".." (splitDirectories path) &&
+                any (`T.isPrefixOf` T.pack path) [".tack/patches/", ".tack/diffs/"])
+        unless (isAbsolute saved.store && D.validGenerationName (T.pack name)) $
+            fail "Check the store path in the saved preparation or run deploy --prepare-only again."
+        unless (all allowed saved.files) $
+            fail ("The saved generation " <> name <> " lists unexpected provider files. Run deploy --prepare-only again.")
+        pure saved
 instance A.ToJSON Preparation
 
 prepared :: FilePath -> FilePath -> FilePath
@@ -436,7 +443,7 @@ nativeInputs ctx = do
 
 protect :: FilePath -> FilePath -> Planning ()
 protect link store = do
-    exists <- lift (Dir.doesDirectoryExist store)
+    exists <- lift (Dir.doesPathExist store)
     unless exists (throwE ("Generation " <> T.pack store <> " was pruned. Restore that store path from the archive before retrying."))
     withExceptT (("Could not protect generation " <> T.pack store <> " from garbage collection.\n") <>) $
         void (run "." "nix-store" ["--realise", store, "--add-root", link])
@@ -485,31 +492,21 @@ validate check ctx store = do
     available <- either (throwE . T.pack) pure (A.eitherDecodeStrict' (TE.encodeUtf8 nodes) :: Either String [Text])
     let requireNode node = unless (node `elem` available) $
             throwE ("Server " <> node <> " is missing from the saved deployment. Review deploy.nodes before publishing.")
-    forM_ ctx.requested $ \case
-        Fleet -> lift (ctx.output.message ("Deployment targets " <> T.intercalate ", " available))
-        Nodes names -> do
-            mapM_ requireNode names
-            lift (ctx.output.message ("Deployment targets " <> T.intercalate ", " (NE.toList names)))
-        Profile name expected -> do
-            let details = do
-                    env <- KM.lookup (K.fromText name) proposed.environments
-                    node <- KM.lookup (K.fromText name) proposed.assignments
-                    A.Object host <- KM.lookup "hostenv" env
-                    A.String user <- KM.lookup "userName" host
-                    pure (node, user)
-            case details of
-                Just (node,user) | user == name && name /= "system" && all (== node) expected -> do
-                    requireNode node
-                    lift (ctx.output.message ("Deployment target " <> name <> " on " <> node))
-                _ -> throwE ("Check the account and expected server for " <> name <> " in the proposed plan before deploying.")
+    requested <- forM ctx.requested (either throwE pure . D.resolveScope proposed.environments)
+    forM_ requested $ \targets -> do
+        mapM_ requireNode (D.nodes targets)
+        lift $ ctx.output.message $ case targets of
+            D.OneProfile name node -> "Deployment target " <> name <> " on " <> node
+            D.Servers names -> "Deployment targets " <> T.intercalate ", " (NE.toList names)
+            _ -> "Deployment targets " <> T.intercalate ", " available
     forM_ previous $ \accepted ->
-        when (ctx.mode /= Export) $
-            either throwE pure (D.placement ctx.service accepted proposed >>= D.requireStationary)
-    forM_ ctx.requested $ \scope -> do
-        let permission = case scope of
-                Fleet -> D.WholeFleet
-                Nodes names -> D.Servers names
-                Profile name _ -> D.OneProfile name (fromMaybe "" (KM.lookup (K.fromText name) proposed.assignments))
+        when (ctx.mode /= Export) $ do
+            placement <- either throwE pure (D.placement ctx.service accepted proposed)
+            case placement of
+                D.Move source destination | ctx.mode `elem` [Preview, Prepare] ->
+                    lift (ctx.output.message ("Deployment will move the provider service from " <> source <> " to " <> destination <> "."))
+                _ -> either throwE pure (D.requireStationary placement)
+    forM_ requested $ \permission -> do
         forM_ previous $ \accepted -> either throwE pure (D.checkScope permission accepted proposed)
         when (permission /= D.WholeFleet) (checkApplied ctx permission proposed)
 
@@ -551,9 +548,11 @@ withGeneration directory action = do
 fileHashes :: FilePath -> Files -> Planning [(FilePath, Maybe Text)]
 fileHashes checkout = traverse (\(path, value) -> (path,) <$> traverse (const (T.strip <$> run checkout "git" ["hash-object", "--no-filters", "--", path])) value)
 
-finish :: Context -> Check -> (FilePath -> Reservations.Reservations -> Planning ()) -> (Text -> BL.ByteString -> BL.ByteString -> Planning ()) -> FilePath -> [FilePath] -> Planning ()
-finish ctx check inspect diff directory files = do
-    let output = ctx.output
+data CheckedGeneration = CheckedGeneration FilePath [FilePath] Reservations.Reservations
+
+-- Keep the candidate rooted until the caller has saved, selected or transferred it.
+withCheckedGeneration :: Context -> Check -> (CheckedGeneration -> Planning a) -> FilePath -> [FilePath] -> Planning a
+withCheckedGeneration ctx check use directory files = do
     raw <- readBytes (directory </> state)
     incoming <- readState raw
     reservations <- either throwE pure (Reservations.merge ctx.reservations incoming)
@@ -582,27 +581,30 @@ finish ctx check inspect diff directory files = do
     io "Could not remove temporary Git metadata" (Dir.removePathForcibly (directory </> ".git"))
     withGeneration directory $ \store -> do
         validate check ctx store
-        when (ctx.mode /= Publish && ctx.mode /= Export) $ do
-            forM_ ctx.selected $ \accepted -> do
-                lift (say output ("Changes from the selected generation at " <> accepted))
-                compareGenerations output accepted store
-            lift (say output "Changes to working files")
-            forM_ paths $ \path -> do
-                let old = fromMaybe "" (lookup path ctx.original >>= id)
-                exists <- lift (Dir.doesFileExist (store </> path))
-                new <- if exists then readBytes (store </> path) else pure ""
-                when (old /= new) (diff (T.pack path) old new)
-        case ctx.mode of
-            Preview -> inspect store reservations
-            Prepare -> do
-                hashes <- fileHashes ctx.checkout ctx.original
-                unchanged ctx
-                let directory = prepared ctx.root store
-                io "Could not create the preparation directory" (Dir.createDirectoryIfMissing True directory)
-                protect (directory </> "source") store
-                write (directory </> "inputs.json") (A.encode (Preparation ctx.selected ctx.revision hashes paths store))
-                lift $ say output ("Prepared " <> takeFileName store <> " at " <> store)
-            _ -> publish ctx store paths
+        use (CheckedGeneration store paths reservations)
+
+finish :: Context -> (FilePath -> Reservations.Reservations -> Planning ()) ->
+    (Text -> BL.ByteString -> BL.ByteString -> Planning ()) -> CheckedGeneration -> Planning ()
+finish ctx inspect diff (CheckedGeneration store paths reservations) = do
+    let output = ctx.output
+    when (ctx.mode /= Publish && ctx.mode /= Export) $ do
+        forM_ ctx.selected $ \accepted -> do
+            lift (say output ("Changes from the selected generation at " <> accepted))
+            compareGenerations output accepted store
+        lift (say output "Changes to working files")
+        forM_ paths $ \path -> do
+            let old = fromMaybe "" (lookup path ctx.original >>= id)
+            exists <- lift (Dir.doesFileExist (store </> path))
+            new <- if exists then readBytes (store </> path) else pure ""
+            when (old /= new) (diff (T.pack path) old new)
+    case ctx.mode of
+        Preview -> inspect store reservations
+        Prepare -> do
+            hashes <- fileHashes ctx.checkout ctx.original
+            unchanged ctx
+            void (savePreparation ctx.root (Preparation ctx.selected ctx.revision hashes paths store))
+            lift $ say output ("Prepared " <> takeFileName store <> " at " <> store)
+        _ -> publish ctx store paths
 
 unchanged :: Context -> Planning ()
 unchanged ctx = do
@@ -619,13 +621,9 @@ deploymentIntent root checkout store scope = do
     let managed = takeDirectory root
     base <- if checkout == "." || checkout == managed then pure Nothing
         else Just . T.strip <$> run managed "git" ["rev-parse","HEAD"]
-    proposal <- readBytes (store </> plan) >>= either throwE pure . D.readPlan
-    let targets nodes = [E.Target node "system" | node <- nodes] <>
-            [E.Target node (K.toText user) | (user,node) <- KM.toList proposal.assignments, node `elem` nodes]
-    pure $ E.DeploymentPlanned store base $ case scope of
-        Fleet -> targets (map K.toText (KM.keys proposal.machines))
-        Nodes names -> targets (NE.toList names)
-        Profile name _ -> [E.Target node name | Just node <- [KM.lookup (K.fromText name) proposal.assignments]]
+    proposal <- storedPlan store
+    permission <- either throwE pure (D.resolveScope proposal.environments scope)
+    pure (E.DeploymentPlanned store base (D.deploymentTargets proposal permission))
 
 -- The selected generation protects allocations before the checkout receives
 -- them. Nothing is deployed until the checkout and the index are ready.
@@ -711,15 +709,103 @@ useSelected ctx check store = do
     validate check ctx store
     unchanged ctx
 
-accept :: Context -> Check -> String -> Planning FilePath
-accept ctx check name = do
-    unless (takeFileName name == name && "-hostenv-provider" `T.isSuffixOf` T.pack name) $
+preparationNames :: FilePath -> Planning [FilePath]
+preparationNames root = do
+    let directory = root </> "prepared"
+    exists <- lift (Dir.doesDirectoryExist directory)
+    if exists then sort <$> io "List prepared provider generations" (Dir.listDirectory directory) else pure []
+
+-- The same source may be prepared against a different starting selection.
+-- Root the review separately so the deployment identifier stays the same.
+inputsName :: String
+inputsName = "hostenv-provider-inputs.json"
+
+savePreparation :: FilePath -> Preparation -> Planning FilePath
+savePreparation root saved =
+    ExceptT $ withSystemTempDirectory "hostenv-preparation" $ \temp -> runExceptT $ do
+        let file = temp </> inputsName
+        write file (A.encode saved)
+        inputs <- T.unpack . T.strip <$> nix "." ["store", "add-path", "--name", inputsName, file]
+        linkPreparation protect root saved.store inputs
+        -- A previous release wrote the record in the checkout. Only remove
+        -- it once both store objects have their own garbage collection roots.
+        let old = prepared root saved.store </> "inputs.json"
+        exists <- lift (Dir.doesFileExist old)
+        when exists $ io ("Remove the old preparation record " <> T.pack old) (Dir.removeFile old)
+        pure inputs
+
+linkPreparation :: (FilePath -> FilePath -> Planning ()) -> FilePath -> FilePath -> FilePath -> Planning ()
+linkPreparation addRoot root store inputs = do
+    let directory = prepared root store
+    existing <- lift (Dir.doesDirectoryExist directory)
+    io "Create the preparation directory" (Dir.createDirectoryIfMissing True directory)
+    let link = do
+            addRoot (directory </> "source") store
+            addRoot (directory </> "inputs") inputs
+    link `catchE` \failure -> do
+        unless existing $
+            io (failure <> "\nCould not remove the incomplete preparation at " <> T.pack directory)
+                (Dir.removePathForcibly directory)
+        throwE failure
+
+readStoredInputs :: FilePath -> FilePath -> Planning Preparation
+readStoredInputs store inputs = do
+    unless (isAbsolute inputs && takeDirectory inputs == takeDirectory store &&
+            T.pack ("-" <> inputsName) `T.isSuffixOf` T.pack (takeFileName inputs)) $
+        throwE ("Check the inputs link for " <> T.pack store <> ". It must point to the saved preparation in the Nix store.")
+    redirected <- io ("Check the saved inputs at " <> T.pack inputs) (pathIsLink inputs)
+    when redirected $
+        throwE ("The stored inputs at " <> T.pack inputs <> " are a symbolic link. Run deploy --prepare-only and review the new generation.")
+    withExceptT (("Could not verify the preparation at " <> T.pack inputs <>
+            ". Restore this store path or prepare and review the generation again.\n") <>) $
+        void (run "." "nix-store" ["--verify-path", inputs])
+    parse inputs
+
+data PreparationLocation = InCheckout | InStore FilePath
+
+-- Status can inspect an expired review and must not change an older checkout.
+-- Before deploying or copying an older review, freeze its original inputs.
+readPreparation :: FilePath -> String -> Planning (Maybe (PreparationLocation, Preparation))
+readPreparation root name = do
+    unless (D.validGenerationName (T.pack name)) $
         throwE "Use the generation identifier printed by deploy --prepare-only."
-    let directory = prepared ctx.root name
-        inputs = directory </> "inputs.json"
-    exists <- lift (Dir.doesFileExist inputs)
-    if exists then do
-        saved <- parse inputs :: Planning Preparation
+    let directory = prepared root name
+        link = directory </> "inputs"
+        old = directory </> "inputs.json"
+    exists <- lift (Dir.doesDirectoryExist directory)
+    if not exists then pure Nothing else do
+        store <- canonical (directory </> "source")
+        linked <- io "Check the preparation link" (pathIsLink link)
+        (inputs,saved) <- if linked then do
+            path <- io "Read the preparation link" (Dir.getSymbolicLinkTarget link)
+            (InStore path,) <$> readStoredInputs store path
+          else do
+            occupied <- lift (Dir.doesPathExist link)
+            legacy <- lift (Dir.doesFileExist old)
+            redirected <- io "Check the old preparation record" (pathIsLink old)
+            unless (legacy && not occupied && not redirected) $
+                throwE ("Restore the inputs link for prepared generation " <> T.pack name <>
+                    " or prepare and review the generation again with deploy --prepare-only.")
+            (InCheckout,) <$> parse old
+        unless (store == saved.store && takeFileName store == name) $
+            throwE ("The saved path differs from the prepared generation " <> T.pack name <>
+                ". Check the source and inputs links or prepare the generation again.")
+        pure (Just (inputs,saved))
+
+storedPreparation :: FilePath -> String -> Planning (Maybe (FilePath, Preparation))
+storedPreparation root name = do
+    review <- readPreparation root name
+    forM review $ \(location,saved) -> do
+        path <- case location of
+            InCheckout -> savePreparation root saved
+            InStore inputs -> pure inputs
+        pure (path,saved)
+
+-- A move must recheck a saved review without selecting it on the source.
+checkedPreparation :: Context -> Check -> String -> Planning (Maybe Preparation)
+checkedPreparation ctx check name = do
+    preparation <- storedPreparation ctx.root name
+    forM preparation $ \(_,saved) -> do
         hashes <- fileHashes ctx.checkout ctx.original
         let changed = [T.pack p | p <- nub (map fst (hashes <> saved.hashes)), lookup p hashes /= lookup p saved.hashes]
             expired = ["selected generation" | saved.selected /= ctx.selected] <>
@@ -727,18 +813,17 @@ accept ctx check name = do
         unless (null expired) $
             throwE ("This generation has expired. Check the changes to " <> T.intercalate ", " expired <>
                 " and prepare a new generation with deploy --prepare-only.")
-        actual <- canonical (directory </> "source")
-        unless (actual == saved.store && takeFileName actual == name) $
-            throwE "The saved path differs from the prepared generation. Run deploy --prepare-only again."
-        unless (all (\path -> path `elem` records || any (`T.isPrefixOf` T.pack path) [".tack/patches/", ".tack/diffs/"]) saved.files &&
-            all (notElem ".." . splitDirectories) saved.files) $
-            throwE "The saved generation lists unexpected provider files. Run deploy --prepare-only again."
-        proposed <- readBytes (actual </> state) >>= readState
+        proposed <- readBytes (saved.store </> state) >>= readState
         either throwE pure (Reservations.requireRetained ctx.reservations proposed)
-        validate check ctx actual
-        publish ctx actual saved.files
-        pure actual
-    else case ctx.selected of
+        validate check ctx saved.store
+        pure saved
+
+accept :: Context -> Check -> String -> Planning FilePath
+accept ctx check name = checkedPreparation ctx check name >>= \case
+    Just saved -> do
+        publish ctx saved.store saved.files
+        pure saved.store
+    Nothing -> case ctx.selected of
         Just store | takeFileName store == name -> do
             when ctx.hosted $ do
                 revision <- T.strip <$> run ctx.checkout "git" ["rev-parse","HEAD"]

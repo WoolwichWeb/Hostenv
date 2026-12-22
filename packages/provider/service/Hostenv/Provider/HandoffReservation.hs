@@ -5,8 +5,6 @@ module Hostenv.Provider.HandoffReservation (checkDestinationReservation, destina
 
 import qualified Data.Aeson as A
 import Data.Aeson.Types (Parser, parseEither)
-import Data.Bits ((.&.))
-import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
 import Data.Int (Int64)
 import Data.Text (Text)
@@ -14,12 +12,12 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Database.PostgreSQL.Simple (Only(..), execute, query, query_)
 import System.IO.Error (isDoesNotExistError, tryIOError)
-import System.Posix.Files (fileMode, fileOwner, getSymbolicLinkStatus, isRegularFile)
-import System.Posix.User (getEffectiveUserID)
+import System.Posix.Files (getSymbolicLinkStatus)
 
 import Hostenv.Provider.Config (AppConfig(..))
 import Hostenv.Provider.DB (ensureSchema, reserveHandoffDestination, withDb)
 import Hostenv.Provider.Handoff (takeOverHandoff, tokenHash)
+import Hostenv.Provider.HandoffFiles (readPrivateFile)
 import qualified Hostenv.Provider.HostKeys as SSH
 import Hostenv.Provider.Operation (validNodeName)
 import Hostenv.Provider.Repo (withCheckoutLock, writePrivateFile)
@@ -68,7 +66,7 @@ installRenewedTicket cfg handoff revision generation bytes =
           updated <- withDb cfg $ \conn -> execute conn
             "UPDATE provider_handoff_destination SET token_hash = ?, renewal_generation = ? \
             \FROM provider_queue_state AS queue WHERE queue.state = 'closed' \
-            \AND handoff_id = ? AND reviewed_commit = ? AND ownership_hash = ? AND restored AND NOT owned \
+            \AND handoff_id = ? AND reviewed_commit = ? AND ownership_hash = ? AND NOT owned \
             \AND (renewal_generation < ? OR (renewal_generation = ? AND token_hash = ?))"
             (digest, generation, handoff, revision, ownership, generation, generation, digest)
           if updated == 1
@@ -104,8 +102,8 @@ takeOverFromTicket cfg file = do
   case ticket of
     Left err -> pure (Left err)
     Right bytes -> case A.eitherDecodeStrict' bytes >>= parseEither (A.withObject "handoff ticket" parseCallback) of
-      Right (Reservation handoff revision _ _, token, destination, source) ->
-        takeOverHandoff cfg handoff revision destination token source
+      Right (Reservation handoff revision _ _, token, destination, source, generation) ->
+        takeOverHandoff cfg handoff revision destination token source generation
       Left _ -> pure (Left "Hostenv could not read the details in the ticket for this move. Check the handoff ID and commit in the Projects page notice.")
   where
     parseCallback o = do
@@ -114,33 +112,30 @@ takeOverFromTicket cfg file = do
       address <- o A..: "sourceAddress"
       options <- o A..: "sourceSshOptions"
       destination <- o A..: "destination"
+      generation <- o A..: "generation"
       if validNodeName destination && validNodeName node && destination /= node && not (T.null address)
-        then pure (reservation, token, destination, SSH.Connection node address options)
+        then pure (reservation, token, destination, SSH.Connection node address options, generation)
         else fail "Missing source or destination."
 
-readPrivateFile :: FilePath -> IO (Either Text BS.ByteString)
-readPrivateFile file = do
-  uid <- getEffectiveUserID
-  result <- tryIOError $ do
-    status <- getSymbolicLinkStatus file
-    if isRegularFile status && fileOwner status == uid && fileMode status .&. 0o077 == 0
-      then Just <$> BS.readFile file
-      else pure Nothing
-  pure $ case result of
-    Left err -> Left ("Could not read " <> T.pack file <> ". Check that the service account can read it. " <> T.pack (show err))
-    Right Nothing -> Left (T.pack file <> " must be a file owned by the service account and accessible only to that account.")
-    Right (Just bytes) -> Right bytes
+readReservation :: FilePath -> IO (Either Text Reservation)
+readReservation file = do
+  result <- readPrivateFile file
+  pure $ do
+    bytes <- result
+    case A.eitherDecodeStrict' bytes >>= parseEither (A.withObject "handoff reservation" parseReservation) of
+      Right reservation -> Right reservation
+      Left _ -> Left ("Hostenv could not read the move record at " <> T.pack file <> ". Check that the deployment installed the file for this move. See the move notice on Projects.")
 
 checkDestinationReservation :: AppConfig -> Text -> Text -> IO (Either Text ())
 checkDestinationReservation cfg handoff revision = case cfg.appHandoffReservationFile of
   Nothing -> pure (Left "The new server cannot save the move record. Check that it is running a version of the provider service that supports moves.")
   Just file -> do
-    result <- readPrivateFile file
+    result <- readReservation file
     pure $ do
-      bytes <- result
-      case A.eitherDecodeStrict' bytes >>= parseEither (A.withObject "handoff reservation" parseReservation) of
-        Right (Reservation savedId savedRevision _ _) | savedId == handoff, savedRevision == revision -> Right ()
-        _ -> Left "The credentials are for a different move. Check the handoff ID and commit recorded on the new server."
+      Reservation savedId savedRevision _ _ <- result
+      if savedId == handoff && savedRevision == revision
+        then Right ()
+        else Left "The credentials are for a different move. Check the handoff ID and commit recorded on the new server."
 
 -- The deployment installs this non-secret reservation before activating
 -- the profile. It persists across reboots, independently of the private
@@ -153,17 +148,7 @@ prepareQueue cfg = case cfg.appHandoffReservationFile of
     case observed of
       Left err | isDoesNotExistError err -> normalStartup
       Left err -> pure (Left (unreadable file err))
-      Right status -> do
-        uid <- getEffectiveUserID
-        if isRegularFile status && fileOwner status == uid && fileMode status .&. 0o077 == 0
-          then do
-            bytes <- tryIOError (BS.readFile file)
-            case bytes of
-              Left err -> pure (Left (unreadable file err))
-              Right body -> case A.eitherDecodeStrict' body >>= parseEither (A.withObject "handoff reservation" parseReservation) of
-                Right reservation -> reserve cfg reservation
-                Left _ -> pure (Left ("Hostenv could not read the move record at " <> T.pack file <> ". Check that the deployment installed the file for this move. See the move notice on Projects."))
-          else pure (Left ("The handoff reservation at " <> T.pack file <> " must be a file owned by the service account and accessible only to that account."))
+      Right _ -> readReservation file >>= either (pure . Left) (reserve cfg)
   where
     normalStartup = do
       -- A connection error from libpq can include the connection string.

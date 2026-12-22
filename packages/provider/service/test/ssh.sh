@@ -15,7 +15,7 @@ fi
 if [[ -e "$WEBHOOK_TEST_DIR/test-worker-handoff" && "$*" != *"@wrong.test"* && ${!#} == true ]]; then
   exit 0
 fi
-if [[ ${!#} =~ hostenv-provider-handoff\ (--publish-handoff|--transfer-handoff)\ ([0-9a-f]+)\ ([0-9a-f]+)\ ([a-z0-9-]+) ]]; then
+if [[ ${!#} =~ hostenv-provider-handoff\ (--publish-handoff|--prepare-transfer|--transfer-handoff|--recover-handoff-receipt)\ ([0-9a-f]+)\ ([0-9a-f]+)\ ([a-z0-9-]+) ]]; then
   [[ " $* " == *" $(cat "$WEBHOOK_TEST_DIR/handoff-source-address") "* ]] || exit 2
   if [[ ${BASH_REMATCH[1]} == --transfer-handoff && -e "$WEBHOOK_TEST_DIR/interrupt-before-takeover" ]]; then
     exit 255

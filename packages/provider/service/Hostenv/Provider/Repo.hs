@@ -17,13 +17,15 @@ module Hostenv.Provider.Repo
   , tryWithCheckoutLock
   , providerContext
   , checkoutIdentity
+  , webhookErrorText
+  , withProviderWorktree
   , connectRepository
   ) where
 
 import Control.Exception (bracketOnError, finally)
 import Control.Monad (forM_, unless, void, when)
 import Control.Monad.Trans.Class (lift)
-import Control.Monad.Trans.Except (ExceptT(..), runExceptT, throwE)
+import Control.Monad.Trans.Except (ExceptT(..), runExceptT, throwE, withExceptT)
 import qualified Data.Set as Set
 import qualified Data.Text as T
 import qualified Data.Text.IO as TIO
@@ -44,7 +46,7 @@ import Hostenv.Provider.Command (commandErrorText, initialiseSubmodules, runComm
 import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..), appWorkDir)
 import Hostenv.Provider.DB (queueIsOpen, queuePausedMessage)
 import qualified Hostenv.Provider.RepositoryAccess as Access
-import Hostenv.Provider.Service (CommandOutput(..), CommandSpec(..))
+import Hostenv.Provider.Service (CommandOutput(..), CommandSpec(..), WebhookConfig(..), WebhookError(..))
 import Hostenv.Provider.Util (randomToken)
 
 withRepositorySetup :: AppConfig -> ExceptT T.Text IO a -> IO (Either T.Text a)
@@ -261,3 +263,32 @@ providerContext cfg = do
   identity <- checkoutIdentity cfg
   let service = (\name -> D.Service name cfg.appRepository.url cfg.appRepository.branch) <$> cfg.appServiceProfile
   pure (Core.withSources (Access.prepareSources cfg) (Access.updateSources cfg) (Core.hosted identity service))
+
+withProviderWorktree :: AppConfig -> T.Text -> (AppConfig -> ExceptT WebhookError IO a) -> ExceptT WebhookError IO a
+withProviderWorktree cfg revision action = ExceptT $
+  withSystemTempDirectory "hostenv-provider-publication" $ \temporary -> do
+    let checkout = temporary </> "checkout"
+        directory = checkout </> cfg.appFlakeRoot
+        plan = WebhookConfig directory (directory </> "generated/plan.json")
+        command args = runProviderGit cfg cfg.appDataDir args
+    runExceptT $ do
+      void (withExceptT WebhookCommandError (ExceptT (command ["worktree", "add", "--detach", T.pack checkout, revision])))
+      ExceptT $ flip finally (void (command ["worktree", "remove", "--force", T.pack checkout])) $ runExceptT $ do
+        root <- lift (canonicalizePath checkout)
+        work <- lift (canonicalizePath directory)
+        when (isAbsolute (makeRelative root work)) $
+          throwE $ WebhookPlanError "flakeRoot points outside the temporary provider checkout. Check the provider repository and flakeRoot before retrying."
+        withExceptT WebhookCommandError (ExceptT (initialiseSubmodules cfg checkout))
+        action cfg { appDataDir = checkout, appWebhookConfig = plan }
+
+webhookErrorText :: WebhookError -> T.Text
+webhookErrorText (WebhookCommandError failure) = commandErrorText failure
+webhookErrorText (WebhookPlanError message) = message
+webhookErrorText (WebhookNeedsAccess _ message) = message
+webhookErrorText (WebhookPinError message) = message
+webhookErrorText (WebhookProjectUnavailable message) = message
+webhookErrorText (WebhookExternalRunnerRequired message) = message
+webhookErrorText (WebhookPaused _ message) = message
+webhookErrorText (WebhookMoveConfirmation node) = "Confirm the move to " <> node <> " on Deployments."
+webhookErrorText (WebhookHandoffStarted message) = message
+webhookErrorText (WebhookWaitingForHostKeys _) = "Review the pending SSH host keys before retrying."

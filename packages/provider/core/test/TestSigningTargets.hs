@@ -4,7 +4,7 @@ module TestSigningTargets (main) where
 
 import Data.Text (Text)
 import Data.Text.IO qualified as TIO
-import Hostenv.Provider.SigningTarget (deployProfilePathInstallable)
+import Hostenv.Provider.SigningTarget (deployProfilePathInstallable, systemToplevelAt)
 import System.Exit (exitFailure)
 
 assertEqual :: Text -> Text -> Text -> IO ()
@@ -33,5 +33,10 @@ main = do
         "quoted path segments are escaped"
         "generated/.#deploy.nodes.\"node\\\"x\\\\y\".profiles.\"profile\\\"z\\\\w\".path"
         (deployProfilePathInstallable "node\"x\\y" "profile\"z\\w")
+
+    assertEqual
+        "running system with a dotted server name"
+        "generated/.#nixosConfigurations.\"node.east\".config.system.build.toplevel"
+        (systemToplevelAt "generated/." "node.east")
 
     TIO.putStrLn "ok"

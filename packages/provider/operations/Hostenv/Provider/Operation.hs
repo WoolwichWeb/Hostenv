@@ -4,7 +4,7 @@
 module Hostenv.Provider.Operation
     ( Step(..), Problem(..), Outcome(..), Progress(..), Report(..)
     , Provider, hosted, withSources, bindProvider, captureBaseline, checkAuthority, repairProfile, reconcileSelection, acceptedRevision, reviewPlacement, reassess
-    , Change(..), proposal, apply, applyPrepared, applyGeneration, applyGenerationAt, Handoff(..), handoff, reopen, restore
+    , checkMoveMigrations, captureMove, Change(..), proposal, apply, applyPrepared, applyGeneration, applyGenerationAt, applyTransferred, Handoff(..), handoff, reopen, restore
     , profileStatus, reviewHosted, runLocal, runLocalWith, observe, withOutput, reopenWith, describe, problemText, commandFailure, validProfileName, validNodeName
     ) where
 
@@ -20,7 +20,6 @@ import Data.Aeson.KeyMap qualified as KM
 import Data.Aeson.Types (iparseEither, parseEither, parseJSON)
 import Data.ByteString.Lazy qualified as BL
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
-import Data.Bits ((.&.))
 import Data.ByteString qualified as BS
 import Data.Char (isAlphaNum, isHexDigit, toUpper)
 import Data.Foldable (asum, toList)
@@ -41,9 +40,11 @@ import Hostenv.Provider.Migration.Import qualified as TackMigration
 import Hostenv.Provider.MigrationHandoff qualified as MigrationHandoff
 import Hostenv.Provider.PlanTransition qualified as PlanTransition
 import Hostenv.Provider.Generation qualified as Gen
+import Hostenv.Provider.GenerationTransfer qualified as Transfer
+import Hostenv.Provider.HandoffFiles qualified as HandoffFiles
 import Hostenv.Provider.Recovery qualified as Recovery
 import Hostenv.Provider.Reservations (validProfileName)
-import Hostenv.Provider.Protocol.V1 (validNodeName)
+import Hostenv.Provider.Decision (validNodeName)
 import Hostenv.Provider.Reservations qualified as Reservations
 import System.IO.Temp (withSystemTempDirectory)
 import Hostenv.Provider.Registration (ensureProjectPin)
@@ -56,7 +57,7 @@ import Hostenv.Provider.DnsTransition (
     isHostenvManagedDnsItem,
  )
 import Hostenv.Provider.Shell (shellEscape)
-import Hostenv.Provider.SigningTarget (deployProfilePathInstallableAt)
+import Hostenv.Provider.SigningTarget (deployProfilePathInstallableAt, systemToplevelAt)
 import Hostenv.Provider.TlsReadiness qualified as TlsReadiness
 import Hostenv.Provider.UserLifecycle qualified as UserLifecycle
 import System.Directory qualified as Dir
@@ -72,8 +73,6 @@ import System.FilePath qualified as FP
 import System.IO.Error (ioeGetErrorString, ioeGetFileName, tryIOError)
 import System.IO (hClose, openTempFile)
 import System.Process (readProcessWithExitCode)
-import System.Posix.Files (fileMode, fileOwner, getSymbolicLinkStatus, isRegularFile)
-import System.Posix.User (getEffectiveUserID)
 import Turtle (FilePath, (<|>))
 import Turtle qualified as Sh
 import Prelude hiding (FilePath)
@@ -97,12 +96,17 @@ updateProgress f = lift (modify' (\run -> run{details = f run.details}))
 
 perform :: Output -> History -> Action Outcome -> IO Report
 perform output history action = do
+    (result, details) <- runAction output history action
+    pure (Report (either Held id result) details)
+
+runAction :: Output -> History -> Action a -> IO (Either Problem a, Progress)
+runAction output history action = do
     received <- newIORef []
     let record event = modifyIORef' received (event:) >> output.receive event
         initial = Runtime output{receive = record} history (Progress Nothing D.PublishOnly [] [] []) received
     (result, run) <- runStateT (runExceptT action) initial
     events <- reverse <$> readIORef received
-    pure (Report (either Held id result) run.details{events = events})
+    pure (result, run.details{events = events})
 
 fileFailure :: IOException -> Text
 fileFailure err =
@@ -830,6 +834,29 @@ checkCandidate output previous reservations proposed = do
         throwE (T.unlines errors <> "Plan rejected before publishing generated files. See 'Fix a rejected health check' in docs/provider-reference.md.")
     PlanTransition.validatePlanTransition (planTransitionOps output) previous reservations proposed
 
+checkPlanning :: IO (Either Problem a) -> Action a
+checkPlanning action = attempt Planning action >>= either throwE pure
+
+planOperations :: ProjectUpdates.UpdatePins -> Gen.Context -> (Gen.CheckedGeneration -> ProjectUpdates.Planning a) ->
+    Action (ProjectUpdates.PinBackend, ProjectUpdates.Ops a)
+planOperations updatePins ctx use = do
+    output <- lift (gets (.output))
+    backend <- checkPlanning (ProjectUpdates.readPinBackend ctx.checkout)
+    starting <- case backend of
+        ProjectUpdates.NativePins -> planning Planning (Gen.nativeInputs ctx)
+        ProjectUpdates.TackPins -> pure ctx.starting
+    let ops = ProjectUpdates.Ops
+            { updatePins = updatePins
+            , checkout = ctx.checkout
+            , checkHealth = healthDiagnostics
+            , startingFiles = starting
+            , finish = Gen.withCheckedGeneration ctx (checkCandidate output) use
+            , formatPlan = prettyJson
+            , report = printProviderLine output
+            , reportError = printProviderErrLine output
+            }
+    pure (backend, ops)
+
 preparePlan :: ProjectUpdates.UpdatePins -> Gen.Context -> Maybe ProjectUpdates.UpdateRequest -> Action D.Targets
 preparePlan = preparePlanWith (\_ _ -> pure ())
 
@@ -837,27 +864,12 @@ preparePlanWith :: (FilePath -> Reservations.Reservations -> ProjectUpdates.Plan
     ProjectUpdates.UpdatePins -> Gen.Context -> Maybe ProjectUpdates.UpdateRequest -> Action D.Targets
 preparePlanWith inspect updatePins ctx request = do
     output <- lift (gets (.output))
-    let ops = ProjectUpdates.Ops
-            { updatePins = updatePins
-            , checkout = ctx.checkout
-            , checkHealth = healthDiagnostics
-            , startingFiles = ctx.starting
-            , finish = Gen.finish ctx{Gen.output = output} (checkCandidate output) inspect (printUnifiedDiff output)
-            , formatPlan = prettyJson
-            , report = printProviderLine output
-            , reportError = printProviderErrLine output
-            }
-        checked action = attempt Planning action >>= either throwE pure
-    backend <- checked (ProjectUpdates.readPinBackend ctx.checkout)
-    starting <- case backend of
-        ProjectUpdates.NativePins -> planning Planning (Gen.nativeInputs ctx)
-        ProjectUpdates.TackPins -> pure ctx.starting
-    let inputs = ops{ProjectUpdates.startingFiles = starting}
+    (backend, inputs) <- planOperations updatePins ctx (Gen.finish ctx{Gen.output = output} inspect (printUnifiedDiff output))
     ProjectUpdates.UpdateResult targets accepted rejected <- case request of
-        Just update -> checked (ProjectUpdates.updateProjects backend inputs update)
+        Just update -> checkPlanning (ProjectUpdates.updateProjects backend inputs update)
         Nothing -> do
-            targets <- checked (ProjectUpdates.planProvider backend inputs)
-            pure (ProjectUpdates.UpdateResult targets [] [])
+            checkPlanning (ProjectUpdates.planProvider backend inputs)
+            pure (ProjectUpdates.UpdateResult D.PublishOnly [] [])
     when (null accepted && not (null rejected)) $ throwE (ProjectsRejected [] rejected)
     progress Planning
     progress Validation
@@ -1459,25 +1471,19 @@ data ProviderHandoffPreparation = ProviderHandoffPreparation
     , profile :: Text
     , destination :: Text
     , revision :: Text
+    , generationPath :: Maybe FilePath
     , reservation :: A.Value
     , ticket :: A.Value
     }
 
 readProviderHandoff :: Text -> IO (Either Text ProviderHandoffPreparation)
 readProviderHandoff file = do
-    uid <- getEffectiveUserID
-    result <- tryIOError $ do
-        status <- getSymbolicLinkStatus (T.unpack file)
-        if isRegularFile status && fileOwner status == uid && fileMode status .&. 0o077 == 0
-            then Just <$> BS.readFile (T.unpack file)
-            else pure Nothing
-    pure $ case result of
-        Left err -> Left ("Could not read the private handoff ticket at " <> file <> ". " <> T.pack (show err))
-        Right Nothing -> Left ("Check " <> file <> ". The ticket must be a regular file owned by your account, with no access for other users.")
-        Right (Just raw) ->
-            case A.eitherDecodeStrict' raw >>= parseEither parseTicket of
-                Right preparation -> Right preparation
-                Left _ -> Left ("Hostenv could not read the ticket for the move at " <> file <> ". Use the ticket saved for this move.")
+    result <- HandoffFiles.readPrivateFile (T.unpack file)
+    pure $ do
+        raw <- result
+        case A.eitherDecodeStrict' raw >>= parseEither parseTicket of
+            Right preparation -> Right preparation
+            Left _ -> Left ("Hostenv could not read the ticket for the move at " <> file <> ". Use the ticket saved for this move.")
   where
     parseTicket ticket = flip (A.withObject "provider handoff ticket") ticket $ \o -> do
         handoff <- o .: "handoff"
@@ -1486,6 +1492,7 @@ readProviderHandoff file = do
         source <- o .: "source"
         destination <- o .: "destination"
         token <- o .: "token"
+        generationPath <- o .:? "generation"
         tokenDigest <- o .: "tokenHash"
         ownershipDigest <- o .: "ownershipHash"
         let hex widths value = T.length value `elem` widths && T.all (\c -> c `elem` ("0123456789abcdef" :: String)) value
@@ -1496,7 +1503,7 @@ readProviderHandoff file = do
                 [ "handoff" .= handoff, "revision" .= revision
                 , "tokenHash" .= tokenDigest, "ownershipHash" .= ownershipDigest
                 ]
-        pure ProviderHandoffPreparation { handoffId = handoff, credential = token, profile, destination, revision, reservation, ticket }
+        pure ProviderHandoffPreparation { handoffId = handoff, credential = token, profile, destination, revision, generationPath, reservation, ticket }
 
 checkReviewedHandoffCheckout :: FilePath -> Text -> IO (Either Text ())
 checkReviewedHandoffCheckout checkout revision = runExceptT $ do
@@ -1683,20 +1690,21 @@ retryCertificates target nodeName hosts
                         detail : _ -> " " <> detail
                  in Left (failure <> " (exit code " <> T.pack (show code) <> ")" <> nextStep <> explanation)
 
-installProviderHandoff :: SshTarget -> EnvInfo -> ProviderHandoffPreparation -> IO (Either Text ())
-installProviderHandoff target env preparation = do
+installProviderHandoff :: SshTarget -> EnvInfo -> HandoffFiles.Paths -> ProviderHandoffPreparation -> IO (Either Text ())
+installProviderHandoff target env files preparation = do
     -- Send credentials on standard input. The public reservation contains
     -- only hashes and is installed first so a reboot still reserves the queue.
     let script = T.unlines
             [ "set -euo pipefail"
             , "umask 077"
-            , "test \"$(id -u)\" = \"$2\""
-            , "state=$HOME/.local/state/hostenv-provider"
-            , "reservation=$state/handoff-reservation.json"
-            , "ticket=$1/hostenv-provider-handoff.json"
+            , "test \"$(id -u)\" = \"$1\""
+            , "reservation=$2"
+            , "ticket=$3"
+            , "state=${reservation%/*}"
+            , "runtime=${ticket%/*}"
             , "mkdir -p -- \"$state\""
             , "staged=$(mktemp -- \"$state/.reservation.XXXXXX\")"
-            , "private=$(mktemp -- \"$1/.handoff.XXXXXX\")"
+            , "private=$(mktemp -- \"$runtime/.handoff.XXXXXX\")"
             , "trap 'rm -f -- \"$staged\" \"$private\"' EXIT"
             , "IFS= read -r metadata"
             , "printf '%s\\n' \"$metadata\" > \"$staged\""
@@ -1710,7 +1718,8 @@ installProviderHandoff target env preparation = do
             , "mv -fT -- \"$private\" \"$ticket\""
             ]
         command = T.unwords (map shellEscape
-            ["sudo", "-n", "-H", "-u", env.userName, "--", "bash", "-c", script, "hostenv-prepare-handoff", env.runtimeDir, T.pack (show env.uid)])
+            ["sudo", "-n", "-H", "-u", env.userName, "--", "bash", "-c", script, "hostenv-prepare-handoff",
+             T.pack (show env.uid), T.pack files.reservation, T.pack files.ticket])
         request = TE.decodeUtf8 (BL.toStrict (A.encode preparation.reservation <> "\n" <> A.encode preparation.ticket <> "\n"))
         strictTarget = target { targetSshOpts = ["-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no"] <> target.targetSshOpts }
     attempt <- tryIOError (runSshOutput strictTarget command request)
@@ -1863,12 +1872,16 @@ deploySystems deployment access request intent task = do
                         (Just handoff, _, _) -> filter (\(e, _) -> e.node == handoff.destination && e.userName == handoff.profile) envRows
                         (Nothing, Nothing, Nothing) -> envRows
                         (Nothing, Nothing, Just nodes) -> filter (\(e, _) -> e.node `elem` nodes) envRows
-            forM_ mHandoff $ \handoff -> do
-                unless (length selectedRows == 1) $ do
-                    warn ("Assign " <> handoff.profile <> " to " <> handoff.destination <> " in the deployment plan before preparing the move.")
-                    stop Activation "Check the deployment details before retrying."
+            preparedHandoff <- forM mHandoff $ \handoff -> do
+                env <- case selectedRows of
+                    [(_, row)] -> pure row
+                    _ -> stop Activation ("Assign " <> handoff.profile <> " to " <> handoff.destination <> " in the deployment plan before preparing the move.")
+                files <- case parseEither (A.withObject "environment" (.: "hostenv")) env of
+                    Left err -> stop Validation ("Check hostenv.stateDir and hostenv.runtimeDir for " <> handoff.profile <> " in generated/plan.json and generate the plan again. " <> T.pack err)
+                    Right paths -> pure paths
                 reviewed <- attempt Activation $ checkReviewedHandoffCheckout deployment.sourceDirectory handoff.revision
                 either (\err -> warn err >> stop Activation "Check the deployment details before retrying.") pure reviewed
+                pure (handoff, files)
             let verificationRows = case mRetirement of
                     Just (ProviderSourceRetirement _ profile _ _ _) -> filter (\(envInfo, _) -> envInfo.userName == profile) envRows
                     Nothing -> selectedRows
@@ -2417,7 +2430,20 @@ deploySystems deployment access request intent task = do
                 -- services are stopped, including on a departing provider.
                 let remote node = mkSshTarget deployUser (resolveNodeConnection node)
                     inspect node = resumeVerification deployment (remote node) node
-                forM_ targetNodes $ \node -> void (inspect node "system")
+                matching <- filterM (\node -> inspect node "system") targetNodes
+                afterLocal <- lift (gets (isJust . (.prior.sinceLocalDeployment)))
+                -- A system profile can point to a configuration that never
+                -- became active. Check the booted system before reusing it.
+                resumableSystems <- if not afterLocal then pure [] else
+                    filterM (\node -> do
+                        -- The guarded deploy-rs profile wraps this closure.
+                        expected <- T.strip <$> planning Activation (ProjectUpdates.nix "."
+                            ["eval","--raw","--no-update-lock-file","--no-write-lock-file",
+                             T.unpack (systemToplevelAt deployment.reference node) <> ".outPath"])
+                        (code,_,_) <- attempt Activation $ runRemoteOutput (remote node)
+                            ["sudo","-n","sh","-c","test /run/current-system -ef \"$1\"",
+                             "hostenv-check-running-system",expected]
+                        pure (code == ExitSuccess && null (retirementsForNode node))) matching
                 forM_ targetNodes $ \node ->
                     forM_ (retirementsForNode node) $ \(user, _) ->
                         void (installedProfile (remote node) (Target node user))
@@ -2598,7 +2624,9 @@ deploySystems deployment access request intent task = do
 
                 let deploySystemNode nodeName = do
                         let target = Target nodeName "system"
-                        code <- activateSystem nodeName
+                        code <- if nodeName `elem` resumableSystems
+                            then printProviderLine output ("Verified the running system on " <> nodeName <> ".") >> pure ExitSuccess
+                            else activateSystem nodeName
                         activationResult target code
                         when (code == ExitSuccess) $ do
                             emit (VerificationFinished target NoChecksRequired)
@@ -2797,14 +2825,14 @@ deploySystems deployment access request intent task = do
                                                                     )
                                                                 pure ((envName, ExitFailure 1), False, verificationFailure)
 
-                case (mHandoff, mRetirement) of
-                  (Just handoff, _) -> case (targetNodes, envInfosFiltered) of
+                case (preparedHandoff, mRetirement) of
+                  (Just (handoff, files), _) -> case (targetNodes, envInfosFiltered) of
                     ([nodeName], [envInfo])
                         | nodeName == handoff.destination && null (retirementsForNode nodeName) -> do
                             emit (ActivationStarted (Target nodeName "system"))
                             systemCode <- deploySystemNode nodeName
                             unless (systemCode == ExitSuccess) (failedCommand systemCode)
-                            staged <- attempt Activation $ installProviderHandoff (mkSshTarget deployUser (resolveNodeConnection nodeName)) envInfo handoff
+                            staged <- attempt Activation $ installProviderHandoff (mkSshTarget deployUser (resolveNodeConnection nodeName)) envInfo files handoff
                             case staged of
                                 Left err -> warn err >> stop Activation "Check the deployment details before retrying."
                                 Right () -> do
@@ -3040,6 +3068,7 @@ deploySystems deployment access request intent task = do
                                                                                             <> nodeName
                                                                                         )
                                                                                     planning Migration $ finishEnvironmentMove envInfo
+                                                                                    emit (MigrationCompleted (environmentTarget envInfo) nodeName)
                                                                         nodeEnvResults <-
                                                                             if systemCode == ExitSuccess
                                                                                 then forM (envsForNode nodeName) deployEnvironmentAndVerify
@@ -3178,35 +3207,24 @@ deployCommand args = do
             printProviderErrLine output ("Command failed with exit status " <> T.pack (show status) <> ": nix " <> T.unwords args)
     pure code
 
-runDeployProfile :: Gen.Deployment -> Text -> Maybe Text -> Maybe Text -> Bool -> Action ()
-runDeployProfile deployment profile expectedNode mSigningKeyPath dryRun = do
+-- Standalone deployment plans may have no fleet inventory. Resolve a
+-- single profile from the same environment definitions as a managed plan.
+prepareProfile :: Gen.Deployment -> Text -> Maybe Text -> Maybe Text -> Bool -> Action (D.Targets, Action ())
+prepareProfile deployment name expected signingKey dryRun = do
     output <- lift (gets (.output))
-    unless (validProfileName profile && profile /= "system") $
-        stop Activation "Specify an environment profile from generated/plan.json with --environment."
-    unless (all validNodeName expectedNode) $
-        stop Activation "Specify a node name from generated/plan.json with --expected-node."
-    readPlan <- attempt Activation $ tryIOError (BL.readFile (deployment.store FP.</> Gen.plan))
-    raw <- either (stop Activation . ("Could not read generated/plan.json. Review or regenerate the provider plan. " <>) . T.pack . show) pure readPlan
-    plan <- either (stop Activation . ("Could not read generated/plan.json. " <>) . T.pack) pure (A.eitherDecode' raw)
-    let env = lookupObj "environments" plan >>= KM.lookup (K.fromText profile)
-    environment <- case env of
-        Just value -> case A.fromJSON value :: A.Result EnvInfo of
-            A.Success info | validNodeName info.node && info.userName == profile -> pure info
-            _ -> throwE . Review $ ("The plan entry for " <> profile <> " needs a valid node and matching account. Review generated/plan.json and regenerate the plan.")
-        Nothing -> throwE . Review $ ("Environment profile " <> profile <> " is missing from generated/plan.json. Review the plan and use an existing profile name.")
-    let nodeName = environment.node
-    forM_ expectedNode $ \expected ->
-        unless (nodeName == expected) $
-            throwE . Review $ ("Environment profile " <> profile <> " is assigned to " <> nodeName <> " in generated/plan.json. Expected " <> expected <> ". Review the plan before deploying.")
-    if dryRun
-        then printProviderLine output ("Would deploy environment profile " <> profile <> " on " <> nodeName <> ".")
-        else do
-            printProviderLine output ("Deploying environment profile " <> profile <> " on " <> nodeName <> ".")
-            deployExistingProfile deployment plan environment mSigningKeyPath
+    plan <- planning Validation (Gen.parse (deployment.store FP.</> Gen.plan))
+    let definition = lookupObj "environments" plan >>= lookupObj (K.fromText name)
+    (targets, settings) <- either (throwE . Review) pure (D.resolveProfile name expected definition)
+    environment <- either (throwE . Review . invalid . T.pack) pure (parseEither parseJSON (A.Object settings))
+    let activate = if dryRun
+            then printProviderLine output ("Would deploy environment profile " <> name <> " on " <> environment.node <> ".")
+            else do
+                printProviderLine output ("Deploying environment profile " <> name <> " on " <> environment.node <> ".")
+                deployExistingProfile deployment plan settings environment signingKey
+    pure (targets, activate)
+  where
+    invalid detail = "Check the plan entry for " <> name <> " in generated/plan.json and regenerate the plan. " <> detail
 
--- deploy-rs uses the legacy per-user directory when it exists and
--- otherwise the account's XDG state directory. A matching link alone
--- cannot prove that an interrupted activation script ran to completion.
 resumeVerification :: Gen.Deployment -> SshTarget -> Text -> Text -> Action Bool
 resumeVerification deployment remote node target = inspectProfile deployment remote node target False
 
@@ -3239,10 +3257,7 @@ inspectProfile deployment remote node target requireMatch
         history <- lift (gets (.prior))
         let profile = Target node target
         installed <- installedProfile remote profile
-        let interrupted = case M.lookup profile history.latest of
-                Just previous -> previous.pending && previous.activated && previous.generation == deployment.store
-                Nothing -> False
-        if requireMatch || interrupted then do
+        if requireMatch || D.mayResume history profile deployment.store then do
                 let installable = deployProfilePathInstallableAt deployment.reference node target
                 expected <- T.strip <$> planning Activation (ProjectUpdates.nix "."
                     ["eval","--raw","--no-update-lock-file","--no-write-lock-file",T.unpack installable <> ".outPath"])
@@ -3252,8 +3267,8 @@ inspectProfile deployment remote node target requireMatch
                 pure (installed == expected)
             else pure False
 
-deployExistingProfile :: Gen.Deployment -> KM.KeyMap A.Value -> EnvInfo -> Maybe Text -> Action ()
-deployExistingProfile deployment plan environment mSigningKeyPath = do
+deployExistingProfile :: Gen.Deployment -> A.Object -> A.Object -> EnvInfo -> Maybe Text -> Action ()
+deployExistingProfile deployment plan settings environment mSigningKeyPath = do
     output <- lift (gets (.output))
     connections <- either (stop Validation) pure (Verify.readConnections "generated/plan.json" plan)
     let host = Verify.connectionDomain connections
@@ -3299,7 +3314,6 @@ deployExistingProfile deployment plan environment mSigningKeyPath = do
     unless (null deployment.store) $ do
         emit (Activated (Target nodeName profile))
         progress Activation
-        let settings = fromMaybe KM.empty (lookupObj "environments" plan >>= lookupObj (K.fromText profile))
         spec <- either (stop Activation) pure (Verify.parseEnvVerificationSpec settings)
         verification <- attempt Verification $ verifyEnvironmentHealth output host environment spec
         let deployed = Target nodeName profile
@@ -3467,6 +3481,40 @@ reassess provider input targets requested current@(D.Inputs plan _) = runExceptT
         _ -> pure []
     either throwE pure (D.retryAgainst confirmed input targets requested current)
 
+checkMoveMigrations :: FilePath -> [(Target,Text)] -> ProjectUpdates.Planning ()
+checkMoveMigrations store pending = unless (null pending) $ do
+    plan <- Gen.parse (store FP.</> Gen.plan)
+    connections <- either throwE pure (Verify.readConnections "generated/plan.json" plan)
+    let lifecycle = mkUserLifecycleOps quiet (Verify.connectionUser connections) (nodeConnectionFor connections)
+    state <- ProjectUpdates.readBytes (store FP.</> Gen.state) >>= Gen.readState
+    forM_ pending $ \(Target node user,source) -> do
+        let missing = throwE ("Check the migration of " <> user <> " from " <> source <> " to " <> node <>
+                ". Recover the destination handoff record or complete the migration before moving the provider.")
+        uid <- maybe missing pure (M.lookup user (Reservations.accounts state))
+        markers <- ExceptT (UserLifecycle.readNodeMigrationHandoffs lifecycle node)
+        unless (any (\(u,marker) -> u == uid && MigrationHandoff.handoffSourceNode marker == source) markers) missing
+
+beginHosted :: Provider -> FilePath -> Gen.Mode -> Action Gen.Context
+beginHosted provider checkout mode = do
+    authoriseSource provider checkout
+    prepareSources provider checkout
+    output <- lift (gets (.output))
+    planning Planning (Gen.beginAt output provider.history checkout (records provider) provider.identity True provider.running mode)
+
+captureMove :: Provider -> FilePath -> Maybe String -> [FilePath] -> IO (Either Text Transfer.Manifest)
+captureMove provider checkout saved required = do
+    (result, details) <- runAction provider.output provider.history $ locked checkout $ do
+        ctx <- beginHosted provider checkout Gen.Prepare
+        let capture = Transfer.capture ctx required
+        case saved of
+            Just name -> planning Validation $ Gen.checkedPreparation ctx (checkCandidate ctx.output) name >>= \case
+                Nothing -> throwE ("Restore the preparation for " <> T.pack name <> " or review a new generation.")
+                Just p -> capture p.store
+            Nothing -> do
+                (backend, inputs) <- planOperations provider.updateSources ctx $ \(Gen.CheckedGeneration store _ _) -> capture store
+                checkPlanning (ProjectUpdates.planProvider backend inputs)
+    pure (either (Left . describeFailure details) Right result)
+
 reviewPlacement :: Provider -> FilePath -> IO (Either Text D.Placement)
 reviewPlacement provider checkout = runExceptT $ do
     selected <- Gen.current (records provider)
@@ -3495,6 +3543,32 @@ applyGeneration provider = applyGenerationAt provider provider.publisher
 
 applyGenerationAt :: Provider -> FilePath -> FilePath -> R.Publication -> R.DeploymentAccess -> IO Report
 applyGenerationAt provider checkout store = applyFrom provider checkout (Just (Right store))
+
+-- The current selection remains authoritative. Use the original path for
+-- the authorised target only, after rechecking its immutable inputs.
+applyTransferred :: Provider -> FilePath -> Text -> D.Inputs -> R.Publication -> R.DeploymentAccess -> IO Report
+applyTransferred provider store revision original publication access =
+    hostedOperation provider $ withTemp $ \temp -> locked provider.publisher $ do
+        request <- case publication of
+            R.PublishAndDeploy request -> pure request
+            _ -> stop Validation "Check the deployment scope of the transferred generation."
+        validateRequest request
+        ctx <- beginHosted provider provider.publisher Gen.Publish
+        selected <- planning Validation (Gen.acceptedRequest ctx (checkCandidate ctx.output)) >>=
+            maybe (stop Validation "Check the selected generation and current provider revision before retrying the older request.") pure
+        planning Validation $ do
+            Gen.verifyGeneration store
+            saved <- Gen.providerRevision (Just store)
+            plan <- Gen.storedPlan store
+            pins <- Gen.parse (store FP.</> ".tack/pins.lock.json")
+            unless (saved == Just revision && D.Inputs plan pins == original) $
+                throwE ("Check the revision, plan and pins of the requested generation " <> T.pack store <> ".")
+        deployment <- planning Publication (Gen.pinGeneration temp ctx store)
+        let D.Inputs plan _ = original
+        targets <- either (stop Validation) pure (D.resolveScope plan.environments request.scope)
+        current <- planning Validation (Gen.storedPlan selected)
+        either (stop Validation) pure (D.checkPinnedScope targets plan current)
+        runDeploy deployment access request R.Execute
 
 applyPrepared :: Provider -> FilePath -> String -> R.Publication -> R.DeploymentAccess -> IO Report
 applyPrepared provider checkout name = applyFrom provider checkout (Just (Left name))
@@ -3531,29 +3605,26 @@ applyFrom provider checkout expected publication access = hostedOperation provid
 
 validateRequest :: R.DeploymentRequest -> Action ()
 validateRequest request = do
-    let server node = unless (validNodeName node) $
-            stop Validation ("Check the server name " <> node <> " before deploying.")
-        profile name = unless (validProfileName name && name /= "system") $
-            stop Validation ("Check the environment profile name " <> name <> " before deploying.")
-    forM_ (M.toList request.migrationChoices) $ \(name,choice) -> do
-        profile name
-        case choice of
-            R.FromServer node -> server node
-            R.SkipMigration -> pure ()
-    forM_ request.cancelledMoves $ \(R.CancelledMove name node) -> profile name >> server node
+    let check scope = either (stop Validation) pure (D.checkScopeNames scope)
+    check request.scope
+    forM_ (M.toList request.migrationChoices) $ \(name,choice) ->
+        check (Gen.Profile name (case choice of
+            R.FromServer node -> Just node
+            R.SkipMigration -> Nothing))
+    forM_ request.cancelledMoves $ \(R.CancelledMove name node) -> check (Gen.Profile name (Just node))
     case request.scope of
-        Gen.Nodes nodes -> mapM_ server nodes
-        Gen.Fleet -> pure ()
-        Gen.Profile name node -> do
-            profile name
-            mapM_ server node
-            unless (request.buildMode == R.ConfiguredBuild && request.verification == R.RunChecks &&
-                    M.null request.migrationChoices && request.onMigrationFailure == R.StopOnFailure) $
-                stop Validation "Use a server deployment for build, verification or migration overrides."
+        Gen.Profile{} -> unless (request.buildMode == R.ConfiguredBuild && request.verification == R.RunChecks &&
+                M.null request.migrationChoices && request.onMigrationFailure == R.StopOnFailure) $
+            stop Validation "Use a server deployment for build, verification or migration overrides."
+        _ -> pure ()
 
 runDeploy :: Gen.Deployment -> R.DeploymentAccess -> R.DeploymentRequest -> R.Intent -> Action Outcome
 runDeploy deployment access request intent = do
-    targets <- scopeTargets deployment request.scope
+    let deploy node = deploySystems deployment access request intent (ActivateSystems node)
+    (targets, activate) <- case request.scope of
+        Gen.Profile name expected -> prepareProfile deployment name expected access.signingKey (intent == R.Preview)
+        Gen.Fleet -> pure (D.WholeFleet, deploy Nothing)
+        Gen.Nodes nodes -> pure (D.Servers nodes, deploy (Just nodes))
     updateProgress $ \p -> p{targets = targets, generation = Just deployment.store}
     when (intent == R.Execute && not (null deployment.store)) $ do
         events <- lift (gets (.received)) >>= liftIO . readIORef
@@ -3561,12 +3632,23 @@ runDeploy deployment access request intent = do
             planned <- planning Validation (Gen.deploymentIntent deployment.root deployment.sourceDirectory deployment.store request.scope)
             emit planned
         emit DeploymentStarted
-    let deploy node = deploySystems deployment access request intent (ActivateSystems node)
-    case request.scope of
-        Gen.Profile name expected -> runDeployProfile deployment name expected access.signingKey (intent == R.Preview)
-        Gen.Fleet -> deploy Nothing
-        Gen.Nodes nodes -> deploy (Just nodes)
+    activate
     pure (if intent == R.Preview then Previewed else Deployed targets)
+
+-- An older ticket has no saved generation. New moves use the same
+-- immutable source for provisioning, transfer and eventual selection.
+provisionGeneration :: FilePath -> FilePath -> FilePath -> ProviderHandoffPreparation -> Action Gen.Deployment -> Action Gen.Deployment
+provisionGeneration temp root checkout move fallback = case move.generationPath of
+    Nothing -> fallback
+    Just store -> planning Validation $ do
+        Gen.verifyGeneration store
+        revision <- Gen.providerRevision (Just store)
+        proposal <- Gen.storedPlan store
+        reviewed <- Gen.storedPlan checkout
+        unless (revision == Just move.revision && proposal == reviewed) $
+            throwE ("Check the ticket for " <> T.pack store <> ". It must match the reviewed plan at " <> move.revision <> ".")
+        deployment <- Gen.pin temp root store
+        pure deployment{Gen.sourceDirectory = checkout}
 
 provision :: Gen.Deployment -> R.DeploymentAccess -> R.BuildMode -> R.Intent -> ProviderHandoffPreparation -> Action ()
 provision deployment access build intent move =
@@ -3591,7 +3673,7 @@ handoff provider checkout request = hostedOperation provider $ withTemp $ \temp 
         Prepare path key -> do
             prepareSources provider checkout
             move <- ticket path
-            deployment <- freeze
+            deployment <- provisionGeneration temp (records provider) checkout move freeze
             provision deployment R.defaultAccess{R.signingKey = key} R.ConfiguredBuild R.Execute move
         Cutover path verifyOnly -> do
             move <- ticket path
@@ -3635,7 +3717,11 @@ runLocalWith output op = perform output emptyHistory $ case op of
         move <- attempt Validation (readProviderHandoff path) >>= either (stop Validation) pure
         unless (maybe True (== move.destination) expected) $
             stop Validation "Use the new server named in the ticket for this move and omit the migration options."
-        deployment <- handoffDeployment temp
+        deployment <- case move.generationPath of
+            Nothing -> handoffDeployment temp
+            Just _ -> locked "." $ do
+                (root,_) <- planning Authority Gen.installation
+                provisionGeneration temp root "." move (planning Validation (Gen.handoff temp))
         provision deployment access build intent move
         pure (if intent == R.Preview then Previewed else Deployed (D.Servers (NE.singleton move.destination)))
     R.ImportTack importOnly mode -> do
@@ -3663,16 +3749,6 @@ handoffDeployment temp = do
     provider <- liftIO (Dir.doesFileExist "flake.nix")
     if provider then locked "." (planning Validation (Gen.handoff temp)) else pure Gen.standalone
 
-scopeTargets :: Gen.Deployment -> Gen.Scope -> Action D.Targets
-scopeTargets _ Gen.Fleet = pure D.WholeFleet
-scopeTargets _ (Gen.Nodes nodes) = pure (D.Servers nodes)
-scopeTargets deployment (Gen.Profile name expected) = do
-    raw <- planning Validation (ProjectUpdates.readBytes (deployment.store FP.</> Gen.plan))
-    root <- either (stop Validation . T.pack) pure (A.eitherDecode' raw)
-    node <- maybe (throwE (Review ("Environment profile " <> name <> " is missing from generated/plan.json. Review the plan and use an existing profile name."))) pure
-        (lookupObj "environments" root >>= lookupObj (K.fromText name) >>= lookupText "node")
-    pure (D.OneProfile name (fromMaybe node expected))
-
 runRequest :: R.Source -> R.DeploymentAccess -> R.DeploymentRequest -> R.Intent -> Action Outcome
 runRequest source access request intent = do
     output <- lift (gets (.output))
@@ -3697,8 +3773,11 @@ runRequest source access request intent = do
             Nothing -> pure Previewed
             Just deployment -> runDeploy deployment access request intent
 
+describeFailure :: Progress -> Problem -> Text
+describeFailure details problem = T.unlines (problemText problem : details.diagnostics)
+
 describe :: Report -> Either Text Progress
-describe (Report (Held problem) details) = Left (T.unlines (problemText problem : details.diagnostics))
+describe (Report (Held problem) details) = Left (describeFailure details problem)
 describe (Report _ details) = Right details
 
 repairProfile :: Provider -> IO Report
@@ -3724,8 +3803,7 @@ profileStatus store plan = runExceptT $ do
     connections <- either throwE pure (Verify.readConnections "generated/plan.json" plan)
     parsed <- either throwE pure (D.readPlan (A.encode plan))
     reference <- Gen.entryPoint store
-    let targets = [Target (K.toText n) "system" | n <- KM.keys parsed.machines] <>
-            [Target n (K.toText p) | (p,n) <- KM.toList parsed.assignments]
+    let targets = D.deploymentTargets parsed D.WholeFleet
     let lifecycle = mkUserLifecycleOps quiet (Verify.connectionUser connections) (nodeConnectionFor connections)
     migrations <- forM (KM.keys parsed.machines) $ \key -> do
         let node = K.toText key
@@ -3761,9 +3839,7 @@ profileStatus store plan = runExceptT $ do
 
 reviewHosted :: Provider -> FilePath -> Gen.Mode -> Maybe R.DeploymentRequest -> Maybe [Text] -> IO Report
 reviewHosted provider checkout mode request updates = hostedOperation provider $ locked checkout $ do
-    authoriseSource provider checkout
-    prepareSources provider checkout
-    base <- planning Planning (Gen.beginAt provider.output provider.history checkout (records provider) provider.identity True provider.running mode)
+    base <- beginHosted provider checkout mode
     let starting = if isJust request then base.original else base.starting
         inspect = maybe (\_ _ -> pure ()) (previewScope provider.output) request
     void (preparePlanWith inspect provider.updateSources base{Gen.requested = (.scope) <$> request, Gen.starting = starting}

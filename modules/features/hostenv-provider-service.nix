@@ -48,8 +48,7 @@ in
           gitCredentialsFile = cfg.gitCredentialsFile;
           gitConfigFile = cfg.gitConfigFile;
           inherit workerGenerationFile;
-          handoffReservationFile = "${config.hostenv.stateDir}/hostenv-provider/handoff-reservation.json";
-          handoffTicketFile = "${config.hostenv.runtimeDir}/hostenv-provider-handoff.json";
+          handoffDirectories = { inherit (config.hostenv) stateDir runtimeDir; };
           serviceProfile = config.hostenv.userName;
         }
       );

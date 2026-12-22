@@ -28,7 +28,8 @@ dependencies and acceptance criteria of each stage.
 | `[x]` 2a | [Simplify the shared provider API](#2a-simplify-the-shared-provider-api) | `refactor/provider-core-api` |
 | `[x]` 3 | [Deploy locally or through the hosted service](#3-deploy-locally-or-through-the-hosted-service) | `feature/provider-local-and-hosted-cli` |
 | `[ ]` 3a | [Move provider administration into a separate web application](#3a-move-provider-administration-into-a-separate-web-application) | `feature/provider-ui` |
-| `[ ]` 4 | [Move the hosted service between servers](#4-move-the-hosted-service-between-servers) | `feature/provider-service-handoff` |
+| `[x]` 4 | [Move the hosted service between servers](#4-move-the-hosted-service-between-servers) | `feature/provider-service-handoff` |
+| `[ ]` 4a | [Redesign the provider service database](#4a-redesign-the-provider-service-database) | `refactor/provider-service-database` |
 | `[ ]` 5 | [Complete automatic setup](#5-complete-automatic-setup) and [organise the administrator screens](provider-service-information-architecture.md) | `feature/provider-service-setup` |
 | `[ ]` 6 | [Deploy Tack providers from the root flake](#6-deploy-tack-providers-from-the-root-flake) | `refactor/tack-deployment-entrypoint` |
 
@@ -97,7 +98,8 @@ can ship before the changes to the command line in stage 3.
 | 3 | 2a |
 | 3a | 3 |
 | 4 | 3 |
-| 5 | 1b, 1c, 1d, 3a and 4 |
+| 4a | 1d and 4 |
+| 5 | 1b, 1c, 3a and 4a |
 | 6 | 3 |
 
 Stage 2 establishes how a saved plan behaves during deployment and
@@ -106,15 +108,17 @@ those operations and separates their storage needs. Stage 3 lets an
 operator choose where a deployment runs and follow it from either
 client. Stages 3a and 4 can then proceed in parallel. The first
 completes the web application and the second keeps requests available
-when the service moves between servers. Stage 5 uses both to bring
-the setup and deployment controls together.
+when the service moves between servers. Stage 4a brings repository
+permissions, requests and deployment history together in PostgreSQL.
+Stage 5 uses those records to show what can run as each part of setup
+is completed.
 
 If work on a later stage exposes a gap in a prerequisite, verify the
 fix before signing off the dependent stage.
 
 The suggested release order leaves stage 6 until last so that the
 existing deployment code provides a stable comparison. It can proceed
-independently of stages 3a, 4 and 5 once the new CLI can deploy a saved
+independently of stages 3a, 4, 4a and 5 once the new CLI can deploy a saved
 generation.
 
 ### 1a. Extract the shared provider library
@@ -286,12 +290,30 @@ The [stage 4 checks](provider-service-handoff.md#stage-4-acceptance-criteria)
 also exercise [switching publishers](provider-operation.md#transfer-responsibility)
 after a partial deployment. For a hosted move, interrupt the transfer
 between [two virtual machines](../../tests/README.md#vm-tests). Check
-which worker can resume and account for every acknowledged request.
+which worker can resume, that accepted requests remain available and
+that the new worker respects pending SSH approvals.
+
+The [stage 4 assessment](provider-stage-4-assessment.md) records the
+results and the two requirements carried forward to stage 4a.
+
+### 4a. Redesign the provider service database
+
+Give each [hosted deployment](provider-service-database.md) one
+record, whether an operator requested it or GitLab reported a push.
+Keep the original request, the results of each attempt and the
+approvals still needed to finish the work.
+
+The [stage 4a checks](provider-service-database.md#stage-4a-acceptance-criteria)
+repeat the stage 4 moves with the new database. They also cover two
+requirements transferred from stage 4. The new worker must resume an
+interrupted client request for a published generation within its
+original scope. Before taking over, it must detect any missing or
+changed deployment hold or approval in the copy.
 
 ### 5. Complete automatic setup
 
-Stage 3 records hosted deployments and stage 4 preserves their history
-during a move. Stage 5 uses those records to [organise the administrator screens](provider-service-information-architecture.md).
+Use the deployment and access records from stage 4a to
+[organise the administrator screens](provider-service-information-architecture.md).
 **Projects** distinguishes each environment's configured version from
 its last confirmed release. **Deployments** shows each request and its
 attempts. **Servers** shows the last confirmed configuration on each

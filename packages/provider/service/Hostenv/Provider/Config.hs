@@ -34,6 +34,7 @@ import System.Environment (lookupEnv)
 import System.IO.Error (ioeGetErrorString, tryIOError)
 import System.FilePath (isAbsolute, splitDirectories, takeDirectory, (</>))
 
+import qualified Hostenv.Provider.HandoffFiles as HandoffFiles
 import Hostenv.Provider.Service (GitlabSecrets, WebhookConfig(..), readGitlabSecrets)
 
 -- Configuration
@@ -143,6 +144,12 @@ instance A.FromJSON ProviderConfigFile where
     case secrets of
       Just path | not (null path) -> pure ()
       _ -> fail "Set gitlabOAuthSecretsFile to the GitLab OAuth secrets file before connecting the provider repository."
+    directories <- obj A..:? "handoffDirectories"
+    (reservation, ticket) <- case directories of
+      Just (HandoffFiles.Paths record private) -> pure (Just record, Just private)
+      -- A running installation can still refer to a configuration generated
+      -- before the service and installer shared the directory settings.
+      Nothing -> (,) <$> obj A..:? "handoffReservationFile" <*> obj A..:? "handoffTicketFile"
     ProviderConfigFile
       <$> obj A..: "dataDir"
       <*> obj A..: "flakeRoot"
@@ -156,8 +163,8 @@ instance A.FromJSON ProviderConfigFile where
       <*> obj A..: "gitConfigFile"
       <*> obj A..: "gitCredentialsFile"
       <*> obj A..:? "workerGenerationFile"
-      <*> obj A..:? "handoffReservationFile"
-      <*> obj A..:? "handoffTicketFile"
+      <*> pure reservation
+      <*> pure ticket
       <*> obj A..:? "serviceProfile"
       <*> pure repo
       <*> pure admin

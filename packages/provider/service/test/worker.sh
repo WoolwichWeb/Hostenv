@@ -1,3 +1,8 @@
+# The worker may fetch the branch and prepare a full project deployment
+# before it reports a result or asks for SSH approval. Poll every 100 ms.
+worker_wait_seconds=45
+wait_attempts=$((worker_wait_seconds * 10))
+
 start_embedded_worker() {
   stop_service
   jq '.workerGenerationFile = null' "$scratch/config.json" > "$scratch/embedded.json"

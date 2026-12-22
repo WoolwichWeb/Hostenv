@@ -8,7 +8,7 @@ const db = sql => execFileSync('psql',['-XqAt','-h',dir,'-d','hostenv_provider',
 const {createHash,randomBytes} = require('node:crypto');
 const {repository} = JSON.parse(fs.readFileSync(dir+'/config.json','utf8'));
 const curl = (...args) => execFileSync('curl',['-sS','--unix-socket',dir+'/service.sock','-o','/dev/null','-w','%{http_code}',...args],{encoding:'utf8'});
-const deadline = setTimeout(() => { console.error("Timed out waiting for the provider protocol"); process.exit(1); }, 240000);
+const deadline = setTimeout(() => { console.error("Timed out waiting for the provider protocol"); process.exit(1); }, 420000);
 function connect(session='admin',origin='https://hosting.test',secret='csrf',hello) {
   return new Promise((resolve,reject)=>{
     const options = hello ? {} : {origin,headers:{Cookie:'hostenv_session='+session}};

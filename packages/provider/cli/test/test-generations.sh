@@ -130,6 +130,10 @@ fi
 exec "$REAL_NIX" "$@"
 SH
 cat >> "$fixture/bin/nix-store" <<'SH'
+if [[ ${4:-} == */inputs && -e "$TEST_DIR/refuse-inputs" ]]; then
+  echo 'Fixture refused the preparation root.' >&2
+  exit 1
+fi
 if [[ "${4:-}" == */deployment && -e "$TEST_DIR/prune" ]]; then
   rm .hostenv-provider/provider-plan-*-link
   "$REAL_STORE" --delete "$2"
@@ -457,6 +461,8 @@ test ! -e "$fixture/ssh"
 echo '"local edit"' >value.nix
 "$cli" deploy --environment first
 old=$(readlink -f "$selected")
+test ! -e .hostenv-provider/prepared
+test -z "$(find "$fixture/store" -name '*-hostenv-provider-inputs.json' -print -quit)"
 test ! -e "$old/untracked"
 test ! -e "$old/.git"
 test ! -e "$old/module/.git"
@@ -475,9 +481,41 @@ test "$(wc -l < "$fixture/calls")" = 1
 test "$(nix eval --raw "path:$old?dir=generated#saved")" = 'local edit'
 echo '{provisional = {uid=2091;userName="provisional";virtualHosts=[];};}' >extra.nix
 echo '"reviewed"' >value.nix
+touch "$fixture/refuse-inputs"
+reject deploy --prepare-only
+grep -F 'Fixture refused the preparation root.' "$fixture/log"
+test -z "$(find .hostenv-provider/prepared -mindepth 1 -print -quit)"
+test "$(readlink -f "$selected")" = "$old"
+rm "$fixture/refuse-inputs"
 "$cli" deploy --prepare-only > "$fixture/review"
 generation=$(awk '/^Prepared / {print $2}' "$fixture/review")
 test -n "$generation"
+inputs=.hostenv-provider/prepared/$generation/inputs
+original=$(readlink "$inputs")
+[[ $original == "$fixture/store/"*-hostenv-provider-inputs.json ]]
+test ! -e "$inputs.json"
+test "$(readlink "$(dirname "$inputs")/source")" = "$fixture/store/$generation"
+nix-store --verify-path "$original"
+if nix-store --delete "$original"; then fail "The prepared inputs had no garbage collection root."; fi
+for edit in '.store = $old' '.files += [".tack/patches/../outside"]'; do
+  jq --arg old "$old" "$edit" "$original" > "$fixture/edited"
+  ln -sfn "$(nix store add-path --name hostenv-provider-inputs.json "$fixture/edited")" "$inputs"
+  reject deploy --generation "$generation" --environment second
+  grep -F "$generation" "$fixture/log"
+  test "$(readlink -f "$selected")" = "$old"
+  cmp "$fixture/first-call" "$fixture/calls"
+done
+unlink "$inputs"
+cp "$original" "$inputs"
+reject deploy --generation "$generation" --environment second
+grep -F "$generation" "$fixture/log"
+test "$(readlink -f "$selected")" = "$old"
+# Older checkouts kept the same data in a regular file. Reading status
+# leaves it alone. First publication still checks the original baseline.
+mv "$inputs" "$inputs.json"
+"$cli" status > "$fixture/old-preparation"
+test -f "$inputs.json"
+test ! -e "$inputs"
 jq -e '.provisional.uid==2091' "$fixture/store/$generation/state.json"
 jq -e 'has("provisional")|not' "$selected/state.json"
 jq -e 'has("provisional")|not' state.json
@@ -486,10 +524,14 @@ cp flake.lock "$fixture/saved-lock"
 printf '\n' >>flake.lock
 reject deploy --generation "$generation" --environment second
 grep -F 'flake.lock' "$fixture/log"
+test "$(readlink "$inputs")" = "$original"
+test ! -e "$inputs.json"
 cmp "$fixture/first-call" "$fixture/calls"
 cp "$fixture/saved-lock" flake.lock
 echo '"new edit"' >value.nix
 "$cli" deploy --generation "$generation" --environment second
+test ! -d "$(dirname "$inputs")"
+nix-store --delete "$original"
 reviewed=$(readlink -f "$selected")
 jq -e '.provisional.uid==2091' state.json
 echo '{}' >extra.nix
@@ -1460,6 +1502,12 @@ for change in dns migration; do
       jq -se 'any(.[]; .tag=="MigrationCompleted")' "$HOSTENV_TEST_EVENTS"
       "$operations" status | jq -e '.outstanding==[]'
       rm "$fixture/migrating" "$fixture/installed" "$fixture/cleaned"
+      # Replay the case where the source was retired before a crash, but
+      # the destination still has the marker for the accepted migration.
+      prior=$(wc -l <"$HOSTENV_TEST_EVENTS")
+      MARKER_UID=2000 MARKER_SOURCE=a "$operations" hosted-fleet
+      tail -n "+$((prior+1))" "$HOSTENV_TEST_EVENTS" | jq -se '
+        any(.[]; .tag=="MigrationCompleted" and .contents==[{"serverName":"b","profileName":"first"},"a"])'
     fi
     rm "$fixture/fleet" "$fixture/healthy"
   )

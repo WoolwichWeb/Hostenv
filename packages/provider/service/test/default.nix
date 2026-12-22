@@ -133,6 +133,7 @@ in
     echo ok > $out
   '';
   provider-service-api = pkgs.runCommand "provider-service-api" {
+    HOSTENV_TEST_CLI = "${(pkgs.callPackage ../../cli/package.nix { }).unwrapped}/bin/hostenv";
     PROXIES = import ./proxies.nix { inherit pkgs hostenv; };
     HOSTENV_TEST_NIX = "${pkgs.nix}/bin/nix";
     nativeBuildInputs = with pkgs; [ curl git jq nodejs openssh openssl postgresql util-linux ];

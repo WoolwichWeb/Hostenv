@@ -366,6 +366,7 @@ dispatch CmdServe = do
 dispatch command = do
     managed <- lift (doesFileExist "flake.nix")
     publisher <- case command of
+        CmdRequest _ CmdDeploy{prepareProviderHandoff=Just _} -> pure P.Local
         CmdRequest{} | managed -> P.publisherAt "."
         CmdPrepare -> P.publisherAt "."
         CmdPlan{} -> P.publisherAt "."
@@ -392,7 +393,7 @@ dispatch command = do
             let run op = C.remote dest interactive (V.Request key op) display
                 display reply = case reply of
                     V.View _ view -> printView view
-                    V.Progress _ msg -> TIO.putStrLn msg
+                    V.Progress _ msg -> TIO.putStrLn msg >> hFlush stdout
                     V.Finished True msg -> TIO.putStrLn msg
                     V.Finished False msg -> TIO.hPutStrLn stderr msg >> exitWith (ExitFailure 1)
                     _ -> pure ()
@@ -400,26 +401,9 @@ dispatch command = do
                 CmdStatus Nothing -> run V.Status
                 CmdStatus (Just identifier) -> run (V.Follow identifier 0)
                 _ -> do
-                    task <- either throwE pure (requestFor command >>= hostedTask)
+                    task <- either throwE pure (requestFor command >>= P.hostedTask)
                     lift (TIO.putStrLn ("Request " <> key) >> hFlush stdout)
                     withExceptT (<> ("\nCheck hostenv status --request " <> key <> " before submitting again.")) (run (V.Submit rev task))
-
-hostedTask :: R.Operation -> Either Text V.Task
-hostedTask R.PrepareGeneration = Right V.Prepare
-hostedTask (R.Plan (R.PlanRequest intent (R.UpdateProjects names))) = Right (V.Update (intent == R.Preview) names)
-hostedTask (R.Deploy source access request) =
-    V.Deploy (case source of R.WorkingTree -> Nothing; R.SavedGeneration name -> Just (T.pack name)) <$> publicTarget access request
-hostedTask (R.PreviewDeployment access request) = V.Preview <$> publicTarget access request
-hostedTask _ = Left "Use deploy, deploy --prepare-only or update with the service publisher."
-
-publicTarget :: R.DeploymentAccess -> R.DeploymentRequest -> Either Text V.Target
-publicTarget (R.DeploymentAccess Nothing Nothing Nothing) request
-    | request == R.deployment request.scope = case request.scope of
-        Gen.Fleet -> Right V.Fleet
-        Gen.Nodes (name NE.:| []) -> Right (V.Server name)
-        Gen.Profile name node -> Right (V.Environment name node)
-        _ -> Left "Choose one server or the whole fleet."
-publicTarget _ _ = Left "The service supplies deployment access and checks. Remove local credentials and build, verification or migration overrides."
 
 printView :: V.Snapshot -> IO ()
 printView view = do
@@ -454,10 +438,7 @@ local command = do
                 _ -> 1
         (CmdPlan _ _ (Just _), Published) ->
             -- Preserve the original private command's JSON output.
-            BLC.putStrLn $ A.encode $ case progress.targets of
-                D.Servers nodes -> NE.toList nodes
-                D.OneProfile _ node -> [node]
-                _ -> []
+            BLC.putStrLn (A.encode (D.nodes progress.targets))
         (CmdMigrateTack importOnly mode, Migrated migration)
             | mode == ApplyTackJson -> BLC.putStrLn (A.encode migration.migrationWarnings)
             | otherwise -> do

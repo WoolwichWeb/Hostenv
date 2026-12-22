@@ -45,7 +45,8 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.Text.Read as T
 import Data.Time (UTCTime, addUTCTime, getCurrentTime)
-import Database.PostgreSQL.Simple (Connection, Only (..), (:.) (..), Query, close, connectPostgreSQL, execute, execute_, query, query_, withTransaction)
+import Database.PostgreSQL.Simple (Connection, Only (..), (:.) (..), Query, close, connectPostgreSQL, execute, execute_, query, query_, sqlState, withTransaction)
+import Database.PostgreSQL.Simple.Transaction (defaultTransactionMode, withTransactionModeRetry)
 import Database.PostgreSQL.Simple.FromRow (FromRow (..), field)
 import Network.Wai (Request)
 import qualified Network.Wai as Wai
@@ -168,7 +169,9 @@ reserveHandoffDestination cfg handoff revision tokenHash ownershipHash = prepare
       else Left "The database on the new server already belongs to another service or move. Check which service uses it. Prepare a separate empty database for this move."
 
 prepareSchema :: AppConfig -> (Connection -> IO a) -> IO a
-prepareSchema cfg initialise = withDb cfg $ \conn -> withTransaction conn $ do
+-- A running worker can read several tables in a different order from the
+-- migrations during a restart. Retry the whole transaction on a deadlock.
+prepareSchema cfg initialise = withDb cfg $ \conn -> withTransactionModeRetry defaultTransactionMode ((== "40P01") . sqlState) conn $ do
   lockProviderSchema conn
   let migrations :: [Query]
       migrations =
@@ -219,6 +222,10 @@ prepareSchema cfg initialise = withDb cfg $ \conn -> withTransaction conn $ do
           \token_hash TEXT, operator_detail TEXT NOT NULL DEFAULT '', next_check_at TIMESTAMPTZ, \
           \CHECK ((phase = 'cancelled') = (token_hash IS NULL)));"
         , "ALTER TABLE provider_handoff_source ADD COLUMN IF NOT EXISTS ownership_proof TEXT;"
+        , "ALTER TABLE provider_handoff_source ADD COLUMN IF NOT EXISTS staged BOOLEAN NOT NULL DEFAULT FALSE, ADD COLUMN IF NOT EXISTS branch_tip TEXT;"
+        , "ALTER TABLE provider_handoff_destination ADD COLUMN IF NOT EXISTS receipt_received BOOLEAN NOT NULL DEFAULT FALSE;"
+        -- Unlike the local ownership records, this review travels with the queue.
+        , "CREATE TABLE IF NOT EXISTS provider_move (handoff_id TEXT PRIMARY KEY, reviewed_commit TEXT NOT NULL, source_node TEXT NOT NULL, destination_node TEXT NOT NULL, request_id TEXT, generations JSONB NOT NULL, evidence TEXT NOT NULL, queue_hash TEXT);"
         , "ALTER TABLE provider_handoff_source ADD COLUMN IF NOT EXISTS renewal_generation BIGINT NOT NULL DEFAULT 0;"
         , "ALTER TABLE provider_handoff_source ADD COLUMN IF NOT EXISTS trigger_event BIGINT, ADD COLUMN IF NOT EXISTS trigger_generation BIGINT;"
         , "ALTER TABLE provider_handoff_source DROP COLUMN IF EXISTS dns_verified, ADD COLUMN IF NOT EXISTS drain_completed BOOLEAN NOT NULL DEFAULT FALSE;"
@@ -241,7 +248,7 @@ prepareSchema cfg initialise = withDb cfg $ \conn -> withTransaction conn $ do
         , "CREATE TABLE IF NOT EXISTS provider_request_output (sequence BIGSERIAL PRIMARY KEY, request TEXT NOT NULL REFERENCES provider_request(id), message TEXT NOT NULL);"
         , "CREATE INDEX IF NOT EXISTS provider_output_order ON provider_request_output (request,sequence);"
         , "CREATE TABLE IF NOT EXISTS provider_worker (singleton BOOLEAN PRIMARY KEY CHECK(singleton), heartbeat TIMESTAMPTZ NOT NULL DEFAULT now(), status TEXT NOT NULL DEFAULT '', revision TEXT NOT NULL DEFAULT '');"
-        , "ALTER TABLE provider_worker ADD COLUMN IF NOT EXISTS wake TIMESTAMPTZ, ADD COLUMN IF NOT EXISTS recheck_at TIMESTAMPTZ, ADD COLUMN IF NOT EXISTS publisher TEXT, ADD COLUMN IF NOT EXISTS checked_at TIMESTAMPTZ, ADD COLUMN IF NOT EXISTS check_requested BOOLEAN NOT NULL DEFAULT FALSE;"
+        , "ALTER TABLE provider_worker ADD COLUMN IF NOT EXISTS local_since TIMESTAMPTZ, ADD COLUMN IF NOT EXISTS wake TIMESTAMPTZ, ADD COLUMN IF NOT EXISTS recheck_at TIMESTAMPTZ, ADD COLUMN IF NOT EXISTS publisher TEXT, ADD COLUMN IF NOT EXISTS checked_at TIMESTAMPTZ, ADD COLUMN IF NOT EXISTS check_requested BOOLEAN NOT NULL DEFAULT FALSE;"
         , "ALTER TABLE provider_attempt DROP COLUMN IF EXISTS targets;"
         , "CREATE TABLE IF NOT EXISTS provider_progress (sequence BIGSERIAL PRIMARY KEY, attempt BIGINT NOT NULL REFERENCES provider_attempt(id), recorded_at TIMESTAMPTZ NOT NULL DEFAULT now(), event JSONB NOT NULL);"
         , "CREATE INDEX IF NOT EXISTS provider_progress_attempt ON provider_progress (attempt, sequence);"

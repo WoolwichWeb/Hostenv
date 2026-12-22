@@ -147,7 +147,10 @@ Add browser tests for the private session to
 for hosted subscriptions and permissions through the public and environment
 Nginx proxies. Add tests for interactive requests and automatic deliveries to
 [test-provider-requests.cjs](../packages/provider/service/test/test-provider-requests.cjs).
-Both use the webhook queue’s PostgreSQL fixture.
+Both use the webhook queue’s PostgreSQL fixture. Put publisher changes
+and CLI repairs with the database offline in the interactive request
+tests. Use the [handoff fixture](../packages/provider/service/test/test-handoff.sh)
+to interrupt a transfer or retry an earlier delivery against a new plan.
 
 Run the checks from the repository root on x86-64 Linux.
 
@@ -181,8 +184,11 @@ Use the handoff test when changing how Hostenv moves the provider service.
 It deploys to two VMs and sends push notifications to both. The test checks
 that the new server has saved the notifications before Hostenv removes
 the old account. It uses deploy-rs and local substitutes for GitLab and
-Cloudflare. Run both variants to cover the original ticket and recovery
-after the ticket expires.
+Cloudflare. Run both variants. The first uses the CLI and
+[Chromium](integration/provider-handoff-client.cjs) to follow a request
+across the change of server. The second renews an expired ticket for
+a revision already on the provider branch. Both check generation numbers,
+selection and prepared sources after garbage collection.
 
 ```sh
 nix build --no-link -L .#provider-service-handoff-vm-test .#provider-service-handoff-renewal-vm-test

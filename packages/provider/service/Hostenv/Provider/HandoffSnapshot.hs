@@ -34,6 +34,7 @@ import System.IO.Temp (withSystemTempDirectory)
 import qualified System.Process.Typed as Proc
 
 import Hostenv.Provider.Config (AppConfig(..))
+import qualified Hostenv.Provider.HandoffRecords as Records
 import Hostenv.Provider.DB (WebhookIntake(..), lockProviderSchema, lockWebhookIntake, withDb)
 
 -- The caller runs these commands as the service account and carries the
@@ -44,6 +45,7 @@ writeHandoffSnapshot cfg handoff revision = writeHandoffSnapshotTo cfg handoff r
 writeHandoffSnapshotTo :: AppConfig -> T.Text -> T.Text -> Handle -> IO (Either T.Text ())
 writeHandoffSnapshotTo cfg handoff revision output =
   withSystemTempDirectory "hostenv-handoff-" $ \dir -> runExceptT $ do
+    Records.sealQueue cfg handoff revision
     let archive = dir </> "database.dump"
     fingerprint <- ExceptT $ withLocalDatabase cfg $
       \conn environment -> withTransaction conn $ runExceptT $ do

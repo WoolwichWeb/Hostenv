@@ -167,9 +167,9 @@ wait_for managed_retry
 expiry_state=$(new_oauth_state)
 [[ $(http "$callback?code=after-expiry&state=$expiry_state") == 302 ]] ||
   fail "The administrator could not renew access after the GitLab token expired."
-# A failed fetch schedules a retry after 30 seconds. Check publication
-# with the renewed account separately from the subsequent deployment.
-deadline=$((SECONDS + 45))
+# Leave the automatic retry in place. Allow time for the 30-second delay
+# as well as preparation and publication with the renewed account.
+deadline=$((SECONDS + 30 + worker_wait_seconds))
 while [[ $(git_origin rev-parse main) == "$before_renewal" ]]; do
   (( SECONDS < deadline )) || fail "The saved delivery did not publish after OAuth renewal."
   sleep .2
@@ -331,6 +331,33 @@ git -C "$scratch/reviewed-move" -c user.name=Fixture -c user.email=fixture@examp
 reviewed_revision=$(git -C "$scratch/reviewed-move" rev-parse HEAD)
 jq '.serviceProfile = "main"' "$scratch/config.json" > "$scratch/handoff-source.json"
 
+reject_unprepared_move() {
+  local revision=$1 reason=$2
+  if "$service" --begin-handoff "$move_base" "$revision" --config "$scratch/handoff-source.json" > "$scratch/handoff-error.log" 2>&1; then
+    fail "The source accepted an unprepared move despite a mismatch in $reason."
+  fi
+  grep -Fq "$reason" "$scratch/handoff-error.log" &&
+    [[ $(managed_db -c "SELECT state = 'open' AND NOT EXISTS (SELECT FROM provider_move) FROM provider_queue_state") == t ]] &&
+    [[ $(readlink "$scratch/managed-checkout/.hostenv-provider/provider-plan") == "$before_move" ]] ||
+    fail "Expected rejection before pausing or selecting a generation for $reason. $(cat "$scratch/handoff-error.log")"
+}
+before_move=$(readlink "$scratch/managed-checkout/.hostenv-provider/provider-plan")
+cp "$scratch/managed-checkout/generated/plan.json" "$scratch/access-plan"
+reject_unprepared_move "$reviewed_revision" 'evaluated plan differs'
+rm "$scratch/access-plan"
+cp "$scratch/reservations.jq" "$scratch/published-reservations.jq"
+echo '| .main.virtualHosts += ["unpublished.hosting.test"]' >> "$scratch/reservations.jq"
+reject_unprepared_move "$reviewed_revision" 'branch lacks reservations'
+mv "$scratch/published-reservations.jq" "$scratch/reservations.jq"
+# Tack removes this obsolete lock during planning. The branch must already
+# contain the reviewed inputs when a move starts.
+echo '{}' > "$scratch/reviewed-move/generated/flake.lock"
+git -C "$scratch/reviewed-move" add -f generated/flake.lock
+git -C "$scratch/reviewed-move" -c user.name=Fixture -c user.email=fixture@example.test \
+  commit -qm 'Leave a stale deployment lock in the move.'
+reject_unprepared_move "$(git -C "$scratch/reviewed-move" rev-parse HEAD)" 'updated generated/flake.lock'
+git -C "$scratch/reviewed-move" switch -q --detach "$reviewed_revision"
+
 for field in url branch; do
   jq --arg field "$field" '.environments.main.providerServiceRepository[$field] += "-changed"' \
     "$scratch/reviewed-move/generated/plan.json" > "$scratch/mismatched-plan"
@@ -475,6 +502,15 @@ begin_move() {
   (umask 077; "$service" --begin-handoff "$move_base" "$reviewed_revision" "$@" \
     --config "$scratch/automatic-source.json" > "$handoff_credentials")
 }
+# Fail after the store paths have been checked and rooted, before the move
+# can be recorded. The service must release only its temporary links.
+temporary_roots="$scratch/managed-checkout/.hostenv-provider/handoff-temporary"
+if "$service" --begin-handoff "$move_base" "$reviewed_revision" --config "$scratch/handoff-source.json" > "$scratch/handoff-error.log" 2>&1; then
+  fail "The move started without a place to save the source ticket."
+fi
+grep -Fq 'handoffReservationFile' "$scratch/handoff-error.log" &&
+  [[ -d $temporary_roots && -z $(find "$temporary_roots" -type l -print -quit) ]] ||
+  fail "Failed preparation left temporary generation roots. $(cat "$scratch/handoff-error.log")"
 PGAPPNAME=handoff-test-queue-lock managed_db -c 'BEGIN; LOCK TABLE webhook_events IN SHARE MODE; SELECT pg_sleep(60); COMMIT' >/dev/null 2>&1 &
 queue_lock_pid=$!
 queue_lock_ready() {
@@ -491,6 +527,9 @@ wait_for queue_lock_ready
 token_delivery 202 "$address" db-token &
 in_flight_pid=$!
 wait_for waiting_on_lock 'WITH queued AS (INSERT INTO webhook_events%'
+source_profile="$scratch/managed-checkout/.hostenv-provider"
+prepared_before=$(find "$source_profile" -name inputs -type l -printf '%p %l\n' | sort)
+selected_before=$(readlink "$source_profile/provider-plan")
 begin_move &
 pause_pid=$!
 wait_for waiting_on_lock 'SELECT state FROM provider_queue_state WHERE singleton FOR UPDATE'
@@ -498,10 +537,15 @@ managed_db -c "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE applica
 wait "$queue_lock_pid" || true
 wait "$in_flight_pid"
 wait "$pause_pid"
+[[ $(readlink "$source_profile/provider-plan") == "$selected_before" &&
+   $(find "$source_profile" -name inputs -type l -printf '%p %l\n' | sort) == "$prepared_before" ]] ||
+  fail "Starting the move selected a generation or changed the source's saved preparations."
 [[ $(stat -c '%a' "$scratch/source-reservation.json.source") == 600 ]] &&
   jq -e --slurpfile original "$handoff_credentials" '. == $original[0]' "$scratch/source-reservation.json.source" >/dev/null ||
   fail "Starting a manual move did not save the private source ticket for cutover."
 handoff_id=$(jq -er '.handoff' "$handoff_credentials")
+[[ -n $(find "$temporary_roots" -type l -print -quit) ]] ||
+  fail "The source did not keep the generations rooted for the recorded move."
 [[ $(git_origin rev-parse main) == "$move_base" ]] &&
   [[ $(git -C "$scratch/managed-checkout" rev-parse "refs/hostenv/handoffs/$handoff_id") == "$reviewed_revision" ]] &&
   [[ $(managed_db -c "SELECT source_node || '|' || destination_node || '|' || phase FROM provider_handoff_source") == 'node1|node2|preparing' ]] ||
@@ -520,9 +564,8 @@ token_delivery 202 "$address" db-token
 
 stop_service
 start_service
-token_delivery 202 "$address" db-token
-[[ $(managed_db -c 'SELECT count(*) FROM provider_delivery_buffer') == 3 ]] ||
-  fail "The web service did not keep buffering after a restart."
+[[ $(managed_db -c 'SELECT count(*) FROM provider_delivery_buffer') == 2 ]] ||
+  fail "The web service lost a saved delivery after a restart."
 [[ $(http --cookie "hostenv_session=$admin_session" --data 'action=setup-provider-webhook' \
   --data-urlencode "csrf=$admin_csrf" http://localhost/ui/deployment) == 409 ]] &&
   grep -Fq 'Check the move notice on the Projects page' "$scratch/response" ||
@@ -560,7 +603,7 @@ queued_commit=$(git -C "$scratch/managed-checkout" -c user.name=Fixture -c user.
   commit-tree "$move_base^{tree}" -p "$move_base" -m 'A queued unpublished update.')
 managed_db -v "base=$move_base" -v "proposed=$queued_commit" -v "url=https://$gitlab_host/example/provider.git" <<'SQL'
 INSERT INTO provider_publication (singleton, event_id, generation, provider_url, provider_branch, base_commit, proposed_commit, targets)
-SELECT TRUE, id, generation, :'url', 'main', :'base', :'proposed', 'null'::jsonb FROM webhook_events;
+SELECT TRUE, id, generation, :'url', 'main', :'base', :'proposed', '{"tag":"WholeFleet"}'::jsonb FROM webhook_events;
 SQL
 archive="$scratch/handoff.dump"
 mkdir "$scratch/snapshot-bin"
@@ -585,6 +628,9 @@ chmod +x "$scratch/snapshot-bin/pg_dump"
 snapshot_pid=$!
 wait_for test -e "$scratch/snapshot-started"
 snapshot_protected=$(managed_db -c "SELECT NOT pg_try_advisory_xact_lock($((0x686f7374656e76)))")
+token_delivery 202 "$address" db-token
+[[ $(managed_db -c 'SELECT count(*) FROM provider_delivery_buffer') == 3 ]] ||
+  fail "The web service acknowledged a push during the database copy without saving it."
 touch "$scratch/resume-snapshot"
 wait "$snapshot_pid"
 [[ $snapshot_protected == t ]] ||
@@ -607,8 +653,12 @@ if reserve_destination "$scratch/config.json" > "$scratch/reserve-source.log" 2>
 fi
 write_destination_reservation
 chmod 0644 "$scratch/destination-reservation.json"
-expect_startup_error "$scratch/destination.json" 'owned by the service account and accessible only to that account' "$scratch/reserve-permissions.log"
+expect_startup_error "$scratch/destination.json" 'regular file owned by' "$scratch/reserve-permissions.log"
 chmod 0600 "$scratch/destination-reservation.json"
+mv "$scratch/destination-reservation.json" "$scratch/saved-reservation"
+ln -s "$scratch/missing" "$scratch/destination-reservation.json"
+expect_startup_error "$scratch/destination.json" 'symbolic link' "$scratch/reserve-link.log"
+mv -fT "$scratch/saved-reservation" "$scratch/destination-reservation.json"
 "$service" --config "$scratch/destination.json" >> "$scratch/service.log" 2>&1 &
 peer_pid=$!
 destination_closed() {
@@ -727,6 +777,10 @@ handoff_cancelled() {
   [[ $(managed_db -c "SELECT phase = 'cancelled' AND state = 'open' AND token_hash IS NULL FROM provider_handoff_source JOIN provider_queue_state USING (singleton)") == t ]]
 }
 wait_for handoff_cancelled
+released_move_roots() {
+  [[ -z $(find "$temporary_roots" -type l -print -quit) ]]
+}
+wait_for released_move_roots
 [[ $(managed_db -c 'SELECT node FROM provider_cancelled_destination') == node2 ]] ||
   fail "The old server did not protect the cancelled copy before reopening deployments."
 [[ $(managed_db -c 'SELECT generation = 3 AND waiting_for_host_key FROM webhook_events') == t ]] &&
@@ -876,6 +930,47 @@ mv "$reject_hook.saved" "$reject_hook"
 take_over() {
   "$service" --take-over-handoff "$handoff_credentials" --config "$scratch/destination.json"
 }
+# A partial restore must leave responsibility with the source, even if the
+# checkout has already been created and the initial import succeeded.
+refuse_incomplete_move() {
+  if take_over > "$scratch/handoff-error.log" 2>&1; then
+    fail "The destination took over without $1."
+  fi
+  grep -Fq "$1" "$scratch/handoff-error.log" && destination_closed &&
+    [[ $(managed_db -c "SELECT phase FROM provider_handoff_source") == preparing ]] &&
+    [[ $(git_origin rev-parse main) == "$move_base" ]] ||
+    fail "The incomplete transfer did not identify $1 and leave the source responsible. $(cat "$scratch/handoff-error.log")"
+}
+imported="$scratch/imported-checkout"
+mv "$imported/state.json" "$scratch/latest-state"
+refuse_incomplete_move state.json
+mv "$scratch/latest-state" "$imported/state.json"
+destination_db -c "UPDATE webhook_events SET waiting_for_host_key = true"
+refuse_incomplete_move 'SSH approval'
+destination_db -c "UPDATE webhook_events SET waiting_for_host_key = false"
+move_path=$(jq -er .generation "$handoff_credentials")
+# The correct proposal under the next number is still an unexpected
+# change before transfer. It cannot stand in for the ownership receipt.
+selected="$imported/.hostenv-provider/provider-plan"
+next=1
+while [[ -L $selected-$next-link ]]; do ((next+=1)); done
+ln -s "$move_path" "$selected-$next-link"
+refuse_incomplete_move 'source profile'
+rm "$selected-$next-link"
+mv "$move_path" "$move_path.saved"
+refuse_incomplete_move "$move_path"
+mv "$move_path.saved" "$move_path"
+destination_db -c "INSERT INTO provider_progress (attempt,event)
+  SELECT max(id), jsonb_build_object('tag','RestoreConfirmed','contents',jsonb_build_array(jsonb_build_object('serverName','node2','profileName','main'),'[]'::jsonb))
+  FROM provider_attempt"
+refuse_incomplete_move 'migration evidence'
+destination_db -c "DELETE FROM provider_progress WHERE sequence=(SELECT max(sequence) FROM provider_progress)"
+jq '.generation += "-other"' "$handoff_credentials" > "$scratch/wrong-ticket"
+chmod 600 "$scratch/wrong-ticket"
+if "$service" --take-over-handoff "$scratch/wrong-ticket" --config "$scratch/destination.json" >"$scratch/handoff-error.log" 2>&1; then
+  fail "The destination took over with the wrong generation in its ticket."
+fi
+grep -Fq "$move_path" "$scratch/handoff-error.log" || fail "The ticket refusal did not identify the reviewed generation."
 touch "$scratch/interrupt-before-takeover"
 if take_over > "$scratch/handoff-error.log" 2>&1; then
   fail "The destination reported ownership when SSH stopped before takeover."
@@ -907,8 +1002,32 @@ managed_db -c "UPDATE provider_handoff_source SET deadline = clock_timestamp() -
 rm "$scratch/lose-ownership-receipt"
 git_origin -c user.name=Fixture -c user.email=fixture@example.test \
   commit -q --allow-empty -m 'Advance the provider branch during the move.'
+before=$(readlink "$selected")
+touch "$scratch/fail-between-links"
+if take_over >"$scratch/handoff-error.log" 2>&1; then
+  fail "The destination opened deployments before selecting the numbered generation."
+fi
+destination_closed && [[ $(readlink "$selected") == "$before" ]] &&
+  [[ $(destination_db -c 'SELECT receipt_received FROM provider_handoff_destination') == t ]] ||
+  fail "The old selection or receipt was lost between profile links. $(cat "$scratch/handoff-error.log")"
+numbered=$(find "$(dirname "$selected")" -name 'provider-plan-*-link' -lname "$move_path")
+[[ -L $numbered ]] || fail "The interrupted switch did not create exactly one numbered link to $move_path."
+rm "$scratch/fail-between-links"
+touch "$scratch/fail-after-switch"
+if take_over >"$scratch/handoff-error.log" 2>&1; then
+  fail "The destination opened deployments after losing the profile switch reply."
+fi
+destination_closed && [[ $(readlink -e "$selected") == "$move_path" ]] &&
+  [[ $(readlink "$selected") == "$(basename "$numbered")" ]] &&
+  [[ $(destination_db -c 'SELECT receipt_received FROM provider_handoff_destination') == t ]] ||
+  fail "The selected generation or receipt was lost after an interrupted profile switch. $(cat "$scratch/handoff-error.log")"
+number=$(readlink "$selected")
+rm "$scratch/fail-after-switch"
+stop_service
+start_service
 take_over
 take_over
+[[ $(readlink "$selected") == "$number" ]] || fail "Recovering the switch published another generation."
 [[ $(managed_db -c "SELECT phase = 'transferred' AND state = 'buffering' FROM provider_handoff_source JOIN provider_queue_state USING (singleton)") == t ]] ||
   fail "The destination could not recover the transfer after the deadline and a branch advance."
 [[ $(destination_db -c 'SELECT deploy_commit FROM provider_publication') == "$reviewed_revision" ]] ||
@@ -972,8 +1091,22 @@ callback_handoff --drain-handoff
   [[ $(destination_db -c 'SELECT generation FROM webhook_events') == "$((generation_before_forward + 1))" ]] ||
   fail "Forwarding the same delivery again duplicated it or left it in the source buffer."
 
+# A transferred source must keep buffering until it can read its own private ticket.
+ticket_rejected() {
+  [[ $(managed_db -c "SELECT state = 'buffering' AND NOT drain_completed AND operator_detail LIKE '%$1%' FROM provider_queue_state JOIN provider_handoff_source USING (singleton)") == t ]] &&
+    [[ ! -e "$scratch/cutover-started" ]]
+}
+chmod 0644 "$handoff_credentials"
 "$service" --worker --config "$scratch/automatic-source.json" >> "$scratch/service.log" 2>&1 &
 worker_pid=$!
+wait_for ticket_rejected 'regular file owned by'
+chmod 0600 "$handoff_credentials"
+mv "$handoff_credentials" "$scratch/saved-source-ticket"
+ln -s "$scratch/saved-source-ticket" "$handoff_credentials"
+managed_db -c 'UPDATE provider_handoff_source SET next_check_at = NULL'
+wait_for ticket_rejected 'symbolic link'
+mv -fT "$scratch/saved-source-ticket" "$handoff_credentials"
+managed_db -c 'UPDATE provider_handoff_source SET next_check_at = NULL'
 wait_for test -e "$scratch/cutover-started"
 [[ $(provider_delivery refs/heads/main) == 202 ]] ||
   fail "The source stopped accepting deliveries while DNS cutover was running."
@@ -1084,6 +1217,42 @@ token_delivery 503 "$address" db-token
   [[ $(destination_db -c "SELECT generation > $trigger_generation FROM webhook_events") == t ]] ||
   fail "The destination did not finish the saved project deployment after retirement or keep the later project delivery queued."
 stop_peer
+
+# Replay a saved request from the previous placement through the new worker.
+# The automatic retry should use the new plan. An explicit generation must
+# still use its own activation without selecting that generation again.
+previous=$(readlink -e "$scratch/managed-checkout/.hostenv-provider/provider-plan")
+active=$(readlink -e "$selected")
+destination_db -c "UPDATE webhook_events SET available_at=now()+interval '1 day'"
+for requested in "" "$previous"; do
+  expected=${requested:-$active}
+  destination_db -v "base=$move_base" -v "requested=$requested" -v "url=https://$gitlab_host/example/provider.git" <<'SQL'
+WITH delivery AS (
+  INSERT INTO webhook_events (project_id)
+  SELECT id FROM projects WHERE flake_input='fixture__new' RETURNING id,generation
+)
+INSERT INTO provider_publication (singleton,event_id,generation,provider_url,provider_branch,base_commit,proposed_commit,deploy_commit,targets,requested_generation)
+SELECT true,id,generation,:'url','main',:'base',:'base',:'base','{"tag":"OneProfile","contents":["registration","node1"]}',nullif(:'requested','') FROM delivery;
+SQL
+  [[ $(destination_db -c 'SELECT count(*) FROM provider_publication') == 1 ]] || fail "Missing the original project request."
+  : >"$scratch/activated"
+  "$service" --worker --config "$scratch/destination-worker.json" >> "$scratch/service.log" 2>&1 &
+  destination_worker_pid=$!
+  request_finished() {
+    [[ $(destination_db -c 'SELECT count(*) FROM provider_publication') == 0 ]] ||
+      [[ -n $(destination_db -c 'SELECT failure FROM webhook_events JOIN provider_publication ON event_id=id') ]]
+  }
+  wait_for request_finished
+  # Let the worker release the Git proposal before stopping between deliveries.
+  printf 'finished-%s\n' "$destination_worker_pid" > "$scratch/destination-generation"
+  wait "$destination_worker_pid"
+  destination_worker_pid=
+  [[ $(destination_db -c 'SELECT count(*) FROM provider_publication') == 0 ]] &&
+    [[ $(cat "$scratch/activated") == '"node1"."registration"' ]] &&
+    [[ $(readlink -e "$selected") == "$active" ]] &&
+    grep -Fq "path:$expected?dir=generated#\"node1\".\"registration\"" "$scratch/nix.log" ||
+    fail "The retry at $expected did not keep the original profile and current selection. $(destination_db -c 'SELECT failure,failure_details FROM webhook_events')"
+done
 
 if [[ -n ${HOSTENV_TEST_NIX:-} && ! -e "$scratch/checked-evaluator-settings" ]]; then
   fail "The service did not exercise the evaluator with conflicting system credentials."

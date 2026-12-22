@@ -18,6 +18,7 @@ import Database.PostgreSQL.Simple
 import Hostenv.Provider.Config (AppConfig(..),ProviderRepository(..))
 import Hostenv.Provider.DB
 import Hostenv.Provider.Progress qualified as E
+import Hostenv.Provider.Handoff (MoveStatus(..),sourceHandoffStatus)
 import Hostenv.Provider.Protocol.V1 qualified as V
 import Hostenv.Provider.Publisher qualified as Publisher
 import Hostenv.Provider.Publication
@@ -51,6 +52,12 @@ follow cfg owner key cursor = withDb cfg $ \conn -> do
 
 summary :: AppConfig -> IO [Text]
 summary cfg = withDb cfg $ \conn -> do
+  move <- sourceHandoffStatus cfg
+  let moving = case move of
+        Just (Moving notice) -> [notice]
+        Just (Stalled notice) -> [notice]
+        Just (Finished notice) -> [notice]
+        Nothing -> []
   worker <- query_ conn "SELECT status FROM provider_worker WHERE status <> '' UNION ALL SELECT pause FROM provider_request WHERE pause IS NOT NULL"
   checked <- query_ conn "SELECT success->>'remote',success->>'checked' FROM provider_repository_check WHERE success IS NOT NULL"
   pending <- query conn
@@ -59,6 +66,10 @@ summary cfg = withDb cfg $ \conn -> do
     \WHERE a.request_id=r.id AND p.event->>'tag' IN ('DeploymentPlanned','DeploymentStarted','SelectionNotMade','TargetConfirmed')) \
     \FROM provider_request r WHERE r.provider_url=? AND r.provider_branch=? ORDER BY r.submitted DESC LIMIT 40"
     (cfg.appRepository.url,cfg.appRepository.branch)
+  approvals <- query_ conn
+    "SELECT 'Request ' || id FROM provider_request WHERE pending_ssh IS NOT NULL \
+    \UNION ALL SELECT 'Delivery ' || id FROM webhook_events WHERE waiting_for_host_key \
+    \UNION ALL SELECT 'Provider delivery ' || delivery_generation FROM provider_branch_deployment WHERE pending_ssh IS NOT NULL"
   automatic <- query_ conn "SELECT status FROM provider_branch_deployment WHERE status <> '' UNION ALL SELECT status FROM provider_project_deployment WHERE status <> ''"
   let target V.Fleet = "all servers"
       target (V.Server node) = node
@@ -84,8 +95,9 @@ summary cfg = withDb cfg $ \conn -> do
           in T.intercalate "  " (map T.pack (nub planned) <> describeGroup "Confirmed " (nub (reused <> results False))
                                         <> describeGroup "Outstanding " (results True))
         _ -> "Check the saved deployment events."
-  pure (["Last successful branch check  " <> stamp <> "  " <> revision | (revision,stamp) <- checked] <>
+  pure (moving <> ["Last successful branch check  " <> stamp <> "  " <> revision | (revision,stamp) <- checked] <>
         [s | Only s <- worker <> automatic] <>
+        [key <> " is waiting for SSH host key approval on Servers." | Only key <- approvals] <>
         [T.unwords [k,T.take 12 rev,operation task,outcome covered events,msg] | (k,rev,task,covered,msg,events) <- pending])
 
 workerReady :: AppConfig -> IO Bool
@@ -100,7 +112,7 @@ workerReady cfg = withDb cfg $ \conn -> do
 publisherFor :: AppConfig -> Text -> IO (Maybe Text)
 publisherFor cfg revision = do
   withDb cfg $ \conn -> void $ execute conn
-    "UPDATE provider_worker SET check_requested=true,recheck_at=NULL WHERE NOT check_requested \
+    "UPDATE provider_worker SET check_requested=true,recheck_at=NULL WHERE NOT check_requested AND EXISTS (SELECT FROM provider_queue_state WHERE state='open') \
     \AND ((revision<>? AND publisher IS NOT NULL) OR ((recheck_at IS NULL OR recheck_at<=now()) \
     \AND (publisher IS NULL OR checked_at < now()-interval '30 seconds')))" (Only revision)
   let poll remaining = do
@@ -168,31 +180,35 @@ processQueue cfg automatic = do
               (details,event :: Int64,generation :: Int64)
           pure False
         Right (CheckedBranch rev _,Publisher.Local) -> do
+          withDb cfg $ \conn -> void (execute_ conn "UPDATE provider_worker SET local_since=clock_timestamp()")
           recordCheck rev (Just "local") ("Deployment paused. The provider branch selects local deployment at " <> rev <> ".")
           pure False
         Right (branch@(CheckedBranch rev _),Publisher.Hosted) -> do
           recordCheck rev (Just "service") ""
           rows <- withDb cfg $ \conn -> query_ conn
-            "SELECT r.id,r.provider_url,r.provider_branch,r.revision,r.task::text,u.role='admin',r.started IS NOT NULL FROM provider_request r JOIN users u ON u.id=r.user_id WHERE r.success IS NULL ORDER BY r.started NULLS LAST,r.submitted LIMIT 1"
+            "SELECT r.id,r.provider_url,r.provider_branch,r.revision,r.task::text,u.role='admin',r.started IS NOT NULL, \
+            \EXISTS (SELECT FROM provider_move m JOIN provider_handoff_destination d USING (handoff_id) WHERE m.request_id=r.id AND d.retired AND d.reviewed_commit=r.revision) \
+            \FROM provider_request r JOIN users u ON u.id=r.user_id WHERE r.success IS NULL ORDER BY r.started NULLS LAST,r.submitted LIMIT 1"
           case rows of
             [] -> automatic (fmap (\generation -> (generation,branch)) fleet)
-            [(key,url,branch,requested,task,admin,resuming)] -> do
+            [(key,url,branch,requested,task,admin,resuming,transferred)] -> do
               let finish ok message = withDb cfg $ \conn -> void (execute conn
                     "UPDATE provider_request SET success=?,result=? WHERE id=?" (ok :: Bool,message :: Text,key :: Text))
                   send line = withDb cfg $ \conn -> void (execute conn
                     "INSERT INTO provider_request_output (request,message) VALUES (?,?)" (key,line :: Text))
               if not admin || (url,branch) /= (cfg.appRepository.url,cfg.appRepository.branch)
                 then finish False "The account or provider settings changed. Review permissions and the configured branch."
-                else if requested /= rev
+                else if requested /= rev && not transferred
                   then finish False ("Requested " <> requested <> " but the provider branch is at " <> rev <> ". Review git log before resubmitting.")
                   else case A.eitherDecodeStrict' (TE.encodeUtf8 task) of
                     Left err -> finish False ("Review the stored version 1 request. " <> T.pack err)
                     Right op -> do
                       withDb cfg $ \conn -> void (execute conn "UPDATE provider_request SET started=COALESCE(started,now()) WHERE id=?" (Only key))
                       when resuming (send "The worker restarted. Checking the accepted request and recorded progress before continuing.")
-                      result <- trySynchronous (runExceptT (runInteractive cfg key rev op send))
+                      result <- trySynchronous (runExceptT (runInteractive cfg key requested op send))
                       case result of
                         Left err -> finish False (serviceFailure err)
+                        Right (Left (WebhookHandoffStarted _)) -> pure ()
                         Right (Left (WebhookPaused reason details)) -> withDb cfg $ \conn -> void (execute conn
                           "UPDATE provider_request SET success=false,result=?,pause=? WHERE id=?" (reason <> ". " <> details,reason,key))
                         Right (Left why) -> finish False (webhookErrorText why)

@@ -300,8 +300,9 @@ reported commits with `git log` and review `git status`. Bring your
 checkout up to date or publish the intended changes through your
 usual review process.
 
-If the connection closes during deployment, the worker can still
-finish the request. Use the identifier printed by the CLI or shown in
+If the connection closes during deployment, the CLI and browser try
+to follow the same request again. The worker can still finish it.
+Use the identifier printed by the CLI or shown in
 **Recent requests** on **Deployments** to retrieve the result.
 
 ```sh
@@ -323,9 +324,16 @@ prevent it from deploying concurrently. An unpublished edit affects
 only your checkout.
 
 Check your reservations and dependency locks against the last
-publication. You can now repair or disable the service with the local
-deployment commands below. Once the service is available, check the
-branch and any waiting requests before choosing the service again.
+publication. If `state.json` is missing, [recover the provider](#recover-a-provider)
+before allocating accounts. You can repair or disable the service with
+the local deployment commands below while its database is offline.
+Commit and push the repaired configuration, reservations and locks.
+Check the branch and waiting requests before choosing the service again.
+When the worker resumes after a local pause, it checks both the system
+profile and the running NixOS configuration. An installed application
+profile alone cannot show whether its activation script finished. The
+worker runs that script again if it has no record of success since the
+pause, then repeats the required health checks.
 
 ### Planning and deployment
 
@@ -426,10 +434,29 @@ and remove accounts for environments you have retired. If the command
 reports a failure, check which stages completed before retrying.
 [Troubleshoot a failed deployment](#a-plan-or-deployment-failed)
 
-Keep `.hostenv-provider/` out of Git. It holds the Nix profile and any
-generations prepared for review. Save the CLI output if you need a
-record of past deployments. The hosted worker saves each attempt in
-PostgreSQL. **Projects** shows recent events under **Deployment status**.
+Keep `.hostenv-provider/` out of Git. It holds the Nix profile and links
+for generations awaiting review. An ordinary `deploy` checks the starting
+files during the command. Only `deploy --prepare-only` saves their hashes
+for a later comparison.
+
+In the publishing checkout, `.hostenv-provider/prepared/ID/` contains
+two links to immutable objects in the Nix store. Replace `ID` with the
+identifier printed by `deploy --prepare-only` or listed by `status`.
+
+- `source` points to the generation you reviewed.
+- `inputs` points to a JSON record of the starting selection, Git branch
+  and revision, file hashes, files to publish and the generation's store path.
+
+The links protect both objects from garbage collection. Hostenv checks
+the record before first publication and removes both links once publication
+succeeds. The Nix profile then protects the selected generation. If a link
+is missing, restore the original preparation or prepare and review a new
+generation. Hostenv imports older `inputs.json` records into the store
+when deploying or transferring those preparations.
+
+Save the CLI output if you need a record of past deployments. The hosted
+worker saves each attempt in PostgreSQL. **Projects** shows recent events
+under **Deployment status**.
 
 If a command stops during deployment, check its output for the last
 completed step. Repeat the command with the same targets. Hostenv

@@ -45,8 +45,9 @@ from the last confirmed result on each target.
 Include any older generations and commits these records depend on.
 Preserve their identifiers and protect the required store paths from
 garbage collection. Check that the destination can read the records
-and evaluate the generations before recording the transfer. If a
-record is missing or inconsistent, identify it and stop the transfer.
+and evaluate the generations before recording the transfer. Stop the
+transfer and identify any missing or inconsistent data found by the
+[stage 4 checks](#stage-4-acceptance-criteria).
 
 When asked to publish a generation prepared on the old server, the
 new worker checks that it can deploy and that the [starting inputs](provider-plan-generations.md#saving-the-plan-and-handling-an-interruption)
@@ -142,9 +143,9 @@ timeout.
 The new server can now select the generation for the move. If selection
 fails, the new worker stays paused and retries that step. Before resuming
 work it [checks the publisher on the branch](provider-operation.md#checking-the-publisher-before-hosted-work)
-and [rechecks waiting deployments](provider-plan-generations.md#retrying-automatic-deployments)
+and [rechecks waiting project deployments](provider-plan-generations.md#retrying-automatic-deployments)
 against the new placement. It requests verification of any new or
-changed SSH host keys. Each request stays within its authorised scope
+changed SSH host keys. Each retry stays within its authorised scope
 and waits for any outstanding approvals.
 
 ## Forward notifications and remove the old account
@@ -204,6 +205,14 @@ configured publisher and the observed state of the servers. For a
 hosted move, also record which worker may deploy, the selected generation
 on each side and the identifiers of waiting requests and approvals.
 
+Stage 4 preserves client requests and the generations they refer to.
+[Stage 4a](provider-service-database.md#stage-4a-acceptance-criteria)
+covers resuming an interrupted client request for a specific published
+generation (4a.12 and 4a.17). It also checks that the database copy
+matches the source for every deployment hold and approval (4a.11 and
+4a.20). Stage 4 still checks pending SSH approvals during transfer and
+before deployment.
+
 | Criterion | Core and operations | provider-cli | provider-service |
 | --- | --- | --- | --- |
 | 4.01 | Compare observations with the change requested. | Choose hosted deployment. | Reassess work after local deployment. |
@@ -211,14 +220,14 @@ on each side and the identifiers of waiting requests and approvals.
 | 4.03 | Check profiles and preserve reservations. | Complete a repair independently. | Keep later pushes and verify the repair. |
 | 4.04 | Check reservations before allocation. | Handle an outage and an explicit switch. | — |
 | 4.05 | Identify a service move. | Show progress as a client. | Pause conflicting operations and let active work finish. |
-| 4.06 | Verify store paths, plans and inputs. | — | Copy the database, repository, generations and approvals. |
+| 4.06 | Verify store paths, plans and inputs. | — | Restore the database and checkout. Verify deployment history and pending SSH approvals. |
 | 4.07 | Check current placement. | — | Enforce the deadline and conditions for cancellation. |
 | 4.08 | Check the reviewed revision. | — | Recover the transfer receipt and preserve later pushes. |
-| 4.09 | Verify selection and reassess scope. | — | Keep only the new worker eligible to resume. |
+| 4.09 | Verify selection and reassess the project deployment's scope. | — | Allow only the new worker to retry selection and resume project deployments. |
 | 4.10 | — | — | Save and forward each accepted delivery. Queue it once. |
 | 4.11 | — | Reconnect using the original request identifier. | Resume both clients and preserve identifiers and results. |
 | 4.12 | Recreate the profile, selection and roots. | — | Transfer every retained and prepared generation. |
-| 4.13 | Identify missing reservations and migration evidence. | — | Stop the move and preserve outstanding approvals. |
+| 4.13 | Identify missing reservations and migration evidence. | — | Stop the move if a required generation or SSH approval is missing or has changed. |
 
 ### Switching publishers
 
@@ -273,9 +282,10 @@ move with a commit Hostenv must publish and one already on the branch.
 - **4.09** Simulate a failed profile switch after transfer. Only the new
   owner can retry it. Restart both servers and confirm the old worker
   stays paused. A failed deployment of an earlier project update retries
-  against the new placement without moving the service back. A retry
-  of a request for a specific generation uses the original store path
-  and stays within the authorised scope.
+  against the new placement without moving the service back. Repeat
+  with a project publication tied to a specific generation. Verify
+  that it uses the original store path, changes only the authorised
+  targets and leaves the generation for the move selected.
 - **4.10** Send notifications during the database copy and DNS change,
   then lose a forwarding acknowledgement. Every acknowledged delivery
   reaches the destination once. The old account remains until all saved
@@ -307,6 +317,7 @@ move with a commit Hostenv must publish and one already on the branch.
   starting inputs before accepting any earlier preparation.
 - **4.13** Withhold the latest `state.json`, a generation needed by a
   pending request and evidence of an unfinished migration in separate
-  runs. The destination identifies each gap and the source retains
-  responsibility. Supply the missing information and retry. The worker
-  must still obtain any outstanding approval before applying the change.
+  runs. In another copy, change an SSH approval. The destination
+  identifies each discrepancy and the source retains responsibility.
+  Supply the correct information and retry. The worker must still
+  obtain any outstanding SSH approval before applying the change.

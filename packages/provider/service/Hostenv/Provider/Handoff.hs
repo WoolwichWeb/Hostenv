@@ -12,6 +12,7 @@ module Hostenv.Provider.Handoff
   , checkHandoffDestination
   , checkHandoffOwner
   , stageHandoffData
+  , Trigger(..)
   , provisionQueuedHandoff
   , importHandoffCheckout
   , drainHandoff
@@ -28,8 +29,9 @@ module Hostenv.Provider.Handoff
   ) where
 
 import Control.Concurrent (threadDelay)
-import Control.Concurrent.Async (withAsync)
-import Control.Monad (forM_, forever, unless, void, when)
+import Control.Concurrent.Async (poll, wait, withAsync)
+import Control.Exception (finally)
+import Control.Monad (forM_, unless, void, when)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Except (ExceptT(..), runExceptT, throwE, withExceptT)
 import qualified "cryptonite" Crypto.Hash as Hash
@@ -56,16 +58,19 @@ import System.Timeout (timeout)
 import qualified System.Process.Typed as Proc
 
 import Hostenv.Provider.Command (commandErrorText, exactRemoteRef, runCommand, runProviderGit)
-import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..))
+import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..), appWorkDir)
 import Hostenv.Provider.DB
   ( WebhookIntake(..), bindWebhookQueue, enqueueProjectPush, enqueueProviderPush, finishProjectDelivery, isOwnProviderPush, lockWebhookIntake, queueIsOpen, queuePausedMessage
   , recordProviderPush, withDb
   )
 import Hostenv.Provider.Gitlab (readGitlabConnections, restoreGitlabConnections)
 import qualified Hostenv.Provider.Operation as Core
+import qualified Hostenv.Provider.HandoffRecords as Records
+import qualified Hostenv.Provider.GenerationTransfer as Transfer
 import Hostenv.Provider.Repo (providerContext, checkGitlabPinAccess, checkoutIdentity, connectRepository, ensureGitConfig, withCheckoutLock, writePrivateFile)
 import Hostenv.Provider.HandoffSnapshot (writeHandoffSnapshotTo)
 import Hostenv.Provider.HandoffCredentials (readHandoffCredentials)
+import Hostenv.Provider.HandoffFiles (readPrivateFile)
 import qualified Hostenv.Provider.HostKeys as SSH
 import qualified Hostenv.Provider.Decision as D
 import Hostenv.Provider.Service (CommandError(..), CommandOutput(..), CommandSpec(..), serviceHostInPlan, serviceNodeInPlan, serviceServingHostsInPlan)
@@ -78,7 +83,7 @@ type Handoff = ExceptT Text IO
 -- The worker also needs the private ticket to finish DNS cutover.
 beginHandoff :: AppConfig -> Text -> Text -> Int -> Bool -> IO (Either Text A.Value)
 beginHandoff cfg base reviewed seconds allowDropped = withSourceCheckout cfg $
-  beginHandoffLocked cfg base reviewed seconds Nothing allowDropped
+  beginHandoffLocked cfg base reviewed seconds ManualMove allowDropped
 
 allowDroppedWebhookHosts :: AppConfig -> Text -> IO (Either Text ())
 allowDroppedWebhookHosts cfg revision = withSourceCheckout cfg $ do
@@ -94,15 +99,19 @@ allowDroppedWebhookHosts cfg revision = withSourceCheckout cfg $ do
     throwE ("There is no unpublished provider update for " <> revision <>
       ". Copy the full commit ID from the deployment notice on Deployments.")
 
+data Trigger = ManualMove | ProjectDelivery Int64 Int64 | BranchDeployment | OperatorRequest Text (Maybe Text)
+
 -- The webhook worker already holds the checkout lock.
 provisionQueuedHandoff
-  :: AppConfig -> Text -> Text -> Int64 -> Int64
+  :: AppConfig -> Text -> Text -> Trigger
   -> (FilePath -> IO (Either Text ())) -> IO (Either Text Text)
-provisionQueuedHandoff cfg base reviewed event generation provision = runExceptT $ do
-  approval <- lift $ withDb cfg $ \conn -> query conn
-    "SELECT allow_dropped_webhook_hosts FROM provider_publication WHERE event_id = ? AND proposed_commit = ?"
-    (event, reviewed)
-  ticket <- beginHandoffLocked cfg base reviewed 3600 (Just (event, generation)) (approval == [Only True])
+provisionQueuedHandoff cfg base reviewed trigger provision = runExceptT $ do
+  approval <- case trigger of
+    ProjectDelivery event _ -> lift $ withDb cfg $ \conn -> query conn
+      "SELECT allow_dropped_webhook_hosts FROM provider_publication WHERE event_id = ? AND proposed_commit = ?"
+      (event, reviewed)
+    _ -> pure []
+  ticket <- beginHandoffLocked cfg base reviewed 3600 trigger (approval == [Only True])
   let fields = A.withObject "source handoff ticket" $ \o ->
         (,,) <$> o A..: "handoff" <*> o A..: "destination" <*> o A..: "token"
   (handoff, destination, token) <- either (throwE . T.pack) pure (parseEither fields ticket)
@@ -122,10 +131,22 @@ provisionQueuedHandoff cfg base reviewed event generation provision = runExceptT
         (detail, handoff))
       pure detail
 
-beginHandoffLocked :: AppConfig -> Text -> Text -> Int -> Maybe (Int64, Int64) -> Bool -> Handoff A.Value
-beginHandoffLocked cfg base reviewed seconds trigger allowDropped = do
+withMoveRoots :: AppConfig -> Handoff a -> Handoff a
+withMoveRoots cfg prepare = do
   open <- lift (queueIsOpen cfg)
   unless open (throwE queuePausedMessage)
+  -- A failed commit can have taken effect. Only an open queue proves that
+  -- the source does not need these roots for a recorded move.
+  let release = Transfer.releaseTemporary (Records.checkoutRoot cfg)
+      releaseIfOpen = queueIsOpen cfg >>= flip when release
+  result <- lift $ tryIOError ((release >> runExceptT prepare) `finally` releaseIfOpen)
+  case result of
+    Left err -> throwE ("Could not finish preparing the move. Check the move notice and the generation roots in " <>
+      T.pack (Records.checkoutRoot cfg) <> " before retrying. " <> T.pack (show err))
+    Right outcome -> either throwE pure outcome
+
+beginHandoffLocked :: AppConfig -> Text -> Text -> Int -> Trigger -> Bool -> Handoff A.Value
+beginHandoffLocked cfg base reviewed seconds trigger allowDropped = withMoveRoots cfg $ do
   profile <- serviceProfile cfg
   current <- git cfg ["rev-parse", "HEAD"]
   unless (current == base && reviewed /= base) $
@@ -143,22 +164,31 @@ beginHandoffLocked cfg base reviewed seconds trigger allowDropped = do
   registered <- lift (registeredWebhookHosts cfg)
   let dropped = Set.toAscList ((oldServing `Set.intersection` registered) `Set.difference` newServing)
       override = case trigger of
-        Just _ -> "hostenv-provider-handoff --allow-dropped-webhook-hosts " <> reviewed
-        Nothing -> "--allow-dropped-webhook-hosts"
+        ProjectDelivery{} -> "hostenv-provider-handoff --allow-dropped-webhook-hosts " <> reviewed
+        _ -> "--allow-dropped-webhook-hosts"
   unless (allowDropped || null dropped) $
     throwE ("The move to " <> destination <> " stops serving GitLab webhooks at " <> T.intercalate ", " dropped <>
       ". Keep these hostnames in virtualHosts without a redirect and try again. " <>
       "If you have arranged for these deliveries separately, use " <> override <> " on the old server to allow this move.")
   live <- liveRevision cfg
-  unless (live == base) $
+  let (event,request,preparation) = case trigger of
+        ProjectDelivery ident version -> (Just (ident,version),Nothing,Nothing)
+        OperatorRequest key saved -> (Nothing,Just key,T.unpack <$> saved)
+        _ -> (Nothing,Nothing,Nothing)
+      expected = case trigger of
+        ProjectDelivery{} -> live == base || live == reviewed
+        ManualMove -> live == base || live == reviewed
+        _ -> live == reviewed
+  unless expected $
     throwE "The provider branch changed while Hostenv prepared the move. Prepare the move again from the latest commit on that branch."
+  review@(generations,_) <- Records.capture cfg reviewed preparation
   sourceConnection <- planConnection cfg base source
   handoff <- lift (randomToken 24)
   token <- lift (randomToken 32)
   proof <- lift (randomToken 32)
   let repo = cfg.appRepository
   void (git cfg ["update-ref", "refs/hostenv/handoffs/" <> handoff, reviewed])
-  let ticket = handoffTicket handoff token proof source destination profile reviewed sourceConnection
+  let ticket = handoffTicket handoff token proof source destination profile reviewed sourceConnection (Transfer.proposal generations)
   path <- maybe (throwE "Set handoffReservationFile on the old server so its worker can save the move ticket.") pure (sourceTicketFile cfg)
   saved <- lift $ tryIOError $ withDb cfg $ \conn -> withTransaction conn $ do
     locked <- query_ conn "SELECT state FROM provider_queue_state WHERE singleton FOR UPDATE"
@@ -172,8 +202,12 @@ beginHandoffLocked cfg base reviewed seconds trigger allowDropped = do
       (handoff, repo.url, repo.branch, source, destination, base, reviewed, seconds, tokenHash token, proof)
       else pure 0
     when (inserted == 1) $ do
-      void (execute conn "UPDATE provider_handoff_source SET trigger_event = ?, trigger_generation = ? WHERE singleton"
-        (fst <$> trigger, snd <$> trigger))
+      void (execute conn "UPDATE provider_handoff_source SET trigger_event = ?, trigger_generation = ?, branch_tip = ?, staged = FALSE WHERE singleton"
+        (fst <$> event, snd <$> event, live))
+      Records.record conn handoff reviewed source destination request review
+      forM_ request $ \key -> void (execute conn "INSERT INTO provider_request_output (request,message) VALUES (?,?)"
+        (key, "Moving the provider service from " <> source <> " to " <> destination <> ". Handoff " <> handoff <>
+          ". Follow this request at the same address after the move."))
       writePrivateFile path (TE.decodeUtf8 (BL.toStrict (A.encode ticket)))
       -- The destination resumes the saved publication after retirement.
       void (execute_ conn "UPDATE provider_queue_state SET state = 'buffering' WHERE singleton")
@@ -185,9 +219,9 @@ beginHandoffLocked cfg base reviewed seconds trigger allowDropped = do
   unless recorded (throwE "A move is already recorded for this provider service. Check the move notice on the Projects page before starting another.")
   pure ticket
 
-handoffTicket :: Text -> Text -> Text -> Text -> Text -> Text -> Text -> SSH.Connection -> A.Value
-handoffTicket handoff token proof source destination profile reviewed sourceConnection = A.object
-    [ "handoff" A..= handoff, "token" A..= token, "source" A..= source
+handoffTicket :: Text -> Text -> Text -> Text -> Text -> Text -> Text -> SSH.Connection -> FilePath -> A.Value
+handoffTicket handoff token proof source destination profile reviewed sourceConnection generation = A.object
+    [ "generation" A..= generation, "handoff" A..= handoff, "token" A..= token, "source" A..= source
     , "destination" A..= destination, "profile" A..= profile, "revision" A..= reviewed
     , "tokenHash" A..= tokenHash token, "ownershipHash" A..= tokenHash proof
     , "sourceAddress" A..= sourceConnection.destination, "sourceSshOptions" A..= sourceConnection.sshOpts
@@ -209,7 +243,7 @@ renewPublishedHandoff cfg handoff reviewed = withSourceCheckout cfg $ do
   rows <- lift $ withDb cfg $ \conn -> query conn
     "UPDATE provider_handoff_source SET renewal_generation = renewal_generation + 1 \
     \WHERE handoff_id = ? AND reviewed_commit = ? AND provider_url = ? AND provider_branch = ? \
-    \AND phase IN ('publishing', 'published') AND deadline <= clock_timestamp() \
+    \AND (phase IN ('publishing', 'published') OR (phase='preparing' AND branch_tip=reviewed_commit)) AND deadline <= clock_timestamp() \
     \RETURNING base_commit, source_node, destination_node, phase, ownership_proof, renewal_generation"
     (handoff, reviewed, repo.url, repo.branch)
   (base, source, destination, phase, proof, generation) <- case rows of
@@ -218,12 +252,17 @@ renewPublishedHandoff cfg handoff reviewed = withSourceCheckout cfg $ do
   live <- liveRevision cfg
   unless (live == reviewed) $
     throwE "The provider branch now points to a different commit. Compare it with the commit in the move notice on the Projects page."
-  when (phase == "publishing") (lift (recordPublication cfg handoff base reviewed))
+  when (phase == "preparing") $ lift $ withDb cfg $ \conn -> void (execute conn
+    "UPDATE provider_handoff_source SET phase='publishing' WHERE handoff_id=? AND phase='preparing' AND staged" (Only handoff))
+  -- The reviewed commit may already be live while the copy is incomplete.
+  -- Leave that move in preparation until staging confirms the destination.
+  when (phase /= "published") (lift (recordPublication cfg handoff base reviewed))
   sourceConnection <- planConnection cfg base source
   (destinationConnection, profile) <- destinationTarget cfg reviewed destination
   path <- maybe (throwE "The old server cannot save the ticket for the move. Check that it is running a version of the provider service that supports moves.") pure (sourceTicketFile cfg)
   token <- lift (randomToken 32)
-  let ticket = A.encode (handoffTicket handoff token proof source destination profile reviewed sourceConnection)
+  generations <- Records.readMove cfg handoff reviewed
+  let ticket = A.encode (handoffTicket handoff token proof source destination profile reviewed sourceConnection (Transfer.proposal generations))
       ssh = Proc.setStdin (Proc.byteStringInput ticket)
         (handoffSsh destinationConnection profile ["--install-renewed-handoff-ticket", handoff, reviewed, T.pack (show generation)])
   lift (writePrivateFile path (TE.decodeUtf8 (BL.toStrict ticket)))
@@ -240,21 +279,30 @@ renewPublishedHandoff cfg handoff reviewed = withSourceCheckout cfg $ do
     throwE "The provider branch changed while Hostenv sent the renewed ticket. Compare the latest commit on the branch with the commit in the move notice before retrying."
   updated <- lift $ withDb cfg $ \conn -> execute conn
     "UPDATE provider_handoff_source SET token_hash = ?, deadline = clock_timestamp() + interval '60 minutes', \
-    \operator_detail = '', next_check_at = NULL WHERE handoff_id = ? AND phase = 'published' AND deadline <= clock_timestamp()"
+    \operator_detail = '', next_check_at = NULL WHERE handoff_id = ? AND deadline <= clock_timestamp() \
+    \AND (phase = 'published' OR (phase='preparing' AND NOT staged AND branch_tip=reviewed_commit))"
     (tokenHash token, handoff)
   unless (updated == 1) $
     throwE "The move changed before Hostenv could accept the renewed ticket. Check Projects on the old server for the current stage of the move."
 
-publishHandoff :: AppConfig -> Text -> Text -> Text -> Text -> IO (Either Text ())
-publishHandoff cfg handoff reviewed destination token = withSourceCheckout cfg $ do
+publishHandoff :: AppConfig -> Text -> Text -> Text -> Text -> Maybe FilePath -> IO (Either Text A.Value)
+publishHandoff cfg handoff reviewed destination token expected = withSourceCheckout cfg $ do
   (base, phase, withinDeadline) <- authenticate cfg handoff reviewed destination token
   unless withinDeadline (throwE deadlineMessage)
+  manifest <- Records.manifestFor cfg handoff reviewed
+  forM_ expected $ \generation -> unless (generation == Transfer.proposal manifest) $
+    throwE "The new server requested a different generation. Check the original ticket and the restored move record."
   case phase of
     "published" -> pure ()
     "transferred" -> pure ()
     "preparing" | withinDeadline -> do
       live <- liveRevision cfg
-      unless (D.reviewedPublication base reviewed live == Right D.Push) $ do
+      rows <- lift $ withDb cfg $ \conn -> query conn
+        "SELECT branch_tip FROM provider_handoff_source WHERE handoff_id=? AND staged" (Only handoff)
+      tip <- case rows of
+        [Only (Just tip)] -> pure tip
+        _ -> throwE "Finish copying and checking the database, checkout and generations on the new server before publishing the move."
+      unless (live == tip) $ do
         let detail = "The provider branch changed after Hostenv prepared the move. Compare the latest commit with the one shown on the Projects page before trying again."
         lift (saveDetail cfg handoff detail)
         throwE detail
@@ -267,11 +315,15 @@ publishHandoff cfg handoff reviewed destination token = withSourceCheckout cfg $
       -- proves this push ended without publishing the reviewed commit.
       let target = branchRef cfg
           refspec = reviewed <> ":" <> target
-      result <- lift $ runProviderGit cfg cfg.appDataDir
-        ["push", "--porcelain", "--no-follow-tags", "--force-with-lease=" <> target <> ":" <> base, "--",
-         cfg.appRepository.url, refspec]
+      publication <- either throwE pure (D.reviewedPublication base reviewed live)
+      result <- case publication of
+        D.Confirm -> pure (Right ())
+        D.Push -> lift $ fmap (fmap (const ())) $ runProviderGit cfg cfg.appDataDir
+          ["push", "--porcelain", "--no-follow-tags", "--force-with-lease=" <> target <> ":" <> base, "--",
+           cfg.appRepository.url, refspec]
+        _ -> throwE "Review the provider branch before continuing the move."
       case result of
-        Right _ -> do
+        Right () -> do
           confirmed <- liveRevision cfg
           either throwE pure (D.confirmPush reviewed (confirmed == reviewed))
           lift (recordPublication cfg handoff base reviewed)
@@ -290,11 +342,17 @@ publishHandoff cfg handoff reviewed destination token = withSourceCheckout cfg $
         throwE "Hostenv could not confirm whether Git accepted the commit for the move. Compare the latest commit on the provider branch with the one in the move notice."
       lift (recordPublication cfg handoff base reviewed)
     _ -> throwE deadlineMessage
+  -- The source may have renewed its GitLab connection since the snapshot.
+  -- Return the latest grants only over the private readiness callback.
+  case expected of
+    Nothing -> pure A.Null
+    Just _ -> ExceptT (withDb cfg readGitlabConnections)
 
-transferHandoff :: AppConfig -> Text -> Text -> Text -> Text -> IO (Either Text A.Value)
-transferHandoff cfg handoff reviewed destination token = withSourceCheckout cfg $ do
+transferHandoff :: AppConfig -> Text -> Text -> Text -> Text -> Bool -> IO (Either Text A.Value)
+transferHandoff cfg handoff reviewed destination token recoverOnly = withSourceCheckout cfg $ do
   (_, phase, withinDeadline) <- authenticate cfg handoff reviewed destination token
   unless (phase == "transferred") $ do
+    when recoverOnly (throwE "The old server has not transferred this move.")
     unless withinDeadline (throwE deadlineMessage)
     unless (phase == "published") $
       throwE "Hostenv is waiting to confirm the push. Check that the provider branch contains the commit in the move notice."
@@ -326,13 +384,20 @@ confirmHandoffDestination cfg handoff reviewed receipt = withSourceCheckout cfg 
   (proof, grants) <- either (const (throwE "The old server did not send the ownership proof and GitLab connections. Check the move notice on that server.")) pure
     (parseEither fields receipt)
   reservation <- lift $ withDb cfg $ \conn -> query conn
-    "SELECT owned, state, ownership_hash FROM provider_handoff_destination JOIN provider_queue_state USING (singleton) \
+    "SELECT owned, state, ownership_hash, receipt_received FROM provider_handoff_destination JOIN provider_queue_state USING (singleton) \
     \WHERE handoff_id = ? AND reviewed_commit = ? AND restored"
     (handoff, reviewed)
   case reservation of
-    [(True, state, Just expected)] | state `elem` (["receiving", "open"] :: [Text]), tokenMatches expected proof -> pure ()
-    [(False, "closed", Just expected)] | tokenMatches expected proof -> do
+    [(True, state, Just expected, _)] | state `elem` (["receiving", "open"] :: [Text]), tokenMatches expected proof -> pure ()
+    [(False, "closed", Just expected, received)] | tokenMatches expected proof -> do
       checkReviewedCheckout cfg reviewed
+      generations <- Records.readMove cfg handoff reviewed
+      selection <- Transfer.verifySelection (Records.checkoutRoot cfg) reviewed generations received
+      -- The source has committed the receipt. Remember it before switching
+      -- so that a lost nix-env reply cannot cause a second publication.
+      lift $ withDb cfg $ \conn -> void (execute conn
+        "UPDATE provider_handoff_destination SET receipt_received=TRUE WHERE handoff_id=? AND NOT owned" (Only handoff))
+      Transfer.select (Records.checkoutRoot cfg) generations selection
       profile <- serviceProfile cfg
       destination <- planNode cfg profile reviewed
       opened <- lift $ withDb cfg $ \conn -> withTransaction conn $ do
@@ -374,14 +439,13 @@ checkHandoffDestination cfg handoff reviewed = withSourceCheckout cfg $ do
   unless (ready == [Only True]) $
     throwE "Restore the database for this move on the new server before it can take over deployments."
   checkReviewedCheckout cfg reviewed
-  revisions <- lift (queuedRevisions cfg)
-  forM_ revisions $ \(Only revision) ->
-    void (git cfg ["cat-file", "-e", revision <> "^{commit}"])
-
-queuedRevisions :: AppConfig -> IO [Only Text]
-queuedRevisions cfg = withDb cfg $ \conn -> query_ conn
-  "SELECT base_commit FROM provider_publication UNION SELECT proposed_commit FROM provider_publication \
-  \UNION SELECT deploy_commit FROM provider_publication WHERE deploy_commit IS NOT NULL"
+  generations <- Records.readMove cfg handoff reviewed
+  revisions <- Records.queuedRevisions cfg generations
+  forM_ revisions $ \revision -> void (git cfg ["cat-file", "-e", revision <> "^{commit}"])
+  let root = Records.checkoutRoot cfg
+  receipt <- lift $ withDb cfg $ \conn -> query conn
+    "SELECT receipt_received FROM provider_handoff_destination WHERE handoff_id=?" (Only handoff)
+  void (Transfer.verifySelection root reviewed generations (receipt == [Only True]))
 
 stageHandoffData :: AppConfig -> Text -> Text -> Text -> Text -> IO (Either Text ())
 stageHandoffData cfg handoff reviewed destination token = withSourceCheckout cfg $ do
@@ -400,17 +464,21 @@ stageHandoffDataLocked cfg handoff reviewed destination token = do
         refs = "refs/hostenv/handoffs/" <> handoff
         queuedRef revision = "refs/hostenv/handoff-commits/" <> handoff <> "/" <> revision
         args = [handoff, reviewed]
-    revisions <- lift (queuedRevisions cfg)
-    forM_ revisions $ \(Only revision) ->
-      void (git cfg ["update-ref", queuedRef revision, revision])
-    let commitRefs = refs : [queuedRef revision | Only revision <- revisions]
+    generations <- Records.readMove cfg handoff reviewed
+    Transfer.checkSource (Records.checkoutRoot cfg) generations
+    revisions <- Records.queuedRevisions cfg generations
+    forM_ revisions $ \revision -> void (git cfg ["update-ref", queuedRef revision, revision])
+    let commitRefs = refs : map queuedRef revisions
     void (git cfg (["bundle", "create", T.pack bundle] <> commitRefs))
     credentials <- ExceptT (readHandoffCredentials cfg)
     lift (writePrivateFile credentialsFile (TE.decodeUtf8 (BL.toStrict (A.encode credentials))))
     sendFile connection profile ("--install-handoff-credentials" : args) credentialsFile
     ExceptT $ withBinaryFile archive WriteMode (writeHandoffSnapshotTo cfg handoff reviewed)
     sendFile connection profile ("--restore-handoff-snapshot" : args) archive
+    Transfer.copy connection.destination (takeWhile (/= "--") (SSH.sshArgs connection)) generations
     sendFile connection profile ("--import-handoff-checkout" : args) bundle
+    lift $ withDb cfg $ \conn -> void (execute conn
+      "UPDATE provider_handoff_source SET staged=TRUE,preparation_error='' WHERE handoff_id=? AND phase='preparing'" (Only handoff))
   where
     sendFile connection profile args path = ExceptT $ withBinaryFile path ReadMode $ \input -> do
       let process = Proc.setStdin (Proc.useHandleOpen input) (handoffSsh connection profile args)
@@ -440,7 +508,8 @@ importHandoffCheckout cfg handoff reviewed = runExceptT $ do
         staged = cfg { appDataDir = candidate }
         reviewedRef = "refs/hostenv/handoffs/" <> handoff
         queued = "refs/hostenv/handoff-commits/" <> handoff <> "/*"
-    revisions <- lift (queuedRevisions cfg)
+    generations <- Records.readMove cfg handoff reviewed
+    revisions <- Records.queuedRevisions cfg generations
     let queuedRefs = if null revisions then [] else [queued <> ":" <> queued]
         fetchBundle target = ExceptT $ fmap (either (Left . commandErrorText) (const (Right ()))) $
           runCommand target (CommandSpec "git"
@@ -469,6 +538,9 @@ importHandoffCheckout cfg handoff reviewed = runExceptT $ do
   provider <- lift (providerContext cfg)
   ExceptT (Core.bindProvider provider)
   lift (ensureGitConfig cfg)
+  ExceptT $ withSourceCheckout cfg $ do
+    generations <- Records.readMove cfg handoff reviewed
+    Transfer.restore (Records.checkoutRoot cfg) reviewed generations
   ExceptT (checkHandoffDestination cfg handoff reviewed)
 
 destinationTarget :: AppConfig -> Text -> Text -> Handoff (SSH.Connection, Text)
@@ -485,6 +557,9 @@ checkReviewedCheckout cfg reviewed = do
   current <- git cfg ["rev-parse", "HEAD"]
   unless (current == reviewed) $
     throwE "Restore the provider repository on the new server to the commit shown in the move notice before continuing."
+  dirty <- git cfg ["status", "--porcelain=v1", "-uno"]
+  unless (T.null dirty) $
+    throwE ("The publishing checkout differs from " <> reviewed <> ". Restore the reviewed files before continuing.\n" <> dirty)
   profile <- serviceProfile cfg
   plan <- readPlanAt cfg reviewed
   checkMoveRepository cfg profile plan
@@ -536,8 +611,8 @@ checkHandoffOwner cfg handoff reviewed token = withSourceCheckout cfg $ do
 
 -- The deployment puts the source SSH address in the destination's private
 -- runtime ticket so callbacks continue to work during public DNS cutover.
-takeOverHandoff :: AppConfig -> Text -> Text -> Text -> Text -> SSH.Connection -> IO (Either Text ())
-takeOverHandoff cfg handoff reviewed destination token source = runExceptT $ do
+takeOverHandoff :: AppConfig -> Text -> Text -> Text -> Text -> SSH.Connection -> FilePath -> IO (Either Text ())
+takeOverHandoff cfg handoff reviewed destination token source generation = runExceptT $ do
   owns <- lift $ withDb cfg $ \conn -> query conn
     "SELECT owned FROM provider_handoff_destination WHERE handoff_id = ? AND reviewed_commit = ? AND restored AND token_hash = ?"
     (handoff, reviewed, tokenHash token)
@@ -545,10 +620,14 @@ takeOverHandoff cfg handoff reviewed destination token source = runExceptT $ do
     [Only True] -> pure ()
     [Only False] -> do
       ExceptT (checkHandoffDestination cfg handoff reviewed)
+      manifest <- Records.manifestFor cfg handoff reviewed
+      unless (Transfer.proposal manifest == generation) $
+        throwE ("The ticket names a different generation. Restore the ticket for " <> T.pack (Transfer.proposal manifest) <> " before taking over.")
       profile <- serviceProfile cfg
       let callback action purpose = do
             let args = [action, handoff, reviewed, destination]
-                process = Proc.setStdin (Proc.byteStringInput (BL.fromStrict (TE.encodeUtf8 (token <> "\n")))) (handoffSsh source profile args)
+                payload = token <> "\n" <> (if action == "--prepare-transfer" then T.pack generation <> "\n" else "")
+                process = Proc.setStdin (Proc.byteStringInput (BL.fromStrict (TE.encodeUtf8 payload))) (handoffSsh source profile args)
             result <- lift (tryIOError (timeout (120 * 1000000) (Proc.readProcess process)))
             pure $ case result of
               Right (Just (ExitSuccess, out, _)) -> Right (T.strip (TE.decodeUtf8With lenientDecode (BL.toStrict out)))
@@ -560,11 +639,17 @@ takeOverHandoff cfg handoff reviewed destination token source = runExceptT $ do
           requestTransfer = callback "--transfer-handoff" "transfer responsibility for deployments"
       -- The source can return a recorded receipt after the branch advances
       -- or the deadline passes. An initial transfer still checks both.
-      transferred <- requestTransfer
+      transferred <- callback "--recover-handoff-receipt" "recover an earlier transfer"
       receipt <- case transferred of
         Right receipt -> pure receipt
         Left _ -> do
-          callback "--publish-handoff" "publish the commit for the move" >>= either throwE (const (pure ()))
+          response <- callback "--prepare-transfer" "publish the commit for the move" >>= either throwE pure
+          grants <- maybe (throwE "Check the GitLab connection on the old server and retry the transfer.") pure
+            (A.decodeStrict' (TE.encodeUtf8 response))
+          lift $ withDb cfg $ \conn -> withTransaction conn (restoreGitlabConnections conn grants)
+          live <- liveRevision cfg
+          unless (live == reviewed) $
+            throwE "The provider branch no longer points to the reviewed move. Check ownership and the live commit on the old server."
           requestTransfer >>= either throwE pure
       confirmation <- maybe (throwE "Could not read the transfer confirmation from the old server. Check Projects there before continuing the move.") pure
         (A.decodeStrict' (TE.encodeUtf8 receipt))
@@ -635,9 +720,8 @@ sourceTicketFile cfg = (<> ".source") <$> cfg.appHandoffReservationFile
 
 readSourceTicket :: FilePath -> Text -> Text -> Text -> Handoff (BS.ByteString, Text)
 readSourceTicket ticketFile handoff reviewed destination = do
-  readTicket <- lift (tryIOError (BS.readFile ticketFile))
-  bytes <- either (\err -> throwE ("Could not read the ticket for this move at " <> T.pack ticketFile <>
-    " on the old server. Restore the ticket before changing DNS or forwarding GitLab notifications. " <> T.pack (show err))) pure readTicket
+  bytes <- withExceptT (<> " Restore the ticket on the old server before changing DNS or forwarding GitLab notifications.")
+    (ExceptT (readPrivateFile ticketFile))
   let fields = A.withObject "source handoff ticket" $ \o ->
         (,,,) <$> o A..: "handoff" <*> o A..: "revision" <*> o A..: "destination" <*> o A..: "token"
   token <- case A.eitherDecodeStrict' bytes >>= parseEither fields of
@@ -673,10 +757,17 @@ continueHandoffCutover cfg cutover = forM_ (sourceTicketFile cfg) $ \ticketFile 
         case (state :: [Only Text]) of
           [Only "closed"] -> ExceptT (cutover reviewed ticketFile True)
           [Only "buffering"] -> do
-            let forward = forever $ do
-                  void $ runExceptT (drainHandoffLocked cfg handoff reviewed destination token Nothing)
-                  threadDelay 1000000
-            ExceptT (withAsync forward (const (cutover reviewed ticketFile False)))
+            -- Finish the current batch before closing intake. Cancelling a
+            -- forwarding subprocess here can interrupt its acknowledgement.
+            let forward task = do
+                  done <- poll task
+                  case done of
+                    Just _ -> wait task
+                    Nothing -> do
+                      void $ runExceptT (drainHandoffLocked cfg handoff reviewed destination token Nothing)
+                      threadDelay 1000000
+                      forward task
+            ExceptT (withAsync (cutover reviewed ticketFile False) forward)
           _ -> throwE "Check the move notice on the old server. Its webhook queue is no longer forwarding this move."
     case result of
       Left problem -> saveDetail cfg handoff problem
@@ -876,10 +967,10 @@ liveRevision cfg = do
 
 recordPublication :: AppConfig -> Text -> Text -> Text -> IO ()
 recordPublication cfg handoff base reviewed = withDb cfg $ \conn -> withTransaction conn $ do
-  updated <- execute conn
-    "UPDATE provider_handoff_source SET phase = 'published', operator_detail = '', preparation_error = '' WHERE handoff_id = ? AND phase = 'publishing'"
+  updated <- query conn
+    "UPDATE provider_handoff_source SET phase = 'published', operator_detail = '', preparation_error = '' WHERE handoff_id = ? AND phase = 'publishing' RETURNING branch_tip"
     (Only handoff)
-  when (updated == 1) $
+  when (updated == [Only (Just base)]) $
     recordProviderPush conn cfg.appRepository (branchRef cfg) base reviewed
 
 -- Called by the worker under the checkout lock. A failed observation or
@@ -935,7 +1026,13 @@ resumeRestoredSource cfg handoff restored = withSourceCheckout cfg $ do
 reopenSource :: AppConfig -> Text -> Text -> Bool -> IO Bool
 reopenSource cfg handoff phase deployRestored = do
   cancelled <- withDb cfg $ \conn -> withTransaction conn $ cancelInTransaction conn
-  when cancelled (removeSourceTicket cfg)
+  when cancelled $ do
+    cleanup <- tryIOError (Transfer.releaseTemporary (Records.checkoutRoot cfg))
+    case cleanup of
+      Left err -> saveDetail cfg handoff ("Deployments have resumed, but Hostenv could not remove the temporary generation roots. Check the permissions in " <>
+        T.pack (Records.checkoutRoot cfg) <> " before starting another move. " <> T.pack (show err))
+      Right () -> pure ()
+    removeSourceTicket cfg
   pure cancelled
   where
     cancelInTransaction conn = do
@@ -956,6 +1053,7 @@ reopenSource cfg handoff phase deployRestored = do
               -- Drop the cancelled move before replaying deliveries that arrived during it.
               forM_ ((,) <$> event <*> generation) $ \(ident, version) ->
                 void (finishProjectDelivery conn ident version)
+              void (execute conn "UPDATE provider_request SET success=FALSE,result='The service move was cancelled. Review the current placement before retrying.' WHERE id=(SELECT request_id FROM provider_move WHERE handoff_id=?) AND success IS NULL" (Only handoff))
               replayBuffered cfg conn
               -- A redelivery or a push to another branch can plan the same move.
               -- Let saved pushes run, but require confirmation if they do so.
@@ -987,8 +1085,8 @@ sourceHandoffStatus :: AppConfig -> IO (Maybe MoveStatus)
 sourceHandoffStatus cfg = withDb cfg $ \conn -> do
   rows <- query_ conn "SELECT handoff_id, source_node, destination_node, reviewed_commit, phase, operator_detail, preparation_error, deadline <= clock_timestamp() FROM provider_handoff_source"
   destinationRows <- query_ conn
-    "SELECT handoff_id, retirement_source, reviewed_commit, retired, retirement_error \
-    \FROM provider_handoff_destination WHERE owned"
+    "SELECT handoff_id,source_node,destination_node,reviewed_commit,owned,receipt_received,retirement_source,retired,retirement_error \
+    \FROM provider_handoff_destination JOIN provider_move USING (handoff_id,reviewed_commit)"
   pure $ case rows of
     [(handoff, source, destination, reviewed, phase, detail, preparationError, expired)] ->
       let state
@@ -998,15 +1096,22 @@ sourceHandoffStatus cfg = withDb cfg $ \conn -> do
       in Just $ state ("Moving the provider service from " <> source <> " to " <> destination <> ". Handoff ID " <> handoff <> ". Commit for the move " <> reviewed <> ". " <>
         stage phase expired <> T.concat [" " <> message | message <- [detail, preparationError], not (T.null message)])
     _ -> case destinationRows of
-      [(_, Just source, revision, True, _)] ->
-        Just $ Finished ("Hostenv has moved the provider service and removed its account on " <> source <> ". Commit for the move " <> revision <> ".")
-      [(_, Just source, revision, False, reason)] ->
-        Just $ (if T.null reason then Moving else Stalled) ("This server is accepting GitLab notifications. Deployments will resume after Hostenv removes the old service account on " <>
-          source <> ". Commit for the move " <> revision <> "." <> if T.null reason then "" else " " <> reason)
-      [(handoff, Nothing, revision, False, _)] ->
-        Just $ Moving ("This server has taken over the provider service. Handoff ID " <> handoff <>
-          ". Commit for the move " <> revision <>
-          ". Deployments are paused while the old server forwards its remaining GitLab notifications. Check Projects on the old server if forwarding stalls.")
+      [(handoff,source,destination,revision,owned,received,retiring,retired,reason)] ->
+        let identity = " Handoff ID " <> handoff <> ". Commit for the move " <> revision <> "."
+            owner = destination <> " is responsible for deployments. "
+            notice
+              | not owned && not received = Moving ("Waiting for confirmation from " <> source <> ". Both workers remain paused.")
+              | not owned = Stalled (owner <> "Check the generation selection on " <> destination <> " before deployments can resume.")
+              | retired = Finished (owner <> "Hostenv has moved the provider service and removed its account on " <> source <> ".")
+              | Just old <- retiring = (if T.null reason then Moving else Stalled) (owner <>
+                  "This server is accepting GitLab notifications. Deployments will resume after Hostenv removes the old service account on " <>
+                  old <> "." <> if T.null reason then "" else " " <> reason)
+              | otherwise = Moving (owner <> "This server has taken over the provider service. " <>
+                  "Deployments are paused while the old server forwards its remaining GitLab notifications. Check Projects on the old server if forwarding stalls.")
+        in Just $ case notice of
+          Moving message -> Moving (message <> identity)
+          Finished message -> Finished (message <> identity)
+          Stalled message -> Stalled (message <> identity)
       _ -> Nothing
   where
     stage :: Text -> Bool -> Text

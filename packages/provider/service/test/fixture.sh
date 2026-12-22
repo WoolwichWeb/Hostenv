@@ -62,7 +62,7 @@ if [[ $1 == --extra-experimental-features ]]; then
   case "$*" in
     *'#lib.provider --apply '*)
       if [[ -e $d/publisher-failed ]]; then echo "Fixture publisher evaluation failed." >&2; exit 1; fi
-      if [[ -e $d/publisher-local ]]; then echo local; else echo service; fi ;;
+      if [[ -e $d/publisher-local ]] || grep -Fq 'publisher = "local"' flake.nix; then echo local; else echo service; fi ;;
     *'#lib.provider.pinBackend') echo tack ;;
     *'#lib.provider.tackProjects')
       if [[ -e $d/tack-evaluation-failed ]]; then
@@ -78,17 +78,24 @@ if [[ $1 == --extra-experimental-features ]]; then
     *'builtins.currentSystem') echo x86_64-linux ;;
     'config show max-jobs') echo 2 ;;
     'hash file '*) sha256sum "${!#}" | cut -d' ' -f1 ;;
+    'copy --to ssh://'*) exit 0 ;;
+    'store add-path --name hostenv-provider-inputs.json '*)
+      inputs=$(mktemp "$d/XXXXXXXX-hostenv-provider-inputs.json")
+      cp "${!#}" "$inputs"
+      chmod a-w "$inputs"
+      echo "$inputs" ;;
     'store add-path '*)
       store=$(mktemp -d "$d/XXXXXXXX-hostenv-provider")
       cp -R "${!#}/." "$store/"
       echo "$store" ;;
-    *'#deploy.nodes --apply builtins.attrNames')
+    *'#deploy.nodes --apply builtins.attrNames'|*'#deploy.nodes --apply nodes: builtins.deepSeq '*'profile.path.drvPath'*)
       {
         path=${5#path:}
         rm -f "${path%%\?*}/attempt"
         jq -c '.nodes | keys' "${path%%\?*}/generated/plan.json"
       } ;;
     *'.drvPath') echo checked ;;
+    *'#nixosConfigurations.'*'.config.system.build.toplevel.outPath') echo "$d/toplevel" ;;
     *'.outPath') echo /nix/store/expected ;;
     *'.state')
       jq --slurpfile plan generated/plan.json -f "$d/reservations.jq" state.json >.git/reservations
@@ -114,6 +121,9 @@ if [[ $1 == --extra-experimental-features ]]; then
       meta=$PWD/.git
       if [[ ! -f "$meta/base-plan" || $* == *"#lib.provider.deploymentKeys" ]]; then cp generated/plan.json "$meta/base-plan"; fi
       cp "$meta/base-plan" "$meta/evaluated"
+      if [[ ${LOCAL_PROFILE_TEST:-} == repair && -f "$d/repair-plan" ]]; then
+        cp "$d/repair-plan" "$meta/evaluated"
+      fi
       if [[ -e "$d/access-plan" ]]; then cp "$d/access-plan" "$meta/evaluated"; fi
       if [[ -e "$d/pause-comparison" ]] &&
          mv "$d/pause-comparison" "$d/comparing"; then
@@ -170,6 +180,15 @@ case "$*" in
   'run path:'*'#deploy-rs '*)
     path=${2#path:}; store=${path%%\?*}
     target=${!#}; target=${target##*#}
+    if [[ ${LOCAL_PROFILE_TEST:-} == repair ]]; then
+      echo "$target" >> "$d/local-activations"
+      if [[ ${FAIL_LOCAL_ACTIVATION:-} == "$target" ]]; then
+        touch "$d/installed"
+        echo "Activation failed after installing $target" >&2
+        exit 1
+      fi
+      exit 0
+    fi
     if [[ -n ${LOCAL_PROFILE_TEST:-} ]]; then exit 0; fi
     pause_activation() {
       if [[ -e $d/pause-$1 ]]; then
@@ -181,7 +200,8 @@ case "$*" in
     pause_activation before
     echo "$target" >> "$d/activated"
     pause_activation after
-    if [[ ! -e "$store/generated/provider-revision" ]]; then
+    if [[ ! -e "$store/generated/provider-revision" ]] ||
+       { [[ -e "$d/source-reservation.json.source" ]] && jq -e --arg path "$store" '.generation==$path' "$d/source-reservation.json.source" >/dev/null; }; then
       if [[ $target == '"node1"."system"' ]]; then
         touch "$d/retirement-started"
         while [[ ! -e "$d/allow-retirement" ]]; do sleep .05; done
@@ -227,10 +247,11 @@ MOCK
 for tool in nix-store nix-env ssh dig; do printf '#!%s\n' "$BASH" > "$scratch/bin/$tool"; done
 cat >> "$scratch/bin/nix-store" <<'MOCK'
 if [[ $1 == --verify-path ]]; then
+  if [[ $2 == *-hostenv-provider-inputs.json ]]; then test -f "$2"; exit $?; fi
   test -f "$2/state.json" && echo "$2" >>"$WEBHOOK_TEST_DIR/verified"
   exit $?
 fi
-ln -s "$2" "$4" || exit 1
+ln -sfn "$2" "$4" || exit 1
 MOCK
 cat >> "$scratch/bin/nix-env" <<'MOCK'
 set -eu
@@ -248,10 +269,18 @@ case $3 in
     pause_switch before-switch "$4"
     n=1
     while [[ -L $2-$n-link ]]; do ((n+=1)); done
-    ln -s "$4" "$2-$n-link" ;;
+    ln -s "$4" "$2-$n-link"
+    if [[ -e $WEBHOOK_TEST_DIR/fail-between-links ]]; then
+      echo 'Interrupted before selecting the numbered generation.' >&2
+      exit 1
+    fi ;;
   *) echo "Unexpected profile change $*" >&2; exit 1 ;;
 esac
 ln -sfn "$(basename "$2")-$n-link" "$2"
+if [[ -e $WEBHOOK_TEST_DIR/fail-after-switch ]]; then
+  echo 'The fixture lost the profile switch reply.' >&2
+  exit 1
+fi
 pause_switch after-switch "$4"
 MOCK
 cat > "$scratch/complete.jq" <<'JQ'
@@ -262,6 +291,7 @@ cat > "$scratch/complete.jq" <<'JQ'
 .environments |= with_entries(.key as $name |
   .value.providerInput //= (.value.hostenv.organisation + "__site") |
   .value.hostenv.userName = $name |
+  .value.hostenv.stateDir = ("/srv/hostenv-state/" + $name) |
   .value.hostenv.runtimeDir = ("/run/" + $name) |
   .value.hostenv.hostname = ($name + ".hosting.test") |
   .value.uid = (2000 + (["main","preview","manual","foreign","imported","registration","extra","move","skipped"] | index($name) // 9))) |
@@ -294,10 +324,14 @@ if [[ $1 != -G && ${!#} != true && "$*" != *hostenv-provider-handoff* ]] || [[ $
       while [[ ! -e "$d/allow-cutover" ]]; do sleep .05; done
       echo hosting.test ;;
     *handoff-reservation.json*) head -n1 <<< "$script" > "$d/destination-reservation.json" ;;
+    *hostenv-check-running-system*)
+      # Run the worker's comparison against the fixture's running closure.
+      sed -e "s|exec 'sudo' '-n' |exec |" -e "s|/run/current-system|$d/current-system|g" <<< "$script" | bash || exit 1 ;;
     *hostenv-check-profile*)
       if [[ -e "$d/fail-inspection" ]]; then echo 'Inspection unavailable' >&2; exit 255; fi
       if [[ -e "$d/installed" || $script == *hostenv-check-profile*system* ]]; then echo /nix/store/expected; else echo absent; fi ;;
     *'/etc/os-release'*) echo ID=nixos ;;
+    *"'id' '-u' '--' 'registration'"*) echo 2005 ;;
     *"'id' '-u'"*) echo 2000 ;;
     *"'getent' 'passwd'"*)
       if [[ -e $d/abandoned-copy && "$*" == *node2* ]]; then echo 'main:x:2000:100::/home/main:/bin/sh'; fi ;;
