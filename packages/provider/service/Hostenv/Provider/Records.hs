@@ -16,7 +16,7 @@ import Hostenv.Provider.Handoff (sourceHandoffStatus)
 import qualified Hostenv.Provider.HostKeys as K
 import Hostenv.Provider.Migration (ReviewedChange, reviewedKeyState)
 import qualified Hostenv.Provider.Queue as Requests
-import Hostenv.Provider.Publication (publicationStatus, recentProgress)
+import Hostenv.Provider.Publication (publicationStatus)
 import qualified Hostenv.Provider.RepositoryAccess as Access
 import Hostenv.Provider.Protocol.V1.Admin hiding (Connection)
 import qualified Hostenv.Provider.Protocol.V1.Admin as A
@@ -152,9 +152,7 @@ overview cfg sess monitor cached job = do
   (_, repository) <- K.deploymentIdentity cfg >>= reviewedKeyState cfg job
   queue <- loadQueue cfg
   publication <- publicationStatus cfg
-  progress <- recentProgress cfg
-  requests <- Requests.summary cfg
-  holds <- withDb cfg $ \conn -> query_ conn "SELECT id,pause FROM provider_request WHERE pause IS NOT NULL"
+  Requests.Report _ _ requests progress holds <- Requests.report cfg
   projects <- withDb cfg loadProjects
   inventory <- fmap permissions <$> runExceptT (Access.summary cfg sess (appWorkDir cfg))
   let summarise (Server conn addr (ReviewKey _ old _) lastSuccess) =

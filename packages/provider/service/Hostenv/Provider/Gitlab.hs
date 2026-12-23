@@ -229,10 +229,13 @@ accessGitlabConnection cfg conn ident | Just renew <- cfg.appRequestRenewal = do
             _ -> Left (True,"The GitLab connection changed during renewal. Try the check again.")
 accessGitlabConnection cfg conn ident = withTransaction conn $ do
   _ <- lockQueueState conn
+  -- Serialise rotation on this account's connection. Locking the whole
+  -- view would also block webhook intake for every project on the issuer.
+  void (query conn "SELECT 1 FROM identity.connections WHERE connection_number=? FOR UPDATE" (Only ident) :: IO [Only Int])
   rows <- query conn
     "SELECT git_host, token, scopes, refresh_token, oauth_redirect_uri, \
     \COALESCE(expires_at <= clock_timestamp() + interval '30 seconds', FALSE) \
-    \FROM gitlab_tokens WHERE id = ? AND project_id IS NULL FOR UPDATE"
+    \FROM identity.gitlab_connections WHERE id = ?"
     (Only ident)
   case rows of
     [(_, token, _, _, _, False)] -> pure (Right token)
@@ -272,31 +275,15 @@ canRefreshOAuth conn = do
 readGitlabConnections :: Connection -> IO (Either Text A.Value)
 readGitlabConnections conn = do
   rows <- query_ conn
-    "SELECT COALESCE(jsonb_agg(to_jsonb(credential)), '[]'::jsonb)::text FROM ( \
-    \SELECT DISTINCT ON (user_id, git_host) user_id, git_host, token, scopes, \
-    \refresh_token, expires_at, oauth_redirect_uri, created_at, updated_at \
-    \FROM gitlab_tokens WHERE project_id IS NULL AND user_id IS NOT NULL \
-    \ORDER BY user_id, git_host, id DESC) AS credential"
+    "SELECT COALESCE(jsonb_agg(to_jsonb(c)), '[]'::jsonb)::text FROM identity.credentials c"
   pure $ case rows of
     [Only payload] | Just grants <- A.decodeStrict' (TE.encodeUtf8 payload) -> Right grants
     _ -> Left "Could not read the GitLab connections on the old server. Check its database before continuing the move."
 
 restoreGitlabConnections :: Connection -> A.Value -> IO ()
 restoreGitlabConnections conn grants =
-  void $ execute conn
-    "INSERT INTO gitlab_tokens (user_id, git_host, token, scopes, refresh_token, expires_at, oauth_redirect_uri, created_at, updated_at) \
-    \SELECT source.user_id, source.git_host, source.token, source.scopes, source.refresh_token, \
-    \source.expires_at, source.oauth_redirect_uri, source.created_at, source.updated_at \
-    \FROM jsonb_to_recordset(?::jsonb) AS source(user_id integer, git_host text, token text, scopes text, \
-    \refresh_token text, expires_at timestamptz, oauth_redirect_uri text, created_at timestamptz, updated_at timestamptz) \
-    \JOIN users ON (users.id, users.gitlab_host) = (source.user_id, source.git_host) \
-    \LEFT JOIN LATERAL (SELECT created_at, updated_at FROM gitlab_tokens \
-    \WHERE user_id = source.user_id AND git_host = source.git_host AND project_id IS NULL ORDER BY id DESC LIMIT 1) AS latest ON true \
-    \WHERE latest.created_at IS NULL OR (source.created_at, source.updated_at) > (latest.created_at, latest.updated_at) \
-    \ON CONFLICT (user_id,git_host) WHERE project_id IS NULL DO UPDATE SET token=excluded.token,scopes=excluded.scopes, \
-    \refresh_token=excluded.refresh_token,expires_at=excluded.expires_at,oauth_redirect_uri=excluded.oauth_redirect_uri, \
-    \created_at=excluded.created_at,updated_at=excluded.updated_at"
-    (Only (TE.decodeUtf8 (BL.toStrict (A.encode grants))))
+  void (query conn "SELECT handoff.renew_credentials(?::jsonb)"
+    (Only (TE.decodeUtf8 (BL.toStrict (A.encode grants)))) :: IO [Only Int])
 
 fetchGitlabUser :: AppConfig -> Text -> Text -> IO (Either Text GitlabUser)
 fetchGitlabUser cfg host token = do
@@ -543,7 +530,7 @@ upsertUserSession cfg host glUser token = withDb cfg $ \conn -> withTransaction 
 
     signIn conn = do
       [Only userIdVal] <- query conn
-        "INSERT INTO users (gitlab_host, gitlab_user_id, username, name) VALUES (?, ?, ?, ?) ON CONFLICT (gitlab_host, gitlab_user_id) DO UPDATE SET username = EXCLUDED.username, name = EXCLUDED.name, updated_at = now() RETURNING id"
+        "INSERT INTO users (gitlab_host, gitlab_user_id, username, name) VALUES (?, ?, ?, ?) RETURNING id"
         (host, glUser.glUserId, glUser.glUserUsername, glUser.glUserName)
       let InitialAdmin issuer username = cfg.appInitialAdmin
       when (issuer == "https://" <> host && foldUsername username == foldUsername glUser.glUserUsername) $ do
@@ -574,7 +561,13 @@ upsertUserSession cfg host glUser token = withDb cfg $ \conn -> withTransaction 
             \FOR SHARE OF account, users"
             (repo.url, host, glUser.glUserId)
           case accounts of
-            [Only userIdVal] -> Right <$> saveSession conn userIdVal
+            [Only userIdVal] -> do
+              [Only move] <- query_ conn "SELECT handoff.begin_renewal()::text"
+              session <- saveSession conn userIdVal
+              case move of
+                Nothing -> pure ()
+                Just ident -> void (query conn "SELECT handoff.finish_renewal(?::uuid)" (Only (ident :: Text)) :: IO [Only Bool])
+              pure (Right session)
             _ -> pure (Left renewalMessage)
       | otherwise = pure (Left renewalMessage)
     renewalMessage = "While the service is moving, sign in with the GitLab administrator account that connected the provider repository if you need to renew access."
@@ -583,10 +576,7 @@ upsertUserSession cfg host glUser token = withDb cfg $ \conn -> withTransaction 
       now <- getCurrentTime
       let expiry = (\seconds -> addUTCTime (fromIntegral seconds) now) <$> token.tokenExpiresIn
       _ <- execute conn
-        "INSERT INTO gitlab_tokens (user_id, git_host, token, scopes, refresh_token, expires_at, oauth_redirect_uri) VALUES (?, ?, ?, ?, ?, ?, ?) \
-        \ON CONFLICT (user_id,git_host) WHERE project_id IS NULL DO UPDATE SET token=excluded.token,scopes=excluded.scopes, \
-        \refresh_token=excluded.refresh_token,expires_at=excluded.expires_at,oauth_redirect_uri=excluded.oauth_redirect_uri, \
-        \created_at=clock_timestamp(),updated_at=clock_timestamp()"
+        "INSERT INTO gitlab_tokens (user_id, git_host, token, scopes, refresh_token, expires_at, oauth_redirect_uri) VALUES (?, ?, ?, ?, ?, ?, ?)"
         (userIdVal, host, token.tokenAccessToken, token.tokenScope, token.tokenRefreshToken, expiry, oauthRedirectUri cfg)
       void $ execute conn "UPDATE webhooks SET update_token_id=NULL WHERE update_token_id IN \
         \(SELECT id FROM gitlab_tokens WHERE user_id=? AND git_host=? AND project_id IS NULL)" (userIdVal,host)

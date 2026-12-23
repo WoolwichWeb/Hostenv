@@ -424,7 +424,7 @@ submitWithIdentity mode cfg sess current version selected remove = do
       actual <- liftIO (permission cfg db e.repo e.use ownerPath)
       unless (fmap assignment actual == fmap assignment e.grant) $ throwE stale
       forM_ e.account $ \key -> do
-        own <- liftIO $ query db "SELECT true FROM gitlab_tokens WHERE id=? AND user_id=? AND git_host=? AND project_id IS NULL FOR SHARE"
+        own <- liftIO $ query db "SELECT true FROM identity.gitlab_connections WHERE id=? AND user_id=? AND git_host=? FOR SHARE"
           (key,sess.sessionUser.userId,host e.repo)
         unless (own == [Only True]) $ throwE stale
     forM_ results $ \(e,result) -> liftIO $ do
@@ -478,7 +478,7 @@ claimRetry :: AppConfig -> Bool -> IO (Maybe Retry)
 claimRetry cfg migration = withDb cfg $ \db -> do
   pending <- query db
     "UPDATE repository_approvals SET retry_at=clock_timestamp()+interval '1 minute' \
-    \WHERE ctid=(SELECT ctid FROM repository_approvals WHERE provider_url=? AND (mode=?)=? AND retry_at<=now() \
+    \WHERE (consumer,git_host,repo_path,consumer_repo,consumer_id,provider_url)=(SELECT consumer,git_host,repo_path,consumer_repo,consumer_id,provider_url FROM repository_approvals WHERE provider_url=? AND (mode=?)=? AND retry_at<=now() \
     \ORDER BY retry_at LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING session_id,selection,revision,mode"
     (cfg.appRepository.url,"?migration" :: Text,migration)
   case pending of
@@ -487,8 +487,8 @@ claimRetry cfg migration = withDb cfg $ \db -> do
     _ -> do
       rows <- query db
         "UPDATE repository_permissions SET retry_at=clock_timestamp()+interval '1 minute' \
-        \WHERE ctid=(SELECT ctid FROM repository_permissions WHERE provider_url=? AND retry_at<=now() \
-        \ORDER BY retry_at LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING git_host,repo_path,consumer,consumer_repo"
+        \WHERE grant_id=(SELECT c.grant_id FROM repository.grant_checks c JOIN repository_permissions r USING(grant_id) WHERE c.provider_id=repository.provider() AND r.provider_url=? AND c.retry_at<=now() \
+        \ORDER BY c.retry_at LIMIT 1 FOR UPDATE OF c SKIP LOCKED) RETURNING git_host,repo_path,consumer,consumer_repo"
         (Only cfg.appRepository.url)
       pure $ case rows of
         [(h,p,c,ownerPath)] -> Just (Permission h p c ownerPath)
@@ -574,7 +574,7 @@ resolve cfg inventoryPins pins = fmap concat $ forM (M.toList (repositories pins
 saveDescriptions :: A.ToJSON a => AppConfig -> Text -> a -> IO ()
 saveDescriptions cfg key inputs = withDb cfg $ \db -> void $ execute db
   "INSERT INTO repository_inputs(provider_url,source_key,inputs) VALUES (?,?,?::jsonb) \
-  \ON CONFLICT(provider_url,source_key) DO UPDATE SET inputs=excluded.inputs WHERE repository_inputs.inputs <> excluded.inputs"
+  \ON CONFLICT(provider_id,provider_url,source_key) DO UPDATE SET inputs=excluded.inputs WHERE repository_inputs.inputs <> excluded.inputs"
   (cfg.appRepository.url,key,TE.decodeUtf8 (BL.toStrict (A.encode inputs)))
 
 readDescriptions :: A.FromJSON a => AppConfig -> Text -> Planning (Maybe a)

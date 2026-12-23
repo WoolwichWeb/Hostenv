@@ -45,7 +45,7 @@ dispatch cfg active migration (AccessSetup monitor secret job) setup sess comman
     "SELECT device,to_char(expires_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI UTC') FROM provider_workstation WHERE user_id=? AND expires_at>now() ORDER BY expires_at DESC"
     (Only owner))
   P.GrantWorkstation device | validId device -> changeWorkstation device (P.WorkstationGranted device)
-    "INSERT INTO provider_workstation (device,user_id,expires_at) VALUES (?,?,now()+interval '30 days') ON CONFLICT (device) DO UPDATE SET user_id=excluded.user_id,expires_at=excluded.expires_at"
+    "INSERT INTO provider_workstation (device,user_id,expires_at) VALUES (?,?,now()+interval '30 days')"
   P.RevokeWorkstation device | validId device -> changeWorkstation device (P.WorkstationRevoked device)
     "DELETE FROM provider_workstation WHERE device=? AND user_id=?"
   P.ConnectRepository | Just (repository,connect) <- setup -> do

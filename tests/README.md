@@ -71,6 +71,7 @@ table. CI runs all of these checks.
 | `provider-service-migration` | [Move a provider from native inputs to Tack](../packages/provider/service/test/test-service-migration.sh) in Chromium |
 | `provider-service-pwa` | [Saved records, reconnection and release changes](../packages/provider/service/test/test-provider-ui.cjs) |
 | `provider-service-api` | [The shared protocol through both proxies](../packages/provider/service/test/test-provider-api.cjs) and [interactive requests](../packages/provider/service/test/test-provider-requests.cjs) |
+| `provider-database` | [PostgreSQL constraints, queue ordering, recovery and transfer coverage](../packages/provider/service/test/test-database.sh) |
 | `provider-service-browser` | [Browser interactions](../packages/provider/service/test/test-deployment-access.cjs) with a temporary Chromium profile |
 | `provider-repository-access` | [Repository approvals, withdrawals and recovery](../packages/provider/service/test/test-repository-access.sh) |
 | `provider-repository-status` | [Provider branch comparisons and concurrent checks](../packages/provider/service/test/test-repository-status.sh), [deployment access and restarts](../packages/provider/service/test/test-deployment-access.sh) |
@@ -203,13 +204,15 @@ nix build --no-link -L .#provider-tack-migration-vm-test
 ```
 
 Use the handoff test when changing how Hostenv moves the provider service.
-It deploys to two VMs and sends push notifications to both. The test checks
+It runs the old and new provider installations and a separate deployment target on three VMs. The test checks
 that the new server has saved the notifications before Hostenv removes
 the old account. It uses deploy-rs and local substitutes for GitLab and
 Cloudflare. Run both variants. The first uses the CLI and
 [Chromium](integration/provider-handoff-client.cjs) to follow a request
-across the change of server. The second renews an expired ticket for
-a revision already on the provider branch. Both check generation numbers,
+across the change of server and compare [release reports](integration/provider-reports.sql).
+It renews an expired copy and interrupts the switch between generation links.
+The second changes the service hostname and renews an expired ticket after
+publication. Both check generation numbers,
 selection and prepared sources after garbage collection.
 
 ```sh

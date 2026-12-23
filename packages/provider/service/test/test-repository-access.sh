@@ -293,8 +293,25 @@ remove_other() {
     fail "Withdrawing approval for the other project affected the current permission."
 }
 allow_current
+shared_connection=$(managed_db -c "SELECT min(connection_id) FROM repository_permissions HAVING count(*)=2 AND count(DISTINCT connection_id)=1")
+[[ -n $shared_connection ]] || fail "The shop and museum did not share their approved connection."
+printf 'fixture-refresh-0' > "$scratch/oauth-current-refresh"
+managed_db -c "UPDATE gitlab_tokens SET expires_at=now() WHERE id=$shared_connection"
+read_access
+shared_use=$(grep -o 'name="recheck" value="[^"]*"' "$scratch/response" | cut -d'"' -f4 | sed -n '1p')
+[[ -n $shared_use && $(review_access --data "$access_form&recheck=$shared_use") == 302 ]] ||
+  fail "The service could not check the shared repository with the renewed connection."
+other_sign_in=$(new_oauth_state)
+[[ $(http "$callback?code=renewed-user&state=$other_sign_in") == 302 &&
+   $(managed_db -c "SELECT count(*) FROM repository_permissions p JOIN gitlab_tokens t ON t.id=p.connection_id
+       WHERE p.connection_id=$shared_connection AND t.token='fixture-access-1'") == 2 ]] ||
+  fail "Another sign-in replaced the shared connection or the service failed to renew it."
 write_declarations shop
 remove_other 720
+[[ $(managed_db -c "SELECT connection_id FROM repository_permissions") == "$shared_connection" ]] ||
+  fail "Revoking the museum's permission changed the shop's connection."
+managed_db -c "UPDATE gitlab_tokens SET token='sign-in-admin',refresh_token='fixture-refresh-0' WHERE id=$shared_connection"
+rm "$scratch/oauth-current-refresh" "$scratch/oauth-current-access" "$scratch/oauth-refreshes"
 write_declarations museum
 allow_current
 remove_other 722

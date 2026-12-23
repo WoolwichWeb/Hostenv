@@ -289,7 +289,7 @@ CREATE FUNCTION reject_invalidation() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
   RAISE EXCEPTION 'Fixture rejected comparison invalidation';
 END $$;
-CREATE TRIGGER reject_invalidation BEFORE UPDATE ON provider_repository_check
+CREATE TRIGGER reject_invalidation BEFORE UPDATE ON local.provider_repository_check
   FOR EACH ROW WHEN (NEW.historical) EXECUTE FUNCTION reject_invalidation();
 SQL
 [[ $(key_action "$admin_session" "$admin_csrf" publish-deployment-key "&tree=$replacement_tree") == 302 ]] ||
@@ -301,7 +301,7 @@ replacement_commit=$(git_origin rev-parse HEAD)
   grep -Fq 'Historical result.' "$scratch/response" &&
   ! grep -Fq 'Commit and push deployment key' "$scratch/response" ||
   fail "A failed status update interrupted push recording or offered another push."
-managed_db -c 'DROP TRIGGER reject_invalidation ON provider_repository_check; DROP FUNCTION reject_invalidation()'
+managed_db -c 'DROP TRIGGER reject_invalidation ON local.provider_repository_check; DROP FUNCTION reject_invalidation()'
 rm "$scratch/comparing"
 wait "$delayed_pid"
 grep -q '^302 ' "$scratch/delayed-response" &&
@@ -323,6 +323,20 @@ grep -Fq 'View deployment instructions' "$scratch/response" &&
 git_origin reset -q --hard "$published_key_commit"
 
 rm "$scratch/ssh-auth-fails"
+# Several GitLab events can name ancestors of the same reviewed tip.
+branch_push() {
+  local after=$2 ref=${3:-refs/heads/main}
+  [[ $(http -H "X-Gitlab-Token: $provider_token" -H "X-Gitlab-Event-UUID: $1" -H 'Content-Type: application/json' \
+    --data "{\"object_kind\":\"push\",\"project_id\":1,\"ref\":\"$ref\",\"before\":\"$key_base\",\"after\":\"$after\"}" http://localhost/webhook/provider) == 202 ]] ||
+    fail "The provider rejected delivery $1 for $ref."
+}
+for n in 3 2 1 1; do
+  branch_push "batch-$n" "$(git_origin rev-parse main~$n)"
+done
+branch_push outside-history ffffffffffffffffffffffffffffffffffffffff
+branch_push unrelated "$key_base" refs/heads/staging
+[[ $(managed_db -c "SELECT ignored_reason FROM repository.deliveries WHERE external_delivery_id='unrelated'") == *refs/heads/staging* ]] ||
+  fail "The service did not explain why the staging push matched no subscription."
 # The repository setup tests run before starting the deployment worker.
 start_embedded_worker
 
@@ -359,6 +373,13 @@ wait_for provider_queue_empty
 [[ $(cat "$scratch/fleet-deployment-commits") == "$key_commit" &&
    $(git -C "$scratch/managed-checkout" rev-parse HEAD) == "$key_commit" ]] ||
   fail "Setting up the provider webhook did not deploy a branch change that had no webhook delivery."
+[[ $(managed_db -c "SELECT count(*), count(DISTINCT r.commit_hash), count(DISTINCT l.operation_id)
+  FROM repository.deliveries d JOIN repository.pushes p ON p.delivery_id=d.id
+  JOIN repository.revisions r ON r.id=p.after_revision_id JOIN deployment.delivery_operations l ON l.delivery_id=d.id
+  JOIN deployment.deployments a ON a.operation_id=l.operation_id WHERE d.external_delivery_id LIKE 'batch-%'") == '3|3|1' &&
+   $(managed_db -c "SELECT count(*) FROM deployment.unchecked u JOIN deployment.holds h USING (provider_id,operation_id)
+     WHERE pushed_revision=repeat('f',40) AND released_at IS NULL") == 1 ]] ||
+  fail "Check that one deployment covered the three reachable pushes once and kept the missing revision on hold."
 : > "$scratch/fleet-deployment-commits"
 
 expire_admin_oauth() {
@@ -424,6 +445,16 @@ wait_for managed_retry
 # The worker must recover that publication even if another delivery arrives.
 git_origin fetch -q "$scratch/managed-checkout" "refs/hostenv/proposals/$proposal"
 git_origin merge --ff-only FETCH_HEAD
+profile="$scratch/managed-checkout/.hostenv-provider/provider-plan"
+previous=$(readlink -e "$profile")
+touch "$scratch/fail-branch-lookup"
+resume_managed
+lookup_failed() { [[ $(managed_db -c "SELECT status LIKE '%Fixture cannot fetch the provider branch%' FROM provider_worker") == t ]]; }
+wait_for lookup_failed
+[[ $(readlink -e "$profile") == "$previous" &&
+   $(managed_db -c 'SELECT proposed_commit FROM provider_publication WHERE deploy_commit IS NULL') == "$proposal" ]] ||
+  fail "A failed branch lookup discarded the saved proposal or changed the selection."
+rm "$scratch/fail-branch-lookup"
 queued_generation=$(managed_db -c 'SELECT generation FROM webhook_events')
 push_delivery refs/heads/main "$base" "$proposal"
 [[ $(managed_db -c 'SELECT generation FROM webhook_events') == "$((queued_generation + 1))" ]] ||
@@ -497,11 +528,14 @@ git_origin -c user.name=Fixture -c user.email=fixture@example.test commit --allo
 new_parent=$(git_origin rev-parse main)
 queue_provider_deployment
 wait_for branch_seen "$new_parent"
+previous=$(readlink -e "$profile")
 rm "$scratch/reject-push"
 resume_managed
 wait_for managed_retry
-[[ $(managed_db -c 'SELECT count(*) FROM provider_publication') == 0 ]] ||
-  fail "The provider kept a proposal based on the old branch tip."
+[[ $(managed_db -c 'SELECT count(*) FROM provider_publication') == 0 &&
+   $(managed_db -c "SELECT failure LIKE '%branch changed%' OR failure_details LIKE '%branch changed%' FROM webhook_events") == t &&
+   $(readlink -e "$profile") == "$previous" ]] ||
+  fail "The competing push should require another plan and preserve the previous selection."
 resume_managed
 wait_for managed_empty
 proposal=$(git_origin rev-parse main)

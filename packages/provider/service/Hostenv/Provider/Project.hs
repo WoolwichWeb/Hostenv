@@ -193,7 +193,7 @@ completeRegistration cfg conn userIdVal host token repo org proj flakeInput plan
   candidate <- lift (("project-" <>) <$> randomToken 24)
   (projectRow, address) <- ExceptT $ withTransaction conn $ do
     rows <- query conn
-      "INSERT INTO projects (org, project, git_host, repo_id, repo_url, repo_path, flake_input, webhook_address) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (git_host, repo_id) DO UPDATE SET org = EXCLUDED.org, project = EXCLUDED.project, repo_url = EXCLUDED.repo_url, repo_path = EXCLUDED.repo_path, flake_input = EXCLUDED.flake_input, webhook_address = COALESCE(projects.webhook_address, EXCLUDED.webhook_address), updated_at = now() RETURNING id, org, project, git_host, repo_id, repo_url, repo_path, flake_input, webhook_address"
+      "INSERT INTO projects (org, project, git_host, repo_id, repo_url, repo_path, flake_input, webhook_address) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id, org, project, git_host, repo_id, repo_url, repo_path, flake_input, webhook_address"
       (org, proj, host, repo.glProjectId, url, repo.glProjectPath, flakeInput, candidate)
     case rows of
       [projectRow :. Only address] -> do
@@ -221,7 +221,7 @@ ensureWebhook cfg conn host token repoId projectRow address = do
   let ProjectRow { projectId = projectIdVal } = projectRow
   candidate <- randomToken 24
   rows <- query conn
-    "INSERT INTO webhooks (project_id, secret) VALUES (?, ?) ON CONFLICT (project_id) DO UPDATE SET secret = webhooks.secret RETURNING id, secret, webhook_id"
+    "INSERT INTO webhooks (project_id, secret) VALUES (?, ?) ON CONFLICT (provider_id,project_id) DO UPDATE SET secret = webhooks.secret RETURNING id, secret, webhook_id"
     (projectIdVal, candidate)
   let AppConfig { appWebhookHost = webhookHost } = cfg
   let url = "https://" <> webhookHost <> "/webhook/" <> address
@@ -243,7 +243,7 @@ setupProviderWebhook cfg sess repo = withQueueChanges cfg $ withDb cfg $ \conn -
     _ <- execute conn "UPDATE webhooks SET provider_url = NULL WHERE (provider_host, provider_url) = (?, ?) AND provider_repo_id <> ?"
       (host, repo.url, idText)
     query conn
-      "INSERT INTO webhooks (provider_host, provider_repo_id, provider_url, secret) VALUES (?, ?, ?, ?) ON CONFLICT (provider_host, provider_repo_id) DO UPDATE SET provider_url = EXCLUDED.provider_url RETURNING id, secret, webhook_id"
+      "INSERT INTO webhooks (provider_host, provider_repo_id, provider_url, secret) VALUES (?, ?, ?, ?) ON CONFLICT (provider_id,provider_host, provider_repo_id) DO UPDATE SET provider_url = EXCLUDED.provider_url RETURNING id, secret, webhook_id"
       (host, idText, repo.url, candidate)
   let url = "https://" <> cfg.appWebhookHost <> "/webhook/provider"
   ExceptT (saveWebhook cfg conn host token repoId url False (Just sess.sessionUser.userId) rows)

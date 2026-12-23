@@ -25,6 +25,8 @@
     "network"
     "network-uri"
     "postgresql-simple"
+    "postgresql-libpq"
+    "template-haskell"
     "process"
     "servant"
     "servant-server"
@@ -52,6 +54,8 @@ let
   raw = haskell.callCabal2nix "hostenv-provider-service" sourceRoot { };
   prefetch = pkgs.callPackage ./prefetch.nix { };
   service = (pkgs.haskell.lib.justStaticExecutables raw).overrideAttrs (old: {
+    # Compile the service serially so GHC links its modules in a consistent order.
+    configureFlags = (old.configureFlags or [ ]) ++ [ "--ghc-option=-j1" ];
     nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ pkgs.makeWrapper ];
     postFixup = (old.postFixup or "") + ''
       wrapProgram "$out/bin/hostenv-provider-service" --prefix PATH : ${prefetch}/bin --set-default HOSTENV_UI ${ui}

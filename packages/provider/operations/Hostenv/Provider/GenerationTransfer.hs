@@ -2,7 +2,7 @@
 -- | A provider profile is a set of numbered roots and a selection. Replaying
 -- publications would renumber the roots and could discard later reservations.
 module Hostenv.Provider.GenerationTransfer
-    ( Manifest, capture, releaseTemporary, paths, proposal, restore, verifySelection, select, checkSource, revisions, copy
+    ( Manifest, selection, capture, releaseTemporary, paths, proposal, restore, verifySelection, select, checkSource, revisions, copy
     ) where
 
 import Control.Monad (forM, forM_, unless, void, when)

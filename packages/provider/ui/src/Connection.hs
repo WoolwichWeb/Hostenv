@@ -72,7 +72,12 @@ ready acct = do
   m <- get
   let s = acct.session
       epoch = m.epoch
-      changed = maybe False (\old -> old.session.publisher /= s.publisher) m.account
+      -- A destination can accept the same session before its worker has
+      -- checked the publisher. Resume the existing subscription in that
+      -- interval so the request cursor and its displayed progress agree.
+      switched old = old.session.publisher /= s.publisher &&
+                     "unknown" `notElem` [old.session.publisher,s.publisher]
+      changed = maybe False switched m.account
       base = if changed then m{entry=m.entry{Cache.copy=Nothing,Cache.reviews=[]},screen=Nothing,preview=Nothing,choice="",generation="",
                                messages=[],notice="",changed=True} else m
       next = base{account=Just acct,status="",storageReady=False}

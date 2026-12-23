@@ -4,6 +4,7 @@ version: 0.1.0.0
 synopsis: Hostenv provider service (webhooks and administration API)
 license: LicenseRef-OtherLicense
 build-type: Simple
+extra-source-files: Hostenv/Provider/Database/*.sql
 
 executable hostenv-provider-service
   main-is: Main.hs
@@ -31,6 +32,7 @@ executable hostenv-provider-service
     Hostenv.Provider.Repo
     Hostenv.Provider.RepositoryCheck
     Hostenv.Provider.RepositoryAccess
+    Hostenv.Provider.Schema
     Hostenv.Provider.Server
     Hostenv.Provider.Service
     Hostenv.Provider.Fingerprint
@@ -68,6 +70,7 @@ executable hostenv-provider-service
     process,
     servant,
     servant-server,
+    template-haskell,
     temporary,
     text,
     time,

@@ -1,6 +1,6 @@
 {-# LANGUAGE OverloadedRecordDot, OverloadedStrings, ImportQualifiedPost #-}
 module Hostenv.Provider.HandoffRecords
-  ( capture, record, sealQueue, manifestFor, readMove, checkoutRoot, queuedRevisions ) where
+  ( capture, record, sealQueue, compareSnapshot, manifestFor, readMove, checkoutRoot, queuedRevisions ) where
 
 import Control.Monad (forM, forM_, unless)
 import Control.Monad.Trans.Class (lift)
@@ -68,49 +68,35 @@ capture cfg reviewed saved = do
   Core.checkMoveMigrations (Transfer.proposal m) migrations
   pure (m,hash)
 
-record :: Connection -> Text -> Text -> Text -> Text -> Maybe Text -> (Transfer.Manifest,Text) -> IO ()
-record conn handoff reviewed source destination request (m,hash) = do
-  _ <- execute conn "INSERT INTO provider_move (handoff_id,reviewed_commit,source_node,destination_node,request_id,generations,evidence) VALUES (?,?,?,?,?,?::jsonb,?)"
-    (handoff,reviewed,source,destination,request,TE.decodeUtf8 (BL.toStrict (A.encode m)),hash)
+record :: Connection -> Text -> Text -> Text -> Text -> Maybe Text -> Bool -> (Transfer.Manifest,Text) -> IO ()
+record conn handoff reviewed source destination request manual (m,hash) = do
+  _ <- execute conn "INSERT INTO provider_move (handoff_id,reviewed_commit,source_node,destination_node,request_id,manual,generations,evidence) VALUES (?,?,?,?,?,?,?::jsonb,?)"
+    (handoff,reviewed,source,destination,request,manual,TE.decodeUtf8 (BL.toStrict (A.encode m)),hash)
   pure ()
 
 -- Take this inventory after pausing intake and before exporting the snapshot.
 -- The delivery buffer and local ownership rows stay on the source. A received
 -- delivery cannot change these fields until the destination owns the queue.
-queueHash :: Connection -> Planning Text
-queueHash conn = do
-  rows <- lift $ query_ conn
-    "SELECT jsonb_build_array(\
-    \(SELECT jsonb_agg(jsonb_build_array(id,user_id,revision,task,success,result,prepared_generation,pending_ssh,covered) ORDER BY id) FROM provider_request),\
-    \(SELECT jsonb_agg(jsonb_build_array(request,sequence,message) ORDER BY sequence) FROM provider_request_output),\
-    \(SELECT jsonb_agg(jsonb_build_array(id,revision,event_id,delivery_generation,request_id,failure) ORDER BY id) FROM provider_attempt),\
-    \(SELECT jsonb_agg(jsonb_build_array(id,project_id,generation,waiting_for_host_key,pending_ssh) ORDER BY id) FROM webhook_events),\
-    \(SELECT jsonb_agg(jsonb_build_array(provider_url,provider_branch,delivery_generation,attempted_commit,pending_ssh)) FROM provider_branch_deployment),\
-    \(SELECT jsonb_agg(jsonb_build_array(event_id,generation,base_commit,proposed_commit,deploy_commit,targets,requested_generation)) FROM provider_publication))::text"
-  case rows of
-    [Only payload] -> pure (digest (TE.encodeUtf8 payload))
-    _ -> throwE "Could not inventory the provider requests and approvals. Check the provider database before copying it."
-
 sealQueue :: AppConfig -> Text -> Text -> Planning ()
 sealQueue cfg handoff revision = ExceptT $ withDb cfg $ \conn -> withTransaction conn $ runExceptT $ do
   records <- lift $ query_ conn "SELECT generation=0, targets::text FROM provider_publication"
   mapM_ (\(registration,raw) -> either throwE (const (pure ())) (D.decodeRequest registration (BL.fromStrict (TE.encodeUtf8 raw)))) records
-  hash <- queueHash conn
-  changed <- lift $ execute conn
-    "UPDATE provider_move m SET queue_hash=? FROM provider_handoff_source s WHERE m.handoff_id=s.handoff_id AND m.handoff_id=? AND m.reviewed_commit=? AND s.phase='preparing'"
-    (hash,handoff,revision)
-  unless (changed == 1) (throwE "Check the handoff ID and the reviewed commit before copying the paused queue.")
+  changed <- lift $ query conn "SELECT handoff.seal(?,?)" (handoff,revision)
+  unless (changed == [Only True]) (throwE "Check the handoff ID and the reviewed commit before copying the paused queue.")
+
+compareSnapshot :: Connection -> Text -> Planning ()
+compareSnapshot conn handoff = do
+  rows <- lift $ query conn "SELECT handoff.discrepancy(?)" (Only handoff)
+  case rows of
+    [Only Nothing] -> pure ()
+    [Only (Just problem)] -> throwE ("A copied record in " <> problem <>
+      ". Restore the complete snapshot before transferring responsibility.")
+    _ -> throwE "PostgreSQL could not compare the saved move. Check the database log before retrying."
 
 verifyQueue :: AppConfig -> Text -> Planning ()
 verifyQueue cfg handoff = ExceptT $ withDb cfg $ \conn -> runExceptT $ do
-  saved <- lift $ query conn "SELECT queue_hash FROM provider_move JOIN provider_handoff_destination USING (handoff_id) WHERE handoff_id=? AND restored AND NOT owned" (Only handoff)
-  case saved of
-    [] -> pure ()
-    [Only (Just expected)] -> do
-      actual <- queueHash conn
-      unless (actual == expected) $
-        throwE "A copied request, result, delivery or SSH approval differs from the paused queue. Restore the complete snapshot on the destination before taking over."
-    _ -> throwE "The move has no inventory of requests and SSH approvals. Copy the database again before transferring ownership."
+  waiting <- lift $ query conn "SELECT TRUE FROM provider_handoff_destination WHERE handoff_id=? AND restored AND NOT owned" (Only handoff)
+  unless (null (waiting :: [Only Bool])) (compareSnapshot conn handoff)
 
 manifestFor :: AppConfig -> Text -> Text -> Planning Transfer.Manifest
 manifestFor cfg handoff reviewed = fst <$> savedMove cfg handoff reviewed

@@ -43,7 +43,6 @@ import Hostenv.Provider.HostKeys qualified as Keys
 import Hostenv.Provider.Operation qualified as Core
 import Hostenv.Provider.ProjectUpdates (Planning,run)
 import Hostenv.Provider.Protocol.V1 qualified as V
-import Hostenv.Provider.Publication (recentProgress)
 import Hostenv.Provider.Publisher qualified as P
 import Hostenv.Provider.Queue qualified as Queue
 import Hostenv.Provider.Util
@@ -123,15 +122,15 @@ socket origin authenticate req respond
                     `finally` (readIORef jobs >>= mapM_ (cancel . snd))
         _ -> refuse
 
-snapshot :: Planning V.Snapshot -> V.Command -> Send -> Planning ()
+snapshot :: Planning (Text,V.Snapshot) -> V.Command -> Send -> Planning ()
 snapshot readView operation send = case operation of
   V.Status -> once Nothing False
   V.Subscribe cursor -> once cursor True
   _ -> throwE "Choose status or subscribe."
   where
     once previous first = do
-      view <- readView
-      let pos = Client.digest (BL.toStrict (A.encode view))
+      (change,view) <- readView
+      let pos = change <> Client.digest (BL.toStrict (A.encode view))
       if Just pos /= previous then lift (send (V.View pos view))
         else when first (lift (send (V.Current pos)))
       case operation of
@@ -152,22 +151,22 @@ stream first load cursor send = do
     threadDelay 300000
     stream False load (maximum (cursor:[n | V.Progress n _ <- replies])) send
 
-hostedView :: Queue.HistoryCache -> Int -> Bool -> AppConfig -> Keys.Monitor -> Either Text Text -> Planning V.Snapshot
+hostedView :: Queue.HistoryCache -> Int -> Bool -> AppConfig -> Keys.Monitor -> Either Text Text -> Planning (Text,V.Snapshot)
 hostedView history owner safe cfg monitor branch = do
   checkout <- T.strip <$> run (appWorkDir cfg) "git" ["rev-parse","HEAD"]
   publisher <- lift $ either (const (pure Nothing)) (Queue.publisherFor cfg) branch
   base <- P.snapshot (appWorkDir cfg) (fromMaybe "unknown" publisher <> "  " <> cfg.appWebhookHost <> "  " <> cfg.appRepository.branch) (either (const "") id branch) False
-  (projects,work) <- lift $ if safe then do
+  (projects,Queue.Report number reviews work events _) <- lift $ if safe then do
       review <- runExceptT (Access.summaryFor cfg owner (appWorkDir cfg))
       withDb cfg $ \conn -> withTransactionMode (TransactionMode RepeatableRead ReadOnly) conn $ do
         rows <- Records.projectsFor <$> loadProjects conn
-        summaries <- Queue.savedSummary history cfg conn
+        summaries <- Queue.reportOn history cfg True conn
         let inventory = either (const Nothing) (Just . Records.permissions) review
         pure (sort (savedProjects cfg.appGitlabHosts rows inventory),summaries)
-    else ([],) <$> ((<>) <$> Queue.summary cfg <*> recentProgress cfg)
+    else ([],) <$> Queue.report cfg
   known <- lift (readMVar monitor)
   now <- lift getCurrentTime
-  let stale (Keys.Server _ _ Keys.Connected checked) = maybe True ((>= 30) . diffUTCTime now) checked
+  let stale (Keys.Server _ _ Keys.Connected checked _ _) = maybe True ((>= 30) . diffUTCTime now) checked
       stale _ = False
   when (null known || any stale known) $ lift (void (Keys.projectAccess cfg monitor))
   observed <- lift (readMVar monitor)
@@ -184,10 +183,12 @@ hostedView history owner safe cfg monitor branch = do
     changes <- pendingWebhookUpdates cfg
     impact <- withDb cfg Records.approvalImpact
     pure (Just (Client.digest (BL.toStrict (A.encode (repository,queue,handoff,changes,impact)))))
-  pure base{V.administration = administration,V.checkoutRevision = Just checkout,
+  let inventory = [(name,items) | (path,name) <- reviews, Just items <- [lookup path base.inventories]]
+  pure (T.pack (show number) <> "-", base{V.administration = administration,V.checkoutRevision = Just checkout,
+            V.prepared = map fst inventory, V.inventories = inventory,
             V.servers = if null observed then base.servers else map label observed,
             V.projects = projects <> base.projects,
-            V.deployments = either (\why -> [if safe then "Branch check failed. Check the provider on Projects." else why]) (const []) branch <> work}
+            V.deployments = either (\why -> [if safe then "Branch check failed. Check the provider on Projects." else why]) (const []) branch <> work <> events})
 
 branchTip :: AppConfig -> Planning Text
 branchTip cfg = do
@@ -217,10 +218,11 @@ newHostedFeed cfg monitor = do
     case Map.lookup owner known of
       Just existing -> pure (known,existing)
       Nothing -> do
-        entry <- (,) <$> Subscription.new <*> observeProvider owner True cfg monitor
+        load <- observeProvider owner True cfg monitor
+        entry <- (,) <$> Subscription.new <*> pure (snd <$> load)
         pure (Map.insert owner entry known,entry)
 
-observeProvider :: Int -> Bool -> AppConfig -> Keys.Monitor -> IO (Planning V.Snapshot)
+observeProvider :: Int -> Bool -> AppConfig -> Keys.Monitor -> IO (Planning (Text,V.Snapshot))
 observeProvider owner safe cfg monitor = do
   history <- Queue.newHistory
   cached <- newIORef Nothing
@@ -437,7 +439,7 @@ local = bracket open Net.close $ \sock -> do
               lift (send V.Accepted >> stream False (follow request.identifier) 0 send)
             V.Follow key n -> lift (stream True (follow key) n send)
             V.Watch pos -> Subscription.watch feed localView pos send
-            other -> snapshot localView other send
+            other -> snapshot (((,) "") <$> localView) other send
       auth (V.Browser secret) | secret == token = pure (Just (readIORef live,handle))
       auth _ = pure Nothing
       route req respond = case pathInfo req of

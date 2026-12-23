@@ -502,8 +502,9 @@ pkgs.testers.runNixOSTest {
     controller.wait_until_succeeds("curl --fail --silent --unix-socket /run/hostenv-provider.sock http://localhost/ui/login")
     controller.succeed("""
       set -eu
+      export PGOPTIONS=-chostenv.credential_key=${builtins.hashString "sha256" "hostenv.gitlab.credentials/fixture"}
       psql hostenv_provider -v ON_ERROR_STOP=1 \
-        -c "INSERT INTO users (gitlab_user_id, username, name, role) VALUES (1, 'admin', 'Admin', 'admin'), (2, 'viewer', 'Viewer', 'user')" \
+        -c "INSERT INTO users (gitlab_host,gitlab_user_id, username, name, role) VALUES ('gitlab.test',1, 'admin', 'Admin', 'admin'), ('gitlab.test',2, 'viewer', 'Viewer', 'user')" \
         -c "INSERT INTO provider_git_account (provider_url, user_id) SELECT 'https://gitlab.test/example/provider.git', id FROM users WHERE username = 'admin'" \
         -c "INSERT INTO gitlab_tokens (user_id, git_host, token, scopes) SELECT id, 'gitlab.test', 'fixture-provider-token', 'api read_repository' FROM users WHERE username = 'admin'" \
         -c "INSERT INTO sessions (id, user_id, csrf_token, expires_at) SELECT username, id, 'fixture-csrf', now() + interval '1 day' FROM users"

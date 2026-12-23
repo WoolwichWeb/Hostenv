@@ -41,6 +41,8 @@ data ProgressEvent
     | SelectionNotMade
     | ApplicationVerified Target
     | ProfileInspected Target (Maybe FilePath)
+    | InspectionFailed Target Bool
+    | DnsCompleted Target
     | ActivationStarted Target
     | Activated Target
     | VerificationFinished Target CheckResult
@@ -147,6 +149,8 @@ describeEvent event = case event of
     SelectionNotMade -> "The interrupted deployment did not select its generation"
     ApplicationVerified t -> "Verified " <> name t <> ". The server deployment is still pending."
     ProfileInspected t _ -> "Inspected " <> name t
+    InspectionFailed t unreachable -> name t <> if unreachable then "  Server unreachable" else "  Profile inspection failed"
+    DnsCompleted t -> "Checked DNS for " <> name t
     ActivationStarted t -> "Activating " <> name t
     Activated t -> "Activated " <> name t
     VerificationFinished t checks -> name t <> "  " <> case checks of

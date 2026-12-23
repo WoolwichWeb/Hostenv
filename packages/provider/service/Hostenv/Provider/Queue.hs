@@ -1,5 +1,5 @@
 {-# LANGUAGE OverloadedRecordDot, OverloadedStrings, ImportQualifiedPost #-}
-module Hostenv.Provider.Queue (enqueue, follow, processQueue, eligibleProjects, workerReady, publisherFor, summary, savedSummary, newHistory, HistoryCache) where
+module Hostenv.Provider.Queue (enqueue, follow, processQueue, eligibleProjects, workerReady, publisherFor, report, reportOn, Report(..), newHistory, HistoryCache) where
 
 import Control.Concurrent.MVar
 import Control.Concurrent (threadDelay)
@@ -16,7 +16,10 @@ import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Time (UTCTime)
 import Database.PostgreSQL.Simple
-import Hostenv.Provider.Config (AppConfig(..),ProviderRepository(..))
+import Database.PostgreSQL.Simple.Transaction (TransactionMode(..), IsolationLevel(RepeatableRead), ReadWriteMode(ReadOnly), withTransactionMode)
+import Hostenv.Provider.Config (AppConfig(..),ProviderRepository(..),appWorkDir)
+import Hostenv.Provider.Generation qualified as Gen
+import System.FilePath ((</>),takeFileName)
 import Hostenv.Provider.DB
 import Hostenv.Provider.Progress qualified as E
 import Hostenv.Provider.Handoff (MoveStatus(..),handoffStatus)
@@ -31,19 +34,44 @@ enqueue :: AppConfig -> Int -> Text -> Text -> V.Task -> IO (Either Text ())
 enqueue cfg owner key revision task = do
   let repo = cfg.appRepository
       payload = TE.decodeUtf8 (BL.toStrict (A.encode task))
-      fields = (key,owner,repo.url,repo.branch,revision,payload)
+      root = appWorkDir cfg </> Gen.localRoot
+  -- Resolve the selected link outside the intake transaction. The worker
+  -- checks the pin again under the checkout lock before using it.
+  selected <- case task of
+    V.Deploy (Just _) _ -> runExceptT (Gen.current root)
+    _ -> pure (Right Nothing)
   result <- withQueueSettings cfg $ \conn -> do
-    void $ execute conn "INSERT INTO provider_request (id,user_id,provider_url,provider_branch,revision,task) VALUES (?,?,?,?,?,?::jsonb) ON CONFLICT (id) DO NOTHING" fields
-    identical <- query conn "SELECT TRUE FROM provider_request WHERE (id,user_id,provider_url,provider_branch,revision,task) = (?,?,?,?,?,?::jsonb)" fields
-    let matches = identical == [Only True]
-    when matches (wakeWorker conn)
-    pure matches
-  pure $ result >>= \ok -> unless ok (Left "This request identifier is already in use. Check status before submitting a different request.")
+    existing <- query conn "SELECT TRUE FROM deployment.client_requests WHERE provider_id=repository.provider() AND public_request_id=?" (Only key)
+    store <- case task of
+      V.Deploy (Just name) _ | existing /= [Only True] -> do
+        prepared <- query conn "SELECT store_path,starting_revision_id=(SELECT id FROM repository.revisions WHERE commit_hash=? AND id=starting_revision_id) IS TRUE FROM deployment.open_preparations WHERE provider_id=repository.provider() AND public_name=?" (revision,name)
+        published <- case selected of
+          Right (Just path) | null prepared && name /= T.pack (takeFileName path) -> query conn
+            "SELECT TRUE FROM deployment.published_preparations p JOIN repository.revisions r ON r.id=p.confirmed_revision_id WHERE p.provider_id=repository.provider() AND p.public_name=? AND p.store_path=? AND r.commit_hash=?"
+            (name,path,revision)
+          _ -> pure []
+        pure $ case prepared of
+          [(pin,True)] -> Right (Just pin)
+          [(_,False)] -> Left "This generation has expired. Compare the provider branch, selected generation and reservations with the saved review. Run deploy --prepare-only again."
+          _ -> case selected of
+            Right (Just path) | name == T.pack (takeFileName path) -> Right (Just path)
+            Right (Just path) | published == [Only True] -> Right (Just path)
+            Left err -> Left err
+            _ -> Left ("Generation " <> name <> " is neither selected nor prepared at this revision. Check status and prepare the generation again.")
+      _ -> pure (Right Nothing)
+    case store of
+      Left err -> pure (Left err)
+      Right pin -> do
+        accepted <- query conn "SELECT deployment.submit(?,?,?,?,?,?::jsonb,?)"
+          (key,owner,repo.url,repo.branch,revision,payload,pin)
+        if accepted == [Only True] then wakeWorker conn >> pure (Right ())
+        else pure (Left "This request identifier is already in use. Check status before submitting a different request.")
+  pure (result >>= id)
 
 -- Read the terminal state first. All output is committed before the result.
 follow :: AppConfig -> Int -> Text -> Int -> IO [V.Reply]
 follow cfg owner key cursor = withDb cfg $ \conn -> do
-  r <- query conn "SELECT success,result,prepared_generation FROM provider_request WHERE id=? AND user_id=? AND provider_url=? AND provider_branch=?"
+  r <- query conn "SELECT success,result,prepared_generation FROM provider_request r WHERE EXISTS (SELECT FROM users WHERE users.id=r.user_id AND role='admin') AND id=? AND user_id=? AND provider_url=? AND provider_branch=?"
     (key,owner,cfg.appRepository.url,cfg.appRepository.branch)
   case r of
     [(success,result,prepared)] -> do
@@ -64,13 +92,30 @@ type HistoryCache = MVar Observations
 newHistory :: IO HistoryCache
 newHistory = newMVar (Observations 0 E.emptyHistory Map.empty)
 
-summary :: AppConfig -> IO [Text]
-summary cfg = do
-  cache <- newHistory
-  withDb cfg (deploymentSummary cache cfg False)
+data Report = Report
+  { changeNumber :: Int64
+  , reviews :: [(Text,Text)]
+  , requests :: [Text]
+  , progress :: [Text]
+  , pauses :: [(Text,Text)]
+  }
 
-savedSummary :: HistoryCache -> AppConfig -> Connection -> IO [Text]
-savedSummary cache cfg = deploymentSummary cache cfg True
+-- Never hold this snapshot across a network request. Both views take their
+-- cursor, queue and results from the same committed version of the history.
+report :: AppConfig -> IO Report
+report cfg = do
+  cache <- newHistory
+  withDb cfg $ \conn -> withTransactionMode (TransactionMode RepeatableRead ReadOnly) conn $
+    reportOn cache cfg False conn
+
+reportOn :: HistoryCache -> AppConfig -> Bool -> Connection -> IO Report
+reportOn cache cfg savedOnly conn = do
+  [Only number] <- query_ conn "SELECT coalesce((SELECT last_number FROM deployment.change_counters WHERE provider_id=repository.provider()),0)"
+  saved <- query_ conn "SELECT regexp_replace(store_path,'^.*/',''), public_name FROM deployment.open_preparations WHERE provider_id=repository.provider() ORDER BY public_name"
+  held <- if savedOnly then pure [] else query_ conn "SELECT id,pause FROM provider_request WHERE pause IS NOT NULL ORDER BY id"
+  work <- deploymentSummary cache cfg savedOnly conn
+  events <- if savedOnly then pure [] else recentProgress cfg conn
+  pure (Report number saved work events held)
 
 observe :: Observations -> (Int64,UTCTime,Text) -> Either String Observations
 observe (Observations _ history dates) (pos,at,raw) = do
@@ -151,7 +196,23 @@ describeRequests cfg savedOnly conn = do
     \FROM webhook_events e JOIN projects p ON p.id=e.project_id \
     \LEFT JOIN provider_project_deployment d ON d.event_id=e.id AND d.generation=e.generation ORDER BY 1"
     else query_ conn "SELECT status FROM provider_branch_deployment WHERE status <> '' UNION ALL SELECT status FROM provider_project_deployment WHERE status <> ''"
-  let target V.Fleet = "all servers"
+  profiles <- query conn
+    "SELECT server_name,profile_name,configured_generation,confirmed_generation, \
+    \CASE WHEN ? THEN CASE failure_type WHEN 'Dns' THEN 'DNS update failed' WHEN 'Verification' THEN 'Verification failed' \
+    \  ELSE CASE WHEN failure IS NOT NULL THEN 'Check Deployments' END END ELSE failure END, \
+    \server_outcome,profile_outcome,installed_path \
+    \FROM deployment.server_status WHERE provider_id=repository.provider() ORDER BY server_name,profile_name" (Only savedOnly)
+  waiting <- if savedOnly then pure [] else query_ conn
+    "SELECT e.explanation FROM deployment.hold_explanations e JOIN deployment.holds h ON (h.provider_id,h.id)=(e.provider_id,e.hold_id) JOIN deployment.pending_operations o ON (o.provider_id,o.id)=(h.provider_id,h.operation_id) WHERE h.provider_id=repository.provider() AND h.released_at IS NULL AND h.reason='review' ORDER BY o.accepted_number"
+  let status (server,profile,configured,confirmed,failure,observed,installed,path) =
+        T.intercalate "  " ([server <> "." <> profile, "Configured " <> configured,
+          maybe "Unconfirmed" ("Last confirmed " <>) confirmed, case (observed :: Maybe Text,installed :: Text) of
+            (Nothing,_) -> "Awaiting inspection"
+            (Just "unreachable",_) -> "Server unreachable. Installed profile unknown."
+            (Just "reachable","missing") -> "Server reachable. Profile missing."
+            (Just "reachable","installed") -> maybe "Installed profile unknown." ("Installed " <>) path
+            _ -> "Inspection failed. Installed profile unknown."] <> maybe [] (pure . ("Failed. " <>)) failure)
+      target V.Fleet = "all servers"
       target (V.Server node) = node
       target (V.Environment profile expected) = profile <> maybe "" (" on " <>) expected
       describe V.Prepare = "Prepare generation"
@@ -178,7 +239,7 @@ describeRequests cfg savedOnly conn = do
         _ -> "Check the saved deployment events."
   pure (moving <> ["Last successful branch check  " <> stamp <> "  " <> revision | (revision,stamp) <- checked] <>
         (if savedOnly then ["Deployment worker needs attention" | not (null worker)] else [s | Only s <- worker]) <>
-        [s | Only s <- automatic] <>
+        [s | Only s <- automatic <> waiting] <> map status profiles <>
         [key <> " is waiting for SSH host key approval on Servers." | Only key <- approvals] <>
         [T.unwords [k,T.take 12 rev,operation task,outcome covered events,msg] | (k,rev,task,covered,msg,events) <- pending])
 
@@ -212,7 +273,7 @@ eligibleProjects :: Query
 eligibleProjects =
   " FROM webhook_events AS event JOIN projects AS project ON project.id = event.project_id LEFT JOIN provider_publication AS publication ON publication.event_id = event.id \
   \WHERE (NOT event.waiting_for_host_key OR (publication.deploy_commit IS NULL AND publication.generation > 0 AND event.generation > publication.generation)) \
-  \AND event.move_review_generation IS DISTINCT FROM event.generation \
+  \AND NOT event.waiting_for_cleanup AND NOT event.waiting_for_access AND event.move_review_generation IS DISTINCT FROM event.generation \
   \AND event.available_at <= now() AND (publication.event_id IS NOT NULL OR NOT EXISTS (SELECT FROM provider_publication)) \
   \ORDER BY event.available_at, event.id LIMIT 1"
 
@@ -221,21 +282,14 @@ eligibleProjects =
 processQueue :: AppConfig -> (Maybe (Int64, CheckedBranch) -> IO Bool) -> IO Bool
 processQueue cfg automatic = do
   (pending,project) <- withDb cfg $ \conn -> do
-    -- An update may already have reached Git. Leave its push intent in
-    -- place for webhook reconciliation and never replay it as a new update.
-    void $ execute_ conn "UPDATE provider_request SET success=false,result= \
-      \'The worker stopped during publication. Check whether ' || proposed_commit || ' reached ' || provider_branch || ' before retrying the update.' \
-      \WHERE success IS NULL AND proposed_commit IS NOT NULL"
-    let interrupted = E.Failure E.Recording "The worker stopped during this attempt. Check the subsequent attempts for the result."
-    void $ execute conn "UPDATE provider_attempt a SET finished_at=now(),failure=?::jsonb FROM provider_request r \
-      \WHERE a.request_id=r.id AND r.success IS NULL AND r.started IS NOT NULL AND a.finished_at IS NULL"
-      (Only (TE.decodeUtf8 (BL.toStrict (A.encode interrupted))))
+    void (query_ conn "SELECT deployment.recover_claims()" :: IO [Only Int])
     -- Liveness is independent of the last publisher check.
     void $ execute_ conn "INSERT INTO provider_worker (singleton) VALUES (true) ON CONFLICT (singleton) DO UPDATE SET heartbeat=now() WHERE provider_worker.heartbeat < now()-interval '10 seconds'"
     pending <- query_ conn
-      "SELECT EXISTS(SELECT FROM provider_request WHERE success IS NULL), \
+      "SELECT EXISTS(SELECT FROM deployment.pending_operations o JOIN deployment.client_requests c ON (c.provider_id,c.operation_id)=(o.provider_id,o.id) \
+      \WHERE o.provider_id=repository.provider() AND NOT EXISTS(SELECT FROM deployment.blocked_operations b WHERE (b.provider_id,b.operation_id)=(o.provider_id,o.id) AND reason<>'publisher')), \
       \(SELECT delivery_generation FROM provider_branch_deployment WHERE retry_at <= now()),clock_timestamp(),check_requested \
-      \FROM provider_worker WHERE recheck_at IS NULL OR recheck_at<=now()"
+      \FROM provider_worker WHERE (recheck_at IS NULL OR recheck_at<=now()) AND EXISTS (SELECT FROM local.authority WHERE provider_id=repository.provider() AND mode='active')"
     project <- query_ conn ("SELECT event.id,event.generation" <> eligibleProjects)
     pure (pending,project)
   case pending of
@@ -267,37 +321,38 @@ processQueue cfg automatic = do
           pure False
         Right (branch@(CheckedBranch rev _),Publisher.Hosted) -> do
           recordCheck rev (Just "service") ""
-          rows <- withDb cfg $ \conn -> query_ conn
-            "SELECT r.id,r.provider_url,r.provider_branch,r.revision,r.task::text,u.role='admin',r.started IS NOT NULL, \
-            \EXISTS (SELECT FROM provider_move m JOIN provider_handoff_destination d USING (handoff_id) WHERE m.request_id=r.id AND d.retired AND d.reviewed_commit=r.revision) \
-            \FROM provider_request r JOIN users u ON u.id=r.user_id WHERE r.success IS NULL ORDER BY r.started NULLS LAST,r.submitted LIMIT 1"
+          rows <- withDb cfg $ \conn -> withTransaction conn $ query_ conn
+            "SELECT r.id,r.provider_url,r.provider_branch,r.revision,r.task::text,u.role='admin',claimed.resuming, \
+            \EXISTS (SELECT FROM provider_move m JOIN provider_handoff_destination d USING (handoff_id) WHERE m.request_id=r.id AND d.retired AND d.reviewed_commit=r.revision),deployment.transferred_pin(r.operation_id),r.proposed_commit \
+            \FROM deployment.claim_client() claimed JOIN provider_request r ON r.operation_id=claimed.operation_id JOIN users u ON u.id=r.user_id"
           case rows of
             [] -> automatic (fmap (\generation -> (generation,branch)) fleet)
-            [(key,url,branch,requested,task,admin,resuming,transferred)] -> do
+            [(key,url,branch,requested,task,admin,resuming,initiating,pin,proposal)] -> do
               let finish ok message = withDb cfg $ \conn -> void (execute conn
                     "UPDATE provider_request SET success=?,result=? WHERE id=?" (ok :: Bool,message :: Text,key :: Text))
                   send line = withDb cfg $ \conn -> void (execute conn
                     "INSERT INTO provider_request_output (request,message) VALUES (?,?)" (key,line :: Text))
               if not admin || (url,branch) /= (cfg.appRepository.url,cfg.appRepository.branch)
                 then finish False "The account or provider settings changed. Review permissions and the configured branch."
-                else if requested /= rev && not transferred
+                else if requested /= rev && not initiating && not (isJust pin || isJust proposal)
                   then finish False ("Requested " <> requested <> " but the provider branch is at " <> rev <> ". Review git log before resubmitting.")
                   else case A.eitherDecodeStrict' (TE.encodeUtf8 task) of
                     Left err -> finish False ("Review the stored version 1 request. " <> T.pack err)
                     Right op -> do
-                      withDb cfg $ \conn -> void (execute conn "UPDATE provider_request SET started=COALESCE(started,now()) WHERE id=?" (Only key))
                       when resuming (send "The worker restarted. Checking the accepted request and recorded progress before continuing.")
-                      result <- trySynchronous (runExceptT (runInteractive cfg key requested op send))
+                      result <- trySynchronous (runExceptT (runInteractive cfg key requested (if requested == rev then Nothing else pin) proposal op send))
                       case result of
                         Left err -> finish False (serviceFailure err)
                         Right (Left (WebhookHandoffStarted _)) -> pure ()
+                        Right (Left (WebhookWaitingForHostKeys keys)) -> withDb cfg $ \conn -> withTransaction conn $ do
+                          void (execute conn "UPDATE provider_request SET pending_ssh=?::jsonb WHERE id=?" (keys,key))
+                          void (execute conn "INSERT INTO provider_request_output(request,message) VALUES (?, 'Waiting for SSH host key approval. Compare the fingerprints on Servers.')" (Only key))
+                          void (query conn "SELECT deployment.stop_attempt(repository.provider(),attempt_id,'paused') IS NULL FROM provider_attempt WHERE request_id=? AND finished_at IS NULL" (Only key) :: IO [Only Bool])
                         Right (Left (WebhookPaused reason details)) -> withDb cfg $ \conn -> void (execute conn
                           "UPDATE provider_request SET success=false,result=?,pause=? WHERE id=?" (reason <> ". " <> details,reason,key))
                         Right (Left why) -> finish False (webhookErrorText why)
                         Right (Right Nothing) -> finish True "Completed."
-                        Right (Right (Just name)) -> withDb cfg $ \conn -> void (execute conn
-                          "UPDATE provider_request SET success=true,result=?,prepared_generation=? WHERE id=?"
-                          ("Prepared generation " <> name,name,key))
+                        Right (Right (Just name)) -> finish True ("Prepared generation " <> name)
               pure True
             _ -> pure False
     _ -> pure False

@@ -59,13 +59,14 @@ import Data.Char (isAsciiLower, isAsciiUpper, isDigit)
 import Data.List (nub, sort)
 import Data.List.NonEmpty (NonEmpty)
 import qualified Data.List.NonEmpty as NE
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Time (UTCTime, getCurrentTime)
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.Text.IO as TIO
+import Database.PostgreSQL.Simple.Types (PGArray(..))
 import Database.PostgreSQL.Simple (In(..), Only(..), execute, executeMany, query, query_, withTransaction)
 import System.Directory (createDirectoryIfMissing, createFileLink, doesFileExist, getHomeDirectory, getSymbolicLinkTarget, pathIsSymbolicLink, renameDirectory)
 import System.Environment (lookupEnv)
@@ -113,6 +114,8 @@ data Server = Server
   , address :: Text
   , trust :: NodeTrust
   , lastSuccess :: Maybe UTCTime
+  , endpoint :: Maybe (Text,Text)
+  , holds :: [Text]
   }
 
 data Waiting = Waiting
@@ -130,14 +133,14 @@ data Access = Access
 allConnected :: Access -> Bool
 allConnected access = not (null access.servers) && all connected access.servers
   where
-    connected (Server _ _ Connected _) = True
+    connected (Server _ _ Connected _ _ _) = True
     connected _ = False
 
 deploymentReady :: Access -> Waiting -> Bool
 deploymentReady access job = access.queueOpen && not (null job.required) &&
   all (\target -> any (connected target) access.servers) job.required
   where
-    connected target (Server conn _ Connected _) = target == conn
+    connected target (Server conn _ Connected _ _ _) = target == conn
     connected _ _ = False
 
 readConnections :: Maybe D.Targets -> AppConfig -> IO (Either Text [Connection])
@@ -260,8 +263,8 @@ projectAccess cfg monitor = refreshAccess cfg monitor SignInOnly (const True)
 cachedAccess cfg monitor = refreshAccess cfg monitor SignInOnly (const False)
 observedAccess cfg monitor = refreshAccess cfg monitor OfferKeys needsKeys
   where
-    needsKeys (Server _ _ (NeedsReview _) _) = True
-    needsKeys (Server _ _ ReviewKey{} _) = True
+    needsKeys (Server _ _ (NeedsReview _) _ _ _) = True
+    needsKeys (Server _ _ ReviewKey{} _ _ _) = True
     needsKeys _ = False
 
 refreshAccess :: AppConfig -> Monitor -> Inspection -> (Server -> Bool) -> IO (Either Text Access)
@@ -273,6 +276,7 @@ refreshAccess cfg monitor inspection recheck = modifyMVar monitor $ \previous ->
       let cached = [s | s <- previous, s.connection `elem` nodes, not (recheck s)]
       fresh <- mapConcurrently (checkConnection cfg inspection) [conn | conn <- nodes, conn `notElem` map (.connection) cached]
       checked <- recordChecks cfg fresh
+      forM_ checked $ \server -> void (saveComparison cfg jobs server Nothing)
       let updated = [s | conn <- nodes, s <- cached <> checked, s.connection == conn]
       open <- queueIsOpen cfg
       pure (updated, Right (Access updated jobs open))
@@ -288,7 +292,8 @@ connectionId conn = "server-" <> digest (connectionFields conn)
 
 reviewId :: [Waiting] -> Server -> HostKey -> Text
 reviewId jobs server key = case server.trust of
-  ReviewKey host old _ -> digest (serverId server, server.address, host, sort (map (.fingerprint) old), key.algorithm, key.fingerprint, scope)
+  ReviewKey host old offered -> digest (serverId server, server.endpoint, host, sort (map (.fingerprint) old),
+    sort (map (.fingerprint) (NE.toList offered)), key.algorithm, key.fingerprint, scope, server.holds)
   _ -> ""
   where
     scope = [(job.event, job.description, map connectionFields job.required)
@@ -316,13 +321,35 @@ checkConnection cfg inspection conn = do
               pure $ either ConnectionProblem (\(host, old, offered) -> ReviewKey host old offered) keys
       | "Permission denied" `T.isInfixOf` err.errStderr -> pure (Refused (commandErrorText err))
       | otherwise -> pure (ConnectionProblem (commandErrorText err))
-  pure (Server conn address status Nothing)
+  let endpoint = (\(host,port,_) -> (host,port)) <$> direct
+  holds <- case status of
+    ReviewKey{} -> withDb cfg $ \db -> do
+      [Only (PGArray ids)] <- query db "SELECT deployment.ssh_scope(?::jsonb)::text[]" (Only (jsonText (connectionFields conn)))
+      pure ids
+    _ -> pure []
+  pure (Server conn address status Nothing endpoint holds)
+
+jsonText :: A.ToJSON a => a -> Text
+jsonText = TE.decodeUtf8 . BL.toStrict . A.encode
+
+-- The signed form names the complete set of offers and the jobs
+-- waiting for this connection. The database checks those jobs again.
+saveComparison :: AppConfig -> [Waiting] -> Server -> Maybe (Text,HostKey) -> IO Bool
+saveComparison cfg jobs server decision = case (server.endpoint,server.trust) of
+  (Just (host,port),ReviewKey _ _ keys) | not (null server.holds) || isJust decision ->
+    withDb cfg $ \db -> do
+      let offers = [(key.algorithm,key.fingerprint,key.encoded,reviewId jobs server key) | key <- NE.toList keys]
+      rows <- query db "SELECT deployment.compare_keys(?::jsonb,?::uuid[],?,?::integer,?::jsonb,?,?)"
+        (jsonText (connectionFields server.connection),PGArray server.holds,host,port,jsonText offers,
+          fst <$> decision,reviewId jobs server . snd <$> decision)
+      pure (rows == [Only True])
+  _ -> pure False
 
 recordChecks :: AppConfig -> [Server] -> IO [Server]
 recordChecks _ [] = pure []
 recordChecks cfg servers = withDb cfg $ \db -> do
   now <- getCurrentTime
-  let destinationId (Server conn address _ _) = digest (connectionFields conn, address)
+  let destinationId (Server conn address _ _ _ _) = digest (connectionFields conn, address)
       successes = [(destinationId s, now) | s <- servers, Connected <- [s.trust]]
   unless (null successes) $ void $ executeMany db
     "INSERT INTO provider_ssh_success VALUES (?, ?) ON CONFLICT (connection) DO UPDATE SET checked_at = EXCLUDED.checked_at"
@@ -561,6 +588,8 @@ trustHostKey cfg secret session server token fingerprint comparison = runExceptT
       (latest, waiting) <- ExceptT (reviewConnections cfg)
       current <- lift (readKnownHosts path)
       unless (s.connection `elem` latest && current == before && reviewId waiting s key == reviewId jobs s key) (throwE stale)
+      recorded <- lift (saveComparison cfg jobs s (Just (session,key)))
+      unless recorded (throwE stale)
       let conn = s.connection
       let oldEntry entry = case T.words entry of
             [host, kind, raw] -> host == address && any (\k -> k.algorithm == kind && k.encoded == raw) old
@@ -591,9 +620,9 @@ resumeSshDeployments cfg monitor approved = runExceptT $ do
       _ -> pure ()
     results <- forM ready $ \job -> do
       changed <- case job.event of
-        Nothing -> execute conn "UPDATE provider_branch_deployment SET retry_at = now(), pending_ssh = NULL, status = 'Fleet deployment queued', details = '' WHERE (provider_url, provider_branch) = (?, ?) AND pending_ssh IS NOT NULL"
+        Nothing -> execute conn "UPDATE provider_branch_deployment SET retry_at = now(), ssh_hold_id=NULL, status = 'Fleet deployment queued', details = '' WHERE (provider_url, provider_branch) = (?, ?) AND pending_ssh IS NOT NULL"
           (repo.url, repo.branch)
-        Just eventId -> execute conn "UPDATE webhook_events SET available_at = now(), waiting_for_host_key = false, pending_ssh = NULL WHERE id = ? AND waiting_for_host_key"
+        Just eventId -> execute conn "UPDATE webhook_events SET available_at = now(), waiting_for_host_key = false, ssh_hold_id=NULL WHERE id = ? AND waiting_for_host_key"
           (Only eventId)
       pure [job.description | changed == 1]
     pure (concat results)

@@ -2,13 +2,15 @@
 # The service and its worker share only this test's temporary directory.
 
 service=$1
-scratch=$(mktemp -d /tmp/hostenv-webhook.XXXXXX)
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/hostenv-webhook.XXXXXX")
 checkout=$scratch/checkout
 mkdir -p "$scratch/bin" "$scratch/repository" "$scratch/home"
 export HOME="$scratch/home"
 unset SSH_AUTH_SOCK
 export WEBHOOK_TEST_DIR="$scratch"
 export WEBHOOK_TEST_SERVICE="$service"
+# Direct database assertions use the same synthetic credential key as the fixture service.
+export PGOPTIONS="-c hostenv.credential_key=$(printf %s hostenv.gitlab.credentials/fixture | sha256sum | cut -d' ' -f1)"
 export XDG_STATE_HOME="$scratch/local-state"
 mkdir "$scratch/nix-system"
 echo 'access-tokens = gitlab.example.test/fixture/site=OAuth2:SYSTEM gitlab.example.test=OAuth2:GLOBAL' > "$scratch/nix-system/nix.conf"
@@ -85,6 +87,12 @@ if [[ $1 == --extra-experimental-features ]]; then
       chmod a-w "$inputs"
       echo "$inputs" ;;
     'store add-path '*)
+      if [[ -f $d/same-output ]]; then
+        store=$(cat "$d/same-output")
+        diff -r "${!#}" "$store" >&2 || exit 1
+        echo "$store"
+        exit 0
+      fi
       store=$(mktemp -d "$d/XXXXXXXX-hostenv-provider")
       cp -R "${!#}/." "$store/"
       echo "$store" ;;
@@ -720,6 +728,10 @@ if [[ $* == 'ls-remote -- https://'*'/fixture/'*'.git HEAD' ]]; then
   fi
   echo 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa HEAD'
   exit
+fi
+if [[ -e $d/fail-branch-lookup && "$*" == *'fetch --no-tags -- origin refs/heads/main' ]]; then
+  echo 'Fixture cannot fetch the provider branch.' >&2
+  exit 128
 fi
 if [[ -e $d/lose-push-reply && " $* " == *" push "* ]]; then
   "$real_git" "$@" || exit $?

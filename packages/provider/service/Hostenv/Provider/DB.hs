@@ -23,7 +23,7 @@ module Hostenv.Provider.DB
   , queuePausedMessage
   , wakeWorker
   , enqueueProviderPush
-  , enqueueProjectPush
+  , receiveDelivery
   , finishProjectDelivery
   , isOwnProviderPush
   , loadProjects
@@ -52,6 +52,11 @@ import qualified Network.Wai as Wai
 import Web.Cookie (SetCookie (..), defaultSetCookie, parseCookies, renderSetCookie, sameSiteLax)
 
 import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..))
+import qualified Hostenv.Provider.Schema as Schema
+import qualified Hostenv.Provider.Client as Client
+import Hostenv.Provider.Service (GitlabSecrets(..))
+import Database.PostgreSQL.Simple.Internal (withConnection)
+import qualified Database.PostgreSQL.LibPQ as PQ
 import Hostenv.Provider.Util (randomToken)
 
 providerGitConnection :: Connection -> ProviderRepository -> IO (Maybe Int)
@@ -144,11 +149,20 @@ withDb cfg action =
   let AppConfig { appDbConnString = dbConn } = cfg
    in case dbConn of
     Nothing -> error "Provider database is not configured."
-    Just connStr -> bracket (connectPostgreSQL connStr) close action
+    Just connStr -> bracket (connectPostgreSQL connStr) close $ \conn -> do
+      -- Bind the secret separately so the SQL text never contains the key.
+      forM_ cfg.appGitlabSecrets $ \secrets -> do
+        let key = TE.encodeUtf8 (Client.digest (TE.encodeUtf8 ("hostenv.gitlab.credentials/" <> secrets.gitlabClientSecret)))
+        configured <- withConnection conn $ \raw ->
+          PQ.execParams raw "SELECT set_config('hostenv.credential_key',$1,false)" [Just (PQ.Oid 25,key,PQ.Text)] PQ.Text
+        ok <- traverse PQ.resultStatus configured
+        when (ok /= Just PQ.TuplesOk) (fail "PostgreSQL could not open the protected GitLab credentials.")
+      action conn
 
 ensureSchema :: AppConfig -> IO ()
 ensureSchema cfg = prepareSchema cfg $ \conn ->
-  void (execute_ conn "INSERT INTO provider_queue_state (state) VALUES ('open') ON CONFLICT (singleton) DO NOTHING")
+  void (query conn "SELECT local.initialise(?,?,?,?)"
+    (cfg.appRepository.url,cfg.appRepository.branch,cfg.appRepository.identityHost,cfg.appServiceProfile) :: IO [Only Bool])
 
 -- Provision before the destination web and worker units start. A normal
 -- startup can then migrate the schema without granting queue access.
@@ -174,156 +188,13 @@ prepareSchema cfg initialise = withDb cfg $ \conn -> do
   let deadlock err
         | sqlState err == "40P01" = Just ()
         | otherwise = Nothing
-      migrate = withTransaction conn (migrateSchema cfg conn >> initialise conn)
+      migrate = withTransaction conn (migrateSchema conn >> initialise conn)
   catchJust deadlock migrate (const migrate)
 
-migrateSchema :: AppConfig -> Connection -> IO ()
-migrateSchema cfg conn = do
+migrateSchema :: Connection -> IO ()
+migrateSchema conn = do
   lockProviderSchema conn
-  let migrations :: [Query]
-      migrations =
-        [ "DO $$ BEGIN CREATE TYPE hostenv_role AS ENUM ('admin','user'); EXCEPTION WHEN duplicate_object THEN null; END $$;"
-        , "CREATE TABLE IF NOT EXISTS users (id SERIAL PRIMARY KEY, gitlab_user_id BIGINT UNIQUE NOT NULL, username TEXT NOT NULL, name TEXT NOT NULL, role hostenv_role NOT NULL DEFAULT 'user', created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now());"
-        , "CREATE TABLE IF NOT EXISTS provider_key_advice (provider_url TEXT, branch TEXT, public_key TEXT NOT NULL, reason TEXT NOT NULL, key_file TEXT, PRIMARY KEY (provider_url, branch));"
-        , "CREATE TABLE IF NOT EXISTS provider_ssh_success (connection TEXT PRIMARY KEY, checked_at TIMESTAMPTZ NOT NULL);"
-        , "CREATE TABLE IF NOT EXISTS provider_repository_check (singleton BOOLEAN PRIMARY KEY DEFAULT true CHECK (singleton), request BIGINT NOT NULL, success JSONB, failure JSONB, historical BOOLEAN NOT NULL DEFAULT false);"
-        , "CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, csrf_token TEXT NOT NULL, expires_at TIMESTAMPTZ NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now());"
-        , "CREATE TABLE IF NOT EXISTS oauth_states (state TEXT PRIMARY KEY, git_host TEXT NOT NULL, expires_at TIMESTAMPTZ NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now());"
-        , "CREATE TABLE IF NOT EXISTS projects (id SERIAL PRIMARY KEY, org TEXT NOT NULL, project TEXT NOT NULL, git_host TEXT NOT NULL, repo_id BIGINT NOT NULL, repo_url TEXT NOT NULL, repo_path TEXT NOT NULL, flake_input TEXT NOT NULL, webhook_address TEXT UNIQUE CHECK (webhook_address ~ '^project-[0-9a-f]{48}$'), created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now(), UNIQUE (git_host, repo_id), UNIQUE (org, project));"
-        , "CREATE TABLE IF NOT EXISTS gitlab_tokens (id SERIAL PRIMARY KEY, user_id INTEGER REFERENCES users(id) ON DELETE SET NULL, project_id INTEGER REFERENCES projects(id) ON DELETE CASCADE, git_host TEXT NOT NULL, token TEXT NOT NULL, scopes TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now());"
-        , "ALTER TABLE gitlab_tokens ADD COLUMN IF NOT EXISTS refresh_token TEXT, ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ, ADD COLUMN IF NOT EXISTS oauth_redirect_uri TEXT;"
-        , "CREATE TABLE IF NOT EXISTS provider_git_account (provider_url TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE);"
-        , "CREATE TABLE IF NOT EXISTS webhooks ( \
-          \id SERIAL PRIMARY KEY, project_id INTEGER UNIQUE REFERENCES projects(id) ON DELETE CASCADE, \
-          \provider_host TEXT, provider_repo_id TEXT, webhook_id TEXT, webhook_url TEXT, secret TEXT NOT NULL, \
-          \created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now(), \
-          \UNIQUE (provider_host, provider_repo_id), CONSTRAINT webhooks_one_owner CHECK ( \
-          \(project_id IS NOT NULL AND provider_host IS NULL AND provider_repo_id IS NULL) OR \
-          \(project_id IS NULL AND provider_host IS NOT NULL AND provider_repo_id IS NOT NULL)));"
-        , "ALTER TABLE webhooks ADD COLUMN IF NOT EXISTS provider_url TEXT;"
-        , "ALTER TABLE webhooks ADD COLUMN IF NOT EXISTS provider_webhook_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL, \
-          \ADD COLUMN IF NOT EXISTS update_target TEXT, ADD COLUMN IF NOT EXISTS update_token_id INTEGER, \
-          \ADD COLUMN IF NOT EXISTS update_retry_at TIMESTAMPTZ, ADD COLUMN IF NOT EXISTS update_error TEXT, \
-          \ADD COLUMN IF NOT EXISTS possible_webhook_urls TEXT[] NOT NULL DEFAULT '{}';"
-        , "CREATE UNIQUE INDEX IF NOT EXISTS webhooks_provider_url ON webhooks (provider_host, provider_url) WHERE provider_url IS NOT NULL;"
-        , "CREATE TABLE IF NOT EXISTS webhook_events (id BIGSERIAL PRIMARY KEY, project_id INTEGER NOT NULL UNIQUE REFERENCES projects(id) ON DELETE CASCADE, generation BIGINT NOT NULL DEFAULT 1, available_at TIMESTAMPTZ NOT NULL DEFAULT now());"
-        , "DO $$ BEGIN IF EXISTS (SELECT FROM pg_attribute WHERE attrelid = 'projects'::regclass AND attname = 'default_env_hash' AND NOT attisdropped) THEN ALTER TABLE projects ADD COLUMN webhook_address TEXT UNIQUE CHECK (webhook_address ~ '^project-[0-9a-f]{48}$'); UPDATE projects SET webhook_address = default_env_hash WHERE default_env_hash ~ '^project-[0-9a-f]{48}$'; ALTER TABLE projects DROP COLUMN default_env_hash; END IF; END $$;"
-        , "DO $$ BEGIN IF EXISTS (SELECT FROM pg_attribute WHERE attrelid = 'webhook_events'::regclass AND attname = 'legacy_org' AND NOT attisdropped) THEN DELETE FROM webhook_events AS event WHERE NOT EXISTS (SELECT FROM projects WHERE id = event.project_id AND webhook_address IS NOT NULL); ALTER TABLE webhook_events ALTER COLUMN project_id SET NOT NULL, DROP COLUMN legacy_org, DROP COLUMN legacy_project; END IF; END $$;"
-        , "ALTER TABLE webhook_events ADD COLUMN IF NOT EXISTS waiting_for_host_key BOOLEAN NOT NULL DEFAULT false;"
-        , "ALTER TABLE webhook_events ADD COLUMN IF NOT EXISTS pending_ssh JSONB;"
-        , "ALTER TABLE webhook_events ADD COLUMN IF NOT EXISTS cancelled_destination TEXT, ADD COLUMN IF NOT EXISTS move_review_generation BIGINT;"
-        , "ALTER TABLE webhook_events ADD COLUMN IF NOT EXISTS waiting_for_cleanup BOOLEAN NOT NULL DEFAULT false;"
-        , "CREATE INDEX IF NOT EXISTS webhook_events_available ON webhook_events (available_at, id);"
-        , "CREATE TABLE IF NOT EXISTS webhook_queue_checkout (singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton), installation_id TEXT NOT NULL, checkout_path TEXT NOT NULL);"
-        , "CREATE TABLE IF NOT EXISTS provider_queue_state (singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton), state TEXT NOT NULL CHECK (state IN ('open', 'buffering', 'closed', 'receiving')));"
-        , "CREATE TABLE IF NOT EXISTS provider_handoff_destination (singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton), handoff_id TEXT NOT NULL, reviewed_commit TEXT NOT NULL, restored BOOLEAN NOT NULL DEFAULT FALSE);"
-        , "ALTER TABLE provider_handoff_destination ADD COLUMN IF NOT EXISTS restored BOOLEAN NOT NULL DEFAULT FALSE;"
-        , "ALTER TABLE provider_handoff_destination ADD COLUMN IF NOT EXISTS token_hash TEXT, ADD COLUMN IF NOT EXISTS ownership_hash TEXT, ADD COLUMN IF NOT EXISTS owned BOOLEAN NOT NULL DEFAULT FALSE;"
-        , "ALTER TABLE provider_handoff_destination ADD COLUMN IF NOT EXISTS renewal_generation BIGINT NOT NULL DEFAULT 0;"
-        , "ALTER TABLE provider_handoff_destination ADD COLUMN IF NOT EXISTS retirement_source TEXT, ADD COLUMN IF NOT EXISTS retirement_destination TEXT, ADD COLUMN IF NOT EXISTS retired BOOLEAN NOT NULL DEFAULT FALSE, ADD COLUMN IF NOT EXISTS retirement_retry_at TIMESTAMPTZ, ADD COLUMN IF NOT EXISTS retirement_error TEXT NOT NULL DEFAULT '';"
-        , "CREATE TABLE IF NOT EXISTS provider_handoff_source (singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton), \
-          \handoff_id TEXT NOT NULL, provider_url TEXT NOT NULL, provider_branch TEXT NOT NULL, \
-          \source_node TEXT NOT NULL, destination_node TEXT NOT NULL CHECK (source_node <> destination_node), \
-          \base_commit TEXT NOT NULL, reviewed_commit TEXT NOT NULL, deadline TIMESTAMPTZ NOT NULL, \
-          \phase TEXT NOT NULL CHECK (phase IN ('preparing', 'publishing', 'published', 'transferred', 'cancelled')), \
-          \token_hash TEXT, operator_detail TEXT NOT NULL DEFAULT '', next_check_at TIMESTAMPTZ, \
-          \CHECK ((phase = 'cancelled') = (token_hash IS NULL)));"
-        , "ALTER TABLE provider_handoff_source ADD COLUMN IF NOT EXISTS ownership_proof TEXT;"
-        , "ALTER TABLE provider_handoff_source ADD COLUMN IF NOT EXISTS staged BOOLEAN NOT NULL DEFAULT FALSE, ADD COLUMN IF NOT EXISTS branch_tip TEXT;"
-        , "ALTER TABLE provider_handoff_destination ADD COLUMN IF NOT EXISTS receipt_received BOOLEAN NOT NULL DEFAULT FALSE;"
-        -- Unlike the local ownership records, this review travels with the queue.
-        , "CREATE TABLE IF NOT EXISTS provider_move (handoff_id TEXT PRIMARY KEY, reviewed_commit TEXT NOT NULL, source_node TEXT NOT NULL, destination_node TEXT NOT NULL, request_id TEXT, generations JSONB NOT NULL, evidence TEXT NOT NULL, queue_hash TEXT);"
-        , "ALTER TABLE provider_handoff_source ADD COLUMN IF NOT EXISTS renewal_generation BIGINT NOT NULL DEFAULT 0;"
-        , "ALTER TABLE provider_handoff_source ADD COLUMN IF NOT EXISTS trigger_event BIGINT, ADD COLUMN IF NOT EXISTS trigger_generation BIGINT;"
-        , "ALTER TABLE provider_handoff_source DROP COLUMN IF EXISTS dns_verified, ADD COLUMN IF NOT EXISTS drain_completed BOOLEAN NOT NULL DEFAULT FALSE;"
-        , "ALTER TABLE provider_handoff_source ADD COLUMN IF NOT EXISTS preparation_error TEXT NOT NULL DEFAULT '';"
-        , "CREATE TABLE IF NOT EXISTS provider_cancelled_destination (node TEXT PRIMARY KEY);"
-        , "INSERT INTO provider_cancelled_destination SELECT destination_node FROM provider_handoff_source WHERE phase = 'cancelled' ON CONFLICT DO NOTHING;"
-        , "CREATE TABLE IF NOT EXISTS provider_forwarded_delivery (handoff_id TEXT NOT NULL, delivery_id BIGINT NOT NULL, PRIMARY KEY (handoff_id, delivery_id));"
-        , "CREATE TABLE IF NOT EXISTS provider_delivery_buffer (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, project_id INTEGER REFERENCES projects(id), \
-          \ref TEXT, before_commit TEXT, after_commit TEXT, \
-          \CHECK ((project_id IS NULL AND ref IS NULL AND before_commit IS NULL AND after_commit IS NULL) OR \
-          \(project_id IS NOT NULL AND ref IS NOT NULL AND before_commit IS NOT NULL AND after_commit IS NOT NULL)));"
-        , "CREATE TABLE IF NOT EXISTS webhook_event_push (event_id BIGINT NOT NULL REFERENCES webhook_events(id) ON DELETE CASCADE, ref TEXT NOT NULL, before_commit TEXT NOT NULL, after_commit TEXT NOT NULL, generation BIGINT NOT NULL, PRIMARY KEY (event_id, ref, before_commit, after_commit));"
-        , "CREATE TABLE IF NOT EXISTS provider_attempt (id BIGSERIAL PRIMARY KEY, provider_url TEXT NOT NULL, provider_branch TEXT NOT NULL, revision TEXT NOT NULL, event_id BIGINT, delivery_generation BIGINT, started_at TIMESTAMPTZ NOT NULL DEFAULT now(), finished_at TIMESTAMPTZ, failure JSONB);"
-        , "CREATE TABLE IF NOT EXISTS provider_workstation (device TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, expires_at TIMESTAMPTZ NOT NULL);"
-        , "CREATE TABLE IF NOT EXISTS provider_request (id TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), provider_url TEXT NOT NULL, provider_branch TEXT NOT NULL, revision TEXT NOT NULL, task JSONB NOT NULL, submitted TIMESTAMPTZ NOT NULL DEFAULT now(), started TIMESTAMPTZ, success BOOLEAN, result TEXT);"
-        , "ALTER TABLE provider_request ADD COLUMN IF NOT EXISTS proposed_commit TEXT, ADD COLUMN IF NOT EXISTS pending_ssh JSONB, ADD COLUMN IF NOT EXISTS pause TEXT, ADD COLUMN IF NOT EXISTS covered JSONB, ADD COLUMN IF NOT EXISTS prepared_generation TEXT;"
-        , "ALTER TABLE provider_attempt ADD COLUMN IF NOT EXISTS request_id TEXT REFERENCES provider_request(id);"
-        , "CREATE INDEX IF NOT EXISTS provider_attempt_request ON provider_attempt(request_id) WHERE request_id IS NOT NULL;"
-        , "CREATE INDEX IF NOT EXISTS provider_waiting ON provider_request (submitted) WHERE success IS NULL;"
-        , "CREATE TABLE IF NOT EXISTS provider_request_output (sequence BIGSERIAL PRIMARY KEY, request TEXT NOT NULL REFERENCES provider_request(id), message TEXT NOT NULL);"
-        , "CREATE INDEX IF NOT EXISTS provider_output_order ON provider_request_output (request,sequence);"
-        , "CREATE TABLE IF NOT EXISTS provider_worker (singleton BOOLEAN PRIMARY KEY CHECK(singleton), heartbeat TIMESTAMPTZ NOT NULL DEFAULT now(), status TEXT NOT NULL DEFAULT '', revision TEXT NOT NULL DEFAULT '');"
-        , "ALTER TABLE provider_worker ADD COLUMN IF NOT EXISTS local_since TIMESTAMPTZ, ADD COLUMN IF NOT EXISTS wake TIMESTAMPTZ, ADD COLUMN IF NOT EXISTS recheck_at TIMESTAMPTZ, ADD COLUMN IF NOT EXISTS publisher TEXT, ADD COLUMN IF NOT EXISTS checked_at TIMESTAMPTZ, ADD COLUMN IF NOT EXISTS check_requested BOOLEAN NOT NULL DEFAULT FALSE;"
-        , "ALTER TABLE provider_attempt DROP COLUMN IF EXISTS targets;"
-        , "CREATE TABLE IF NOT EXISTS provider_progress (sequence BIGSERIAL PRIMARY KEY, attempt BIGINT NOT NULL REFERENCES provider_attempt(id), recorded_at TIMESTAMPTZ NOT NULL DEFAULT now(), event JSONB NOT NULL);"
-        , "CREATE INDEX IF NOT EXISTS provider_progress_attempt ON provider_progress (attempt, sequence);"
-        , "CREATE TABLE IF NOT EXISTS provider_publication (singleton BOOLEAN PRIMARY KEY CHECK (singleton), event_id BIGINT NOT NULL UNIQUE REFERENCES webhook_events(id) ON DELETE CASCADE, generation BIGINT NOT NULL, provider_url TEXT NOT NULL, provider_branch TEXT NOT NULL, base_commit TEXT NOT NULL, proposed_commit TEXT NOT NULL, deploy_commit TEXT, targets JSONB NOT NULL);"
-        , "ALTER TABLE provider_publication ADD COLUMN IF NOT EXISTS requested_generation TEXT;"
-        , "ALTER TABLE provider_publication ADD COLUMN IF NOT EXISTS allow_dropped_webhook_hosts BOOLEAN NOT NULL DEFAULT FALSE;"
-        , "CREATE TABLE IF NOT EXISTS provider_published_push (repository_host TEXT NOT NULL, repository_id TEXT NOT NULL, ref TEXT NOT NULL, before_commit TEXT NOT NULL, after_commit TEXT NOT NULL, PRIMARY KEY (repository_host, repository_id, ref, before_commit, after_commit));"
-        , "CREATE TABLE IF NOT EXISTS provider_branch_deployment (singleton BOOLEAN PRIMARY KEY CHECK (singleton), provider_url TEXT NOT NULL, provider_branch TEXT NOT NULL, seen_commit TEXT NOT NULL, attempted_commit TEXT, deployed_commit TEXT, status TEXT NOT NULL DEFAULT '', details TEXT NOT NULL DEFAULT '', retry_at TIMESTAMPTZ, delivery_generation BIGINT NOT NULL DEFAULT 0);"
-        , "ALTER TABLE provider_branch_deployment ADD COLUMN IF NOT EXISTS pending_ssh JSONB;"
-        , "ALTER TABLE provider_branch_deployment ADD COLUMN IF NOT EXISTS waiting_for_cleanup BOOLEAN NOT NULL DEFAULT false;"
-        , "ALTER TABLE webhook_events ADD COLUMN IF NOT EXISTS failure TEXT, ADD COLUMN IF NOT EXISTS failure_details TEXT;"
-        , "CREATE TABLE IF NOT EXISTS provider_project_deployment (singleton BOOLEAN PRIMARY KEY CHECK (singleton), event_id BIGINT NOT NULL, status TEXT NOT NULL, details TEXT NOT NULL DEFAULT '');"
-        , "ALTER TABLE provider_project_deployment ADD COLUMN IF NOT EXISTS generation BIGINT;"
-        , "CREATE TABLE IF NOT EXISTS provider_project_manual_notice (event_id BIGINT NOT NULL, generation BIGINT NOT NULL, project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE, details TEXT NOT NULL, PRIMARY KEY (event_id, generation));"
-        ]
-  forM_ migrations (execute_ conn)
-  missingIssuer <- query_ conn "SELECT NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid = 'users'::regclass AND attname = 'gitlab_host' AND NOT attisdropped)"
-  when (missingIssuer == [Only True]) $ do
-    _ <- execute_ conn "ALTER TABLE users ADD COLUMN gitlab_host TEXT, DROP CONSTRAINT users_gitlab_user_id_key, ADD UNIQUE (gitlab_host, gitlab_user_id)"
-    _ <- execute_ conn "UPDATE users SET gitlab_host = known.host FROM (SELECT user_id, min(git_host) AS host FROM gitlab_tokens WHERE project_id IS NULL GROUP BY user_id HAVING count(DISTINCT git_host) = 1) AS known WHERE users.id = known.user_id"
-    case cfg.appGitlabHosts of
-      [host] -> do
-        _ <- execute conn "UPDATE users SET gitlab_host = ? WHERE gitlab_host IS NULL AND NOT EXISTS (SELECT FROM gitlab_tokens WHERE user_id = users.id AND project_id IS NULL)" (Only host)
-        pure ()
-      _ -> pure ()
-    _ <- execute_ conn "DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE gitlab_host IS NULL)"
-    pure ()
-  _ <- execute_ conn "CREATE TABLE IF NOT EXISTS initial_admin_claim (singleton BOOLEAN PRIMARY KEY CHECK (singleton), claimed_at TIMESTAMPTZ NOT NULL DEFAULT now())"
-  _ <- execute_ conn "INSERT INTO initial_admin_claim (singleton) SELECT TRUE WHERE EXISTS (SELECT FROM users WHERE role = 'admin') ON CONFLICT DO NOTHING"
-  -- Before per-use approval the project token row also assigned the
-  -- webhook owner. Import that assignment once. A restart after removal
-  -- must never restore a grant from the webhook.
-  [Only upgrade] <- query_ conn "SELECT to_regclass('repository_permissions') IS NULL"
-  when upgrade $ do
-    void $ execute_ conn "DELETE FROM gitlab_tokens AS older USING gitlab_tokens AS newer \
-      \WHERE older.project_id IS NULL AND newer.project_id IS NULL AND older.id < newer.id \
-      \AND (older.user_id, older.git_host) = (newer.user_id, newer.git_host)"
-    void $ execute_ conn "CREATE UNIQUE INDEX gitlab_connection ON gitlab_tokens(user_id,git_host) WHERE project_id IS NULL"
-    void $ execute_ conn "CREATE TABLE repository_permissions (provider_url text NOT NULL, consumer text NOT NULL, \
-      \git_host text NOT NULL, repo_path text NOT NULL, repo_id bigint NOT NULL, connection_id integer NOT NULL REFERENCES gitlab_tokens(id) ON DELETE CASCADE, \
-      \consumer_repo text NOT NULL DEFAULT '', consumer_id bigint, checked_at timestamptz, PRIMARY KEY(provider_url, consumer, git_host, repo_path))"
-    void $ execute conn "INSERT INTO repository_permissions(provider_url,consumer,git_host,repo_path,repo_id,connection_id,consumer_repo,consumer_id) \
-      \SELECT DISTINCT ON (p.id) ?,p.flake_input,p.git_host,p.repo_path,p.repo_id,personal.id,p.git_host||'/'||p.repo_path,p.repo_id FROM projects p \
-      \JOIN gitlab_tokens a ON a.project_id=p.id AND a.git_host=p.git_host \
-      \JOIN gitlab_tokens personal ON personal.user_id=a.user_id AND personal.git_host=p.git_host AND personal.project_id IS NULL \
-      \ORDER BY p.id, a.id DESC" (Only cfg.appRepository.url)
-    void $ execute_ conn "UPDATE gitlab_tokens SET token='' WHERE project_id IS NOT NULL"
-  void $ execute_ conn "ALTER TABLE repository_permissions ADD COLUMN IF NOT EXISTS problem text, ADD COLUMN IF NOT EXISTS retry_at timestamptz, \
-    \ADD COLUMN IF NOT EXISTS consumer_repo text NOT NULL DEFAULT '', ADD COLUMN IF NOT EXISTS consumer_id bigint"
-  -- Pending decisions confer no access. Signing out cancels unfinished approvals.
-  void $ execute_ conn "CREATE TABLE IF NOT EXISTS repository_approvals (provider_url text NOT NULL, consumer text NOT NULL, git_host text NOT NULL, \
-    \repo_path text NOT NULL, session_id text NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, selection text NOT NULL, \
-    \revision text NOT NULL, mode text NOT NULL, retry_at timestamptz NOT NULL, PRIMARY KEY(provider_url,consumer,git_host,repo_path))"
-  void $ execute_ conn "ALTER TABLE provider_repository_check ADD COLUMN IF NOT EXISTS retry_at timestamptz"
-  -- The working and fetched revisions can use the same pin for different
-  -- projects. Zero represents a use without a GitLab consumer ID.
-  void $ execute_ conn "ALTER TABLE repository_approvals ADD COLUMN IF NOT EXISTS consumer_repo text NOT NULL DEFAULT '', ADD COLUMN IF NOT EXISTS consumer_id bigint NOT NULL DEFAULT 0"
-  [Only oldKey] <- query_ conn "SELECT EXISTS (SELECT FROM pg_constraint WHERE conrelid='repository_permissions'::regclass AND contype='p' AND cardinality(conkey)=4)"
-  when oldKey $ do
-    void $ execute_ conn "UPDATE repository_permissions SET consumer_id=0 WHERE consumer_id IS NULL"
-    void $ execute_ conn "ALTER TABLE repository_permissions ALTER COLUMN consumer_id SET DEFAULT 0, ALTER COLUMN consumer_id SET NOT NULL, \
-      \DROP CONSTRAINT repository_permissions_pkey, ADD PRIMARY KEY(provider_url,consumer,git_host,repo_path,consumer_repo,consumer_id)"
-    void $ execute_ conn "ALTER TABLE repository_approvals DROP CONSTRAINT repository_approvals_pkey, ADD PRIMARY KEY(provider_url,consumer,git_host,repo_path,consumer_repo,consumer_id)"
-  void $ execute_ conn "ALTER TABLE webhook_events ADD COLUMN IF NOT EXISTS waiting_for_access boolean NOT NULL DEFAULT false, ADD COLUMN IF NOT EXISTS access_scope text"
-  void $ execute_ conn "ALTER TABLE provider_branch_deployment ADD COLUMN IF NOT EXISTS access_scope text"
-  -- These are descriptions for the review, never authority to fetch.
-  void $ execute_ conn "CREATE TABLE IF NOT EXISTS repository_inputs (provider_url text NOT NULL, source_key text NOT NULL, inputs jsonb NOT NULL, \
-    \PRIMARY KEY(provider_url,source_key))"
+  Schema.install conn
 
 -- Call inside a transaction. Startup and handoff snapshots share this lock
 -- so the schema stays in place while Hostenv copies or restores a database.
@@ -339,6 +210,8 @@ bindWebhookQueue cfg installation checkout = withDb cfg $ \conn -> withTransacti
     "INSERT INTO webhook_queue_checkout (installation_id, checkout_path) VALUES (?, ?) ON CONFLICT (singleton) DO NOTHING"
     (installation, checkout)
   bindings <- query_ conn "SELECT installation_id, checkout_path FROM webhook_queue_checkout"
+  when (bindings == [(installation,checkout)]) $
+    void $ execute_ conn "UPDATE local.authority SET mode='active' WHERE mode='paused' AND move_id IS NULL AND EXISTS (SELECT FROM provider_queue_state WHERE state='open')"
   pure $ case bindings of
     [(owner, path)] | owner == installation && path == checkout -> Right ()
     [(_, path)] ->
@@ -395,6 +268,22 @@ queueIsOpen cfg = withDb cfg $ \conn -> do
 wakeWorker :: Connection -> IO ()
 wakeWorker conn = void (execute_ conn "UPDATE provider_worker SET wake=clock_timestamp(),recheck_at=NULL")
 
+-- Receipt and scheduling run inside the intake transaction. A repeat
+-- returns no new subscriptions. A forwarding retry uses the source UUID.
+receiveDelivery :: Connection -> ProviderRepository -> WebhookIntake -> Text -> Maybe Text -> Maybe Text
+                -> Maybe Int64 -> (Text,Text,Text) -> Bool -> IO ()
+receiveDelivery conn repo intake hook external original project push@(ref,before,after) own = do
+  let buffering = case intake of
+        BufferDeliveries -> True
+        QueueDeliveries -> False
+  subscriptions <- query conn "SELECT delivery::text,consumer_project,subscription::text FROM repository.receive(?::uuid,?,?::uuid,?,?,?,?,?,?)"
+    (hook,external,original,ref,before,after,own,buffering,project) :: IO [(Text,Maybe Int64,Text)]
+  forM_ subscriptions $ \(delivery,consumer,subscription) -> do
+    case consumer of
+      Just pid -> enqueueProjectPush conn pid push
+      Nothing -> enqueueProviderPush conn repo
+    void (query conn "SELECT deployment.schedule(?::uuid,?,?::uuid)" (delivery,consumer,subscription) :: IO [Only Bool])
+
 enqueueProviderPush :: Connection -> ProviderRepository -> IO ()
 enqueueProviderPush conn repo = do
   wakeWorker conn
@@ -403,7 +292,7 @@ enqueueProviderPush conn repo = do
     "DELETE FROM provider_branch_deployment WHERE (provider_url, provider_branch) <> (?, ?)" repository
   void $ execute conn
     "INSERT INTO provider_branch_deployment (singleton, provider_url, provider_branch, seen_commit, retry_at) VALUES (TRUE, ?, ?, '', now()) \
-    \ON CONFLICT (singleton) DO UPDATE SET delivery_generation = provider_branch_deployment.delivery_generation + 1, retry_at = now()"
+    \ON CONFLICT (provider_id,singleton) DO UPDATE SET delivery_generation = provider_branch_deployment.delivery_generation + 1, retry_at = now()"
     repository
 
 enqueueProjectPush :: Connection -> Int64 -> (Text, Text, Text) -> IO ()
@@ -412,7 +301,7 @@ enqueueProjectPush conn pid (ref, before, after) = do
   -- A new push can remove an unapproved input. Recheck its own lock,
   -- leaving published work and unrelated deployment holds in place.
   void $ execute conn
-    "WITH queued AS (INSERT INTO webhook_events AS event (project_id) VALUES (?) ON CONFLICT (project_id) DO UPDATE SET generation = event.generation + 1, \
+    "WITH queued AS (INSERT INTO webhook_events AS event (project_id) VALUES (?) ON CONFLICT (provider_id,project_id) DO UPDATE SET generation = event.generation + 1, \
     \(available_at,waiting_for_access,access_scope,failure,failure_details) = \
     \(SELECT CASE WHEN recheck THEN now() ELSE event.available_at END, event.waiting_for_access AND NOT recheck, \
     \CASE WHEN NOT recheck THEN event.access_scope END, CASE WHEN NOT recheck THEN event.failure END, \
@@ -421,16 +310,17 @@ enqueueProjectPush conn pid (ref, before, after) = do
     \AND NOT EXISTS (SELECT FROM provider_publication WHERE event_id=event.id AND (deploy_commit IS NOT NULL OR generation=0)) AS recheck) AS state) \
     \RETURNING id, generation) \
     \INSERT INTO webhook_event_push (event_id, ref, before_commit, after_commit, generation) SELECT id, ?, ?, ?, generation FROM queued \
-    \ON CONFLICT (event_id, ref, before_commit, after_commit) DO UPDATE SET generation = EXCLUDED.generation"
+    \ON CONFLICT (provider_id,event_id, ref, before_commit, after_commit) DO UPDATE SET generation = EXCLUDED.generation"
     (pid, ref, before, after)
 
 finishProjectDelivery :: Connection -> Int64 -> Int64 -> IO [Only Text]
 finishProjectDelivery conn eventId generation = do
+  void (query conn "SELECT deployment.checked(?,?,NULL,'The project has no outstanding changes for this delivery')" (eventId,generation) :: IO [Only Bool])
   proposals <- query conn "DELETE FROM provider_publication WHERE event_id = ? RETURNING proposed_commit" (Only eventId)
   deleted <- execute conn "DELETE FROM webhook_events WHERE id = ? AND generation = ?" (eventId, generation)
   -- A newer delivery goes behind the other ready projects.
   when (deleted == 0) $ do
-    _ <- execute conn "UPDATE webhook_events SET available_at = clock_timestamp(), failure = NULL, failure_details = NULL, waiting_for_host_key = false, pending_ssh = NULL, waiting_for_access = false, access_scope = NULL WHERE id = ?" (Only eventId)
+    _ <- execute conn "UPDATE webhook_events SET available_at = clock_timestamp(), failure = NULL, failure_details = NULL, waiting_for_host_key = false, ssh_hold_id=NULL, waiting_for_access = false, access_scope = NULL WHERE id = ?" (Only eventId)
     _ <- execute conn "DELETE FROM webhook_event_push WHERE event_id = ? AND generation <= ?" (eventId, generation)
     pure ()
   pure proposals

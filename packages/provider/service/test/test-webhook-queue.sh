@@ -11,30 +11,12 @@ createdb -h "$scratch" hostenv_provider
 db() { psql -X -qAt -h "$scratch" -d hostenv_provider -v ON_ERROR_STOP=1 "$@"; }
 db -c "ALTER DATABASE hostenv_provider SET idle_in_transaction_session_timeout = '500ms'"
 
-db <<'SQL'
-CREATE TABLE projects (
-  id SERIAL PRIMARY KEY, org TEXT NOT NULL, project TEXT NOT NULL,
-  git_host TEXT NOT NULL, repo_id BIGINT NOT NULL, repo_url TEXT NOT NULL,
-  repo_path TEXT NOT NULL, flake_input TEXT NOT NULL, default_env_hash TEXT,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-  UNIQUE (git_host, repo_id), UNIQUE (org, project)
-);
-CREATE TABLE webhook_events (
-  id BIGSERIAL PRIMARY KEY, project_id INTEGER UNIQUE REFERENCES projects(id) ON DELETE CASCADE,
-  legacy_org TEXT, legacy_project TEXT, generation BIGINT NOT NULL DEFAULT 1,
-  available_at TIMESTAMPTZ NOT NULL DEFAULT now(), UNIQUE (legacy_org, legacy_project),
-  CHECK ((project_id IS NOT NULL AND legacy_org IS NULL AND legacy_project IS NULL)
-     OR (project_id IS NULL AND legacy_org IS NOT NULL AND legacy_project IS NOT NULL))
-);
-INSERT INTO projects (org, project, git_host, repo_id, repo_url, repo_path, flake_input, default_env_hash)
-VALUES ('fixture','stable','gitlab.test',90,'https://gitlab.test/fixture/stable','fixture/stable','fixture__stable','project-' || lpad('9',48,'0')),
-       ('fixture','old','gitlab.test',91,'https://gitlab.test/fixture/old','fixture/old','fixture__old','current-env');
-INSERT INTO webhook_events (project_id, available_at) SELECT id, 'infinity' FROM projects;
-INSERT INTO webhook_events (legacy_org, legacy_project, available_at) VALUES ('fixture','file','infinity');
-SQL
-
 queue_empty() { [[ $(db -c 'SELECT count(*) FROM webhook_events') == 0 ]]; }
 queued_for_retry() { [[ $(db -c 'SELECT count(*) FROM webhook_events WHERE available_at > now()') == 1 ]]; }
+retry_projects() {
+  [[ $(http --cookie hostenv_session=admin --data 'csrf=csrf&action=retry&scope=projects' http://localhost/ui/deployment) == 302 ]] ||
+    fail "The administrator could not retry the project deployments after correcting their inputs or restoring access."
+}
 deployments() { [[ $(wc -l < "$scratch/deployments") == "$1" ]]; }
 
 mkdir "$scratch/snapshot"
@@ -58,10 +40,7 @@ expect_startup_error "$scratch/no-db.json" 'PostgreSQL' "$scratch/database-error
 expect_startup_error "$scratch/config.json" 'missing generated/plan.json' "$scratch/missing-plan.log"
 [[ ! -e "$scratch/service.sock" && ! -e "$checkout/state.json" ]] ||
   fail "Startup without a plan opened the socket or created empty reservations."
-[[ $(db -c "SELECT repo_id FROM webhook_events JOIN projects ON projects.id = webhook_events.project_id WHERE webhook_address = 'project-' || lpad('9',48,'0')") == 90 &&
-   $(db -c 'SELECT count(*) FROM webhook_events') == 1 ]] ||
-  fail "Removing legacy URLs did not preserve the pending project-address delivery."
-db -c 'DELETE FROM projects WHERE repo_id IN (90, 91)'
+
 if [[ ${3:-} == --requests-only || ${3:-} == --pwa-only ]]; then
   source "$tests/ssh.sh"
   mkdir -p "$HOME/.ssh"
@@ -142,14 +121,14 @@ peer_pid=$!
 wait_for peer_ready
 
 retry_address="project-$(printf '%048d' 2)"
-db <<'SQL'
+db -v fixture_host="$gitlab_host" <<'SQL'
 INSERT INTO projects (org, project, git_host, repo_id, repo_url, repo_path, flake_input, webhook_address)
 VALUES ('acme','site','gitlab.test',1,'https://gitlab.test/acme/site','acme/site','acme__site','project-' || lpad('1',48,'0')),
        ('manual','site','gitlab.test',2,'https://gitlab.test/manual/site','manual/site','manual__site','project-' || lpad('2',48,'0'));
 INSERT INTO webhooks (project_id, secret) SELECT id, 'db-token' FROM projects;
 INSERT INTO gitlab_tokens (project_id, git_host, token, scopes)
 SELECT id, 'gitlab.test', 'fixture-oauth-token', 'read_repository' FROM projects WHERE repo_id = 1;
-INSERT INTO users (gitlab_user_id, username, name, role) VALUES (42,'admin','Admin','admin'),(43,'user','User','user');
+INSERT INTO users (gitlab_host,gitlab_user_id, username, name, role) VALUES (:'fixture_host',42,'admin','Admin','admin'),(:'fixture_host',43,'user','User','user');
 INSERT INTO sessions (id,user_id,csrf_token,expires_at) SELECT username,id,'csrf',now()+interval '1 day' FROM users;
 SQL
 
@@ -188,15 +167,14 @@ if [[ ${3:-} == --pwa-only ]]; then
   # lose a deadlock. The sequence survives the transaction rollback.
   db <<'SQL'
 CREATE SEQUENCE startup_attempt;
-CREATE FUNCTION interrupt_restart() RETURNS trigger LANGUAGE plpgsql AS $$
+ALTER FUNCTION local.initialise(text,text,text,text) RENAME TO initialise_provider;
+CREATE FUNCTION local.initialise(url text, branch_name text, host text, profile text) RETURNS boolean LANGUAGE plpgsql AS $$
 BEGIN
   IF nextval('startup_attempt') = 3 THEN
     RAISE EXCEPTION 'Simulated deadlock during provider startup' USING ERRCODE = '40P01';
   END IF;
-  RETURN NULL;
+  RETURN local.initialise_provider(url,branch_name,host,profile);
 END $$;
-CREATE TRIGGER interrupt_restart BEFORE INSERT ON provider_queue_state
-  FOR EACH STATEMENT EXECUTE FUNCTION interrupt_restart();
 SQL
   real_curl=$(command -v curl)
   printf '#!%s\n' "$BASH" > "$scratch/bin/curl"
@@ -221,6 +199,9 @@ SH
   exit
 fi
 if [[ ${3:-} == --requests-only ]]; then
+  # The checkout alias has been checked. Stop its web process before
+  # the recovery test replaces the database used by the main service.
+  stop_peer
   install_health_fixture
   PROVIDER_WEB_PID="$service_pid" node "$tests/test-provider-api.cjs" "$scratch" --requests-only
   exit
@@ -387,7 +368,7 @@ for code in 403 503; do
   if [[ $code == 403 ]]; then
     token_delivery 202 "$retry_address" db-token
   else
-    db -c 'UPDATE webhook_events SET available_at=now()'
+    retry_projects
   fi
   wait_for queued_for_retry
   [[ $(db -c "SELECT failure LIKE '%HTTP error $code%' OR failure_details LIKE '%HTTP error $code%' FROM webhook_events") == t ]] ||
@@ -443,14 +424,13 @@ sleep 2
   fail "The worker kept retrying a published revision while waiting for permission."
 rm "$scratch/deny-private-pin"
 touch "$scratch/bad-download-hash"
-db -c 'UPDATE webhook_events SET available_at=now()'
+retry_projects
 wait_for queued_for_retry
 [[ $(db -c "SELECT e.available_at='infinity' AND NOT e.waiting_for_access AND e.access_scope IS NULL AND e.failure_details LIKE '%content hash%' AND e.generation>p.generation FROM webhook_events e JOIN provider_publication p ON p.event_id=e.id") == t ]] &&
   deployments "$before_block" ||
   fail "A published source with an incorrect hash did not wait for correction with both deliveries intact."
 rm "$scratch/bad-download-hash"
-[[ $(http --cookie hostenv_session=admin --data 'csrf=csrf&action=retry&scope=projects' http://localhost/ui/deployment) == 302 ]] ||
-  fail "Could not retry the published deployment after restoring access."
+retry_projects
 wait_for queue_empty
 deployments "$((before_block + 2))" ||
   fail "The worker did not finish the published deployment and process the newer push."
@@ -495,6 +475,42 @@ rm "$scratch/plan-failure"
 wait_for queue_empty
 
 rm "$scratch/missing-input"
+
+# Both projects use one library. Only the first project can evaluate it.
+db <<'SQL'
+INSERT INTO repository.subscriptions(provider_id,webhook_id,consumer_id,event_type,ref,purpose,automatic)
+ SELECT a.provider_id,a.webhook_id,b.consumer_id,'push','*','project',true
+ FROM repository.subscriptions a CROSS JOIN repository.subscriptions b
+ JOIN repository.project_consumers pc ON pc.consumer_id=b.consumer_id
+ JOIN repository.projects pr ON pr.id=pc.project_id
+ WHERE a.event_type='push' AND b.event_type='push' AND pr.flake_input='manual__site'
+ AND a.webhook_id=(SELECT hook_id FROM webhooks w JOIN projects p ON p.id=w.project_id WHERE p.repo_id=1)
+ AND a.valid_until IS NULL AND b.valid_until IS NULL;
+SQL
+touch "$scratch/plan-failure"
+before_manual=$(jq -r .manual__site.rev "$checkout/.tack/pins.lock.json")
+for attempt in 1 2; do
+  delivery 202 "$address" -H 'Content-Type: application/json' -H 'X-Gitlab-Token: db-token' -H 'Idempotency-Key: shared-library'
+done
+shared_checks() {
+  [[ $(db -c "SELECT count(*)=2 AND count(o.outcome)=1 FROM repository.deliveries d
+    JOIN deployment.delivery_operations l ON l.delivery_id=d.id JOIN deployment.operations o ON o.id=l.operation_id
+    WHERE d.external_delivery_id='shared-library' AND o.kind='check'") == t ]] && queued_for_retry
+}
+wait_for shared_checks
+[[ $(jq -r .manual__site.rev "$checkout/.tack/pins.lock.json") == "$before_manual" &&
+   $(db -c "SELECT failure LIKE '%manual%' OR failure_details LIKE '%manual%' FROM webhook_events") == t ]] ||
+  fail "The shared delivery lost the failing project's previous revision or the reason for its retry."
+rm "$scratch/plan-failure"
+db -c 'UPDATE webhook_events SET available_at=now()'
+wait_for queue_empty
+db -c "UPDATE repository.subscriptions s SET valid_until=clock_timestamp() FROM repository.project_consumers pc,repository.projects pr
+ WHERE s.consumer_id=pc.consumer_id AND pr.id=pc.project_id AND pr.flake_input='manual__site'
+ AND s.webhook_id=(SELECT hook_id FROM webhooks w JOIN projects p ON p.id=w.project_id WHERE p.repo_id=1)"
+[[ $(db -c "SELECT count(*)=2 AND bool_and(o.outcome='succeeded') FROM repository.deliveries d
+    JOIN deployment.delivery_operations l ON l.delivery_id=d.id JOIN deployment.operations o ON o.id=l.operation_id
+    WHERE d.external_delivery_id='shared-library' AND o.kind='check'") == t ]] ||
+  fail "The shared library delivery was lost or processed twice."
 # The service keeps its process and accepted plan across a failed validation.
 records="$checkout/.hostenv-provider"
 selected="$records/provider-plan"
@@ -620,8 +636,8 @@ for boundary in before-switch after-switch DeploymentPlanned before after Activa
   else
     before_selection=$(readlink -f "$selected")
     db -c "CREATE FUNCTION fail_recording() RETURNS trigger LANGUAGE plpgsql AS \$\$
-      BEGIN IF NEW.event->>'tag' = '$boundary' THEN RAISE EXCEPTION 'Fixture refused $boundary'; END IF; RETURN NEW; END; \$\$;
-      CREATE TRIGGER fail_recording BEFORE INSERT ON provider_progress FOR EACH ROW EXECUTE FUNCTION fail_recording();"
+      BEGIN IF NEW.tag = '$boundary' THEN RAISE EXCEPTION 'Fixture refused $boundary'; END IF; RETURN NEW; END; \$\$;
+      CREATE TRIGGER fail_recording BEFORE INSERT ON deployment.progress FOR EACH ROW EXECUTE FUNCTION fail_recording();"
     token_delivery 202 "$address" db-token
     wait_for queued_for_retry
     [[ $(db -c "SELECT failure LIKE '%Fixture refused $boundary%' FROM webhook_events") == t ]] || fail "Lost $boundary recording failure."
@@ -629,7 +645,7 @@ for boundary in before-switch after-switch DeploymentPlanned before after Activa
       [[ $(readlink -f "$selected") == "$before_selection" ]] || fail "Recording failed after selection."
     fi
     stop_service
-    db -c "DROP TRIGGER fail_recording ON provider_progress; DROP FUNCTION fail_recording();"
+    db -c "DROP TRIGGER fail_recording ON deployment.progress; DROP FUNCTION fail_recording();"
   fi
   if [[ $boundary == after || $boundary == Activated ]]; then test -s "$scratch/activated"; else test ! -s "$scratch/activated"; fi
   original=$(db -c 'SELECT row_to_json(p) FROM provider_publication p')
@@ -693,9 +709,11 @@ wait_for queued_for_retry
 rm "$scratch/fail"
 saved_targets=$(db -c 'SELECT targets FROM provider_publication')
 [[ $(jq -r '.tag' <<<"$saved_targets") == Servers ]] || fail "The two-profile project did not request its server."
-db -c "UPDATE provider_publication SET targets = jsonb_build_object('tag', 'UnknownRequest')"
-hold_retry "saved request"
-db -c "UPDATE provider_publication SET targets = '$saved_targets'"
+if db -c "UPDATE provider_publication SET targets = jsonb_build_object('tag', 'UnknownRequest')" 2>"$scratch/rejected-target"; then
+  fail "PostgreSQL accepted an edit to the authorised targets of a published deployment."
+fi
+[[ $(db -c 'SELECT targets FROM provider_publication') == "$saved_targets" ]] ||
+  fail "The failed edit changed the queued deployment targets."
 cp "$checkout/.tack/pins.lock.json" "$scratch/before-neighbour"
 jq '.["env-main"].rev = ("e" * 40)' "$scratch/before-neighbour" > "$checkout/.tack/pins.lock.json"
 accept_fixture "Accept another application revision on the same server."
@@ -829,9 +847,9 @@ reject_review admin '' 403
   fail "A form without a CSRF token changed the trusted key or released the queue."
 # The old address is still in the deployed plan. It cannot authorise a
 # changed destination in the waiting request.
-db -c "UPDATE webhook_events SET pending_ssh = jsonb_set(pending_ssh, '{0,1}', to_jsonb('deploy@replacement.test'::text))"
+db -c "UPDATE webhook_events SET ssh_hold_id=deployment.wait_for_keys(id,generation,ssh_hold_id,jsonb_set(pending_ssh, '{0,1}', to_jsonb('deploy@replacement.test'::text)))"
 reject_review admin csrf 409
-db -c "UPDATE webhook_events SET pending_ssh = jsonb_set(pending_ssh, '{0,1}', to_jsonb('deploy@backend.test'::text))"
+db -c "UPDATE webhook_events SET ssh_hold_id=deployment.wait_for_keys(id,generation,ssh_hold_id,jsonb_set(pending_ssh, '{0,1}', to_jsonb('deploy@backend.test'::text)))"
 review=1.${saved_review#*.}
 reject_review admin csrf 409
 review=$saved_review

@@ -50,9 +50,9 @@ managed_db <<'SQL'
 INSERT INTO projects (org, project, git_host, repo_id, repo_url, repo_path, flake_input)
 VALUES ('example','single','example.test',908,'https://example.test/example/single','example/single','example__single'),
        ('example','both','example.test',909,'https://example.test/example/both','example/both','example__both');
-INSERT INTO webhook_events (project_id,waiting_for_host_key,pending_ssh)
-SELECT id,true,CASE project WHEN 'single' THEN '[["node-1","deploy@node-1.access.test",["-p","2222"]]]'::jsonb
-  ELSE '[["node-1","deploy@node-1.access.test",["-p","2222"]],["node-2","deploy@node-2.access.test",["-p","2222"]]]'::jsonb END
+INSERT INTO webhook_events (project_id,waiting_for_host_key,ssh_hold_id)
+SELECT id,true,deployment.wait_for_keys(NULL,0,NULL,CASE project WHEN 'single' THEN '[["node-1","deploy@node-1.access.test",["-p","2222"]]]'::jsonb
+  ELSE '[["node-1","deploy@node-1.access.test",["-p","2222"]],["node-2","deploy@node-2.access.test",["-p","2222"]]]'::jsonb END)
 FROM projects WHERE org = 'example';
 SQL
 source "$tests/test-repository-status.sh"

@@ -59,6 +59,9 @@ type API =
     :> Capture "hash" Text
     :> Header "X-Hub-Signature-256" Text
     :> Header "X-Gitlab-Token" Text
+    :> Header "Idempotency-Key" Text
+    :> Header "X-Gitlab-Event-UUID" Text
+    :> Header "X-GitHub-Delivery" Text
     :> ReqBody '[WebhookJSON, OctetStream] BL.ByteString
     :> Verb 'POST 202 '[JSON] NoContent
 

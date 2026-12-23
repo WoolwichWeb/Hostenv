@@ -313,6 +313,10 @@ interrupted client request for a published generation within its
 original scope. Before taking over, it must detect any missing or
 changed deployment hold or approval in the copy.
 
+The [stage 4a assessment](provider-stage-4a-assessment.md) records the
+database review, the results for each criterion and the repeated
+stage 4 scenarios.
+
 ### 5. Complete automatic setup
 
 Use the deployment and access records from stage 4a to

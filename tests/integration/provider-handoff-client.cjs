@@ -1,18 +1,70 @@
 // Keep the browser open across the change of server. The VM switches the
 // TLS proxy only once both clients have seen progress on the source.
 const {chromium} = require(process.env.PLAYWRIGHT_CORE);
-const {writeFileSync} = require('node:fs');
+const {writeFileSync,readFileSync,existsSync} = require('node:fs');
 const assert = require('node:assert/strict');
 
 async function check() {
   const [url, request, prepared] = process.argv.slice(2);
   const browser = await chromium.launch({executablePath:process.env.CHROMIUM});
-  const page = await browser.newPage({ignoreHTTPSErrors:true});
+  const context = await browser.newContext({ignoreHTTPSErrors:true});
+  const page = await context.newPage();
   const sent = [];
   page.on('pageerror', error=>console.error(error));
   page.on('websocket', socket=>socket.on('framesent', ({payload})=>sent.push(JSON.parse(payload))));
   try {
-    await page.context().addCookies([{url,name:'hostenv_session',value:'review'}]);
+    await context.addCookies([{url,name:'hostenv_session',value:'review'}]);
+    if(request==='reports'){
+      // Delay delivery of the first snapshot to the UI until a newer
+      // result commits. Leaving the connection open tests the actual
+      // subscription cursor across the gap.
+      await page.addInitScript(()=>{
+        const Socket=window.WebSocket;
+        window.WebSocket=class extends Socket {
+          constructor(...args){
+            super(...args);
+            const queued=[];
+            let ready=false;
+            this.addEventListener('message',event=>{
+              const [key,reply]=JSON.parse(event.data);
+              if(ready || key!=='projects' || (!queued.length && reply.tag!=='View')) return;
+              event.stopImmediatePropagation();
+              queued.push(event.data);
+              window.releaseSnapshot=()=>{
+                ready=true;
+                for(const data of queued) this.dispatchEvent(new MessageEvent('message',{data}));
+              };
+            });
+          }
+        };
+      });
+      await page.goto(url+'/api/v1/projects');
+      await page.waitForFunction(()=>typeof window.releaseSnapshot==='function');
+      const detail=await context.newPage();
+      writeFileSync('/run/reports-loading','');
+      for(const stage of ['release','health','unreachable','missing','health-retry','dns','verify','dns-retry']){
+        const expected='/run/expect-'+stage;
+        for(let retry=0;!existsSync(expected) && retry<600;retry++) await page.waitForTimeout(100);
+        const text=readFileSync(expected,'utf8');
+        if(stage==='release') await page.evaluate(()=>window.releaseSnapshot());
+        // The DNS error should still be visible in the new snapshot.
+        if(stage==='verify') await page.getByRole('listitem').filter({hasText:/^shop-verify /}).waitFor();
+        const row=page.getByRole('listitem').filter({hasText:/^node-b[.]shop +Configured /});
+        // Only the live Deployments page may show command output. The
+        // saved view identifies the failed stage without the diagnostic.
+        const saved=text.replace('Shop DNS update failed','DNS update failed')
+          .replace('Shop health check failed','Verification failed');
+        await row.filter({hasText:saved}).waitFor({timeout:30000});
+        assert.equal(await row.count(),1);
+        assert.equal((await row.innerText()).replace(/\s+/g,' '),saved);
+        await detail.goto(url+'/ui/deployments');
+        const live=detail.locator('p').filter({hasText:/^node-b[.]shop +Configured /});
+        await live.filter({hasText:text}).waitFor({timeout:30000});
+        assert.equal((await live.innerText()).replace(/\s+/g,' '),text);
+        writeFileSync('/run/observed-'+stage,'');
+      }
+      return;
+    }
     await page.goto(url+'/api/v1/projects');
     await page.getByRole('heading',{name:'Projects',exact:true}).waitFor();
     const generation = page.getByLabel('Generation').locator('option');

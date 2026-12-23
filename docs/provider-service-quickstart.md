@@ -9,6 +9,10 @@ for the service, and a GitLab.com account. You will deploy the service as its
 own Hostenv project, then give it a copy of the provider repository that
 describes your servers and projects.
 
+If you have run an earlier provider service, check the
+[database requirements](provider-service-reference.md#start-with-an-empty-database)
+before deploying a new release.
+
 ## 1. Prepare the provider repository
 
 If you are setting up a new provider, create it from the `provider-tack`

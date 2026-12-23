@@ -61,20 +61,21 @@ import qualified System.Process.Typed as Proc
 import Hostenv.Provider.Command (commandErrorText, exactRemoteRef, runCommand, runProviderGit)
 import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..), appWorkDir)
 import Hostenv.Provider.DB
-  ( WebhookIntake(..), bindWebhookQueue, enqueueProjectPush, enqueueProviderPush, finishProjectDelivery, isOwnProviderPush, lockWebhookIntake, queueIsOpen, queuePausedMessage
+  ( WebhookIntake(..), bindWebhookQueue, receiveDelivery, enqueueProviderPush, finishProjectDelivery, isOwnProviderPush, lockWebhookIntake, queueIsOpen, queuePausedMessage
   , recordProviderPush, withDb
   )
 import Hostenv.Provider.Gitlab (readGitlabConnections, restoreGitlabConnections)
 import qualified Hostenv.Provider.Operation as Core
+import qualified Hostenv.Provider.Publisher as Publisher
 import qualified Hostenv.Provider.HandoffRecords as Records
 import qualified Hostenv.Provider.GenerationTransfer as Transfer
-import Hostenv.Provider.Repo (providerContext, checkGitlabPinAccess, checkoutIdentity, connectRepository, ensureGitConfig, withCheckoutLock, writePrivateFile)
+import Hostenv.Provider.Repo (withProviderWorktree, webhookErrorText, providerContext, checkGitlabPinAccess, checkoutIdentity, connectRepository, ensureGitConfig, withCheckoutLock, writePrivateFile)
 import Hostenv.Provider.HandoffSnapshot (writeHandoffSnapshotTo)
 import Hostenv.Provider.HandoffCredentials (readHandoffCredentials)
 import Hostenv.Provider.HandoffFiles (readPrivateFile)
 import qualified Hostenv.Provider.HostKeys as SSH
 import qualified Hostenv.Provider.Decision as D
-import Hostenv.Provider.Service (CommandError(..), CommandOutput(..), CommandSpec(..), serviceHostInPlan, serviceNodeInPlan, serviceServingHostsInPlan)
+import Hostenv.Provider.Service (WebhookError(WebhookPlanError), CommandError(..), CommandOutput(..), CommandSpec(..), serviceHostInPlan, serviceNodeInPlan, serviceServingHostsInPlan)
 import Hostenv.Provider.Util (randomToken)
 import Hostenv.Provider.WebhookHost (normaliseHost, registeredWebhookHosts)
 
@@ -182,6 +183,15 @@ beginHandoffLocked cfg base reviewed seconds trigger allowDropped = withMoveRoot
         _ -> live == reviewed
   unless expected $
     throwE "The provider branch changed while Hostenv prepared the move. Prepare the move again from the latest commit on that branch."
+  -- A manual move can follow a stopped worker. The checkout lock proves
+  -- that its last claim has ended. Verify the live publisher afresh.
+  case trigger of
+    ManualMove -> do
+      publisher <- withExceptT webhookErrorText $ withProviderWorktree cfg live $ \candidate ->
+        withExceptT WebhookPlanError (Publisher.publisherAt (appWorkDir candidate))
+      unless (publisher == Publisher.Hosted) $
+        throwE "The provider branch selects local deployment. Review the publisher before moving the hosted service."
+    _ -> pure ()
   review@(generations,_) <- Records.capture cfg reviewed preparation
   sourceConnection <- planConnection cfg base source
   handoff <- lift (randomToken 24)
@@ -203,9 +213,18 @@ beginHandoffLocked cfg base reviewed seconds trigger allowDropped = withMoveRoot
       (handoff, repo.url, repo.branch, source, destination, base, reviewed, seconds, tokenHash token, proof)
       else pure 0
     when (inserted == 1) $ do
+      case trigger of
+        ManualMove -> do
+          void (query_ conn "SELECT deployment.recover_claims()" :: IO [Only Int])
+          void (execute_ conn "INSERT INTO provider_worker(singleton) VALUES(true) ON CONFLICT DO NOTHING")
+          void (execute conn "UPDATE provider_worker SET publisher='service',revision=?,checked_at=clock_timestamp()" (Only live))
+        _ -> pure ()
       void (execute conn "UPDATE provider_handoff_source SET trigger_event = ?, trigger_generation = ?, branch_tip = ?, staged = FALSE WHERE singleton"
         (fst <$> event, snd <$> event, live))
-      Records.record conn handoff reviewed source destination request review
+      let manual = case trigger of
+            ManualMove -> True
+            _ -> False
+      Records.record conn handoff reviewed source destination request manual review
       forM_ request $ \key -> void (execute conn "INSERT INTO provider_request_output (request,message) VALUES (?,?)"
         (key, "Moving the provider service from " <> source <> " to " <> destination <> ". Handoff " <> handoff <>
           ". Follow this request at the same address after the move."))
@@ -399,6 +418,8 @@ confirmHandoffDestination cfg handoff reviewed receipt = withSourceCheckout cfg 
       lift $ withDb cfg $ \conn -> void (execute conn
         "UPDATE provider_handoff_destination SET receipt_received=TRUE WHERE handoff_id=? AND NOT owned" (Only handoff))
       Transfer.select (Records.checkoutRoot cfg) generations selection
+      selected <- Transfer.selection (Records.checkoutRoot cfg) >>=
+        maybe (throwE "Check the numbered generation selected on the destination before retrying takeover.") pure
       profile <- serviceProfile cfg
       destination <- planNode cfg profile reviewed
       opened <- lift $ withDb cfg $ \conn -> withTransaction conn $ do
@@ -410,6 +431,7 @@ confirmHandoffDestination cfg handoff reviewed receipt = withSourceCheckout cfg 
               (handoff, reviewed)
             when (updated == 1) $ do
               void (execute conn "DELETE FROM provider_cancelled_destination WHERE node = ?" (Only destination))
+              void (query conn "SELECT handoff.record_selection(?,?)" (handoff,selected) :: IO [Only Bool])
               restoreGitlabConnections conn grants
               -- The receipt also confirms publication of the reviewed commit.
               let repo = cfg.appRepository
@@ -703,12 +725,12 @@ drainHandoffLocked cfg handoff reviewed destination token finalCheck = do
   where
     sendThrough connection profile lastId = do
       buffer <- lift $ withDb cfg $ \conn -> query conn
-        "SELECT id, project_id, COALESCE(ref, ''), COALESCE(before_commit, ''), COALESCE(after_commit, '') \
-        \FROM provider_delivery_buffer WHERE id <= ? ORDER BY id LIMIT 100" (Only (lastId :: Int64)) :: IO [(Int64, Maybe Int64, Text, Text, Text)]
-      forM_ buffer $ \(ident, project, ref, before, after) -> do
+        "SELECT id,delivery_id::text,webhook_id::text,external_delivery_id,project_id, COALESCE(ref, ''), COALESCE(before_commit, ''), COALESCE(after_commit, '') \
+        \FROM provider_delivery_buffer WHERE id <= ? ORDER BY id LIMIT 100" (Only (lastId :: Int64)) :: IO [(Int64, Text, Text, Text, Maybe Int64, Text, Text, Text)]
+      forM_ buffer $ \(ident, original, hook, external, project, ref, before, after) -> do
         let message = A.object
               [ "handoff" A..= handoff, "revision" A..= reviewed, "token" A..= token
-              , "delivery" A..= ident, "projectPush" A..= fmap (\pid -> (pid, ref, before, after)) project
+              , "delivery" A..= ident, "notification" A..= (original,hook,external,project,ref,before,after)
               ]
             detail = "Could not confirm delivery " <> T.pack (show ident) <> " on " <> destination <>
               ". The old server still has the notification. Check the deployment log on the new server for the cause. "
@@ -808,8 +830,8 @@ shellQuote value = "'" <> T.replace "'" "'\\''" value <> "'"
 receiveHandoffDelivery :: AppConfig -> A.Value -> IO (Either Text ())
 receiveHandoffDelivery cfg payload = runExceptT $ do
   let fields = A.withObject "forwarded delivery" $ \o ->
-        (,,,,) <$> o A..: "handoff" <*> o A..: "revision" <*> o A..: "token" <*> o A..: "delivery" <*> o A..: "projectPush"
-  (handoff, reviewed, token, ident, push) <-
+        (,,,,) <$> o A..: "handoff" <*> o A..: "revision" <*> o A..: "token" <*> o A..: "delivery" <*> o A..: "notification"
+  (handoff, reviewed, token, ident, (original,hook,external,project,ref,before,after)) <-
     either (const (throwE "Could not read the GitLab notification forwarded by the old server. Check its deployment log.")) pure (parseEither fields payload)
   ExceptT $ withDb cfg $ \conn -> withTransaction conn $ do
     intake <- lockWebhookIntake conn
@@ -821,14 +843,8 @@ receiveHandoffDelivery cfg payload = runExceptT $ do
         added <- execute conn
           "INSERT INTO provider_forwarded_delivery (handoff_id, delivery_id) VALUES (?, ?) ON CONFLICT DO NOTHING"
           (handoff, ident :: Int64)
-        when (added == 1) $ case push of
-          Nothing -> enqueueProviderPush conn cfg.appRepository
-          Just (pid, ref, before, after) -> do
-            projects <- query conn "SELECT git_host, repo_id FROM projects WHERE id = ? FOR SHARE" (Only (pid :: Int64))
-            ownPush <- case projects of
-              [(host, repoId)] -> isOwnProviderPush conn cfg.appRepository host repoId (Just (ref, before, after))
-              _ -> pure False
-            unless ownPush (enqueueProjectPush conn pid (ref, before, after))
+        when (added == 1) $
+          replayDelivery cfg conn original hook external project (ref,before,after)
         pure (Right ())
       _ -> pure (Left "The new server could not accept the forwarded GitLab notification. Check that it has taken over this move and that the handoff ID and ticket match.")
 
@@ -1050,7 +1066,7 @@ reopenSource cfg handoff phase deployRestored = do
           case cancelled of
             [(event, generation)] -> do
               -- Keep earlier abandoned copies protected even after another move starts.
-              void (execute_ conn "INSERT INTO provider_cancelled_destination SELECT destination_node FROM provider_handoff_source ON CONFLICT DO NOTHING")
+              void (execute_ conn "INSERT INTO provider_cancelled_destination (node) SELECT destination_node FROM provider_handoff_source ON CONFLICT DO NOTHING")
               -- Drop the cancelled move before replaying deliveries that arrived during it.
               forM_ ((,) <$> event <*> generation) $ \(ident, version) ->
                 void (finishProjectDelivery conn ident version)
@@ -1064,14 +1080,20 @@ reopenSource cfg handoff phase deployRestored = do
               pure True
             _ -> pure False
 
+replayDelivery :: AppConfig -> Connection -> Text -> Text -> Text -> Maybe Int64 -> (Text,Text,Text) -> IO ()
+replayDelivery cfg conn original hook external project push = do
+  projects <- query conn "SELECT git_host,repo_id FROM projects WHERE id=? FOR SHARE" (Only project)
+  own <- case projects of
+    [(host,repoId)] -> isOwnProviderPush conn cfg.appRepository host repoId (Just push)
+    _ -> pure False
+  receiveDelivery conn cfg.appRepository QueueDeliveries hook (Just external) (Just original) project push own
+
 replayBuffered :: AppConfig -> Connection -> IO ()
 replayBuffered cfg conn = do
   deliveries <- query_ conn
-    "SELECT project_id, COALESCE(ref, ''), COALESCE(before_commit, ''), COALESCE(after_commit, '') FROM provider_delivery_buffer ORDER BY id"
-  forM_ deliveries $ \(project, ref, before, after) ->
-    case project of
-      Nothing -> enqueueProviderPush conn cfg.appRepository
-      Just pid -> enqueueProjectPush conn (pid :: Int64) (ref, before, after)
+    "SELECT delivery_id::text,webhook_id::text,external_delivery_id,project_id,COALESCE(ref,''),COALESCE(before_commit,''),COALESCE(after_commit,'') FROM provider_delivery_buffer ORDER BY id"
+  forM_ deliveries $ \(original,hook,external,project,ref,before,after) ->
+    replayDelivery cfg conn original hook external project (ref,before,after)
   void (execute_ conn "DELETE FROM provider_delivery_buffer")
 
 saveDetail :: AppConfig -> Text -> Text -> IO ()

@@ -75,10 +75,12 @@ async function workstation() {
   const expired = await login();
   assert.equal((await expired.next())[1].tag,'Refused');
   expired.ws.close();
+  assert.equal((await admin('GrantWorkstation')).tag,'WorkstationGranted');
+  return {login,admin};
 }
 async function test() {
   assert.equal(curl('http://localhost/api/v2'),'400');
-  await workstation();
+  const {login,admin}=await workstation();
   await assert.rejects(connect('admin','https://unrelated.test'),/403/);
   for(const client of [await connect('user'),await connect('admin','https://hosting.test','wrong')]){
     assert.equal((await client.next())[1].tag,'Refused');
@@ -109,8 +111,22 @@ async function test() {
   const command={tag:'Submit',contents:[view.revision,{tag:'Prepare'}]};
   fs.writeFileSync(dir+'/publisher-local','');
   client.send('fixture-review',command);
-  assert.equal((await client.next())[1].tag,'Accepted');
-  client.ws.close();
+  // Drop the reply and find the committed request through the workstation.
+  while(!db("SELECT operation_id FROM provider_request WHERE id='fixture-review'")){
+    await new Promise(resolve=>setTimeout(resolve,100));
+  }
+  client.ws.terminate();
+  const station=await login();
+  station.send('fixture-review',command);
+  assert.equal((await station.next())[1].tag,'Accepted');
+  station.ws.terminate();
+  db("UPDATE users SET role='admin' WHERE username='user'");
+  const colleague=await connect('user');
+  assert.equal((await colleague.next())[1].tag,'Accepted');
+  colleague.send('fixture-review',command);
+  assert.equal((await colleague.next())[1].tag,'Refused');
+  colleague.ws.close();
+  db("UPDATE users SET role='user' WHERE username='user'");
   while(!db("SELECT status FROM provider_worker WHERE status LIKE '%local deployment%'")){
     await new Promise(resolve=>setTimeout(resolve,100));
   }
@@ -149,6 +165,13 @@ async function test() {
   assert.equal((await retry.next())[1].tag,'Refused');
   retry.send('resume',{tag:'Follow',contents:['fixture-review',last]});
   assert.equal((await retry.next())[1].tag,'Finished');
+  const reconnect=await login();
+  reconnect.send('resume',{tag:'Follow',contents:['fixture-review',last]});
+  assert.equal((await reconnect.next())[1].tag,'Finished');
+  assert.equal((await admin('RevokeWorkstation')).tag,'WorkstationRevoked');
+  reconnect.send('history',{tag:'Follow',contents:['fixture-review',0]});
+  assert.equal((await reconnect.next())[1].tag,'Refused');
+  reconnect.ws.close();
   retry.send('status',{tag:'Status'});
   const saved=(await retry.next())[1].contents[1].prepared;
   assert.equal(saved.length,1);
@@ -170,7 +193,7 @@ async function test() {
     assert.equal(event.tag,'Finished',JSON.stringify(event));
     assert.equal(event.contents[0],true,event.contents[1]);
   }
-  assert.equal(db("SELECT count(*) FROM provider_attempt"),'1');
+  assert.equal(db("SELECT count(*) FROM provider_attempt JOIN deployment.deployments USING (operation_id)"),'1');
   const activations=fs.readFileSync(dir+'/activated','utf8').trim().split('\n');
   assert.deepEqual(activations.filter(s=>s==='"node1"."system"'),['"node1"."system"']);
   assert(!activations.some(target=>target.includes('node2')));
@@ -194,7 +217,7 @@ async function test() {
   const targets=fs.readFileSync(dir+'/activated','utf8').trim().split('\n');
   assert.equal(targets.filter(s=>s==='"node1"."system"').length,1);
   assert.equal(targets.filter(s=>s==='"node2"."system"').length,2);
-  assert.equal(db("SELECT count(*) FROM provider_attempt"),'3');
+  assert.equal(db("SELECT count(*) FROM provider_attempt JOIN deployment.deployments USING (operation_id)"),'3');
   // The matching automatic delivery can reuse this confirmation. A new
   // explicit submission or a different revision still needs its own check.
   const revision = ref => execFileSync('git',['-C',dir+'/repository','rev-parse',ref],{encoding:'utf8'}).trim();
@@ -207,7 +230,7 @@ async function test() {
   }
   assert.equal(db('SELECT deployed_commit FROM provider_branch_deployment'),view.revision,
     db('SELECT status,details FROM provider_branch_deployment'));
-  assert.equal(db('SELECT count(*) FROM provider_attempt'),'3');
+  assert.equal(db('SELECT count(*) FROM provider_attempt JOIN deployment.deployments USING (operation_id)'),'3');
   for(const preview of [true,false]) {
     retry.send('update-'+preview,{tag:'Submit',contents:[view.revision,{tag:'Update',contents:[preview,['acme__site']]}]});
     assert.equal((await retry.next())[1].tag,'Accepted');
@@ -223,7 +246,7 @@ async function test() {
   assert.equal(stale.tag,'Finished');
   assert.equal(stale.contents[0],false);
   assert(stale.contents[1].includes(view.revision) && stale.contents[1].includes(revision('HEAD')));
-  assert.equal(db("SELECT count(*) FROM provider_attempt"),'3');
+  assert.equal(db("SELECT count(*) FROM provider_attempt JOIN deployment.deployments USING (operation_id)"),'3');
   retry.send('projects',{tag:'Subscribe',contents:cursor});
   assert(['View','Current'].includes((await retry.next())[1].tag));
   db("UPDATE users SET role='user' WHERE username='admin'");

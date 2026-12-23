@@ -54,6 +54,7 @@ data Context = Context
     , revision :: Text
     , requested :: Maybe Scope
     , mode :: Mode
+    , registerReview :: Maybe (Preparation -> Planning Text)
     }
 
 -- Only the checks for first publication are temporary. The store name
@@ -426,6 +427,7 @@ beginAt output evidence source root owner hosted service mode = do
             _ -> pure value
         pure (path, value')
     let requested = Nothing
+        registerReview = Nothing
     pure Context{..}
 
 -- Only a native deployment inherits the selected application's pins.
@@ -603,10 +605,14 @@ finish ctx inspect diff (CheckedGeneration store paths reservations) = do
             inspect store reservations
             hashes <- fileHashes ctx.checkout ctx.original
             unchanged ctx
-            void (savePreparation ctx.root (Preparation ctx.selected ctx.revision hashes paths store))
+            let review = Preparation ctx.selected ctx.revision hashes paths store
+            void (savePreparation ctx.root review)
+            name <- case ctx.registerReview of
+                Nothing -> pure (T.pack (takeFileName store))
+                Just register -> register review
             case ctx.requested of
-                Nothing -> lift $ say output ("Prepared " <> takeFileName store <> " at " <> store)
-                Just _ -> lift (output.receive (E.GenerationPrepared (T.pack (takeFileName store)))) >>=
+                Nothing -> lift $ say output ("Prepared " <> T.unpack name <> " at " <> store)
+                Just _ -> lift (output.receive (E.GenerationPrepared name)) >>=
                     either (throwE . E.problemText) pure
         _ -> publish ctx store paths
 

@@ -736,7 +736,7 @@ module.exports = async ({dir,db,connect,curl}) => {
     await page.locator('#login').waitFor();
     await until(async()=>!(await page.evaluate(database)).length,'The withdrawn account retained a saved copy.');
     db("UPDATE users SET role='admin' WHERE username='admin'");
-    db("UPDATE sessions SET expires_at=now()+interval '12 seconds' WHERE id='new'");
+    db("UPDATE identity.sessions SET expires_at=now()+interval '12 seconds' WHERE session_key='new'");
     await page.reload();
     await connected(page);
     await context.setOffline(true);

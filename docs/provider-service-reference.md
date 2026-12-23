@@ -65,30 +65,127 @@ access to it. In the service project's `.hostenv/hostenv.nix`, set
 The [automatic move between servers](#move-between-servers) requires a
 local PostgreSQL connection on both servers.
 
+### Start with an empty database
+
+For a new service, give its PostgreSQL account an empty database where
+it can create schemas and the `pgcrypto` extension. Hostenv installs
+the schema at startup. Restarting with the same schema keeps the records.
+An earlier service database without `local.schema_version` needs a
+separate installation.
+
+For an existing provider, plan a maintenance window. Stop submissions
+and pause GitLab deliveries. Account for accepted requests and deliveries
+on **Deployments**, including pending approvals. Finish or explicitly
+resolve them first. Defer the change while a migration, retirement or
+[service move](#recover-a-provider-service-handoff) depends on that history.
+Keep the previous release, a [backup](#restore-the-service-database), its
+checkout, secrets and retained Nix generations available for inspection.
+
+Keep the old service stopped. Point `services.hostenv-provider.dbUri` at
+a separate empty database. Check the repository, branch, publisher,
+`state.json` reservations and selected generation against the running
+servers. Follow the [setup guide](provider-service-quickstart.md) to
+restore repository access and check the SSH fingerprints independently.
+Keep automatic updates off until the checks pass. Treat profiles without
+a recorded confirmation as unconfirmed. Before accepting work or changing
+servers you can return to the stopped installation. After that, account
+for new requests, pushes and changes on the servers before switching back.
+
+### Restore the service database
+
+Use a complete backup of the installation that last owned the queue.
+For a move in progress, follow [handoff recovery](#recover-a-provider-service-handoff)
+on both servers. An older backup cannot establish the current owner.
+
+Run the following in the service account's shell with PostgreSQL client
+tools for your server version. The examples use the default socket and
+database. For a different configuration set `PGHOST` and `PGDATABASE` to
+match `services.hostenv-provider.dbUri`. Work in a private backup directory
+outside the checkout. Stop incoming requests and allow active work to
+finish before taking a maintenance backup.
+
+```sh
+umask 077
+export PGHOST="/run/hostenv/user/$(id -un)" PGDATABASE=hostenv-provider
+systemctl --user stop hostenv-provider.service hostenv-provider-worker.service
+psql -XAt -v ON_ERROR_STOP=1 -c 'SELECT b.installation_id, b.checkout_path, a.ownership_epoch, a.mode FROM local.webhook_queue_checkout b CROSS JOIN local.authority a' > owner
+pg_dump -Fc -f provider.dump
+```
+
+Check that the commands succeeded and that `owner` contains one active
+installation. Back up the managed checkout including its Git metadata,
+reservations, service state and secrets separately. Preserve the Nix
+store paths and closures referenced by the numbered profiles, pending
+requests and saved preparations. Symlinks alone cannot restore collected
+objects. The service needs the original GitLab application secret to read
+its encrypted credentials. Protect the archive as carefully as the service
+account. Keep the application secret separately from it.
+
+If the database is lost, a complete provider checkout with current
+reservations and deployment access can still deploy with
+`provider.deployment.publisher = "local"`. Review the changes with
+`hostenv deploy --dry-run` before running `hostenv deploy`. Keep the
+resulting commits, allocations and selected paths for comparison.
+
+For recovery keep both service units stopped. Restore the matching release,
+checkout at its original path, store objects and secrets. Restore into an
+empty database. Use a new name in place of `hostenv-recovered` if it already
+exists. Stop after any error and inspect the PostgreSQL output.
+
+```sh
+createdb hostenv-recovered
+export PGDATABASE=hostenv-recovered
+pg_restore --no-owner -f restore.sql provider.dump
+psql -X -1 -v ON_ERROR_STOP=1 -f restore.sql -c 'SELECT local.pause_restore()'
+psql -X -c 'TABLE local.authority' -c 'TABLE deployment.pending_operations'
+```
+
+The restore transaction closes the queue. Compare the checkout and
+ownership number with `owner`, the latest move receipt and the actual
+servers. Check for accepted work after the backup, including GitLab
+deliveries that may need resending. Compare the live branch, allocations,
+installed profiles and DNS with any local repairs. Stop any other workers
+that can publish for the provider. Leave the queue paused if ownership or
+the outstanding work is uncertain.
+
+Once these checks agree, read the verified binding from the backup and
+resume the restored installation.
+
+```sh
+IFS='|' read -r binding checkout epoch mode < owner
+psql -X -v ON_ERROR_STOP=1 -v binding="$binding" -v checkout="$checkout" -v epoch="$epoch" <<'SQL'
+SELECT local.resume_restore(:'binding', :'checkout', :'epoch'::bigint);
+SQL
+```
+
+Only `t` opens the queue. For `f`, check the installation, path, ownership
+number and any unfinished move. Keep the original database and worker
+offline. Configure the service to use the recovered database, start both
+units and check **Deployments** before restoring automatic delivery.
+The worker checks the publisher again and verifies outstanding targets
+against the servers.
+
 ### How the worker resumes a deployment
 
-The service keeps the accepted project revision and permitted targets in
-`provider_publication`. For a provider branch deployment,
-`provider_branch_deployment` identifies the revision to deploy to the fleet.
-An outstanding automatic delivery prevents removal of the affected
-servers, even before the first attempt. For requests from the CLI and
-**Projects**, `provider_request` records the operator, branch revision,
-requested targets and result. **Deployments** shows the generation,
-including any targets confirmed by another deployment for that request.
+The service saves a request from the CLI or **Projects** under one
+operation ID. Each accepted webhook delivery records its subscription
+and the check it triggered, or why no work was needed. Several deliveries
+can lead to the same deployment. The service keeps the original generation
+policy and scope alongside each deployment.
 
-Each run has a separate row in `provider_attempt` identifying the delivery
-and revision it tried. Its `provider_progress` events record the intended
-generation and individual targets before selection, then activation,
-verification and completion. A retry can run more than once for the same
-request.
+Each attempt has its own plan, targets and results. On **Deployments**,
+compare the configured generation with the last confirmed release and
+the most recent inspection. A failed check or DNS update leaves the
+previous confirmation visible. A missing profile and a server that
+Hostenv could not reach require different checks.
 
-For a [move between servers](#move-between-servers), `provider_move`
-records the reviewed commit, the two servers, any initiating request and
-the generation paths needed on the new server. Before copying the
-database, the service saves a checksum of selected fields from the
-paused queue in `provider_move.queue_hash`. The destination compares it
-with the same fields in the restored database before taking over.
-The requests and their results stay in their original tables.
+During a [move between servers](#move-between-servers), Hostenv compares
+each shared record in PostgreSQL, including pending reviews, approvals
+and holds. A missing or changed record stops the transfer. Each server
+keeps its own authority, worker claims and forwarding queue. A request
+for a published generation can resume on the destination under the same
+ID if its original targets remain authorised. An expired unpublished
+preparation needs a new review.
 
 If you request a deployment while another is running, the worker
 checks which targets the running deployment confirms for the same
@@ -1209,9 +1306,9 @@ own console for the next comparison. The page updates automatically.
 To check a server you’ve already approved, return to **Server identities**
 and expand **Verified identities**.
 
-For a request from the CLI or **Projects**, check the provider revision
-and submit the deployment again after approving the keys. The service
-retains the original request and its result on **Deployments**.
+For a request from the CLI or **Projects**, follow the original request
+on **Deployments**. Once access is verified, the worker checks the
+revision and any remaining holds before resuming it.
 
 If **Projects** reports a changed key, follow **Review key for** the
 named server. Check the address. If several keys changed, expand the list

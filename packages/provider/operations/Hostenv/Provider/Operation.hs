@@ -5,7 +5,7 @@ module Hostenv.Provider.Operation
     ( Step(..), Problem(..), Outcome(..), Progress(..), Report(..)
     , Provider, hosted, withSources, bindProvider, captureBaseline, checkAuthority, repairProfile, reconcileSelection, acceptedRevision, reviewPlacement, reassess
     , checkMoveMigrations, captureMove, Change(..), proposal, apply, applyPrepared, applyGeneration, applyGenerationAt, applyTransferred, Handoff(..), handoff, reopen, restore
-    , profileStatus, profileSummary, reviewHosted, runLocal, runLocalWith, observe, withOutput, reopenWith, describe, problemText, commandFailure, validProfileName, validNodeName
+    , profileStatus, profileSummary, verifyInstalled, reviewHosted, runLocal, runLocalWith, observe, withOutput, reopenWith, describe, problemText, commandFailure, validProfileName, validNodeName
     ) where
 
 import Control.Concurrent (threadDelay)
@@ -1791,7 +1791,7 @@ previewScope output request store reservations = case request.scope of
     _ -> pure ()
 
 data SystemTask
-    = ActivateSystems (Maybe (NE.NonEmpty Text))
+    = ActivateSystems FilePath (Maybe (NE.NonEmpty Text))
     | ProvisionDestination ProviderHandoffPreparation
     | RetireSource ProviderSourceRetirement
 
@@ -1799,11 +1799,11 @@ deploySystems :: Gen.Deployment -> R.DeploymentAccess -> R.DeploymentRequest -> 
 deploySystems deployment access request intent task = do
     output <- lift (gets (.output))
     let (selection, mHandoff, mRetirement) = case task of
-            ActivateSystems nodes -> (nodes, Nothing, Nothing)
+            ActivateSystems _ nodes -> (nodes, Nothing, Nothing)
             ProvisionDestination move -> (Just (NE.singleton move.destination), Just move, Nothing)
             RetireSource move@(ProviderSourceRetirement _ _ source _ _) -> (Just (NE.singleton source), Nothing, Just move)
         scoped = case task of
-            ActivateSystems (Just _) -> True
+            ActivateSystems _ (Just _) -> True
             _ -> False
         R.DeploymentAccess mCfTokenOverride mCfZoneOverride mSigningKeyPath = access
         forceRemoteBuild = request.buildMode == R.ForceRemoteBuild
@@ -1812,8 +1812,13 @@ deploySystems deployment access request intent task = do
         dryRun = intent == R.Preview
         skipMigrations = [name | (name,R.SkipMigration) <- M.toList request.migrationChoices]
         migrationSources = [(name,node) | (name,R.FromServer node) <- M.toList request.migrationChoices]
-    let planPath = T.pack (deployment.store FP.</> Gen.plan)
-    let statePath = T.pack (deployment.store FP.</> Gen.state)
+    -- The old activation remains pinned. Inspect departures and UID
+    -- reservations against the current placement of the other accounts.
+    let inventory = case task of
+            ActivateSystems path _ -> path
+            _ -> deployment.store
+        planPath = T.pack (inventory FP.</> Gen.plan)
+        statePath = T.pack (inventory FP.</> Gen.state)
     let generatedFlake = deployment.reference
     planExists <- attempt Validation $ Sh.testfile (fromString (T.unpack planPath))
     when (not planExists) $ do
@@ -2766,7 +2771,9 @@ deploySystems deployment access request intent task = do
                 when skipVerification $
                     printProviderLine output "--skip-verification is enabled; skipping post-deployment verification checks"
 
-                let confirmEnvironment env = emit (TargetConfirmed (environmentTarget env))
+                let confirmEnvironment env = do
+                        emit (DnsCompleted (environmentTarget env))
+                        emit (TargetConfirmed (environmentTarget env))
                     verifyDeployedEnvironment envInfo = do
                         let envName = envInfo.userName
                         verification <- if skipVerification then pure (Right ())
@@ -3246,7 +3253,9 @@ installedProfile remote profile@(Target node target) = do
     (code, out, err) <- attempt Activation $ runRemoteOutput remote
         ["sudo","-n","sh","-c",inspect,"hostenv-check-profile",target]
     let installed = T.strip out
-    unless (code == ExitSuccess && (installed == "absent" || "/nix/store/" `T.isPrefixOf` installed)) (failure (err <> out))
+    unless (code == ExitSuccess && (installed == "absent" || "/nix/store/" `T.isPrefixOf` installed)) $ do
+        emit (InspectionFailed profile (code == ExitFailure 255))
+        failure (err <> out)
     emit (ProfileInspected profile (if installed == "absent" then Nothing else Just (T.unpack installed)))
     pure installed
 
@@ -3568,7 +3577,7 @@ applyTransferred provider store revision original publication access =
         targets <- either (stop Validation) pure (D.resolveScope plan.environments request.scope)
         current <- planning Validation (Gen.storedPlan selected)
         either (stop Validation) pure (D.checkPinnedScope targets plan current)
-        runDeploy deployment access request R.Execute
+        runDeployWithInventory selected deployment access request R.Execute
 
 applyPrepared :: Provider -> FilePath -> String -> R.Publication -> R.DeploymentAccess -> IO Report
 applyPrepared provider checkout name = applyFrom provider checkout (Just (Left name))
@@ -3619,8 +3628,11 @@ validateRequest request = do
         _ -> pure ()
 
 runDeploy :: Gen.Deployment -> R.DeploymentAccess -> R.DeploymentRequest -> R.Intent -> Action Outcome
-runDeploy deployment access request intent = do
-    let deploy node = deploySystems deployment access request intent (ActivateSystems node)
+runDeploy deployment = runDeployWithInventory deployment.store deployment
+
+runDeployWithInventory :: FilePath -> Gen.Deployment -> R.DeploymentAccess -> R.DeploymentRequest -> R.Intent -> Action Outcome
+runDeployWithInventory inventory deployment access request intent = do
+    let deploy node = deploySystems deployment access request intent (ActivateSystems inventory node)
     (targets, activate) <- case request.scope of
         Gen.Profile name expected -> prepareProfile deployment name expected access.signingKey (intent == R.Preview)
         Gen.Fleet -> pure (D.WholeFleet, deploy Nothing)
@@ -3850,11 +3862,39 @@ inspectProfiles detail store plan = runExceptT $ do
 
     pure (profiles <> concat migrations)
 
-reviewHosted :: Provider -> FilePath -> Gen.Mode -> Maybe R.DeploymentRequest -> Maybe [Text] -> IO Report
-reviewHosted provider checkout mode request updates = hostedOperation provider $ locked checkout $ do
+-- Reuse requires a fresh observation of every profile. Resolve the running
+-- system separately because its activation package wraps the NixOS closure.
+verifyInstalled :: FilePath -> [Target] -> IO (Either Text Bool)
+verifyInstalled store targets = runExceptT $ do
+    plan <- Gen.parse (store FP.</> Gen.plan)
+    connections <- either throwE pure (Verify.readConnections "generated/plan.json" plan)
+    reference <- Gen.entryPoint store
+    matches <- forM targets $ \t@(Target node name) -> do
+        let remote = mkSshTarget (Verify.connectionUser connections) (nodeConnectionFor connections node)
+            output installable = T.strip <$> ProjectUpdates.nix "."
+                ["eval","--raw","--no-update-lock-file","--no-write-lock-file",T.unpack installable <> ".outPath"]
+        expected <- output (deployProfilePathInstallableAt reference node name)
+        Report outcome info <- lift $ perform quiet emptyHistory $ do
+            _ <- installedProfile remote t
+            pure Completed
+        case outcome of
+            Held problem -> throwE (problemText problem)
+            _ | [ProfileInspected _ (Just path)] <- info.events, T.pack path == expected ->
+                if name /= "system" then pure True else do
+                    toplevel <- output (systemToplevelAt reference node)
+                    (code,_,_) <- lift $ runRemoteOutput remote
+                        ["sudo","-n","sh","-c","test /run/current-system -ef \"$1\"",
+                         "hostenv-check-running-system",toplevel]
+                    pure (code == ExitSuccess)
+              | otherwise -> pure False
+    pure (and matches)
+
+reviewHosted :: Provider -> FilePath -> Gen.Mode -> Maybe R.DeploymentRequest -> Maybe [Text]
+    -> Maybe (Gen.Preparation -> ProjectUpdates.Planning Text) -> IO Report
+reviewHosted provider checkout mode request updates register = hostedOperation provider $ locked checkout $ do
     base <- beginHosted provider checkout mode
     let starting = if isJust request then base.original else base.starting
         inspect = maybe (\_ _ -> pure ()) (previewScope provider.output) request
-    void (preparePlanWith inspect provider.updateSources base{Gen.requested = (.scope) <$> request, Gen.starting = starting}
+    void (preparePlanWith inspect provider.updateSources base{Gen.requested = (.scope) <$> request, Gen.starting = starting, Gen.registerReview = register}
             (ProjectUpdates.ManualUpdate (mode == Gen.Preview) <$> updates))
     pure Previewed

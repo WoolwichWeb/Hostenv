@@ -55,6 +55,22 @@ let
 in
 {
   hostenv-provider-service-build = service;
+  provider-database = pkgs.runCommand "provider-database" {
+    nativeBuildInputs = [ pkgs.postgresql ];
+  } ''
+    mkdir tests
+    cp ${./test-database.sh} tests/test-database.sh
+    cp ${./database.sql} tests/database.sql
+    cp ${./integrity.sql} tests/integrity.sql
+    cp ${./scheduling.sql} tests/scheduling.sql
+    cp ${./reporting.sql} tests/reporting.sql
+    cp ${./requests.sql} tests/requests.sql
+    cp ${./transfer.sql} tests/transfer.sql
+    cp ${./compare-transfer.sql} tests/compare-transfer.sql
+    cp ${./resumption.sql} tests/resumption.sql
+    bash tests/test-database.sh ${../Hostenv/Provider/Database}
+    touch "$out"
+  '';
   provider-project-inputs = pkgs.runCommand "provider-project-inputs" {
     nativeBuildInputs = [
       (hostenv.lib.hostenv.tackPackage pkgs.stdenv.hostPlatform.system)

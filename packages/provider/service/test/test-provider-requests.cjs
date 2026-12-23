@@ -15,19 +15,36 @@ module.exports = async args => {
     await exited;
   };
   process.on('exit',()=>worker.kill());
+  const withSecondWorker = async test => {
+    const peer = start();
+    try {
+      await once(peer,'spawn');
+      await test();
+      for (const process of [worker,peer]) {
+        assert.equal(process.exitCode,null,'A worker exited during the competing claims. Check service.log.');
+        assert.equal(process.signalCode,null,'A worker was interrupted during the competing claims. Check service.log.');
+      }
+    } finally {
+      if (peer.exitCode===null && peer.signalCode===null) {
+        const exited=once(peer,'exit');
+        peer.kill();
+        await exited;
+      }
+    }
+  };
   try {
     await requests(args,async release=>{
       await stop('SIGKILL');
       release();
       worker = start();
-    });
+    },withSecondWorker);
   } finally {
     if (worker.exitCode===null && worker.signalCode===null) await stop('SIGTERM');
     fs.closeSync(log);
   }
 };
 
-async function requests({dir,db,connect,repository,curl},restart) {
+async function requests({dir,db,connect,repository,curl},restart,withSecondWorker) {
   const file = name => dir+'/'+name;
   const read = name => fs.readFileSync(file(name),'utf8');
   const write = (name,value='') => fs.writeFileSync(file(name),value);
@@ -177,13 +194,26 @@ async function requests({dir,db,connect,repository,curl},restart) {
   for (const boundary of ['before-switch','after-switch','before','after']) {
     const id = 'restart-'+boundary;
     const before = activations('node1');
-    let generation = null;
+    let generation = null, selectedName;
     if (boundary.endsWith('-switch')) {
       const existing = (await view()).prepared;
       await submit('save-'+id,revision,{tag:'Prepare'});
       await finish();
       generation = (await view()).prepared.find(name=>!existing.includes(name));
       assert(generation);
+      selectedName=generation;
+      if(boundary==='before-switch'){
+        const path=db(`SELECT store_path FROM deployment.open_preparations WHERE public_name='${generation}'`);
+        write('same-output',path);
+        await submit('repeat-preparation',revision,{tag:'Prepare'});
+        await finish();
+        clear('same-output');
+        generation=(await view()).prepared.find(name=>!existing.includes(name));
+        assert(generation && generation!==selectedName,'Two reviews of the same output need different identifiers.');
+        assert.equal(db(`SELECT count(*) FROM deployment.preparations r JOIN deployment.generations g ON g.id=r.generation_id WHERE g.store_path='${path}'`),'2');
+      }
+      await restart(()=>{});
+      assert((await view()).prepared.includes(generation));
     }
     const start = checks();
     write('pause-'+boundary);
@@ -201,8 +231,17 @@ async function requests({dir,db,connect,repository,curl},restart) {
     else assert.equal(completed,before+1);
     if(generation) {
       const status = await view();
-      assert.equal(status.selected,generation);
+      assert.equal(status.selected,selectedName);
       assert(!status.prepared.includes(generation),'The selected generation is still listed as a preparation.');
+      if(boundary==='before-switch'){
+        const secondCount=activations('node2');
+        await submit('second-server',revision,deploy('node2',generation));
+        await finish();
+        assert.equal(activations('node2'),secondCount+1);
+        assert.equal(db("SELECT public_request_id,string_agg(DISTINCT server_name,',') FROM deployment.deployment_history "+
+          "WHERE public_request_id IN ('restart-before-switch','second-server') AND store_path IS NOT NULL "+
+          "GROUP BY public_request_id ORDER BY public_request_id"),'restart-before-switch|node1\nsecond-server|node2');
+      }
     }
     await submit(id,revision,deploy('node1',generation));
     await finish();
@@ -220,6 +259,9 @@ async function requests({dir,db,connect,repository,curl},restart) {
 
   const third = await open();
   const selected = (await view()).selected;
+  fs.mkdirSync(file('toplevel'));
+  fs.symlinkSync('toplevel',file('current-system'));
+  write('installed');
   const beforeShared = activations('node1');
   write('hold');
   write('node2-failure');
@@ -261,8 +303,9 @@ async function requests({dir,db,connect,repository,curl},restart) {
   const numbered = fs.readlinkSync(file(link));
   const store = fs.realpathSync(file(link));
   const activated = read('activated');
-  db("INSERT INTO provider_progress (attempt,event) SELECT attempt,event FROM provider_progress "+
-     "WHERE event->>'tag'='DeploymentPlanned' ORDER BY sequence DESC LIMIT 1");
+  db("INSERT INTO deployment.progress(provider_id,event_id,tag) "+
+     "SELECT e.provider_id,deployment.record_event(e.provider_id,e.operation_id,e.attempt_number,'publication'),'DeploymentPlanned' "+
+     "FROM deployment.progress p JOIN deployment.events e ON e.id=p.event_id WHERE p.tag='DeploymentPlanned' ORDER BY p.sequence DESC LIMIT 1");
   const progress = () => db("SELECT count(*) FROM provider_progress");
   const prior = progress();
   await submit('inspect-switch',revision,preview);
@@ -324,7 +367,7 @@ async function requests({dir,db,connect,repository,curl},restart) {
   clear('diagnostic');
   assert(db("SELECT message FROM provider_request_output WHERE request='profile'").includes('Fixture derivation error.'));
 
-  db("INSERT INTO provider_cancelled_destination VALUES ('node2')");
+  db("INSERT INTO provider_cancelled_destination (node) VALUES ('node2')");
   write('abandoned-copy');
   await submit('cleanup',updated,deploy());
   await finish(false);
@@ -355,6 +398,11 @@ async function requests({dir,db,connect,repository,curl},restart) {
   const pins = JSON.parse(read('repository/.tack/pins.lock.json'));
   assert.equal(pins.acme__site.rev,lock.rev);
   assert.notEqual(pins.manual__site.rev,lock.rev);
+  assert.equal(db("SELECT p.flake_input,u.outcome,old.commit_hash,new.commit_hash FROM deployment.project_update_results u "+
+    "JOIN provider_attempt a ON a.attempt_id=u.attempt_id JOIN repository.projects p ON p.id=u.project_id "+
+    "JOIN repository.revisions old ON old.id=u.previous_revision_id LEFT JOIN repository.revisions new ON new.id=u.proposed_revision_id "+
+    "WHERE a.request_id='partial-update' ORDER BY p.flake_input"),
+    'acme__site|succeeded|'+JSON.parse(git('show',updated+':.tack/pins.lock.json')).acme__site.rev+'|'+lock.rev+'\nmanual__site|failed|'+pins.manual__site.rev+'|');
   assert.equal(read('activated'),work);
   console.log('Partial updates retained the rejected project and refused service moves.');
 
@@ -362,6 +410,21 @@ async function requests({dir,db,connect,repository,curl},restart) {
   // Hold the automatic deployment while a manual request for node1
   // arrives. The fleet will confirm node1 and fail on node2.
   plan.nodes.node2.fixedSetting = 'changed';
+  plan.environments.main.deploymentVerification={checks:[{request:{virtualHost:'health.test'}}]};
+  // Block the confirmation transaction after the separate health result
+  // has committed. A request cannot share that result on its own.
+  const barrier=spawn('psql',['-XqAt','-h',dir,'-d','hostenv_provider','-v','ON_ERROR_STOP=1']);
+  barrier.stdin.write("SELECT pg_advisory_lock(4415); SELECT 'ready';\n");
+  await once(barrier.stdout,'data');
+  db(`CREATE FUNCTION wait_for_confirmation() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      IF EXISTS (SELECT FROM deployment.targets WHERE id=NEW.target_id AND server_name='node1' AND profile_name='main') THEN
+        PERFORM pg_advisory_xact_lock(4415);
+      END IF;
+      RETURN NEW;
+    END $$;
+    CREATE TRIGGER pause_confirmation BEFORE INSERT ON deployment.confirmations
+    FOR EACH ROW EXECUTE FUNCTION wait_for_confirmation()`);
   const fleet = publish(plan,'Change the provider settings.');
   const firstCount = activations('node1');
   const secondCount = activations('node2');
@@ -371,12 +434,25 @@ async function requests({dir,db,connect,repository,curl},restart) {
   await wait(()=>activations('node1')===firstCount+1,'The fleet did not start deploying node1.');
   await submit('during-fleet',fleet,deploy('node1'));
   clear('hold');
+  await wait(()=>db("SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND objid=4415 AND NOT granted")==='1',
+    'The fleet did not reach the confirmation after the health check.');
+  assert.equal(db("SELECT success IS NULL AND started IS NULL FROM provider_request WHERE id='during-fleet'"),'t');
+  assert.equal(db(`SELECT v.result FROM deployment.verification_results v JOIN deployment.target_events e USING(provider_id,event_id)
+    JOIN deployment.targets t ON t.id=e.target_id JOIN deployment.progress pr ON pr.event_id=e.event_id
+    WHERE t.server_name='node1' AND t.profile_name='main' ORDER BY pr.sequence DESC LIMIT 1`),'passed');
+  barrier.stdin.end();
+  await once(barrier,'exit');
   await finish();
+  db('DROP TRIGGER pause_confirmation ON deployment.confirmations; DROP FUNCTION wait_for_confirmation()');
   assert.equal(activations('node1'),firstCount+1);
   assert.equal(activations('node2'),secondCount+1);
   const shared = (await view()).deployments.find(row=>row.startsWith('during-fleet '));
   assert(shared.includes('node1.system') && shared.includes('node1.main'),shared);
-  assert.equal(db("SELECT count(*) FROM provider_attempt WHERE request_id='during-fleet'"),'0');
+  const fulfilled = db("SELECT t.profile_name FROM provider_attempt a JOIN deployment.attempt_plans ap ON ap.attempt_id=a.attempt_id "+
+    "JOIN deployment.targets t ON t.plan_id=ap.plan_id JOIN deployment.requirements r ON r.target_id=t.id "+
+    "LEFT JOIN deployment.fulfilments f ON f.requirement_id=r.id WHERE request_id='during-fleet' AND t.server_name='node1' "+
+    "GROUP BY t.profile_name HAVING bool_and(f.confirmation_id IS NOT NULL)").split('\n');
+  assert.deepEqual(fulfilled.sort(),['system',...Object.keys(plan.environments)].sort());
   clear('node2-failure');
   db("UPDATE provider_branch_deployment SET retry_at=now()");
   await wait(()=>db('SELECT deployed_commit FROM provider_branch_deployment')===fleet,'The fleet did not finish node2.');
@@ -406,14 +482,36 @@ async function requests({dir,db,connect,repository,curl},restart) {
   await wait(()=>db('SELECT local_since FROM provider_worker'),'The worker ignored the switch to local.');
   const received = db('SELECT delivery_generation FROM provider_branch_deployment');
   const repaired = read('activated');
-  fs.mkdirSync(file('toplevel'));
+  clear('installed');
+  clear('current-system');
   const checkApplications = before => {
     const activated = read('activated').slice(before.length).trim().split('\n');
     assert.deepEqual(activated.sort(),Object.keys(plan.environments).map(name=>`"node1"."${name}"`).sort());
     return read('activated');
   };
+  const inventory = `SELECT relation_name,encode(key_digest,'hex'),encode(row_digest,'hex')
+    FROM handoff.inventory() ORDER BY 1,2`;
+  const backup = () => execFileSync('psql',['-XqAt','-v','ON_ERROR_STOP=1'],{
+    cwd:dir, encoding:'utf8', env:{...process.env,PGHOST:dir,PGDATABASE:'hostenv_provider'},
+    // Read the expected records and take the dump from the same committed state.
+    input:String.raw`BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
+      SELECT pg_export_snapshot() AS snapshot \gset
+      \setenv SNAPSHOT :snapshot
+      \! pg_dump -Fc --snapshot="$SNAPSHOT" -f backup
+      \if :SHELL_ERROR
+        DO $$ BEGIN RAISE EXCEPTION 'Could not dump the provider database'; END $$;
+      \endif
+      ${inventory};
+      COMMIT;`
+  }).trim();
+  const ownership=db('SELECT installation_id,checkout_path FROM webhook_queue_checkout');
+  const epoch=db('SELECT ownership_epoch FROM local.authority');
+  const beforeLoss=db('SELECT count(*) FROM deployment.attempts');
+  const retained=db('SELECT store_path FROM deployment.generations ORDER BY 1');
+  assert(retained);
   await restart(()=>{
     const web = Number(process.env.PROVIDER_WEB_PID);
+    const original=backup();
     process.kill(web,'SIGSTOP');
     execFileSync('pg_ctl',['-D',file('db'),'-m','fast','stop']);
     try {
@@ -458,9 +556,26 @@ async function requests({dir,db,connect,repository,curl},restart) {
       fs.symlinkSync('toplevel',file('current-system'));
     } finally {
       execFileSync('pg_ctl',['-D',file('db'),'-o',"-h '' -k "+dir+" -c dynamic_shared_memory_type=mmap",'-l',file('postgres.log'),'-w','start']);
-      process.kill(web,'SIGCONT');
+      try {
+        execFileSync('psql',['-XqAt','-h',dir,'-d','postgres','-v','ON_ERROR_STOP=1',
+          '-c','ALTER DATABASE hostenv_provider RENAME TO offline',
+          '-c','CREATE DATABASE hostenv_provider']);
+        execFileSync('pg_restore',['--no-owner','-f',file('restore.sql'),file('backup')]);
+        execFileSync('psql',['-XqAt','-h',dir,'-d','hostenv_provider','-v','ON_ERROR_STOP=1','-1',
+          '-f',file('restore.sql'),'-c','SELECT local.pause_restore()']);
+        assert.deepEqual(db(inventory).split('\n'),original.split('\n'),'The backup changed the shared records.');
+        assert.equal(db('SELECT store_path FROM deployment.generations ORDER BY 1'),retained);
+      } finally { process.kill(web,'SIGCONT'); }
     }
   });
+  const resumeOwner = n => db(`SELECT local.resume_restore(installation_id,checkout_path,${n}) FROM webhook_queue_checkout`);
+  assert.equal(resumeOwner(Number(epoch)+1),'f');
+  await delay(2200);
+  assert.equal(db('SELECT mode FROM local.authority'),'paused');
+  assert.equal(db('SELECT count(*) FROM deployment.attempts'),beforeLoss);
+  assert.equal(read('activated'),repaired);
+  assert.equal(db('SELECT installation_id,checkout_path FROM webhook_queue_checkout'),ownership);
+  assert.equal(resumeOwner(epoch),'t');
   await wait(()=>db('SELECT deployed_commit FROM provider_branch_deployment')===repair,'The restarted worker lost the repaired deployment.');
   assert.equal(db('SELECT delivery_generation FROM provider_branch_deployment'),received);
   const reactivated = checkApplications(repaired);
@@ -530,10 +645,12 @@ async function requests({dir,db,connect,repository,curl},restart) {
   assert.match(failedActivation.stdout+failedActivation.stderr,/Activation failed after installing/);
   assert(fs.existsSync(file('installed')));
   clear('publisher-local');
+  assert(Number(db('SELECT count(*) FROM deployment.reassessments WHERE resolved_event_id IS NULL'))>0);
   const beforeManual=read('activated');
   await submit('manual-repair',resumed,deploy());
   await finish();
   const afterManual=checkApplications(beforeManual);
+  assert.equal(db("SELECT count(*) FROM deployment.reassessments r JOIN deployment.targets t ON t.id=r.target_id WHERE r.resolved_event_id IS NULL AND t.server_name IN ('node1','node2') AND t.profile_name='system'"),'0');
   await submit('repeat-manual',resumed,deploy());
   await finish();
   const repeated=read('activated').slice(afterManual.length);
@@ -566,12 +683,38 @@ async function requests({dir,db,connect,repository,curl},restart) {
   const [generation] = status.inventories.find(([,inventory])=>inventory.serversInPlan.includes('node3'));
   assert(!status.nodes.includes('node3'));
   await submit('new-server',pending,deploy('node3',generation));
-  assert.match(await finish(false),/SSH host key/);
-  assert(page('host-keys').includes('[pending.test]:2222'));
+  const heldRequest="SELECT operation_id FROM provider_request WHERE id='new-server'";
+  await wait(()=>db("SELECT pending_ssh IS NOT NULL AND success IS NULL FROM provider_request WHERE id='new-server'")==='t',
+    'The unapproved key should pause this request.');
+  db(`SELECT deployment.hold(repository.provider(),(${heldRequest}),'repository','Review repository access',NULL)`);
+  const comparison = () => {
+    const pageText=page('host-keys');
+    assert(pageText.includes('[pending.test]:2222'));
+    const fingerprint=execFileSync('ssh-keygen',['-lf',file('pending-key.pub')],{encoding:'utf8'}).split(' ')[1];
+    for(const form of pageText.match(/<form [^>]*class="comparison"[^>]*>.*?<\/form>/gs)||[]){
+      const values=Object.fromEntries([...form.matchAll(/type="hidden" name="(\w+)" value="([^"]*)"/g)].map(([,k,v])=>[k,v]));
+      if(values.fingerprint===fingerprint) return new URLSearchParams({...values,action:'approve',console:fingerprint}).toString();
+    }
+    assert.fail('Missing review for '+fingerprint);
+  };
+  const approve = form => execFileSync('admin-client',['--silent','--unix-socket',file('service.sock'),
+    '--cookie','hostenv_session=admin','--data','csrf=csrf&'+form,'--output','/dev/null','--write-out','%{http_code}',
+    'http://localhost/ui/host-keys'],{encoding:'utf8'});
+  await withSecondWorker(async () => {
+    const stale=comparison();
+    db(`SELECT deployment.hold(repository.provider(),(${heldRequest}),'repository',NULL,NULL)`);
+    fs.copyFileSync(file('rotated-key.pub'),file('pending-key.pub'));
+    assert.equal(approve(stale),'409');
+    assert.equal(db(`SELECT count(*) FROM deployment.eligible_operations WHERE id=(${heldRequest})`),'0');
+    assert.equal(db(`SELECT count(*) FROM deployment.attempts WHERE operation_id=(${heldRequest})`),'1');
+    assert.equal(approve(comparison()),'302');
+    await finish();
+    assert.equal(db(`SELECT string_agg(outcome,',' ORDER BY attempt_number) FROM deployment.attempts WHERE operation_id=(${heldRequest})`),'paused,succeeded');
+    assert.equal(db(`SELECT count(*) FROM deployment.ssh_approvals a JOIN deployment.reviews r ON a.review_id=r.id
+      JOIN deployment.holds h ON h.id=r.hold_id WHERE h.operation_id=(${heldRequest})`),'1');
+  });
   console.log('Checked the prepared inventory and pending SSH connection.');
   const movePlan = JSON.parse(read('repository/generated/plan.json'));
-  delete movePlan.nodes.node3;
-  delete movePlan.nodeConnections.node3;
   movePlan.environments.main.node='node2';
   const move = publish(movePlan,'Move the service to node2.');
   candidate(movePlan);

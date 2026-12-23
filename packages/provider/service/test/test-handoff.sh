@@ -96,7 +96,7 @@ jq -e 'any(.[]; .[0]=="node3" and .[1]=="deploy@node3.hosting.test")' <<<"$pendi
 [[ $(http --cookie "hostenv_session=$admin_session" "$keys_url") == 200 ]] &&
   grep -Fq '[discovery.test]:2222' "$scratch/response" ||
   fail "The discovery connection that blocked the project deployment is missing from SSH host key review."
-managed_db -c "INSERT INTO provider_cancelled_destination VALUES ('node2')"
+managed_db -c "INSERT INTO provider_cancelled_destination (node) VALUES ('node2')"
 touch "$scratch/abandoned-copy" "$scratch/deny-node3"
 read_review "$pending_fingerprint"
 [[ $(approve "$admin_session" "$admin_csrf" "$pending_fingerprint") == 200 ]] ||
@@ -145,8 +145,8 @@ jq '.nodes.node2 = {} | .nodes.node3 = {}' "$scratch/plan-before-project-discove
 mv "$scratch/managed-checkout/$HOSTENV_SIGNING_KEY_FILE" "$scratch/managed-checkout/secrets/signing/secret.key"
 unset HOSTENV_SIGNING_KEY_FILE
 stop_service
-# Start the handoff tests with a source database from before preparation errors were stored.
-managed_db -c 'ALTER TABLE provider_handoff_source DROP COLUMN preparation_error'
+# Restart against the installed baseline with queued deployment history.
+[[ $(managed_db -c "SELECT version FROM local.schema_version") == 1 ]] || fail "Check the provider schema version before restarting."
 jq --arg generation "$scratch/worker-generation" '
   .workerGenerationFile = $generation
 ' "$scratch/config.json" > "$scratch/separate-worker.json"
@@ -596,7 +596,7 @@ jq --arg dir "$scratch" '
 mkdir "$scratch/destination-home" "$scratch/destination-state"
 install -m 0600 "$scratch/oauth" "$scratch/destination-state/gitlab-oauth"
 managed_db -v "pending=$pending_connections" <<'SQL'
-UPDATE webhook_events SET waiting_for_host_key = TRUE, pending_ssh = :'pending'::jsonb;
+UPDATE webhook_events SET waiting_for_host_key = TRUE, ssh_hold_id=deployment.wait_for_keys(id,generation,ssh_hold_id,:'pending'::jsonb);
 SQL
 managed_db -c "UPDATE provider_branch_deployment SET retry_at = '2099-01-01 12:00:00+00', status = 'Fleet deployment failed'"
 queued_commit=$(git -C "$scratch/managed-checkout" -c user.name=Fixture -c user.email=fixture@example.test \
@@ -679,20 +679,20 @@ destination_db() { psql -h "$scratch" -d "$destination_database" -X -qAt -v ON_E
 restore_snapshot() {
   "$service" --restore-handoff-snapshot "$handoff_id" "$reviewed_revision" --config "$scratch/destination.json" < "$archive"
 }
-destination_db -c 'ALTER TABLE projects ADD COLUMN other_schema_column text'
+destination_db -c 'ALTER TABLE repository.projects ADD COLUMN other_schema_column text'
 if restore_snapshot > "$scratch/restore.log" 2>&1 ||
   ! grep -Fq 'same database structure' "$scratch/restore.log"; then
   cat "$scratch/restore.log" >&2
   fail "The restore did not reject a destination with a different schema."
 fi
-destination_db -c 'ALTER TABLE projects DROP COLUMN other_schema_column'
-destination_db -c "INSERT INTO initial_admin_claim (singleton) VALUES (TRUE)"
+destination_db -c 'ALTER TABLE repository.projects DROP COLUMN other_schema_column'
+destination_db -c "INSERT INTO repository.providers(name) VALUES ('other')"
 if restore_snapshot > "$scratch/restore.log" 2>&1 ||
   ! grep -Fq 'already contains data' "$scratch/restore.log"; then
   cat "$scratch/restore.log" >&2
   fail "The restore did not reject a populated destination database."
 fi
-destination_db -c 'DELETE FROM initial_admin_claim'
+destination_db -c 'DELETE FROM repository.providers'
 if "$service" --restore-handoff-snapshot "$handoff_id" "$reviewed_revision" --config "$scratch/destination.json" \
   < <(head -c 500 "$archive") > "$scratch/restore.log" 2>&1; then
   fail "The destination accepted a truncated archive."
@@ -822,7 +822,7 @@ jq --arg db "host=$scratch dbname=$destination_database" --arg checkout "$scratc
 mv "$scratch/destination-retry.json" "$scratch/destination.json"
 cp "$scratch/reviewed-move/generated/plan.json" "$scratch/candidate-plan.json"
 echo '{"updated":true}' > "$scratch/lock-content"
-managed_db -c 'UPDATE webhook_events SET waiting_for_host_key = FALSE, pending_ssh = NULL, available_at = now()'
+managed_db -c 'UPDATE webhook_events SET waiting_for_host_key = FALSE, ssh_hold_id = NULL, available_at = now()'
 touch "$scratch/test-worker-handoff" "$scratch/project-fleet" "$scratch/provision-handoff"
 export HOSTENV_SIGNING_KEY_FILE=secrets/signing/provider.key
 mv "$scratch/managed-checkout/secrets/signing/secret.key" "$scratch/managed-checkout/$HOSTENV_SIGNING_KEY_FILE"
@@ -946,7 +946,7 @@ mv "$imported/state.json" "$scratch/latest-state"
 refuse_incomplete_move state.json
 mv "$scratch/latest-state" "$imported/state.json"
 destination_db -c "UPDATE webhook_events SET waiting_for_host_key = true"
-refuse_incomplete_move 'SSH approval'
+refuse_incomplete_move 'deployment.webhook_events key'
 destination_db -c "UPDATE webhook_events SET waiting_for_host_key = false"
 move_path=$(jq -er .generation "$handoff_credentials")
 # The correct proposal under the next number is still an unexpected
@@ -960,11 +960,22 @@ rm "$selected-$next-link"
 mv "$move_path" "$move_path.saved"
 refuse_incomplete_move "$move_path"
 mv "$move_path.saved" "$move_path"
-destination_db -c "INSERT INTO provider_progress (attempt,event)
-  SELECT max(id), jsonb_build_object('tag','RestoreConfirmed','contents',jsonb_build_array(jsonb_build_object('serverName','node2','profileName','main'),'[]'::jsonb))
-  FROM provider_attempt"
+# Simulate damage during the restore as the database owner. The worker
+# cannot update previous events through the progress view.
+changed_event=$(destination_db -c "SELECT event_id FROM deployment.progress WHERE tag='Activated' ORDER BY sequence DESC LIMIT 1")
+[[ -n $changed_event ]] || fail "The source did not record an activation before the move."
+change_activation() {
+  destination_db -v "event=$changed_event" -v "label=$1" <<'SQL'
+BEGIN;
+ALTER TABLE deployment.progress DISABLE TRIGGER USER;
+UPDATE deployment.progress SET tag=:'label' WHERE event_id=:'event';
+ALTER TABLE deployment.progress ENABLE TRIGGER USER;
+COMMIT;
+SQL
+}
+change_activation ApplicationVerified
 refuse_incomplete_move 'migration evidence'
-destination_db -c "DELETE FROM provider_progress WHERE sequence=(SELECT max(sequence) FROM provider_progress)"
+change_activation Activated
 jq '.generation += "-other"' "$handoff_credentials" > "$scratch/wrong-ticket"
 chmod 600 "$scratch/wrong-ticket"
 if "$service" --take-over-handoff "$scratch/wrong-ticket" --config "$scratch/destination.json" >"$scratch/handoff-error.log" 2>&1; then

@@ -69,7 +69,7 @@ SQL
       save) condition='NEW.request = OLD.request' ;;
       confirm) condition="NEW.request = OLD.request AND NEW.success->'inputs'->>'working' = NEW.success->>'remote'" ;;
     esac
-    managed_db -c "CREATE TRIGGER reject_comparison BEFORE UPDATE ON provider_repository_check
+    managed_db -c "CREATE TRIGGER reject_comparison BEFORE UPDATE ON local.provider_repository_check
       FOR EACH ROW WHEN ($condition) EXECUTE FUNCTION reject_comparison()"
     git_origin -c user.name=Fixture -c user.email=fixture@example.test commit --allow-empty -qm "Reject the $stage comparison write."
     tip=$(git_origin rev-parse main)
@@ -78,20 +78,20 @@ SQL
     wait_for grep -Fq "Could not $stage the automatic repository check." "$scratch/service.log"
     [[ $(tail -n 1 "$scratch/fleet-deployment-commits") == "$tip" ]] ||
       fail "Rejecting the $stage comparison write prevented deployment of $tip."
-    managed_db -c 'DROP TRIGGER reject_comparison ON provider_repository_check'
+    managed_db -c 'DROP TRIGGER reject_comparison ON local.provider_repository_check'
   done
 
   # Keep HEAD unchanged so only the new request can retire the old success.
   [[ $(repository_post service projects) == '302 '* ]] && key_page_shows 'Hostenv’s copy is up to date.' ||
     fail "Could not establish a current comparison before rejecting the failed lookup."
   previous=$(comparison)
-  managed_db -c 'CREATE TRIGGER reject_comparison BEFORE UPDATE OF failure ON provider_repository_check
+  managed_db -c 'CREATE TRIGGER reject_comparison BEFORE UPDATE OF failure ON local.provider_repository_check
     FOR EACH ROW WHEN (NEW.failure IS NOT NULL) EXECUTE FUNCTION reject_comparison()'
   touch "$scratch/preview-unavailable"
   queue_provider_deployment
   wait_for refresh_will_retry
   rm "$scratch/preview-unavailable"
-  managed_db -c 'DROP TRIGGER reject_comparison ON provider_repository_check'
+  managed_db -c 'DROP TRIGGER reject_comparison ON local.provider_repository_check'
   [[ $(comparison) == "$previous" && $(managed_db -c 'SELECT failure IS NULL FROM provider_repository_check') == t ]] ||
     fail "The fixture did not preserve the previous success while rejecting the lookup error."
   for url in http://localhost/ui "$keys_url"; do

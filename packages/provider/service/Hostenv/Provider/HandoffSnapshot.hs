@@ -22,7 +22,7 @@ import Data.Maybe (catMaybes)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Text.Encoding.Error (lenientDecode)
-import Database.PostgreSQL.Simple (Connection, Only(..), query, query_, withTransaction)
+import Database.PostgreSQL.Simple (Connection, Only(..), execute_, query, query_, withTransaction)
 import Database.PostgreSQL.Simple.Internal (withConnection)
 import qualified Database.PostgreSQL.LibPQ as LibPQ
 import System.Environment (getEnvironment)
@@ -51,6 +51,7 @@ writeHandoffSnapshotTo cfg handoff revision output =
       \conn environment -> withTransaction conn $ runExceptT $ do
         -- Take the schema lock before reading any tables. Export one snapshot
         -- for both pg_dump calls once any startup migrations have committed.
+        lift $ void (execute_ conn "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
         lift (lockProviderSchema conn)
         intake <- lift (lockWebhookIntake conn)
         case intake of
@@ -61,6 +62,7 @@ writeHandoffSnapshotTo cfg handoff revision output =
           (handoff, revision)
         unless (active == [Only True]) $
           throwE "The database copy must match the current move. Check the handoff ID and commit in the Projects page notice on the old server."
+        Records.compareSnapshot conn handoff
         snapshots <- lift (query_ conn "SELECT pg_export_snapshot()") :: Snapshot [Only String]
         snapshot <- case snapshots of
           [Only value] -> pure value
@@ -68,7 +70,7 @@ writeHandoffSnapshotTo cfg handoff revision output =
         let consistent = ["--snapshot=" <> snapshot]
         schema <- schemaFingerprint environment consistent
         runQuietly "pg_dump" $ pgCommand environment "pg_dump"
-          (consistent <> dumpOptions <> ["--format=custom", "--data-only", "--file=" <> archive] <> excludedTables)
+          (consistent <> sharedSchemas <> ["--format=custom", "--data-only", "--file=" <> archive])
         pure schema
     lift $ do
       archiveHash <- archiveFingerprint archive
@@ -100,7 +102,7 @@ restoreHandoffSnapshot cfg handoff revision = withLocalDatabase cfg $
           lift $ do
             BL.hGetContents stdin >>= BL.writeFile archive
             BS.writeFile guard restoreGuard
-            BS.writeFile receipt "UPDATE public.provider_handoff_destination SET restored = TRUE WHERE singleton;\n"
+            BS.writeFile receipt "SELECT local.restore_tables(false);\n"
           archiveHash <- lift (archiveFingerprint archive)
           unless (header == prefix <> archiveHash <> "\n") $
             throwE "The database copy is incomplete or changed during transfer. Check the SSH connection between the servers and retry the move."
@@ -164,7 +166,7 @@ snapshotPrefix handoff revision = TE.encodeUtf8 ("Hostenv snapshot 1 " <> handof
 schemaFingerprint :: [(String, String)] -> [String] -> Snapshot BS.ByteString
 schemaFingerprint environment args = do
   (code, sql, err) <- runProcess "pg_dump" $ Proc.readProcess $
-    pgCommand environment "pg_dump" (args <> dumpOptions <> ["--schema-only"])
+    pgCommand environment "pg_dump" (args <> sharedSchemas <> ["--schema=local","--schema=public"] <> ["--schema-only"])
   checkExit "pg_dump" code err
   -- The SQL is deterministic apart from version comments and the randomly
   -- generated psql restriction key. Keep every schema statement in the hash.
@@ -177,40 +179,9 @@ archiveFingerprint path = BL.readFile path >>= evaluate . fingerprint
 fingerprint :: BL.ByteString -> BS.ByteString
 fingerprint bytes = BSC.pack (show (hashlazy bytes :: Digest SHA256))
 
-dumpOptions :: [String]
-dumpOptions = ["--schema=public", "--no-owner", "--no-privileges"]
-
-localTables :: [String]
-localTables =
-  [ "webhook_queue_checkout"
-  , "provider_queue_state"
-  , "provider_ssh_success"
-  , "provider_key_advice"
-  , "provider_repository_check"
-  , "provider_handoff_destination"
-  , "provider_handoff_source"
-  , "provider_forwarded_delivery"
-  , "provider_delivery_buffer"
-  , "provider_delivery_buffer_id_seq"
-  , "oauth_states"
-  ]
-
-excludedTables :: [String]
-excludedTables = map ("--exclude-table=public." <>) localTables
+sharedSchemas :: [String]
+sharedSchemas = ["--schema=identity","--schema=repository","--schema=deployment","--schema=handoff",
+                 "--no-owner","--no-privileges"]
 
 restoreGuard :: BS.ByteString
-restoreGuard = BSC.unlines
-  [ "\\set VERBOSITY terse"
-  , "DO $$"
-  , "DECLARE table_name text; has_rows boolean;"
-  , "BEGIN"
-  , "  PERFORM 1 FROM provider_handoff_destination JOIN provider_queue_state USING (singleton)"
-  , "    WHERE state = 'closed' AND NOT restored FOR UPDATE;"
-  , "  IF NOT FOUND THEN RAISE EXCEPTION 'The destination is not waiting for a database restore'; END IF;"
-  , "  FOR table_name IN SELECT tablename FROM pg_tables WHERE schemaname = 'public' AND tablename NOT IN ("
-      <> BSC.intercalate ", " (map (BSC.pack . (\name -> "'" <> name <> "'")) localTables) <> ") LOOP"
-  , "    EXECUTE format('SELECT EXISTS (SELECT FROM public.%I)', table_name) INTO has_rows;"
-  , "    IF has_rows THEN RAISE EXCEPTION 'The destination table % already contains data', table_name; END IF;"
-  , "  END LOOP;"
-  , "END $$;"
-  ]
+restoreGuard = "\\set VERBOSITY terse\nSELECT local.restore_tables(true);\n"
