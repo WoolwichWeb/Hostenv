@@ -30,6 +30,7 @@ dependencies and acceptance criteria of each stage.
 | `[x]` 3a | [Move provider administration into a separate web application](#3a-move-provider-administration-into-a-separate-web-application) | `feature/provider-ui` |
 | `[x]` 4 | [Move the hosted service between servers](#4-move-the-hosted-service-between-servers) | `feature/provider-service-handoff` |
 | `[ ]` 4a | [Redesign the provider service database](#4a-redesign-the-provider-service-database) | `refactor/provider-service-database` |
+| `[ ]` 4b | [Write provider records through typed Haskell operations](#4b-write-provider-records-through-typed-haskell-operations) | `refactor/provider-database-operations` |
 | `[ ]` 5 | [Complete automatic setup](#5-complete-automatic-setup) and [organise the administrator screens](provider-service-information-architecture.md) | `feature/provider-service-setup` |
 | `[ ]` 6 | [Deploy Tack providers from the root flake](#6-deploy-tack-providers-from-the-root-flake) | `refactor/tack-deployment-entrypoint` |
 
@@ -99,7 +100,8 @@ can ship before the changes to the command line in stage 3.
 | 3a | 3 |
 | 4 | 3 |
 | 4a | 1d and 4 |
-| 5 | 1b, 1c, 3a and 4a |
+| 4b | 4a |
+| 5 | 1b, 1c, 3a and 4b |
 | 6 | 3 |
 
 Stage 2 establishes how a saved plan behaves during deployment and
@@ -110,15 +112,17 @@ client. Stages 3a and 4 can then proceed in parallel. The first
 completes the web application and the second keeps requests available
 when the service moves between servers. Stage 4a brings repository
 permissions, requests and deployment history together in PostgreSQL.
-Stage 5 uses those records to show what can run as each part of setup
-is completed.
+Stage 4b gives the service typed Haskell operations for reading and
+changing those records. Stage 5 uses them during setup. Work on the
+screens can proceed while stage 4b changes how the service saves the
+results.
 
 If work on a later stage exposes a gap in a prerequisite, verify the
 fix before signing off the dependent stage.
 
 The suggested release order leaves stage 6 until last so that the
 existing deployment code provides a stable comparison. It can proceed
-independently of stages 3a, 4, 4a and 5 once the new CLI can deploy a saved
+independently of stages 3a, 4, 4a, 4b and 5 once the new CLI can deploy a saved
 generation.
 
 ### 1a. Extract the shared provider library
@@ -316,6 +320,39 @@ changed deployment hold or approval in the copy.
 The [stage 4a assessment](provider-stage-4a-assessment.md) records the
 database review, the results for each criterion and the repeated
 stage 4 scenarios.
+
+### 4b. Write provider records through typed Haskell operations
+
+Follow the [Stage 4b implementation plan](provider-service-database-implementation.md).
+Start with [one complete request](provider-service-database-operations.md#first-implementation-task)
+in a fresh database. Use the tested transaction pattern for submission,
+worker claim, progress, completion and rollback. Switch the service to
+the new schema once all the writers are ready.
+All service access to PostgreSQL goes through
+[`Hostenv.Provider.DB` and its submodules](provider-service-database-operations.md#the-haskell-interface).
+Commit each [attempt outcome](provider-service-database-operations.md#request-lifecycle)
+with the decision to finish, retry or wait. For an
+[automatic deployment](provider-service-database-operations.md#completing-an-automatic-deployment)
+include the queue changes for the claimed generation in that transaction.
+
+Move application behaviour into Haskell. Keep relational constraints
+and [six transfer and recovery functions](provider-service-database-operations.md#transfer-and-recovery)
+in PostgreSQL. Remove all Hostenv triggers. The private database library
+[preserves history](provider-service-database-operations.md#preserving-history-and-repairing-records)
+while operators retain direct SQL access for repairs.
+
+[Store the project on its repository consumer](provider-service-database-operations.md#store-the-project-on-its-repository-consumer)
+and keep the source, plan inputs and preparation acceptance with the
+records they describe. [Replace the nine result checks](provider-service-database-operations.md#replace-the-nine-result-checks)
+with five composite relationships and four Haskell decisions.
+Preserve the order of accepted work and confirmations.
+[Resume subscriptions](provider-service-database-operations.md#ordering-and-reconnection)
+from snapshots and keep durable progress for individual requests.
+
+The [stage 4b checks](provider-service-database-operations.md#stage-4b-acceptance-criteria)
+start with a fresh database. Repeat the stage 4a scenarios through the
+service, test the constraints independently and restore a backup with
+work still pending. Existing development providers can be rebuilt.
 
 ### 5. Complete automatic setup
 

@@ -162,9 +162,12 @@ requests arrive together or a later release changes the service.
 
 Use unique constraints for natural identities and partial unique
 indexes for rules such as one current grant. Use row checks for
-exclusive choices within a record and deferred constraint triggers
-when several related rows must agree at commit. Serialise changes
-to the same parent before checking a rule across its children.
+exclusive choices within a record. Serialise changes to the same
+parent before checking a rule across its children. Stage 4a uses
+deferred constraint triggers for several of these checks.
+[Stage 4b](provider-service-database-operations.md#integrity-checks)
+moves the application rules into typed Haskell transactions and
+removes the triggers.
 
 Keep the values used to authorise, schedule, resume or confirm work
 in typed columns. These include targets, generation choices, access
@@ -177,10 +180,13 @@ optional documents have been discarded.
 ### Keeping a history
 
 For events, observations, decisions, plans, evidence, confirmations
-and fulfilments, give the service permission only to insert and read
-rows. A correction adds a record that identifies what it supersedes.
-Use restrictive foreign keys so that deleting a project, account,
-generation or deployment cannot remove its history.
+and fulfilments, the service only inserts and reads records. A
+correction adds a record that identifies what it supersedes. Use
+restrictive foreign keys so that deleting a project, account,
+generation or deployment cannot remove its history. In
+[stage 4b](provider-service-database-operations.md#preserving-history-and-repairing-records)
+the private Haskell library enforces this service behaviour. Operators
+with write access can still repair records directly.
 
 Mutable records describe work in progress. For example, the worker
 can move a retry time, close an attempt or release a hold. Record
@@ -723,9 +729,9 @@ time, acceptance time and operation ID. Inside one transaction lock
 the chosen operation, recheck eligibility, create its attempt and
 record the worker's claim. Enforce one open attempt per operation
 and one worker changing a provider at a time with partial unique
-indexes. The worker can use a PostgreSQL notification to wake up
-sooner. On startup and at the next retry time it checks the saved
-queue even if a notification was missed.
+indexes. When work becomes available, update the worker's wake time.
+On startup, during polling and at the next retry time the worker checks
+the saved queue. Finding work must be independent of notifications.
 
 The queue uses the last verified publisher and ownership records.
 Before changing the checkout or a server, check the publisher on
@@ -755,7 +761,6 @@ changing either of the other two results.
 | `profile_observations` | `observation_id`, `profile_name` | `outcome`, `installed_path?`, `running_path?`, `diagnostic?` |
 | `health_observations` | `observation_id`, `profile_name`, `check_name` | `result`, `explanation?` |
 | `change_counters` | `provider_id` | `last_number` |
-| `changes` | `change_number` | `changed_at`, `kind`, `public_id`, `action` |
 
 Each profile observation belongs to a server observation. A health
 result refers to the profile in that inspection. A repository
@@ -769,21 +774,28 @@ observations to the last attempt and confirmation for each target.
 Retiring a project removes it from the active list and preserves its
 history.
 
-A client following one operation resumes after its last event number.
+### Ordering and reconnection
+
+Keep a counter for each provider. Lock its row until commit and allocate
+the next number in the same transaction as the change. Store the number
+on each accepted operation (`accepted_number`) and confirmation
+(`change_number`). These permanent values establish whether requests
+overlapped, even when their timestamps are identical.
+
+A client following one request resumes after its last event number.
 For a [view of the whole provider](provider-ui.md#saving-a-consistent-view),
-`deployment.changes` records the kind and public identifier of
-each item added, changed or removed. A client needs that identifier
-even after the item has been retired.
+read the database records and counter in one consistent snapshot.
+Include changes during the initial load in that view or a subsequent
+update. Compare successive authorised snapshots and deliver changes
+and removals in order.
 
-Allocate the next number under a lock on the provider's
-counter in the same transaction as the change. Store that number
-on each accepted operation (`accepted_number`) and each confirmation
-(`change_number`) when it is created. These are permanent ordering
-values. The service can discard old client updates independently.
-
-Read the initial view and its counter from one consistent snapshot.
-Send subsequent changes in order, checking the user's access on
-reconnection. If earlier changes have expired, send a fresh snapshot.
+[Stage 4b](provider-service-database-operations.md#ordering-and-reconnection)
+revises 4a.10 to use the service's bounded in-memory history for
+browser subscriptions. It removes the separate table of client updates
+and PostgreSQL notifications. Recheck access on reconnection. Replay
+consecutive updates for a recognised cursor or replace the saved copy
+with a fresh authorised snapshot. The service retains the operation
+history and counter across restarts and moves.
 
 ### Reporting and indexes
 
@@ -1048,7 +1060,7 @@ must pass here before the database redesign is complete.
 | 4a.07 | Verify outstanding requirements. | Report partial success. | Keep attempts and confirmations. | Show both results. |
 | 4a.08 | Check the effects of a local repair. | Repair and redeploy. | Reassess pending work. | — |
 | 4a.09 | Check the required connections. | — | Enforce independent holds and worker claims. | Show outstanding decisions. |
-| 4a.10 | — | Resume progress. | Order committed changes. | Resume the provider view. |
+| 4a.10 | — | Resume progress. | Order committed work and compare authorised snapshots. | Resume or replace the provider view. |
 | 4a.11 | Evaluate retained generations. | — | Check the complete copy. | — |
 | 4a.12 | Inspect the profile links and original store path. | Submit a restricted generation request and follow it after the move. | Recover transfer and forwarding. Resume the same request. | Reconnect after the move. |
 | 4a.13 | Verify the restored provider. | — | Initialise, upgrade and restore the database. | — |
@@ -1064,10 +1076,11 @@ must pass here before the database redesign is complete.
 
 ### Accepting work
 
-- **4a.01** Try to link a deployment to another provider's generation,
-  reuse an attempt number and commit a server restriction with no
-  servers. PostgreSQL rejects each transaction. Retiring a project
-  preserves its earlier results.
+- **4a.01** PostgreSQL rejects a deployment linked to another
+  provider's generation and a duplicate attempt number. Reject a
+  server restriction with no servers. In stage 4b exercise that rule
+  through the request type and decoder. Retiring a project preserves
+  its earlier results.
 - **4a.02** Give two projects access to the same private library.
   Renew the shared connection, sign in with a second account and
   withdraw one grant. Only the authorised project can still fetch
@@ -1111,8 +1124,10 @@ must pass here before the database redesign is complete.
   at the same time. Only one claim succeeds.
 - **4a.10** Commit a result during the initial browser load, then
   disconnect both clients during another attempt. Reconnect and
-  check for missed or repeated results. Withdraw access and verify
-  that replay respects the new permissions.
+  check for missed or repeated results. Resume from a known cursor,
+  then restart the service and replace the browser snapshot. Check
+  that removed items disappear and request progress resumes from the
+  saved sequence. Withdraw access and verify that replay stops.
 
 ### Moving and recovering the service
 
@@ -1186,10 +1201,13 @@ must pass here before the database redesign is complete.
 
 - **4a.18** Review the keys and dependencies of each relation against
   the [normalisation and integrity rules](#reading-the-logical-schema).
-  As the service role, try to edit or delete a past event, decision,
-  plan and confirmation. Try deleting a referenced parent. Preserve
-  the history in every case. Rename a repository, then reuse its old
-  path for a different repository. Neither can inherit access. Reject
+  Verify that the service cannot change or delete a past event,
+  decision, plan or confirmation. Stage 4a checks direct writes as
+  the service role. Stage 4b checks the [Haskell interface and operator
+  repairs](provider-service-database-operations.md#preserving-history-and-repairing-records).
+  Verify that PostgreSQL rejects deletion of a referenced parent.
+  Rename a repository, then reuse its old path for a different
+  repository. Neither can inherit access. Reject
   concurrent attempts to open two grants for the same consumer,
   repository and capability, even with different approved paths.
   Remove optional diagnostic documents and repeat the eligibility
@@ -1197,8 +1215,8 @@ must pass here before the database redesign is complete.
 - **4a.19** Queue work at different priorities, including a high
   priority deployment with a pending prerequisite and one whose
   retry time is in the future. Check the order of eligible work.
-  Reject a dependency cycle. Finish the prerequisite, drop the
-  wake-up notification and restart the worker. It must find the
+  Reject a dependency cycle. Finish the prerequisite while the
+  worker is stopped, then restart it. It must find the
   newly eligible work and respect the remaining retry time. Pause
   the publisher or withdraw authority and check that no changes
   reach the checkout or servers.
