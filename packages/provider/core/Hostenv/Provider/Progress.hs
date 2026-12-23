@@ -35,6 +35,7 @@ data CheckResult = ChecksPassed | ChecksFailed Text | ChecksSkipped | NoChecksRe
 data ProgressEvent
     = StepCompleted Step
     | RetiredDnsRecord Text Text
+    | GenerationPrepared Text
     | DeploymentPlanned FilePath (Maybe Text) [Target]
     | DeploymentStarted
     | SelectionNotMade
@@ -140,6 +141,7 @@ describeEvent :: ProgressEvent -> Text
 describeEvent event = case event of
     StepCompleted step -> T.pack (show step) <> " completed"
     RetiredDnsRecord host destination -> retiredDnsWarning host destination
+    GenerationPrepared name -> "Prepared generation " <> name
     DeploymentPlanned store _ _ -> "Preparing to deploy " <> T.pack store
     DeploymentStarted -> "Selected the generation for deployment"
     SelectionNotMade -> "The interrupted deployment did not select its generation"

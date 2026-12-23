@@ -916,10 +916,10 @@ reached the service. Repeating the requests in Firefox reproduced the
 failure. Using the same origin for the exercise and retaining the
 origin on form submissions allowed both actions to complete.
 
-[Projects](../../packages/provider/service/Hostenv/Provider/UI/Permissions.hs)
+[Projects](../../packages/provider/ui/views/Hostenv/UI/Permissions.hs)
 now shows read access and automatic updates for each project above
 the provider details. The review explains the selection count. The
-[failed check](../../packages/provider/service/Hostenv/Provider/UI/Repository.hs)
+[failed check](../../packages/provider/ui/views/Hostenv/UI/Repository.hs)
 names the repository, explains what approval will do and keeps the
 revision hashes under expandable headings.
 

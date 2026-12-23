@@ -392,8 +392,10 @@ dispatch command = do
             interactive <- lift (hIsTerminalDevice stdin)
             let run op = C.remote dest interactive (V.Request key op) display
                 display reply = case reply of
+                    V.Missing -> TIO.hPutStrLn stderr "No request with this identifier belongs to this account. Check status and the provider address." >> exitWith (ExitFailure 1)
                     V.View _ view -> printView view
                     V.Progress _ msg -> TIO.putStrLn msg >> hFlush stdout
+                    V.Prepared name -> TIO.putStrLn ("Review generation " <> name <> " before deploying.")
                     V.Finished True msg -> TIO.putStrLn msg
                     V.Finished False msg -> TIO.hPutStrLn stderr msg >> exitWith (ExitFailure 1)
                     _ -> pure ()

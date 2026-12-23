@@ -1,6 +1,6 @@
 // The deployment fixture supplies the provider checkout, Nix and the test servers.
 const {chromium} = require(process.env.PLAYWRIGHT_CORE);
-const {readFileSync,writeFileSync} = require('node:fs');
+const {readFileSync,writeFileSync,realpathSync} = require('node:fs');
 const {execFileSync} = require('node:child_process');
 const assert = require('node:assert/strict');
 
@@ -20,8 +20,10 @@ async function check() {
     await page.getByRole('status').filter({hasText:'refused'}).waitFor();
     await page.goto('about:blank');
     await page.goto(url.href);
-    await page.getByRole('heading',{name:'Projects'}).waitFor();
+    await page.getByRole('heading',{name:'Projects',exact:true}).waitFor();
     assert.equal(new URL(page.url()).hash,'');
+    assert.equal(await page.locator('link[rel=manifest]').count(),0);
+    assert.equal(await page.evaluate(async () => (await navigator.serviceWorker.getRegistrations()).length),0);
     await page.getByRole('button',{name:'Prepare generation'}).click();
     await page.getByRole('status').filter({hasText:'Completed.'}).waitFor();
     const option = page.getByLabel('Generation').locator('option').nth(1);
@@ -48,6 +50,30 @@ async function check() {
     await targets.selectOption({label:'first on b'});
     await page.getByRole('button',{name:'Deploy',exact:true}).waitFor();
     console.log('Checked the private session and deployed the browser generation through the CLI.');
+
+    writeFileSync(process.env.TEST_DIR+'/fleet','');
+    writeFileSync('value.nix','"reviewed"\n');
+    await generation.selectOption('');
+    await targets.selectOption({label:'All servers'});
+    await page.getByRole('button',{name:'Preview changes'}).click();
+    const cancel = page.getByRole('button',{name:'Cancel review'});
+    await cancel.waitFor();
+    const reviewed = await generation.inputValue();
+    assert.match(reviewed,/^[a-z0-9]+-hostenv-provider$/);
+    const selected = '.hostenv-provider/provider-plan';
+    assert(realpathSync(selected).endsWith('/'+id));
+    writeFileSync('value.nix','"edited after preview"\n');
+    await page.goto('about:blank');
+    await page.goto(url.href);
+    await cancel.waitFor();
+    assert.equal(await generation.inputValue(),reviewed);
+    await page.getByRole('button',{name:'Deploy',exact:true}).click();
+    await page.getByText('Selected generation  '+reviewed,{exact:true}).waitFor();
+    await page.locator('#deployment header').getByText('Completed.').waitFor();
+    assert(realpathSync(selected).endsWith('/'+reviewed));
+    assert.equal(readFileSync(selected+'/value.nix','utf8'),'"reviewed"\n');
+    assert.equal(readFileSync('value.nix','utf8'),'"edited after preview"\n');
+    console.log('Deployed the reviewed generation after reopening and preserved the later working edit.');
   } finally {
     await browser.close();
   }

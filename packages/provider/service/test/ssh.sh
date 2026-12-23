@@ -123,7 +123,7 @@ read_review() {
   local pair
   pair=$(node - "$scratch/response" "$1" <<'JS'
 const page = require('node:fs').readFileSync(process.argv[2], 'utf8');
-for (const form of page.match(/<form [^>]*class="comparison">.*?<\/form>/gs) || []) {
+for (const form of page.match(/<form [^>]*class="comparison"[^>]*>.*?<\/form>/gs) || []) {
   const value = name => form.match(new RegExp('name="' + name + '" value="([^"]+)"'))[1];
   if (value('fingerprint') === process.argv[3]) {
     console.log(value('server'), value('review'));

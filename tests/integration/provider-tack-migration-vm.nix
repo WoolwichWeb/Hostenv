@@ -294,6 +294,7 @@ pkgs.testers.runNixOSTest {
       substituters = lib.mkForce [ ];
     };
     environment.systemPackages = [
+      (pkgs.callPackage ../../packages/provider/ui/test/client.nix { })
       provider
       service
       tack
@@ -508,11 +509,11 @@ pkgs.testers.runNixOSTest {
         -c "INSERT INTO sessions (id, user_id, csrf_token, expires_at) SELECT username, id, 'fixture-csrf', now() + interval '1 day' FROM users"
       url=http://localhost/ui/migration
       socket=/run/hostenv-provider.sock
-      test "$(curl -s -o /dev/null -w '%{http_code}' --unix-socket "$socket" "$url")" = 302
-      test "$(curl -s -o /dev/null -w '%{http_code}' --unix-socket "$socket" -b hostenv_session=viewer "$url")" = 403
-      test "$(curl -s -o /dev/null -w '%{http_code}' --unix-socket "$socket" -b hostenv_session=admin -d csrf=wrong "$url")" = 403
+      test "$(admin-client -s -o /dev/null -w '%{http_code}' --unix-socket "$socket" "$url")" = 403
+      test "$(admin-client -s -o /dev/null -w '%{http_code}' --unix-socket "$socket" -b hostenv_session=viewer "$url")" = 403
+      test "$(admin-client -s -o /dev/null -w '%{http_code}' --unix-socket "$socket" -b hostenv_session=admin -d csrf=wrong "$url")" = 403
       test "$(curl -s -o /dev/null -w '%{http_code}' --unix-socket "$socket" -X POST http://localhost/webhook/fixture)" = 503
-      curl --fail --silent --unix-socket "$socket" -b hostenv_session=admin http://localhost/ui/repository-access > /root/import-review.html
+      admin-client --fail --silent --unix-socket "$socket" -b hostenv_session=admin http://localhost/ui/repository-access?migration > /root/import-review.html
       grep -Fq 'id="permissions-form"' /root/import-review.html || { cat /root/import-review.html; exit 1; }
       if grep -Fq vendor /root/import-review.html; then
         echo 'The access review treated local files as a repository.' >&2
@@ -530,9 +531,9 @@ pkgs.testers.runNixOSTest {
           rev:("a"*40),narHash:("sha256-"+("A"*43)+"=")}}}}' > .hostenv/flake.lock
       git add .hostenv/flake.lock
       git commit -qm 'Use a private input in testing only.'
-      curl --fail --silent --unix-socket "$socket" -b hostenv_session=admin -d csrf=fixture-csrf "$url"
+      admin-client --fail --silent --unix-socket "$socket" -b hostenv_session=admin -d csrf=fixture-csrf "$url"
     """)
-    migration_page = "curl --fail --silent --unix-socket /run/hostenv-provider.sock -b hostenv_session=admin http://localhost/ui/migration"
+    migration_page = "admin-client --fail --silent --unix-socket /run/hostenv-provider.sock -b hostenv_session=admin http://localhost/ui/migration"
     blocked = controller.wait_until_succeeds(
       migration_page + " | grep -E 'Commit and push|Could not complete the Tack migration'",
       timeout=timedelta(seconds=210),
@@ -543,7 +544,7 @@ pkgs.testers.runNixOSTest {
     controller.succeed("""
       set -eu
       socket=/run/hostenv-provider.sock
-      curl --fail --silent --unix-socket "$socket" -b hostenv_session=admin http://localhost/ui/repository-access?migration > /root/retry-review.html
+      admin-client --fail --silent --unix-socket "$socket" -b hostenv_session=admin http://localhost/ui/repository-access?migration > /root/retry-review.html
       grep -Fq 'example/test-data' /root/retry-review.html &&
         grep -Fq '.testData' /root/retry-review.html &&
         grep -Fq 'name="use" value=' /root/retry-review.html || { cat /root/retry-review.html; exit 1; }
@@ -552,7 +553,7 @@ pkgs.testers.runNixOSTest {
       cd /root/projects/site
       git branch -f main original
       git switch -q main
-      curl --fail --silent --unix-socket "$socket" -b hostenv_session=admin -d csrf=fixture-csrf http://localhost/ui/migration
+      admin-client --fail --silent --unix-socket "$socket" -b hostenv_session=admin -d csrf=fixture-csrf http://localhost/ui/migration
     """)
     try:
       preview = controller.wait_until_succeeds(
@@ -571,14 +572,14 @@ pkgs.testers.runNixOSTest {
       test ! -e .tack
       url=http://localhost/ui/migration
       socket=/run/hostenv-provider.sock
-      html=$(curl --fail --silent --unix-socket "$socket" -b hostenv_session=admin "$url")
+      html=$(admin-client --fail --silent --unix-socket "$socket" -b hostenv_session=admin "$url")
       grep -Fq 'hostenv.inputs.nixpkgs.url' <<< "$html"
       tree=$(printf '%s' "$html" | grep -o 'name="tree" value="[0-9a-f]*"' | cut -d'"' -f4)
       test -n "$tree"
-      test "$(curl -s -o /dev/null -w '%{http_code}' --unix-socket "$socket" -b hostenv_session=admin -d csrf=fixture-csrf -d tree=wrong "$url")" = 409
+      test "$(admin-client -s -o /dev/null -w '%{http_code}' --unix-socket "$socket" -b hostenv_session=admin -d csrf=fixture-csrf -d tree=wrong "$url")" = 409
       printf '%s' "$tree" > /root/reviewed-tree
       git -C /root/provider-origin update-ref refs/heads/main HEAD^
-      curl --fail --silent --unix-socket "$socket" -b hostenv_session=admin -d csrf=fixture-csrf -d "tree=$tree" "$url"
+      admin-client --fail --silent --unix-socket "$socket" -b hostenv_session=admin -d csrf=fixture-csrf -d "tree=$tree" "$url"
     """)
     conflict = controller.wait_until_succeeds(
       migration_page + " | grep -E 'The upstream branch has moved|Command failed|The branch is missing'",
@@ -595,25 +596,25 @@ pkgs.testers.runNixOSTest {
       url=http://localhost/ui/migration
       socket=/run/hostenv-provider.sock
       tree=$(cat /root/reviewed-tree)
-      curl --fail --silent --unix-socket "$socket" -b hostenv_session=admin -d csrf=fixture-csrf -d "tree=$tree" "$url"
+      admin-client --fail --silent --unix-socket "$socket" -b hostenv_session=admin -d csrf=fixture-csrf -d "tree=$tree" "$url"
     """)
-    controller.wait_until_succeeds("curl --fail --silent --unix-socket /run/hostenv-provider.sock -b hostenv_session=admin http://localhost/ui | grep -F 'Add project from GitLab'")
+    controller.wait_until_succeeds("admin-client --fail --silent --unix-socket /run/hostenv-provider.sock -b hostenv_session=admin http://localhost/ui | grep -F 'Add project from GitLab'")
     controller.wait_until_succeeds(migration_page + " | grep -F 'Set up deployment access'")
     controller.succeed("""
       set -eu
       for path in repository-access repository-access?branch; do
-        curl --fail --silent --unix-socket /run/hostenv-provider.sock -b hostenv_session=admin "http://localhost/ui/$path" > /root/review.html
+        admin-client --fail --silent --unix-socket /run/hostenv-provider.sock -b hostenv_session=admin "http://localhost/ui/$path" > /root/review.html
         grep -Fq 'id="permissions-form"' /root/review.html || { cat /root/review.html; exit 1; }
         grep -Fq fixture__site /root/review.html
       done
       key=/root/provider-state/deployment-ssh/id_ed25519
       test "$(readlink /root/.ssh/id_ed25519)" = "$key"
       test "$(stat -c %a "$key")" = 600
-      curl --fail --silent --unix-socket /run/hostenv-provider.sock -b hostenv_session=admin http://localhost/ui/host-keys > /root/host-keys.html
+      admin-client --fail --silent --unix-socket /run/hostenv-provider.sock -b hostenv_session=admin http://localhost/ui/host-keys > /root/host-keys.html
       grep -Fq "$(cut -d' ' -f1,2 "$key.pub")" /root/host-keys.html
     """)
     controller.succeed("""
-      curl --fail --silent --unix-socket /run/hostenv-provider.sock -b hostenv_session=admin http://localhost/ui > /root/projects.html
+      admin-client --fail --silent --unix-socket /run/hostenv-provider.sock -b hostenv_session=admin http://localhost/ui > /root/projects.html
       grep -Fq /root/projects/site /root/projects.html
       grep -Fq /root/projects/other /root/projects.html
       grep -Fq 'Unavailable' /root/projects.html

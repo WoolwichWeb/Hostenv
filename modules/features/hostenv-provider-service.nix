@@ -119,6 +119,12 @@ in
           description = "Package providing the hostenv-provider-service executable.";
         };
 
+        uiPackage = lib.mkOption {
+          type = lib.types.nullOr lib.types.package;
+          default = null;
+          description = "Optional Hostenv web application release. Leave unset to use the release supplied with the service.";
+        };
+
         dataDir = lib.mkOption {
           type = lib.types.str;
           default = "${config.hostenv.dataDir}/hostenv-provider";
@@ -223,7 +229,9 @@ in
 
         systemd.services.hostenv-provider = {
           description = "Hostenv provider service";
-          environment.TACK_NIX_CONF_TOKENS = "0";
+          environment = { TACK_NIX_CONF_TOKENS = "0"; } // lib.optionalAttrs (cfg.uiPackage != null) {
+            HOSTENV_UI = toString cfg.uiPackage;
+          };
           wantedBy = [ "default.target" ];
           after = [ "network.target" ] ++ databaseUnits;
           requires = databaseUnits;

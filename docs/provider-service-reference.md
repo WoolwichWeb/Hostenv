@@ -12,6 +12,8 @@ manage deployments and resolve problems.
   - [Change the service hostname](#change-the-service-hostname)
   - [Private GitLab repositories](#private-gitlab-repositories)
 - [Run and maintain the service](#run-and-maintain-the-service)
+  - [Use the web application](#use-the-web-application)
+  - [Update the web application](#update-the-web-application)
   - [Add a project](#add-a-project)
   - [Publish changes to the provider repository](#publish-changes-to-the-provider-repository)
   - [Check the provider branch](#check-the-provider-branch)
@@ -351,6 +353,71 @@ the administration pages. If you use an additional reverse proxy, forward
 `/api/` to that host and allow WebSocket upgrades. Keep this route when
 changing `uiBasePath`. The browser uses its signed-in administrator
 session. Each workstation needs [separate authorisation](provider-reference.md#deploy-through-the-service).
+
+The service serves the same application files for every administrator.
+The Miso application handles sign-in prompts, navigation, reviews and
+recovery instructions. After sign-in it uses the WebSocket to request
+provider records and submit decisions. The service checks the account
+and the details of each decision before applying it. For example, when
+you approve an SSH host key, it checks that the server still offers the
+key you compared.
+
+### Use the web application
+
+Open the service's HTTPS address followed by `uiBasePath`, normally
+`/ui`. Sign in with your GitLab administrator account. **Projects**
+shows which repositories Hostenv can read, which receive updates and
+which servers need attention. Choose **Prepare and deploy a generation**
+to review the provider revision, generation and deployment targets.
+
+Choose a target and select **Preview changes**. Hostenv saves a generation
+for review. Check the changes, generation identifier and target before
+selecting **Deploy**. To change the scope, select **Cancel review** and
+start a new preview. The generation remains available for later use.
+
+The browser remembers the generation and target in your account's
+saved records. If you close the tab, choose **Resume review** when you
+return. **Show preview output** retrieves the comparison from the service.
+Reopening a review does not deploy anything. If a new version
+of the application is ready, finish or cancel the review before restarting.
+
+Hostenv saves project, server and deployment summaries in this browser.
+Check the date beside the connection status. If the connection drops,
+the last results remain available until your session expires. Opening
+a new window needs a connection to confirm your account. Sign out
+before leaving a shared computer.
+
+If the connection failed during a deployment, check **Deployments**
+for the request identifier. You can also run `hostenv status --request ID`
+in your provider checkout, replacing `ID` with the identifier shown
+when you submitted the request. Compare the confirmed targets with
+any outstanding work before retrying. Reconnecting follows the original
+request. If the service has no record of it, check the provider and
+revision before submitting the same request again.
+
+When **Reconnect** keeps appearing, check that both proxies forward
+WebSocket upgrades at `/api/v1`. If the browser cannot save results,
+you can continue online. Clearing the site's stored data removes your
+local copy. Sign in again to retrieve the service's deployment history.
+
+### Update the web application
+
+The service includes a compatible web application. To use a different
+release, add a separately pinned Hostenv input named `uiRelease` to
+the project flake, then set this option in the provider environment
+module, where `inputs` contains the project flake inputs.
+
+```nix
+services.hostenv-provider.uiPackage =
+  inputs.uiRelease.packages.${pkgs.stdenv.hostPlatform.system}.hostenv-ui;
+```
+
+Deploy the environment and open Hostenv or return to the open tab.
+Choose **Later** to keep working. Finish or cancel any reviews in other
+windows before choosing **Restart now**. If the protocol versions do
+not match, record the outstanding request identifiers. Restore the
+previous pin or remove `uiPackage` to use the bundled release, then
+redeploy the environment and check the requests on **Deployments**.
 
 ### Add a project
 

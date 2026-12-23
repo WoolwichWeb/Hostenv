@@ -2,7 +2,6 @@
 // reaches a public server and the fixture cookie stays in this process.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const http = require('node:http');
 const { chromium } = require(process.env.PLAYWRIGHT_CORE);
 const [dir, session, fingerprint] = process.argv.slice(2);
 const plans = dir + '/managed-checkout/generated/plan.json';
@@ -16,23 +15,18 @@ const read = path => fs.readFileSync(dir + '/' + path,'utf8').trim();
 
 async function run() {
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM });
-  const proxy = http.createServer((req, res) => {
-    const upstream = http.request({socketPath:dir+'/service.sock',path:req.url,
-      method:req.method,headers:req.headers}, response => {
-      if (res.destroyed) return response.resume();
-      res.writeHead(response.statusCode,response.headers);
-      response.pipe(res);
-      res.once("close", () => { if (!res.writableFinished) response.resume(); });
-    });
-    req.pipe(upstream);
-  });
-  await new Promise(resolve => proxy.listen(0,'127.0.0.1',resolve));
-  const origin = 'http://127.0.0.1:' + proxy.address().port;
+  const {proxy,origin} = await require('./browser-proxy.cjs')(dir);
   try {
     const context = await browser.newContext({viewport:{width:320,height:800},permissions:['clipboard-read','clipboard-write']});
     await context.addCookies([{name:'hostenv_session', value:session, url:origin}]);
     const page = await context.newPage();
     const errors = [];
+    const ready = page => page.waitForFunction(() => {
+      const admin = document.querySelector('#administration');
+      return admin?.dataset.ready && admin.dataset.path === location.pathname+location.search && !admin.hidden;
+    });
+    page.on('console', msg => { if (msg.type() === 'error') console.error(msg.text()); });
+    page.on('pageerror',console.error);
     page.on('pageerror', e => errors.push(e.message));
     page.setDefaultTimeout(16000);
     const noOverflow = async () => assert.deepEqual(await page.evaluate(() =>
@@ -58,35 +52,44 @@ async function run() {
         assert.ok(text.includes(fact),fact);
       }
       assert.doesNotMatch(text,/manual__site|subgroup\/imported/);
-      assert.equal((await decision.boundingBox()).width, (await page.locator('main').boundingBox()).width);
+      assert.equal((await decision.boundingBox()).width, (await page.locator('main:visible').boundingBox()).width);
       await noOverflow();
       return text;
     };
     const cancel = () => page.getByRole('link',{name:'Back without changes'}).press('Enter');
+    const db = sql => require('node:child_process').execFileSync('psql',
+      ['-XqAt','-h',dir,'-d','hostenv_managed','-v','ON_ERROR_STOP=1','-c',sql],{encoding:'utf8'}).trim();
     const posts = [];
+    page.on('websocket', ws => ws.on('framesent', ({payload}) => {
+      const cmd = JSON.parse(payload).command;
+      if (cmd?.tag === 'Admin' && !cmd.contents.tag.startsWith('Get'))
+        posts.push(cmd.contents.tag === 'ChangePermissions' ? '/ui/repository-access' : cmd.contents.tag);
+    }));
     page.on('request', r => { if (r.method()==='POST') posts.push(new URL(r.url()).pathname); });
     const review = dir + '/access-review';
     fs.writeFileSync(review,'');
     try {
       const probe = await context.newPage();
+      probe.on("pageerror",console.error);
       await probe.clock.install();
       for (const flag of ['access-outage','hide-manual']) fs.writeFileSync(dir+'/'+flag,'');
       try {
-        await probe.goto(origin+'/ui/repository-access?all');
+        await probe.goto(origin+'/ui/repository-access?all'); await ready(probe);
         const choice = probe.locator('[name=use]');
         assert.equal(await choice.count(),1);
         assert.ok(await choice.isChecked());
         assert.ok(await probe.locator('#retry-discovery').isVisible());
         await choice.press('Space');
+        await probe.locator('#allow:disabled').waitFor();
         await probe.clock.fastForward(61000);
         assert.ok(await choice.evaluate(el => !el.checked && document.activeElement === el));
         assert.ok(await probe.locator('#allow').isDisabled());
-        await probe.reload();
+        await probe.reload(); await ready(probe);
       } finally {
         for (const flag of ['access-outage','hide-manual']) fs.unlinkSync(dir+'/'+flag);
       }
       // Projects should still show the last observations until a fresh review.
-      await page.goto(origin+'/ui');
+      await page.goto(origin+'/ui'); await ready(page);
       const projects = await page.locator('table.sites').innerText();
       assert.match(projects, /Temporarily unavailable/);
       assert.match(projects, /Repository unavailable/);
@@ -95,7 +98,7 @@ async function run() {
       assert.equal(await probe.locator('#retry-discovery').count(),0);
       await probe.close();
 
-      await page.goto(origin+'/ui');
+      await page.goto(origin+'/ui'); await ready(page);
       const sites = page.locator('table.sites');
       const shop = sites.locator('tbody tr').filter({hasText:'fixture/acme__site'});
       const openShop = () => shop.getByRole('link',{name:/Review access/}).press('Enter');
@@ -125,27 +128,27 @@ async function run() {
         }
         await noOverflow();
         await back.press('Enter');
-        await page.waitForURL(origin+'/ui');
+        await page.waitForURL(origin+'/ui'); await ready(page);
         await openShop();
-        await page.waitForURL(/repository-access\?scope=/);
+        await page.waitForURL(/repository-access\?scope=/); await ready(page);
         assert.match(await singleDecision('acme__site'), /Project fixture\/acme__site only/);
         await cancel();
-        await page.waitForURL(origin+'/ui');
+        await page.waitForURL(origin+'/ui'); await ready(page);
       }
       await navigate('Deployments');
       assert.equal(await page.locator('main form').count(),0);
       await page.getByRole('link',{name:'Manage automatic deployments'}).press('Enter');
       await page.getByRole('heading',{level:1,name:'Automatic deployments'}).waitFor();
-      assert.match(await page.locator('main').innerText(),/main[\s\S]*example\/provider[\s\S]*outstanding changes to all servers immediately/);
+      assert.match(await page.locator('main:visible').innerText(),/main[\s\S]*example\/provider[\s\S]*outstanding changes to all servers immediately/);
       assert.ok(await page.getByRole('button',{name:'Refresh provider webhook'}).isVisible());
       assert.equal(await page.locator('main form button').count(),1);
       assert.ok(await page.locator('main form').getByRole('link',{name:'Back without changes'}).isVisible());
       await noOverflow();
       await cancel();
-      await page.waitForURL(origin+'/ui/deployments');
+      await page.waitForURL(origin+'/ui/deployments'); await ready(page);
       await page.getByRole('link',{name:'Manage automatic deployments'}).press('Enter');
       await page.getByRole('link',{name:'view the server configuration'}).press('Enter');
-      await page.waitForURL(origin+'/ui/host-keys#repository');
+      await page.waitForURL(origin+'/ui/host-keys#repository'); await ready(page);
       assert.deepEqual(posts,[]);
       assert.equal(await page.locator('.task:visible, #access textarea:visible, .copy:visible').count(),0);
       await navigate('Repository access');
@@ -157,29 +160,59 @@ async function run() {
       await page.getByText('Pins and revisions',{exact:true}).press('Enter');
       assert.ok(await page.getByText(/GitLab project ID/).isVisible());
       await cancel();
-      await page.waitForURL(origin+'/ui/repository-access');
+      await page.waitForURL(origin+'/ui/repository-access'); await ready(page);
       await page.getByRole('link',{name:'Review all repositories'}).press('Enter');
-      await page.waitForURL(origin+'/ui/repository-access?all');
+      await page.waitForURL(origin+'/ui/repository-access?all'); await ready(page);
       assert.equal(await page.locator('[name=use]:checked').count(),3);
       assert.equal(await page.locator('.sources[open]').count(),1);
       const selection = page.locator('#selection');
       assert.match(await selection.innerText(), /fixture\/acme__site/);
       const permission = page.locator('.sources article').filter({hasText:'fixture/acme__site'}).getByRole('checkbox');
       await permission.press('Space');
+      await selection.getByText(/2 repositories selected/).waitFor();
       assert.doesNotMatch(await selection.innerText(), /fixture\/acme__site/);
       await permission.press('Space');
+      await selection.getByText(/3 repositories selected/).waitFor();
       assert.match(await selection.innerText(), /fixture\/acme__site/);
       await noOverflow();
       assert.ok(await page.locator('#permissions-form').getByRole('link',{name:'Back without changes'}).isVisible());
       await cancel();
-      await page.waitForURL(origin+'/ui/repository-access');
+      await page.waitForURL(origin+'/ui/repository-access'); await ready(page);
       assert.deepEqual(posts,[]);
       assert.deepEqual(fs.readFileSync(trust),original);
+
+      // Change the queue after the administrator has chosen two repositories.
+      // The next decision must use only those same permissions.
+      await page.getByRole('link',{name:'Review all repositories'}).click();
+      await page.waitForURL(origin+'/ui/repository-access?all'); await ready(page);
+      await permission.press('Space');
+      await selection.getByText(/2 repositories selected/).waitFor();
+      const checked = () => page.locator('[name=use]:checked').evaluateAll(items => items.map(el=>el.value));
+      const chosen = await checked();
+      assert.equal(chosen.length,2);
+      db(`WITH added AS (
+            INSERT INTO projects (org,project,git_host,repo_id,repo_url,repo_path,flake_input)
+            VALUES ('example','waiting','example.test',908,'https://example.test/example/waiting','example/waiting','example__waiting')
+            RETURNING id)
+          INSERT INTO webhook_events (project_id,waiting_for_access,access_scope,available_at)
+          SELECT id,true,'waiting','infinity' FROM added`);
+      const grants = () => db('SELECT repo_path FROM repository_permissions ORDER BY repo_path');
+      await page.locator('#allow').click();
+      await page.getByText(/Repository access has changed/).waitFor();
+      assert.equal(grants(),'');
+      assert.deepEqual(await checked(),chosen);
+      assert.doesNotMatch(await selection.innerText(),/fixture\/acme__site/);
+      await page.locator('#allow').click();
+      await page.waitForURL(origin+'/ui/repository-access'); await ready(page);
+      assert.deepEqual(posts.splice(0),['/ui/repository-access','/ui/repository-access']);
+      assert.equal(grants(),'fixture/manual__site\nfixture/subgroup/imported');
+      db("DELETE FROM repository_permissions WHERE repo_path IN ('fixture/manual__site','fixture/subgroup/imported'); DELETE FROM projects WHERE repo_id=908");
+      console.log('Checked the selected permissions after a rejected review and a second submission.');
     } finally {
       fs.unlinkSync(review);
     }
     fs.appendFileSync(trust,server(20)+key('first')+'\n');
-    await page.goto(origin+'/ui/host-keys');
+    await page.goto(origin+'/ui/host-keys'); await ready(page);
     const openTask = async id => {
       await page.locator('#sign-in a[href="#'+id+'"]').press('Enter');
       await page.locator('#'+id+':visible').waitFor();
@@ -251,7 +284,7 @@ async function run() {
     await back();
     await openTask('authorise');
     await copyKey.press('Enter');
-    assert.ok(await page.locator('#public-key').isVisible());
+    await page.locator('#public-key').waitFor();
     assert.equal(await page.evaluate(() => getSelection().toString()),publicKey);
     await back();
     await openTask('identities');
@@ -288,11 +321,11 @@ async function run() {
       await verify();
       assert.ok(await approve.isHidden());
     }
-    assert.match(await form.innerText(),/Fingerprints do not match/);
+    await form.getByText(/Fingerprints do not match/).waitFor();
     for (const value of [fingerprint,'256 '+fingerprint+' node (ED25519)']) {
       await input.fill(value);
       await verify();
-      assert.ok(await approve.isVisible());
+      await approve.waitFor();
       assert.equal(await form.locator('.fingerprint:visible').innerText(),fingerprint);
       assert.equal(await approve.innerText(),'Trust node-1');
       await checkComparison();
@@ -301,16 +334,16 @@ async function run() {
       await page.keyboard.press('Tab');
       assert.ok(await approve.evaluate(el => el === document.activeElement));
       await input.press('Backspace');
-      assert.ok(await approve.isHidden());
+      await approve.waitFor({state:'hidden'});
       assert.ok(await form.locator('.verify').isVisible());
     }
     await form.getByText('Compare manually').press('Enter');
     assert.ok(await approve.isHidden());
-    assert.ok(await input.isHidden());
+    await input.waitFor({state:'hidden'});
     assert.ok(await form.locator('.verify').isHidden());
     assert.equal(await form.locator('.fingerprint:visible').innerText(),fingerprint);
     await form.getByRole('checkbox').press('Space');
-    assert.ok(await approve.isVisible());
+    await approve.waitFor();
     await form.getByText('Paste instead').press('Enter');
     await input.fill(fingerprint);
     await verify();
@@ -323,9 +356,9 @@ async function run() {
     assert.ok(await input.evaluate(el => el === document.activeElement));
     assert.equal(await input.inputValue(),fingerprint);
     assert.equal(await row.getAttribute('id'),rowId);
-    assert.ok(await approve.isVisible());
+    await approve.waitFor();
     const reopened = await context.newPage();
-    await reopened.goto(origin+'/ui/host-keys');
+    await reopened.goto(origin+'/ui/host-keys'); await ready(reopened);
     assert.ok(await reopened.locator('#overview').isVisible());
     assert.equal(await reopened.locator('.task:visible').count(),0);
     assert.match(await reopened.locator('#sign-in').innerText(),/19 server identities/);
@@ -342,8 +375,21 @@ async function run() {
     changed.nodeConnections['node-1'].hostname = 'a-very-long-address-for-the-new-destination.access.test';
     fs.writeFileSync(plans,JSON.stringify(changed));
     await page.waitForFunction(id => !document.getElementById(id),rowId);
-    const response = await context.request.post(origin+'/ui/host-keys',{form:Object.fromEntries(new URLSearchParams(stale))});
-    assert.equal(response.status(),409);
+    const token = await (await context.request.get(origin+'/ui/session')).json();
+    const rejection = await page.evaluate(({token,stale}) => new Promise((resolve,reject) => {
+      const socket = new WebSocket('ws://'+location.host+'/api/v1');
+      const fields = Object.fromEntries(new URLSearchParams(stale));
+      socket.onerror = reject;
+      socket.onopen = () => socket.send(JSON.stringify({tag:'Browser',contents:token.socketToken}));
+      socket.onmessage = ({data}) => {
+        const [id,reply] = JSON.parse(data);
+        if (id === 'session') socket.send(JSON.stringify({identifier:'stale',command:{tag:'Admin',contents:{
+          tag:'TrustHostKey',contents:[fields.server,fields.review,fields.fingerprint,fields.manual ?
+            {tag:'ComparedManually'} : {tag:'Console',contents:fields.console}]}}}));
+        else { socket.close(); resolve(reply); }
+      };
+    }),{token,stale});
+    assert.equal(rejection.contents[1].contents[0].tag,'AccessFailed');
     assert.deepEqual(fs.readFileSync(trust),Buffer.concat([original,Buffer.from(server(20)+key('first')+'\n')]));
     assert.ok(await page.locator('#overview').isVisible());
     assert.equal(await page.locator('.server:visible').count(),0);
@@ -358,17 +404,18 @@ async function run() {
       if (i>2) fs.appendFileSync(trust,server(i)+key('first')+'\n');
       fs.writeFileSync(dir+'/allow-node-'+i+'.access.test','');
     }
-    await page.goto(origin+'/ui/host-keys');
+    await page.goto(origin+'/ui/host-keys'); await ready(page);
     await openTask('identities');
     await selectServer('node-1');
     await input.fill(fingerprint);
     await verify();
+    await approve.waitFor();
     await approve.press('Enter');
     const saved = page.locator('#notice .saved');
     await saved.waitFor();
     assert.ok(new URL(page.url()).searchParams.has('saved'));
     const submitted = posts.length;
-    await page.reload();
+    await page.reload(); await ready(page);
     assert.equal(posts.length,submitted);
     assert.match(await saved.innerText(),/saved the host key for node-1\. Next, verify node-2\./);
     assert.equal(await row.count(),0);
@@ -380,6 +427,7 @@ async function run() {
     assert.equal(await input.inputValue(),'');
     await form.getByText('Compare manually').press('Enter');
     await form.getByRole('checkbox').press('Space');
+    await approve.waitFor();
     await approve.press('Enter');
     await page.getByRole('heading',{name:'Deployment access verified'}).waitFor();
     assert.equal(await page.locator('.task:visible').count(),0);
@@ -401,7 +449,7 @@ async function run() {
       for (const node of Object.values(configured.nodes)) node.provider.deployPublicKeys = [publicKey];
       fs.writeFileSync(dir+'/access-plan',JSON.stringify(configured));
       await page.locator('#repository').getByRole('button',{name:'Check configuration'}).press('Enter');
-      await page.waitForURL(origin+'/ui#configuration-issue');
+      await page.waitForURL(origin+'/ui#configuration-issue'); await ready(page);
       const issues = page.locator('.attention');
       const changedKey = issues.getByRole('link',{name:/Review key for node-17/});
       const reviewSettings = page.locator('#configuration-issue').getByRole('link',{name:'Review repository access'});
@@ -425,15 +473,16 @@ async function run() {
       await page.goBack();
       await changedKey.waitFor();
       await page.goForward();
-      await page.waitForURL(reviewUrl);
-      await page.reload();
+      await page.waitForURL(reviewUrl); await ready(page);
+      await page.reload(); await ready(page);
       await row.waitFor();
       assert.equal(await row.locator('.fingerprint:visible').count(),2);
       assert.ok(await row.getByRole('link',{name:/Leave the key unchanged/}).isVisible());
-      assert.ok(await input.isHidden());
+      await input.waitFor({state:'hidden'});
       const settings = row.getByRole('link',{name:'check the server configuration'});
       await settings.press('Enter');
-      await page.waitForURL(origin+'/ui/host-keys#configuration-issue');
+      await page.waitForURL(origin+'/ui/host-keys#configuration-issue'); await ready(page);
+      await page.locator('#overview:visible #configuration-issue').waitFor();
       for (const width of [947,1347,320]) {
         await page.setViewportSize({width,height:800});
         const warning = await page.locator('#progress .configuration-warning').boundingBox();
@@ -455,16 +504,16 @@ async function run() {
       };
       await inspectKey();
       await page.locator('#configuration-issue').getByRole('link',{name:'Review repository access'}).press('Enter');
-      await page.waitForURL(/repository-access\?branch&scope=[a-f0-9]+&check&servers/);
+      await page.waitForURL(/repository-access\?branch&scope=[a-f0-9]+&check&servers/); await ready(page);
       await singleDecision('env-extra');
       await cancel();
-      await page.waitForURL(origin+'/ui/host-keys');
+      await page.waitForURL(origin+'/ui/host-keys'); await ready(page);
       await navigate('Projects');
       assert.deepEqual(fs.readFileSync(trust),beforeReview);
       const decisions = () => posts.filter(path => path==='/ui/repository-access').length;
       const inspect = async () => {
         await reviewSettings.press('Enter');
-        await page.waitForURL(/repository-access\?branch&scope=[a-f0-9]+&check/);
+        await page.waitForURL(/repository-access\?branch&scope=[a-f0-9]+&check/); await ready(page);
         const text = await singleDecision('env-extra');
         assert.match(text,/hosting provider/);
         assert.match(text,/repeat the server configuration check automatically/);
@@ -472,14 +521,14 @@ async function run() {
       };
       await inspect();
       await cancel();
-      await page.waitForURL(origin+'/ui');
+      await page.waitForURL(origin+'/ui'); await ready(page);
       await changedKey.waitFor();
       assert.equal(decisions(),0);
       await inspect();
       await page.locator('#allow').press('Enter');
-      await page.waitForURL(/\/ui\?checked&access=[a-f0-9]{64}$/);
+      await page.waitForURL(/\/ui\?checked&access=[a-f0-9]{64}$/); await ready(page);
       for (const reload of [false,true]) {
-        if (reload) await page.reload();
+        if (reload) await page.reload(); await ready(page);
         await page.getByRole('heading',{level:1,name:'Server configuration checked'}).waitFor();
         const result = await page.locator('#repository .check-result').innerText();
         assert.match(result,/settings on GitLab authorise Hostenv’s SSH deployment key for all 20 servers/);
@@ -512,14 +561,14 @@ async function run() {
     assert.ok(await page.locator('#authorise').isHidden());
     assert.equal(await row.locator('.key-change .fingerprint').count(),2);
     assert.equal(await row.locator('.fingerprint:visible').count(),2);
-    assert.ok(await input.isHidden());
+    await input.waitFor({state:'hidden'});
     await row.getByText(/I know why the key changed/).press('Enter');
-    assert.ok(await input.isVisible());
+    await input.waitFor();
     assert.match(await row.innerText(),/Check why the server identity changed[\s\S]*Run this command on node-17[\s\S]*new fingerprint above/);
     await input.fill(fingerprint);
     await verify();
     assert.equal(await approve.innerText(),'Replace trusted key for node-17');
-    assert.ok(await approve.isVisible());
+    await approve.waitFor();
     assert.equal(await row.locator('.fingerprint:visible').count(),2);
     await checkComparison();
     await noOverflow();
@@ -535,13 +584,14 @@ async function run() {
     assert.ok(!fs.readFileSync(trust,'utf8').includes(server(17)+key('rotated')));
     assert.equal(await page.getByText('Retry ready deployments').count(),0);
     for (const path of ['/ui','/ui/host-keys']) {
-      await page.goto(origin+path);
+      await page.goto(origin+path); await ready(page);
       const repository = page.locator('#repository');
-      const checked = page.waitForResponse(r => r.url().endsWith('/ui/deployment') && r.status() === 302);
+      const previous = await page.locator('#administration').getAttribute('data-ready');
       await repository.getByRole('button',{name:'Check configuration'}).press('Enter');
-      await checked;
+      await page.waitForFunction(last => document.querySelector('#administration').dataset.ready !== last,previous);
+      await ready(page);
       assert.equal(new URL(page.url()).pathname,path);
-      if (path === '/ui') await page.waitForURL(origin+'/ui#repository');
+      if (path === '/ui') await page.waitForURL(origin+'/ui#repository'); await ready(page);
       // The original settings omit the key. Current sign-in still works.
       await repository.getByText(/Deployment key missing on 20 servers/).waitFor();
       assert.match(await repository.innerText(), /next deployment could remove SSH access/);
@@ -550,7 +600,7 @@ async function run() {
       if (path === '/ui') {
         assert.equal(await rows.count(),0);
         await repository.getByRole('link',{name:'View server details'}).press('Enter');
-        await page.waitForURL(origin+'/ui/host-keys#repository');
+        await page.waitForURL(origin+'/ui/host-keys#repository'); await ready(page);
       }
       await rows.press('Enter');
       assert.match(await repository.innerText(), /node-1 · Key missing · SSH sign-in successful/);
@@ -560,6 +610,20 @@ async function run() {
       assert.match(await repository.innerText(), /Hostenv’s copy is up to date/);
       await noOverflow();
     }
+    const registered = () => db('SELECT flake_input FROM projects ORDER BY id');
+    assert.equal(registered(),'','Cancelling registration created a project.');
+    await page.goto(origin+'/ui/register-project?pin=acme__site');
+    await ready(page);
+    await page.getByRole('button',{name:'Create GitLab webhook'}).press('Enter');
+    await page.getByRole('heading',{name:/Project added|Something went wrong/}).waitFor();
+    assert.equal(registered(),'acme__site',await page.locator('body').innerText());
+    await page.getByRole('link',{name:'Back to projects'}).press('Enter');
+    await ready(page);
+    await page.goBack();
+    await ready(page);
+    await page.reload();
+    await ready(page);
+    assert.equal(registered(),'acme__site');
     assert.deepEqual(errors,[]);
     console.log('Deployment access browser scenarios passed.');
   } finally {

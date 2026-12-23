@@ -101,39 +101,57 @@ ready dest = do
 -- The temporary browser session also uses this client. Never forward the
 -- workstation's credential, checkout files or local command-line overrides.
 remote :: Destination -> Bool -> V.Request -> (V.Reply -> IO ()) -> Planning ()
-remote dest interactive request send = do
+remote dest interactive request send =
+    forward dest interactive request send >>= either (throwE . reason) pure
+  where
+    reason (Denied why) = why
+    reason (Withdrawn why) = why
+    reason (Unavailable why) = why
+
+data RemoteProblem = Denied Text | Withdrawn Text | Unavailable Text
+
+-- Transport failures escape through Planning. The inner result records a
+-- definitive answer from the publisher, including a withdrawn authorisation.
+forward :: Destination -> Bool -> V.Request -> (V.Reply -> IO ()) -> Planning (Either RemoteProblem ())
+forward dest interactive request send = do
     secret <- credential dest interactive
     cursor <- lift $ newIORef $ case request.command of
         V.Follow key n -> Just (key,n)
         _ -> Nothing
     let login = "Sign in and authorise this workstation at https://" <> dest.host <>
             "/api/v1/authorise?device=" <> digest (TE.encodeUtf8 secret) <> " then repeat the command."
+        refused "access" why = Withdrawn (why <> "\n" <> login)
+        refused _ why = Denied why
+        readReply = withExceptT Unavailable . ExceptT . readFrame
         receive socket = do
-            V.Frame key reply <- ExceptT (readFrame socket)
+            V.Frame key reply <- readReply socket
             case reply of
-                V.Refused why -> throwE (why <> if key == "access" then "\n" <> login else "")
-                _ | key /= request.identifier -> throwE "The service replied to another request. Check status before retrying."
+                V.Refused why -> throwE (refused key why)
+                _ | key /= request.identifier -> throwE (Unavailable "The service replied to another request. Check status before retrying.")
                 _ -> lift (send reply) >> case reply of
                     V.Accepted -> do
-                        lift (writeIORef cursor (Just (request.identifier,0)))
+                        lift $ modifyIORef' cursor $ \case
+                            Nothing -> Just (request.identifier,0)
+                            prior -> prior
                         receive socket
                     V.Progress n _ -> do
                         lift (modifyIORef' cursor (fmap (\(key,_) -> (key,n))))
                         receive socket
                     V.View{} | V.Subscribe{} <- request.command -> receive socket
                     V.Current{} | V.Subscribe{} <- request.command -> receive socket
+                    _ | V.Watch{} <- request.command -> receive socket
                     _ -> pure ()
         exchange command socket = runExceptT $ do
             case command of
                 V.Submit revision _ -> do
                     lift (WS.sendTextData socket (A.encode (V.Request "branch" V.CheckBranch)))
-                    V.Frame key answer <- ExceptT (readFrame socket)
+                    V.Frame key answer <- readReply socket
                     case answer of
-                        V.Refused why -> throwE (why <> if key == "access" then "\n" <> login else "")
+                        V.Refused why -> throwE (refused key why)
                         V.Revision current | key == "branch" -> do
-                            checkRevision current
-                            unless (current == revision) (throwE "The provider revision changed. Refresh status before submitting.")
-                        _ -> throwE "Could not check the provider branch. Check the service version."
+                            withExceptT Denied (checkRevision current)
+                            unless (current == revision) (throwE (Denied "The provider revision changed. Refresh status before submitting."))
+                        _ -> throwE (Unavailable "Could not check the provider branch. Check the service version.")
                 _ -> pure ()
             lift (WS.sendTextData socket (A.encode (V.Request request.identifier command)))
             receive socket
@@ -143,7 +161,7 @@ remote dest interactive request send = do
             result <- lift $ runExceptT $ connect dest (V.Workstation dest.repository dest.branch secret)
                 (fmap Right . exchange command)
             case result of
-                Right reply -> either throwE pure reply
+                Right reply -> pure reply
                 Left problem -> do
                     progress <- lift (readIORef cursor)
                     case (progress,delays) of

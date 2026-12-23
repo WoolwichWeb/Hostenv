@@ -1,6 +1,7 @@
 {-# LANGUAGE DeriveAnyClass #-}
 module Hostenv.Provider.Protocol.V1 (module Hostenv.Provider.Protocol.V1, validNodeName) where
 
+import Hostenv.Provider.Protocol.V1.Admin qualified as Admin
 import Control.Monad (unless)
 import Data.Aeson
 import Data.Char (isHexDigit)
@@ -15,10 +16,10 @@ import Hostenv.Provider.Decision qualified as D
 -- Only the service supplies credentials, cancelled moves and verification policy.
 data Target = Fleet | Server Text | Environment Text (Maybe Text)
     deriving (Eq, Show, Generic, ToJSON)
-data Task = Prepare | Preview Target | Deploy (Maybe Text) Target | Update Bool [Text]
+data Task = Prepare | Preview Target | PrepareReview Target | Deploy (Maybe Text) Target | Update Bool [Text]
     deriving (Eq, Show, Generic, ToJSON)
 data Command = CheckBranch | Status | Subscribe (Maybe Text) | Follow Text Int
-             | Submit Text Task
+             | Submit Text Task | StopFollowing Text | Admin Admin.Action | Watch (Maybe Text)
     deriving (Eq, Show, Generic, ToJSON)
 
 data Request = Request {identifier :: Text, command :: Command}
@@ -29,11 +30,19 @@ data Snapshot = Snapshot
     { publisher :: Text, revision :: Text, selected :: Maybe Text, prepared :: [Text]
     , checkoutRevision :: Maybe Text, inventories :: [(Text,Inventory)]
     , nodes :: [Text], profiles :: [(Text,Text)]
+    , administration :: Maybe Text
     , projects :: [Text], servers :: [Text], deployments :: [Text]
     } deriving (Eq, Show, Generic, FromJSON, ToJSON)
 
-data Reply = Revision Text | Accepted | Progress Int Text | Finished Bool Text | Refused Text
+-- Each edit replaces one record or removes it. The header carries the
+-- remaining fields of a snapshot with the three collections left empty.
+data Collection = Projects | Servers | Deployments deriving (Eq,Show,Generic,FromJSON,ToJSON)
+data Change = Header Snapshot | Set Collection Int (Maybe Text)
+    deriving (Eq, Show, Generic, FromJSON, ToJSON)
+data Reply = Revision Text | Accepted | Progress Int Text | Finished Bool Text | Prepared Text | Refused Text
            | View Text Snapshot | Current Text
+           | Report Admin.ProviderInfo Admin.Observation
+           | Missing | Interrupted Text | AccessWithdrawn Text | Changes Text Text [Change]
     deriving (Eq, Show, Generic, FromJSON, ToJSON)
 data Frame = Frame Text Reply deriving (Eq, Show, Generic, FromJSON, ToJSON)
 
@@ -54,6 +63,9 @@ targetFor requested = do
         D.Nodes _ -> Left "Choose one server or the whole fleet."
         D.Profile name node -> Right (Environment name node)
 
+validGeneration :: Text -> Bool
+validGeneration = D.validGenerationName
+
 instance FromJSON Target where
     parseJSON value = do
         target <- genericParseJSON strict value
@@ -64,7 +76,7 @@ instance FromJSON Task where
     parseJSON value = do
         task <- genericParseJSON strict value
         case task of
-            Deploy (Just name) _ -> unless (D.validGenerationName name)
+            Deploy (Just name) _ -> unless (validGeneration name)
                 (fail "Use the generation identifier from preparation or status.")
             Update _ names -> unless (all validProfileName names)
                 (fail "Specify project input names from the provider configuration.")
@@ -75,6 +87,7 @@ instance FromJSON Command where
     parseJSON value = do
         operation <- genericParseJSON strict value
         case operation of
+            StopFollowing key -> unless (validProfileName key) (fail "Supply the subscription identifier.")
             Follow key n -> unless (validProfileName key && n >= 0)
                 (fail "Supply a request identifier and the last event number received.")
             Submit rev _ -> unless (T.null rev || (T.length rev `elem` [40,64] && T.all isHexDigit rev))

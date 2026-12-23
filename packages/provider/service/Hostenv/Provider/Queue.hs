@@ -1,6 +1,7 @@
 {-# LANGUAGE OverloadedRecordDot, OverloadedStrings, ImportQualifiedPost #-}
-module Hostenv.Provider.Queue (enqueue, follow, processQueue, eligibleProjects, workerReady, publisherFor, summary) where
+module Hostenv.Provider.Queue (enqueue, follow, processQueue, eligibleProjects, workerReady, publisherFor, summary, savedSummary, newHistory, HistoryCache) where
 
+import Control.Concurrent.MVar
 import Control.Concurrent (threadDelay)
 import Control.Monad (forM_,unless,void,when)
 import Control.Monad.Trans.Except (runExceptT)
@@ -18,7 +19,7 @@ import Database.PostgreSQL.Simple
 import Hostenv.Provider.Config (AppConfig(..),ProviderRepository(..))
 import Hostenv.Provider.DB
 import Hostenv.Provider.Progress qualified as E
-import Hostenv.Provider.Handoff (MoveStatus(..),sourceHandoffStatus)
+import Hostenv.Provider.Handoff (MoveStatus(..),handoffStatus)
 import Hostenv.Provider.Protocol.V1 qualified as V
 import Hostenv.Provider.Publisher qualified as Publisher
 import Hostenv.Provider.Publication
@@ -42,17 +43,81 @@ enqueue cfg owner key revision task = do
 -- Read the terminal state first. All output is committed before the result.
 follow :: AppConfig -> Int -> Text -> Int -> IO [V.Reply]
 follow cfg owner key cursor = withDb cfg $ \conn -> do
-  r <- query conn "SELECT success,result FROM provider_request WHERE id=? AND user_id=? AND provider_url=? AND provider_branch=?"
+  r <- query conn "SELECT success,result,prepared_generation FROM provider_request WHERE id=? AND user_id=? AND provider_url=? AND provider_branch=?"
     (key,owner,cfg.appRepository.url,cfg.appRepository.branch)
   case r of
-    [(success,result)] -> do
+    [(success,result,prepared)] -> do
       rows <- query conn "SELECT sequence,message FROM provider_request_output WHERE request=? AND sequence>? ORDER BY sequence" (key,cursor)
-      pure ([V.Progress n msg | (n,msg) <- rows] <> [V.Finished ok msg | Just ok <- [success], Just msg <- [result]])
-    _ -> pure [V.Refused "No request with this identifier belongs to this account. Check status and the provider address."]
+      let outcome = case (success,prepared) of
+            (Just True,Just name) -> [V.Prepared name]
+            _ -> [V.Finished ok msg | Just ok <- [success], Just msg <- [result]]
+      pure ([V.Progress n msg | (n,msg) <- rows] <> outcome)
+    _ -> pure [V.Missing]
+
+-- Only the queue worker appends progress. Keep its committed prefix in
+-- memory and fold the tail on each subscription poll. A restart rebuilds
+-- it once. Presentation data never participates in deployment decisions.
+data Recorded = Recorded (Maybe UTCTime) (Maybe UTCTime) (Maybe UTCTime)
+data Observations = Observations Int64 E.History (Map.Map E.Target Recorded)
+type HistoryCache = MVar Observations
+
+newHistory :: IO HistoryCache
+newHistory = newMVar (Observations 0 E.emptyHistory Map.empty)
 
 summary :: AppConfig -> IO [Text]
-summary cfg = withDb cfg $ \conn -> do
-  move <- sourceHandoffStatus cfg
+summary cfg = do
+  cache <- newHistory
+  withDb cfg (deploymentSummary cache cfg False)
+
+savedSummary :: HistoryCache -> AppConfig -> Connection -> IO [Text]
+savedSummary cache cfg = deploymentSummary cache cfg True
+
+observe :: Observations -> (Int64,UTCTime,Text) -> Either String Observations
+observe (Observations _ history dates) (pos,at,raw) = do
+  event <- A.eitherDecodeStrict' (TE.encodeUtf8 raw)
+  let next = E.advance history event
+      change t f = Map.alter (Just . f . maybe (Recorded Nothing Nothing Nothing) id) t dates
+      start (Recorded _ _ confirmed) = Recorded (Just at) Nothing confirmed
+      stamps = case event of
+        E.DeploymentStarted | Just (_,_,targets) <- history.planned ->
+          foldl' (\m t -> Map.alter (Just . start . maybe (Recorded Nothing Nothing Nothing) id) t m) dates targets
+        E.ActivationStarted t -> change t start
+        E.Activated t -> change t start
+        E.VerificationFinished t _ -> change t (\(Recorded a _ c) -> Recorded a (Just at) c)
+        E.TargetConfirmed t -> Map.intersection
+          (change t (\(Recorded a b _) -> Recorded a b (Just at))) next.latest
+        _ -> dates
+  pure $! Observations pos next stamps
+
+deploymentSummary :: HistoryCache -> AppConfig -> Bool -> Connection -> IO [Text]
+deploymentSummary cache cfg savedOnly conn = do
+  requests <- describeRequests cfg savedOnly conn
+  outcomes <- modifyMVar cache $ \prior@(Observations pos _ _) -> do
+    result <- fold conn
+      "SELECT p.sequence,p.recorded_at,p.event::text FROM provider_progress p JOIN provider_attempt a ON a.id=p.attempt \
+      \WHERE p.sequence>? AND (a.provider_url,a.provider_branch)=(?,?) ORDER BY p.sequence"
+      (pos,cfg.appRepository.url,cfg.appRepository.branch) (Right prior)
+      (\result row -> pure $! result >>= flip observe row)
+    case result of
+      Left _ -> pure (prior,["Could not read the deployment history. Check Deployments."])
+      Right next@(Observations _ history dates) -> pure
+        (next,[describe r (Map.lookup t dates) | (t,r) <- Map.toList history.latest])
+  pure (requests <> outcomes)
+  where
+    stamp = maybe "" (\date -> " at " <> T.pack (show date))
+    describe (E.Result node profile generation activated checks confirmed _ pending _) dated =
+      let Recorded started verified passed = maybe (Recorded Nothing Nothing Nothing) id dated
+      in node <> "." <> profile <> (if activated then "  Activated " else "  Requested ") <>
+        T.pack generation <> stamp started <> (if pending then "  Outstanding" else "  Confirmed") <>
+        "  Last confirmed " <> maybe "none" T.pack confirmed <> stamp passed <>
+        case checks of
+          Just (E.ChecksFailed _) -> "  Verification failed" <> stamp verified
+          Just E.ChecksPassed -> "  Verification passed" <> stamp verified
+          _ -> ""
+
+describeRequests :: AppConfig -> Bool -> Connection -> IO [Text]
+describeRequests cfg savedOnly conn = do
+  move <- handoffStatus savedOnly conn
   let moving = case move of
         Just (Moving notice) -> [notice]
         Just (Stalled notice) -> [notice]
@@ -61,21 +126,37 @@ summary cfg = withDb cfg $ \conn -> do
   worker <- query_ conn "SELECT status FROM provider_worker WHERE status <> '' UNION ALL SELECT pause FROM provider_request WHERE pause IS NOT NULL"
   checked <- query_ conn "SELECT success->>'remote',success->>'checked' FROM provider_repository_check WHERE success IS NOT NULL"
   pending <- query conn
-    "SELECT r.id,r.revision,r.task::text,r.covered::text,COALESCE(r.result, CASE WHEN r.started IS NULL THEN 'Waiting' ELSE 'Running' END), \
+    "SELECT r.id,r.revision,r.task::text,r.covered::text,COALESCE(CASE WHEN ? THEN CASE WHEN r.success THEN 'Completed' WHEN NOT r.success THEN 'Failed' END ELSE r.result END, CASE WHEN r.started IS NULL THEN 'Waiting' ELSE 'Running' END), \
     \(SELECT jsonb_agg(p.event ORDER BY p.sequence)::text FROM provider_attempt a JOIN provider_progress p ON p.attempt=a.id \
     \WHERE a.request_id=r.id AND p.event->>'tag' IN ('DeploymentPlanned','DeploymentStarted','SelectionNotMade','TargetConfirmed')) \
     \FROM provider_request r WHERE r.provider_url=? AND r.provider_branch=? ORDER BY r.submitted DESC LIMIT 40"
-    (cfg.appRepository.url,cfg.appRepository.branch)
+    (savedOnly,cfg.appRepository.url,cfg.appRepository.branch)
   approvals <- query_ conn
     "SELECT 'Request ' || id FROM provider_request WHERE pending_ssh IS NOT NULL \
     \UNION ALL SELECT 'Delivery ' || id FROM webhook_events WHERE waiting_for_host_key \
     \UNION ALL SELECT 'Provider delivery ' || delivery_generation FROM provider_branch_deployment WHERE pending_ssh IS NOT NULL"
-  automatic <- query_ conn "SELECT status FROM provider_branch_deployment WHERE status <> '' UNION ALL SELECT status FROM provider_project_deployment WHERE status <> ''"
+  -- A failure or worker status can contain command output. Derive saved
+  -- queue entries from the delivery state, keeping the detailed report online.
+  automatic <- if savedOnly then query_ conn
+    "SELECT 'Provider branch  ' || COALESCE(attempted_commit,deployed_commit,seen_commit) || '  ' || \
+    \CASE WHEN waiting_for_cleanup THEN 'Check cleanup' WHEN pending_ssh IS NOT NULL THEN 'Check SSH access' \
+    \WHEN retry_at='infinity' THEN 'Needs review' WHEN retry_at > now() THEN 'Waiting to retry' \
+    \WHEN retry_at IS NOT NULL THEN 'Pending' ELSE 'Check Deployments' END \
+    \FROM provider_branch_deployment WHERE status <> '' OR retry_at IS NOT NULL \
+    \UNION ALL SELECT p.repo_path || '  Update ' || e.generation || '  ' || \
+    \CASE WHEN e.waiting_for_cleanup THEN 'Check cleanup' WHEN e.waiting_for_host_key THEN 'Check SSH access' \
+    \WHEN e.waiting_for_access THEN 'Check repository access' WHEN e.move_review_generation=e.generation THEN 'Review move' \
+    \WHEN e.available_at='infinity' THEN 'Needs review' WHEN e.available_at > now() THEN 'Waiting to retry' \
+    \WHEN d.event_id IS NOT NULL THEN 'Check Deployments' ELSE 'Queued' END \
+    \FROM webhook_events e JOIN projects p ON p.id=e.project_id \
+    \LEFT JOIN provider_project_deployment d ON d.event_id=e.id AND d.generation=e.generation ORDER BY 1"
+    else query_ conn "SELECT status FROM provider_branch_deployment WHERE status <> '' UNION ALL SELECT status FROM provider_project_deployment WHERE status <> ''"
   let target V.Fleet = "all servers"
       target (V.Server node) = node
       target (V.Environment profile expected) = profile <> maybe "" (" on " <>) expected
       describe V.Prepare = "Prepare generation"
       describe (V.Preview scope) = "Preview " <> target scope
+      describe (V.PrepareReview scope) = "Prepare for review on " <> target scope
       describe (V.Deploy _ scope) = "Deploy to " <> target scope
       describe (V.Update preview names) = (if preview then "Preview updates to " else "Update ") <>
         (if null names then "all projects" else T.intercalate ", " names)
@@ -96,7 +177,8 @@ summary cfg = withDb cfg $ \conn -> do
                                         <> describeGroup "Outstanding " (results True))
         _ -> "Check the saved deployment events."
   pure (moving <> ["Last successful branch check  " <> stamp <> "  " <> revision | (revision,stamp) <- checked] <>
-        [s | Only s <- worker <> automatic] <>
+        (if savedOnly then ["Deployment worker needs attention" | not (null worker)] else [s | Only s <- worker]) <>
+        [s | Only s <- automatic] <>
         [key <> " is waiting for SSH host key approval on Servers." | Only key <- approvals] <>
         [T.unwords [k,T.take 12 rev,operation task,outcome covered events,msg] | (k,rev,task,covered,msg,events) <- pending])
 
@@ -212,7 +294,10 @@ processQueue cfg automatic = do
                         Right (Left (WebhookPaused reason details)) -> withDb cfg $ \conn -> void (execute conn
                           "UPDATE provider_request SET success=false,result=?,pause=? WHERE id=?" (reason <> ". " <> details,reason,key))
                         Right (Left why) -> finish False (webhookErrorText why)
-                        Right (Right ()) -> finish True "Completed."
+                        Right (Right Nothing) -> finish True "Completed."
+                        Right (Right (Just name)) -> withDb cfg $ \conn -> void (execute conn
+                          "UPDATE provider_request SET success=true,result=?,prepared_generation=? WHERE id=?"
+                          ("Prepared generation " <> name,name,key))
               pure True
             _ -> pure False
     _ -> pure False

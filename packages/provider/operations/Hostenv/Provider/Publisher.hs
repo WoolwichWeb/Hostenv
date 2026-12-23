@@ -65,13 +65,25 @@ publicTarget _ _ = Left "The service supplies deployment access and checks. Remo
 
 localRequest :: V.Task -> R.Operation
 localRequest V.Prepare = R.PrepareGeneration
+localRequest (V.PrepareReview target) = R.PrepareReview (R.deployment (scope target))
 localRequest (V.Preview target) = R.PreviewDeployment R.defaultAccess (R.deployment (scope target))
 localRequest (V.Deploy saved target) = R.Deploy (maybe R.WorkingTree (R.SavedGeneration . T.unpack) saved)
     R.defaultAccess (R.deployment (scope target))
 localRequest (V.Update preview inputs) = R.Plan (R.PlanRequest (if preview then R.Preview else R.Execute) (R.UpdateProjects inputs))
 
+reviewedGeneration :: O.Progress -> Either Text Text
+reviewedGeneration details = case [name | E.GenerationPrepared name <- details.events] of
+    [name] | V.validGeneration name -> Right name
+    _ -> Left "Could not identify the prepared generation. Check the saved generations and preview the changes again."
+
 snapshot :: FilePath -> Text -> Text -> Bool -> Planning V.Snapshot
-snapshot directory publisher revision inspect = do
+snapshot = readSnapshot O.profileStatus
+
+browserSnapshot :: FilePath -> Text -> Text -> Bool -> Planning V.Snapshot
+browserSnapshot = readSnapshot O.profileSummary
+
+readSnapshot :: (FilePath -> A.Object -> IO (Either Text [Text])) -> FilePath -> Text -> Text -> Bool -> Planning V.Snapshot
+readSnapshot observe directory publisher revision inspect = do
     let root = directory </> G.localRoot
     G.checkRecords directory
     selected <- G.current root
@@ -95,9 +107,9 @@ snapshot directory publisher revision inspect = do
         let projects = [maybe "" (<> "  ") (D.field "providerInput" env) <> K.toText key <> " on " <> node
                        | (key,env) <- KM.toList plan.environments, Just node <- [D.field "node" env]]
         servers <- case selected of
-            Just store | inspect -> ExceptT (O.profileStatus store value)
+            Just store | inspect -> ExceptT (observe store value)
             _ -> pure (map K.toText (KM.keys plan.machines))
         let V.Inventory names profiles = inventory plan
         pure (names,profiles,sort projects,sort servers)
     pure (V.Snapshot publisher revision (T.pack . takeFileName <$> selected) (map fst inventories)
-        Nothing inventories nodes profiles projects servers [])
+        Nothing inventories nodes profiles Nothing projects servers [])

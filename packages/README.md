@@ -11,7 +11,7 @@ Nix builds it.
 | [provider/core](provider/core/) | `hostenv-provider-core` | Defines provider decisions and the versioned JSON protocol. |
 | [provider/operations](provider/operations/) | `hostenv-provider-operations` | Reads provider files and runs Git, Nix and SSH for the CLI and service. |
 | [provider/service](provider/service/) | `hostenv-provider-service` | Serves the web interface and API and runs the deployment worker. |
-| [provider/ui](provider/ui/) | `hostenv-ui` | Builds the Projects page in Miso for WebAssembly. |
+| [provider/ui](provider/ui/) | `hostenv-ui` | Builds the provider administration application in Miso for WebAssembly. |
 | [server-runtime](server-runtime/) | `hostenv-runtime` | Manages HTTPS certificates and private network endpoints. |
 
 ## Using a package
@@ -34,6 +34,22 @@ in
 Nix follows the directory structure under `packages/`. For example,
 `(packagesFor pkgs).provider.cli` builds the command in `provider/cli/`
 with the supplied Nixpkgs package set.
+
+## Building the web application
+
+Run `nix build .#hostenv-ui` from the repository root on Linux. The
+`result` directory contains the release manifest, service worker and
+compressed and uncompressed files. The [views library](provider/ui/views/)
+renders the administration records in the browser. The service also
+uses it for sign-in and HTTP clients. Only the browser executable
+depends on Miso.
+
+To build a release against a pinned copy of core, copy `provider/ui`
+into an empty directory as `ui`. Put the chosen revision of
+`provider/core` alongside it as `core`. With the same Nixpkgs input
+as Hostenv, call `pkgs.callPackage ./ui/package.nix { coreSource = ./core; }`.
+The [service reference](../docs/provider-service-reference.md#update-the-web-application)
+explains how to select a release.
 
 ## Testing a package
 

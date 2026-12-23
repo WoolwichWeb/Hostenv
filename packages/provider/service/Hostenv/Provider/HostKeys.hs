@@ -25,7 +25,9 @@ module Hostenv.Provider.HostKeys
   , checkAccess
   , observedAccess
   , projectAccess
+  , cachedAccess
   , serverId
+  , connectionId
   , reviewId
   , deploymentReady
   , allConnected
@@ -250,12 +252,16 @@ monitorAccess cfg monitor clear = forever $ do
 -- scans to the access page and to the selected server during approval.
 data Inspection = SignInOnly | OfferKeys
 
-checkAccess, observedAccess, projectAccess :: AppConfig -> Monitor -> IO (Either Text Access)
+checkAccess, observedAccess, projectAccess, cachedAccess :: AppConfig -> Monitor -> IO (Either Text Access)
 checkAccess cfg monitor = refreshAccess cfg monitor OfferKeys (const True)
 projectAccess cfg monitor = refreshAccess cfg monitor SignInOnly (const True)
+-- Receiving a new sign-in time on another page must not itself cause
+-- another sign-in and a further update to every subscriber.
+cachedAccess cfg monitor = refreshAccess cfg monitor SignInOnly (const False)
 observedAccess cfg monitor = refreshAccess cfg monitor OfferKeys needsKeys
   where
     needsKeys (Server _ _ (NeedsReview _) _) = True
+    needsKeys (Server _ _ ReviewKey{} _) = True
     needsKeys _ = False
 
 refreshAccess :: AppConfig -> Monitor -> Inspection -> (Server -> Bool) -> IO (Either Text Access)

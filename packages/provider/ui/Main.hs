@@ -1,149 +1,172 @@
-{-# LANGUAGE ForeignFunctionInterface #-}
 module Main where
 
-import Control.Concurrent (threadDelay)
-import Data.Aeson qualified as A
-import Data.ByteString.Lazy qualified as BL
+import Admin qualified
+import Browser
+import Cache qualified
+import Connection qualified as Conn
+import Control.Monad (forM_,when,unless)
+import Data.Map.Strict qualified as Map
+import Data.Maybe (isJust,isNothing)
 import Data.Text (Text)
-import Data.List (nub)
 import Data.Text qualified as T
-import Data.Text.Encoding qualified as TE
-import Miso.DSL (global, (#), fromJSVal)
+import Deployment qualified
 import Hostenv.Provider.Protocol.V1 qualified as V
-import Miso hiding (view,update)
+import Miso (get,put,modify,io,io_,issue,withSink,startApp,defaultEvents,component,mount,View,text)
+import Miso qualified
+import Miso.DSL (jsg,(!))
 import Miso.Html
-import Miso.Html.Property (class_, disabled_, role_, value_)
-import Miso.String (ms, fromMisoString)
+import Miso.Html.Property (id_,role_,href_)
+import Miso.Property (prop)
+import Miso.String (ms,fromMisoString)
 import Miso.WebSocket qualified as WS
+import Model
+import Hostenv.UI.State qualified as UI
+import Navigation qualified as Nav
+import Requests qualified
+import Session qualified
 
 foreign export javascript "hs_start" main :: IO ()
-browserValue :: MisoString -> IO Text
-browserValue name = do
-    value <- global # ("hostenvValue" :: MisoString) $ [name]
-    maybe "" id <$> fromJSVal value
-
-data Model = Model
-    { connection :: WS.WebSocket, snapshot :: Maybe V.Snapshot, cursor :: Maybe Text
-    , requestId :: Text, active :: Maybe (Text,Int), messages :: [Text], notice :: Text
-    , choice :: Text, generation :: Text, online :: Bool, denied :: Bool, retrying :: Bool
-    } deriving Eq
-data Action = Connect | Resubscribe | Open WS.WebSocket | Incoming MisoString | Closed | Error MisoString
-            | EnterRequest MisoString | Follow | Send Text V.Task | Submit Text V.Task Text | ChooseTarget MisoString | ChooseGeneration MisoString
-
-encode :: A.ToJSON a => a -> MisoString
-encode = ms . TE.decodeUtf8 . BL.toStrict . A.encode
-
-update :: MisoString -> MisoString -> Action -> Effect () () Model Action
-update url token = \case
-    Connect -> WS.connectText url Open (const Closed) Incoming Error
-    Resubscribe -> do
-        m <- get
-        if m.retrying && not m.denied then
-            WS.sendText m.connection (encode (V.Request "projects" (V.Subscribe Nothing)))
-        else pure ()
-    Open socket -> do
-        modify (\m -> m{connection = socket})
-        WS.sendText socket (encode (V.Browser (fromMisoString token)))
-    Closed -> do
-        m <- get
-        if m.denied then pure () else do
-            modify (\s -> s{online = False,retrying = False,notice = "Disconnected. Reconnecting…"})
-            io (threadDelay 2000000 >> pure Connect)
-    Error why -> modify (\m -> m{notice = fromMisoString why})
-    ChooseTarget s -> modify (\m -> m{choice = fromMisoString s})
-    ChooseGeneration s -> modify (\m -> m{generation = fromMisoString s})
-    EnterRequest value -> modify (\m -> m{requestId = T.strip (fromMisoString value)})
-    Follow -> do
-        m <- get
-        if m.online && m.active == Nothing && not (T.null m.requestId) then do
-            modify (\s -> s{active = Just (m.requestId,0),messages = [],notice = "Retrieving request " <> m.requestId})
-            WS.sendText m.connection (encode (V.Request "history" (V.Follow m.requestId 0)))
-        else pure ()
-    Send revision task -> io (Submit revision task <$> browserValue "identifier")
-    Submit revision task key -> do
-        m <- get
-        case m.snapshot of
-            Just v | m.online, v.revision == revision, Nothing <- m.active -> do
-                modify (\s -> s{requestId = key,active = Just (key,0),messages = [],notice = "Submitting " <> key})
-                WS.sendText m.connection (encode (V.Request key (V.Submit revision task)))
-            _ -> modify (\s -> s{notice = "Check the connection and review the current revision before submitting."})
-    Incoming raw -> do
-        m <- get
-        let send key op = WS.sendText m.connection (encode (V.Request key op))
-            finish msg = modify (\s -> s{active = Nothing,notice = msg})
-        case A.eitherDecodeStrict' (TE.encodeUtf8 (fromMisoString raw)) of
-            Left _ -> finish "Could not read the service reply. Check the installed protocol version."
-            Right (V.Frame key reply) -> case reply of
-                V.Accepted | key == "session" -> do
-                    send "projects" (V.Subscribe m.cursor)
-                    case m.active of
-                        Just (k,n) -> send k (V.Follow k n)
-                        _ -> pure ()
-                V.Accepted -> modify (\s -> s{notice = "Following request " <> key})
-                V.View pos v -> modify (\s -> s{snapshot = Just v,cursor = Just pos,online = True,retrying = False,
-                    notice = if s.online then s.notice else "Connected"})
-                V.Current _ -> modify (\s -> s{online = True,notice = "Connected"})
-                V.Progress n msg -> modify (\s -> s{messages = take 150 (msg:s.messages),
-                    active = Just (s.requestId,n),notice = "Following request " <> s.requestId})
-                V.Finished _ msg -> finish msg
-                V.Refused msg | key == "access" -> modify (\s -> s{snapshot = Nothing, cursor = Nothing,
-                    messages = [], requestId = "", choice = "", generation = "", active = Nothing, online = False, denied = True, notice = msg})
-                V.Refused msg | key == "projects" -> do
-                    -- The local socket can stay open when the remote provider restarts.
-                    modify (\s -> s{snapshot = Nothing,cursor = Nothing,messages = [],online = False,
-                        retrying = True,notice = msg})
-                    io (threadDelay 5000000 >> pure Resubscribe)
-                V.Revision _ -> pure ()
-                V.Refused msg -> finish msg
-
-view :: Model -> View () () Model Action
-view m = main_ [] $
-    [header_ [] [strong_ [] [text "HOSTENV"], span_ [role_ "status"] [text (ms m.notice)]]] <>
-    case m.snapshot of
-        Nothing -> [p_ [] [text "Open the private link from your terminal or sign in to the provider service." ] | m.denied]
-        Just v ->
-            let V.Inventory nodes profiles = case saved >>= flip lookup v.inventories of
-                    Just plan -> plan
-                    Nothing -> V.Inventory v.nodes v.profiles
-                targets = ("All servers", V.Fleet) :
-                    [(node,V.Server node) | node <- nodes] <>
-                    [(profile <> " on " <> node,V.Environment profile (Just node)) | (profile,node) <- profiles]
-                selected = lookup (if T.null m.choice then "All servers" else m.choice) targets
-                generations = nub (v.prepared <> maybe [] pure v.selected)
-                saved = if T.null m.generation then Nothing else Just m.generation
-                action task label = button_ (onClick (Send v.revision task):[disabled_ | not m.online || m.active /= Nothing || T.null v.revision]) [text label]
-                card heading content = section_ [] [h2_ [] [text heading],
-                    if null content then p_ [] [text "No records yet."] else ul_ [] [li_ [] [text (ms t)] | t <- content]]
-                option item = option_ [value_ (ms item)] [text (ms item)]
-            in [ h1_ [] [text "Projects"]
-               , p_ [] [text (ms (v.publisher <> "  ·  " <> if T.null v.revision then "Branch unavailable" else v.revision))]
-               , div_ [] [p_ [] [text (ms ("Managed checkout  " <> revision))] | Just revision <- [v.checkoutRevision], revision /= v.revision]
-               , div_ [class_ "columns"] [card "Environments" v.projects,card "Servers" v.servers]
-               , section_ []
-                    [ h2_ [] [text "Deployment"]
-                    , p_ [] [text (ms ("Selected generation  " <> maybe "None" id v.selected))]
-                    , label_ [] [text "Deploy to ",select_ [onChange ChooseTarget,value_ (ms (if T.null m.choice then "All servers" else m.choice))]
-                        ([option_ [value_ (ms m.choice), disabled_] [text "Choose a target"] | selected == Nothing] <> map (option . fst) targets)]
-                    , label_ [] [text "Generation ",select_ [onChange ChooseGeneration,value_ (ms m.generation)]
-                        (option_ [value_ ""] [text "Working configuration"] : map option generations)]
-                    , case selected of
-                        Just target | all (`elem` generations) saved -> div_ [] $
-                            [action (V.Preview target) "Preview changes" | saved == Nothing] <>
-                            [action V.Prepare "Prepare generation" | saved == Nothing] <>
-                            [action (V.Deploy saved target) "Deploy"]
-                        _ -> p_ [] [text "The plan has changed. Choose a current generation and target."]
-                    ]
-               , section_ []
-                    [ h2_ [] [text "Request progress"]
-                    , label_ [] [text "Request identifier ",
-                        input_ ([value_ (ms m.requestId),onInput EnterRequest] <> [disabled_ | m.active /= Nothing])]
-                    , button_ (onClick Follow:[disabled_ | T.null m.requestId || not m.online || m.active /= Nothing]) [text "Follow request"]
-                    , pre_ [] [text (ms (T.unlines (reverse m.messages)))] ]
-               , card "Deployments" v.deployments ]
 
 main :: IO ()
 main = do
-    url <- ms <$> browserValue "endpoint"
-    token <- ms <$> browserValue "session"
-    let initial = Model WS.emptyWebSocket Nothing Nothing "" Nothing [] "Connecting…" "" "" False False False
-    startApp defaultEvents ((component initial (update url token) view){mount = Just Connect} :: App Model Action)
+  (config,location) <- Session.configure
+  jsg "document" >>= (! "body") >>= flip run "replaceChildren"
+  startApp defaultEvents ((component (initial config location) update view){mount=Just Start} :: Miso.App Model Action)
+
+update :: Action -> App
+update event = do
+  m <- get
+  let current n = when (n == m.epoch)
+      expired = Conn.forget "Your session expired. Sign in again." True Nothing
+      changed = Conn.forget "The account or provider changed. Sign in again." False Nothing
+  case event of
+    Start -> withSink (Session.start m.config)
+    Connect -> Conn.connect
+    Offline -> when (isJust m.account && not m.login) (Conn.lost "Offline.")
+    Retry n -> current n Conn.connect
+    Lost n reason -> current n (Conn.lost reason)
+    SignedOut n options reason -> current n $ do
+      Conn.identified Nothing
+      when (options.denied || isJust reason || m.location.route == Just UI.SignIn) $
+        modify (\s -> s{screen=Just (Admin.login m options reason),login=False,status="Hostenv"})
+    Identified n fresh -> current n (Conn.identified fresh)
+    Ready n account -> current n (Conn.ready account)
+    Cached n entry selected opened -> current n (Conn.cached entry selected opened)
+    StorageFailed n -> current n (put m{storageError=True})
+    Open n socket -> if n == m.epoch then Conn.open socket else WS.close socket
+    Incoming n raw -> current n (Conn.incoming (fromMisoString raw))
+    Contact n contact saved -> current n $
+      put m{lastContact=if T.null contact then m.lastContact else contact,
+            savedAt=maybe m.savedAt id saved}
+    CheckSession -> when (isJust m.account && hosted m.config) $ io $ do
+      result <- Session.identify m.config m.epoch
+      pure $ case result of
+        Identified n account -> Checked n account
+        _ -> result
+    Checked n fresh -> current n $ forM_ m.account $ \a -> case fresh of
+      Just s | Session.partition m.config s == a.key && s.csrf == a.session.csrf -> pure ()
+      _ -> expired
+    Expire key date -> forM_ m.account $ \a -> when (a.key == key && a.session.expiry == Just date) expired
+    AccountChanged active revoked -> case m.account of
+      Just a -> when (revoked == a.key || (not (T.null active) && active /= a.key)) changed
+      -- A session lookup or the opening of its store can still be in flight.
+      -- Advance the epoch before either can announce the previous account.
+      Nothing | m.login || isJust m.screen -> pure ()
+              | not (T.null revoked) -> changed
+              | not (T.null active) -> Conn.connect
+              | otherwise -> pure ()
+    Login -> io_ $ do
+      address >>= storeTab ("hostenv-return:" <> m.config.base) . Just
+      assign (m.config.base <> "/login")
+    Logout href -> Conn.forget "Signed out." True (Just href)
+    Move href -> io_ (assign href)
+    Navigate loc replace -> Nav.move (Just replace) loc
+    Back loc -> unless (loc == m.location) (Nav.move Nothing loc)
+    Focus key target -> when (Just key == fmap (.id) m.screen && target == m.location.anchor) (io_ (Admin.focusPage target))
+    Query key refresh loc -> Nav.queryScreen key refresh loc
+    Decide route params fields -> Nav.decide route params fields
+    SendDecision choice action -> when (isJust m.decision && m.accepted) $ do
+      put m{decision=Just choice}
+      Nav.send choice.identifier (V.Admin action)
+    Dismiss -> put m{receipt="",outcome=Nothing,destination=Nothing}
+    Dirty -> put m{dirty=True}
+    Compare key result -> put m{comparisons=Map.insert key result m.comparisons}
+    Filter needle -> put m{filterText=needle}
+    Selection uses -> put m{selection=Just uses,dirty=True}
+    Pause -> put m{paused=True}
+    Refresh key -> when (m.inspection == Just key && not m.paused && not m.dirty) (Nav.inspect True)
+    Available -> put m{updateReady=True}
+    Later -> put m{updateReady=False,updateMessage=""}
+    Restart -> io_ Session.restart
+    Review port -> io_ (Session.answer port (activeReview m))
+    Blocked title -> put m{updateReady=True,updateMessage="Finish or cancel the open review before restarting. " <> title}
+    EnterRequest value -> put m{requestId=T.strip (fromMisoString value)}
+    Follow -> Requests.follow m.requestId
+    Following key stream -> Requests.following key stream
+    StopFollowing -> Requests.stop
+    ResumeReview review -> Requests.openReview review
+    ShowPreview -> forM_ m.preview (Requests.follow . (.identifier))
+    CancelReview review -> Requests.cancelReview review
+    ChooseTarget value -> put m{choice=fromMisoString value}
+    ChooseGeneration value -> put m{generation=fromMisoString value}
+    Submit revision task -> io (Begin <$> identifier <*> pure revision <*> pure task)
+    Begin key revision task -> Requests.begin key revision task
+    Send n key cmd -> current n $ when (maybe False (\t -> t.stream == key) m.tracking) (Nav.send key cmd)
+    RetrySubmission -> Requests.retry
+
+status :: Model -> Text
+status m = case m.account of
+  Just _ | not (compatible m) && not m.storageReady -> "Checking outstanding requests…"
+  Just a | not (compatible m) ->
+    "This application uses protocol " <> number m.config.protocol <> ". The service supports " <>
+    T.intercalate ", " (map number a.session.protocols) <>
+    ". Select a compatible Hostenv UI release. Outstanding requests " <>
+    (case m.entry.requests of
+      [] | Just t <- m.tracking -> t.id
+         | m.storageError -> "could not be read from this device"
+         | otherwise -> "none"
+      keys -> T.intercalate ", " keys) <> "."
+  _ -> context <> state <> outcome <> details
+  where
+    number = T.pack . show
+    context = case m.account of
+      Just acct | hosted m.config -> T.intercalate " · "
+        [acct.session.name,acct.session.service,acct.session.branch,
+         "Publisher " <> maybe acct.session.publisher (T.takeWhile (/=' ') . (.publisher)) (Deployment.snapshot m),
+         maybe "Checking revision" (\v -> if T.null v.revision then "Revision unavailable" else v.revision) (Deployment.snapshot m)] <> " · "
+      _ -> ""
+    state | not (T.null m.status) = m.status
+          | Just a <- m.account = (if hosted m.config then "" else a.session.name <> " · ") <> if online m then "Connected." else "Checking for changes…"
+          | otherwise = "Connecting…"
+    outcome | Just t <- m.tracking, t.uncertain = " Checking the outcome of request " <> t.id <> " before continuing."
+            | isJust m.decision = " Checking your decision…"
+            | otherwise = ""
+    details = (if T.null m.savedAt then "" else " Saved " <> m.savedAt <> ".") <>
+              (if T.null m.lastContact then "" else " Last contact " <> m.lastContact <> ".")
+
+view :: Model -> View () () Model Action
+view m = div_ []
+  [div_ [id_ "connection"]
+    [span_ [id_ "state",role_ "status"] [text (ms (status m))]
+    ,span_ [id_ "storage",role_ "status"] [text (if m.storageError then "Cannot save results on this device. Using memory for this visit." else "")]
+    ,button_ [id_ "retry",hidden (not m.retry),onClick Connect] [text "Reconnect"]
+    ,button_ [id_ "login",hidden (not m.login),onClick Login] [text "Sign in"]
+    ,a_ [id_ "home",hidden (not (hosted m.config && generation)),href_ (ms (home m.config))] [text "Back to Projects"]]
+  ,div_ [id_ "upgrade",hidden (not m.updateReady)]
+    [span_ [id_ "update",role_ "status"] [text (if T.null m.updateMessage then "An update is ready." else ms m.updateMessage)]
+    ,button_ [id_ "restart",onClick Restart] [text "Restart now"]
+    ,button_ [id_ "later",onClick Later] [text "Later"]]
+  ,div_ [hidden (T.null m.receipt),role_ "status"] $
+    [text (ms m.receipt)] <>
+    [a_ [href_ (ms href)] [text "View the result"] | Just href <- [m.destination]] <>
+    [details_ [] (summary_ [] [text "View the result"] : Admin.outcome screen) | Just screen <- [m.outcome]] <>
+    [button_ [onClick Dismiss] [text "Dismiss"]]
+  ,div_ ([id_ "administration",hidden summary] <>
+    [prop "data-ready" s.id | Just s <- [m.screen], online m] <>
+    [prop "data-path" (Nav.page m.location) | isJust m.screen]) (maybe [p_ [role_ "status"] [text "Loading…"] | m.accepted] (Admin.render m) m.screen)
+  ,div_ [id_ "deployment",hidden (not summary)] [Deployment.render m | isJust m.entry.copy]]
+  where
+    hidden = prop "hidden"
+    generation = not (hosted m.config) || m.location.path == m.config.base <> "/generation"
+    summary = compatible m && isJust m.entry.copy &&
+      (generation || isNothing m.screen || (not (online m) && isNothing (activeReview m)))

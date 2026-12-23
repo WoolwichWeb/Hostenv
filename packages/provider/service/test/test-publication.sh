@@ -82,8 +82,7 @@ prepare_key && wait_for key_page_shows 'The deployment key preview needs reposit
   manual_key_available &&
   ! grep -Eq 'Retry preview|Commit and push deployment key' "$scratch/response" ||
   fail "The editable preview needs the access problem, permission link and manual setup."
-review_link=$(grep -oE '/ui/repository-access\?branch&amp;scope=[0-9a-f]{64}&amp;servers' "$scratch/response" | head -1)
-review=$(sed 's/&amp;/\&/g' <<< "$review_link")
+review=$(grep -oE '/ui/repository-access\?branch&scope=[0-9a-f]{64}&servers' "$scratch/response" | head -1)
 [[ -n "$review" && $(http --cookie "hostenv_session=$admin_session" "http://localhost$review") == 200 ]] &&
   grep -Fq 'Allow read access to acme__site' "$scratch/response" ||
   fail "The preview did not link to the affected project permission."
@@ -95,7 +94,7 @@ review=$(sed 's/&amp;/\&/g' <<< "$review_link")
 rm "$scratch/ssh-auth-fails"
 [[ $(key_action "$admin_session" "$admin_csrf" check) == 200 ]] &&
   grep -Fq 'Deployment access verified' "$scratch/response" &&
-  grep -Fq "$review_link" "$scratch/response" && grep -Fq 'Prepare again' "$scratch/response" ||
+  grep -Fq "$review" "$scratch/response" && grep -Fq 'Prepare again' "$scratch/response" ||
   fail "Signing in to the current server lost the permission link or the option to retry the plan."
 touch "$scratch/ssh-auth-fails"
 
@@ -107,17 +106,17 @@ jq --arg key "$(cut -d' ' -f1,2 "$managed_key.pub")" '
   grep -Fq 'node1</strong> · Key configured with restrictions' "$scratch/response" &&
   grep -Fq 'Find the key list for node2 in your provider configuration.' "$scratch/response" &&
   ! grep -Fq 'Open <code>flake.nix</code>' "$scratch/response" &&
-  grep -Fq "$review_link" "$scratch/response" && grep -Fq 'Prepare again' "$scratch/response" ||
+  grep -Fq "$review" "$scratch/response" && grep -Fq 'Prepare again' "$scratch/response" ||
   fail "A partial correction must keep plan recovery available and limit manual edits to node2."
 touch "$scratch/preview-unavailable"
 [[ $(repository_post service access) == '302 '* ]] && key_page_shows 'Could not look up the branch on GitLab.' &&
   grep -Fq 'Hostenv couldn’t confirm the current deployment keys.' "$scratch/response" &&
   ! grep -Eq 'Which servers need the key|Find the key list for|Open <code>flake.nix</code>' "$scratch/response" &&
-  grep -Fq "$review_link" "$scratch/response" && grep -Fq 'Prepare again' "$scratch/response" ||
+  grep -Fq "$review" "$scratch/response" && grep -Fq 'Prepare again' "$scratch/response" ||
   fail "A failed comparison must keep plan recovery available without recommending edits to unconfirmed servers."
 rm "$scratch/preview-unavailable"
 [[ $(repository_post service access) == '302 '* ]] && key_page_shows 'Find the key list for node2' &&
-  grep -Fq "$review_link" "$scratch/response" ||
+  grep -Fq "$review" "$scratch/response" ||
   fail "A fresh comparison did not restore the instructions for the missing key on node2."
 rm "$scratch/access-plan" "$scratch/private-shop"
 touch "$scratch/temporary-source"
@@ -649,7 +648,9 @@ rejected=$(managed_db -c 'SELECT proposed_commit FROM provider_publication')
 printf '{"corrected":true}\n' > "$scratch/lock-content"
 token_delivery 202 "$address" db-token
 resume_managed
-wait_for managed_empty
+# The worker must discard the rejected proposal, publish the new one,
+# deploy it and acknowledge the delivery before the queue is empty.
+wait_attempts=450 wait_for managed_empty
 corrected=$(git_origin rev-parse main)
 jq -e '.environments.registration.providerInput=="fixture__new"' "$scratch/managed-checkout/.hostenv-provider/provider-plan/generated/plan.json"
 [[ $(git_origin show main:.tack/pins.lock.json | jq -c '.acme__site.corrected') == true &&

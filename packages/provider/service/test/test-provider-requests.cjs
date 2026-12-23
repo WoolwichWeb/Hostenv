@@ -245,7 +245,7 @@ async function requests({dir,db,connect,repository,curl},restart) {
     }
   }
   const result = rows.find(row=>row.startsWith('partial-fleet '));
-  const page = path => execFileSync('curl',['-fsS','--unix-socket',file('service.sock'),'--cookie',
+  const page = path => execFileSync('admin-client',['-fsS','--unix-socket',file('service.sock'),'--cookie',
     'hostenv_session=admin','http://localhost/ui/'+path],{encoding:'utf8'});
   const deployments = page('deployments');
   for(const detail of ['partial-fleet',(await view()).selected,'Confirmed node1.','node1.system','Outstanding node2.system']){
@@ -334,8 +334,11 @@ async function requests({dir,db,connect,repository,curl},restart) {
   await delay(2000);
   assert.equal(db("SELECT started IS NULL FROM provider_request WHERE id='after-cleanup'"),'t');
   clear('abandoned-copy');
-  assert.equal(curl('--cookie','hostenv_session=admin','--data','csrf=csrf&action=resume&request=cleanup',
-    'http://localhost/ui/deployment'),'302');
+  const admin = await connect();
+  await admin.next();
+  admin.send('resume',{tag:'Admin',contents:{tag:'ResumeRequest',contents:'cleanup'}});
+  assert.equal((await admin.next())[1].contents[1].tag,'QueueUpdated');
+  admin.ws.close();
   await finish();
   console.log('Checked diagnostics and the queue-wide cleanup hold.');
 

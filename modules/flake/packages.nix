@@ -44,6 +44,7 @@ in
         };
       })
       (lib.mkIf (!(inputs ? hostenv) && pkgs.stdenv.hostPlatform.isLinux) {
+        packages.hostenv-ui = (packagesFor pkgs).provider.ui;
         packages.hostenv-runtime = (packagesFor pkgs).server-runtime;
       })
     ];

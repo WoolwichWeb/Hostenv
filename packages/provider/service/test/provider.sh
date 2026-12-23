@@ -72,7 +72,7 @@ connect_provider() {
   user_session=$(managed_db -c "SELECT sessions.id FROM sessions JOIN users ON users.id=user_id WHERE role='user' LIMIT 1")
   admin_csrf=$(managed_db -c "SELECT csrf_token FROM sessions WHERE id='$admin_session'")
   setup_url=http://localhost/ui/setup
-  [[ $(http "$setup_url") == 302 && $(http --cookie "hostenv_session=$user_session" "$setup_url") == 403 ]] ||
+  [[ $(http "$setup_url") == 403 && $(http --cookie "hostenv_session=$user_session" "$setup_url") == 403 ]] ||
     fail "Repository setup was accessible without an administrator session."
   [[ $(http --cookie "hostenv_session=$admin_session" "$setup_url") == 200 ]] &&
     grep -Fq 'Connect provider repository' "$scratch/response" &&
@@ -121,9 +121,13 @@ NIX
   git -C "$scratch/provider-origin" -c user.email=fixture@example.test -c user.name=Fixture commit -qm 'Save a provider plan.'
   git -C "$scratch/provider-origin" config receive.denyCurrentBranch updateInstead
   git -C "$scratch/provider-origin" config http.receivepack true
-  connection_redirect=$(curl --silent --max-time 10 --unix-socket "$scratch/service.sock" --output "$scratch/response" \
-    --write-out '%{redirect_url}' --cookie "hostenv_session=$admin_session" \
-    --data "csrf=$admin_csrf&action=connect" "$setup_url")
+  if [[ ${BROWSER_SETUP:-} == 1 ]]; then
+    connection_redirect=$(node "$tests/test-browser-setup.cjs" "$scratch" "$admin_session")
+  else
+    connection_redirect=$(admin-client --silent --max-time 10 --unix-socket "$scratch/service.sock" --output "$scratch/response" \
+      --write-out '%{redirect_url}' --cookie "hostenv_session=$admin_session" \
+      --data "csrf=$admin_csrf&action=connect" "$setup_url")
+  fi
   grep -Fxq pinned "$scratch/managed-checkout/module/value" || fail "The initial checkout omitted the pinned module."
   managed_key="$scratch/managed-state/deployment-ssh/id_ed25519"
   [[ "$connection_redirect" == "$keys_url" ]] &&

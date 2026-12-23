@@ -64,6 +64,7 @@ data Operation
     | CompareOrRestore {generationNumber :: String, approve :: IO Bool}
     | Repair {removeGeneration :: Maybe Integer, confirm :: Bool}
     | PrepareGeneration
+    | PrepareReview DeploymentRequest
     | PreviewDeployment DeploymentAccess DeploymentRequest
     | Deploy Source DeploymentAccess DeploymentRequest
     | ImportTack {importOnly :: Bool, intent :: Intent}

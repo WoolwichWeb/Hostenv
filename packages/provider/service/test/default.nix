@@ -9,6 +9,7 @@ let
   ghc = (haskellPackages.ghcWithPackages.override {
     installDocumentation = documentationEnabled;
   }) (p: [ core (pkgs.callPackage ../../operations/package.nix { }) p.ram ] ++ map (name: p.${name}) service.haskellDeps);
+  client = pkgs.callPackage ../../ui/test/client.nix { };
   tests = ./.;
   serviceCheck = {
     name, script ? "test-${name}.sh", fixtures,
@@ -24,7 +25,7 @@ let
     in
     pkgs.runCommand "provider-${name}" ({
       HOSTENV_TEST_NIX = "${pkgs.nix}/bin/nix";
-      nativeBuildInputs = with pkgs; [ curl git jq nodejs openssh openssl postgresql util-linux ];
+      nativeBuildInputs = with pkgs; [ client curl git jq nodejs openssh openssl postgresql util-linux ];
     } // pkgs.lib.optionalAttrs browser {
       PLAYWRIGHT_CORE = pkgs.playwright-driver;
       CHROMIUM = "${pkgs.playwright-driver.components.chromium-headless-shell}/chrome-headless-shell-linux64/chrome-headless-shell";
@@ -136,7 +137,7 @@ in
     HOSTENV_TEST_CLI = "${(pkgs.callPackage ../../cli/package.nix { }).unwrapped}/bin/hostenv";
     PROXIES = import ./proxies.nix { inherit pkgs hostenv; };
     HOSTENV_TEST_NIX = "${pkgs.nix}/bin/nix";
-    nativeBuildInputs = with pkgs; [ curl git jq nodejs openssh openssl postgresql util-linux ];
+    nativeBuildInputs = with pkgs; [ client curl git jq nodejs openssh openssl postgresql util-linux ];
     PLAYWRIGHT_CORE = pkgs.playwright-driver;
   } ''
     # Node raises its soft descriptor limit to the hard limit. Keep both
@@ -173,9 +174,26 @@ in
     fixtures = [ "provider.sh" "access.sh" "comparison.sh" "test-repository-status.sh" ];
   };
 } // pkgs.lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
+  provider-service-pwa = pkgs.runCommand "provider-service-pwa" {
+    HOSTENV_TEST_NIX = "${pkgs.nix}/bin/nix";
+    HOSTENV_UI = pkgs.callPackage ../../ui/package.nix { };
+    nativeBuildInputs = with pkgs; [ client curl git jq nodejs openssh openssl postgresql util-linux ];
+    PLAYWRIGHT_CORE = pkgs.playwright-driver;
+    CHROMIUM = "${pkgs.playwright-driver.components.chromium-headless-shell}/chrome-headless-shell-linux64/chrome-headless-shell";
+    FONTCONFIG_FILE = pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; };
+  } ''
+    ulimit -n 512
+    bash ${./.}/test-webhook-queue.sh ${service}/bin/hostenv-provider-service ${operations} --pwa-only
+    touch "$out"
+  '';
+  provider-service-migration = serviceCheck {
+    name = "service-migration";
+    fixtures = [ "provider.sh" "test-browser-setup.cjs" "browser-proxy.cjs" ];
+    browser = true;
+  };
   provider-service-browser = serviceCheck {
     name = "service-browser";
-    fixtures = [ "provider.sh" "access.sh" "test-deployment-access.cjs" ];
+    fixtures = [ "provider.sh" "access.sh" "test-deployment-access.cjs" "test-browser-setup.cjs" "browser-proxy.cjs" ];
     browser = true;
   };
 }

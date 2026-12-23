@@ -34,8 +34,17 @@ async function workstation() {
   const {url,branch} = repository;
   const secret = randomBytes(32).toString('hex');
   const device = createHash('sha256').update(secret).digest('hex');
-  const authorise = (action,csrf='csrf') => curl('--cookie','hostenv_session=admin','--data',
-    'csrf='+csrf+'&action='+action,'http://localhost/api/v1/authorise?device='+device);
+  const admin = async (tag,user='admin',csrf='csrf') => {
+    const client = await connect(user,'https://hosting.test',csrf);
+    try {
+      const [,session] = await client.next();
+      if (session.tag === 'Refused') return session;
+      client.send('workstation',{tag:'Admin',contents:{tag,contents:device}});
+      const [,reply] = await client.next();
+      assert.equal(reply.tag,'Report');
+      return reply.contents[1];
+    } finally { client.ws.close(); }
+  };
   const open = (tag,contents) => connect(null,null,null,{tag,contents});
   for (const [repo,ref,expected] of [[url,branch,'Finished'],[url,'other','Refused'],[url+'-other',branch,'Refused']]) {
     const probe = await open('Probe',[repo,ref]);
@@ -43,26 +52,25 @@ async function workstation() {
     probe.ws.close();
   }
   const login = () => open('Workstation',[url,branch,secret]);
-  assert.equal(authorise('allow','wrong'),'403');
+  assert.equal((await admin('GrantWorkstation','admin','wrong')).tag,'Refused');
   const denied = await login();
   assert.equal((await denied.next())[1].tag,'Refused');
   denied.ws.close();
-  assert.equal(authorise('allow'),'200');
+  assert.equal((await admin('GrantWorkstation')).tag,'WorkstationGranted');
   db("UPDATE provider_workstation SET expires_at=now()+interval '1 minute'");
   const station = await login();
   station.send('status',{tag:'Status'});
   assert.equal((await station.next())[1].tag,'View');
   assert.equal(db("SELECT expires_at>now()+interval '29 days' FROM provider_workstation"),'t');
-  const list = user => execFileSync('curl',['-sS','--unix-socket',dir+'/service.sock','--cookie',
-    'hostenv_session='+user,'http://localhost/api/v1/authorise'],{encoding:'utf8'});
-  assert(list('admin').includes(device));
-  assert(!list('user').includes(device));
-  assert.equal(authorise('revoke'),'200');
-  assert(!list('admin').includes(device));
+  const listed = async () => (await admin('ListWorkstations')).contents.some(([key])=>key===device);
+  assert(await listed());
+  assert.equal((await admin('ListWorkstations','user')).tag,'Refused');
+  assert.equal((await admin('RevokeWorkstation')).tag,'WorkstationRevoked');
+  assert(!await listed());
   station.send('check',{tag:'Status'});
   assert.equal((await station.next())[1].tag,'Refused');
   station.ws.close();
-  assert.equal(authorise('allow'),'200');
+  assert.equal((await admin('GrantWorkstation')).tag,'WorkstationGranted');
   db("UPDATE provider_workstation SET expires_at=now()-interval '1 minute'");
   const expired = await login();
   assert.equal((await expired.next())[1].tag,'Refused');
@@ -76,7 +84,17 @@ async function test() {
     assert.equal((await client.next())[1].tag,'Refused');
     client.ws.close();
   }
-  const client=await connect();
+  // The fixture deliberately gives both accounts the same CSRF value.
+  // A new browser connection must match the account that supplied its view.
+  const session = JSON.parse(execFileSync('curl',['-fsS','--unix-socket',dir+'/service.sock',
+    '--cookie','hostenv_session=admin','http://localhost/ui/session'],{encoding:'utf8'}));
+  assert(session.socketToken && session.socketToken !== session.csrf);
+  db("UPDATE users SET role='admin' WHERE username='user'");
+  const changed = await connect('user','https://hosting.test',session.socketToken);
+  assert.equal((await changed.next())[1].tag,'Refused');
+  changed.ws.close();
+  db("UPDATE users SET role='user' WHERE username='user'");
+  const client=await connect('admin','https://hosting.test',session.socketToken);
   assert.equal((await client.next())[1].tag,'Accepted');
   client.send('bad',{tag:'Submit',contents:['',{tag:'Deploy',contents:[null,{tag:'Server',contents:''}]}]});
   assert.equal((await client.next())[1].tag,'Refused');
@@ -97,6 +115,16 @@ async function test() {
     await new Promise(resolve=>setTimeout(resolve,100));
   }
   assert.equal(db('SELECT count(*) FROM provider_request WHERE started IS NOT NULL'),'0');
+  const observer = await connect();
+  await observer.next();
+  for (let i=0; i<12; i++) {
+    const stream = 'stream-'+i;
+    observer.send(stream,{tag:'Follow',contents:['fixture-review',0]});
+    assert.deepEqual(await observer.next(),[stream,{tag:'Accepted'}]);
+    observer.send(stream,{tag:'StopFollowing',contents:stream});
+  }
+  observer.ws.close();
+  assert.equal(db("SELECT count(*) FROM provider_request WHERE id='fixture-review' AND started IS NULL"),'1');
   fs.unlinkSync(dir+'/publisher-local');
   let retry=await connect();
   await retry.next();
@@ -205,7 +233,9 @@ async function test() {
   retry.ws.close();
   console.log('WebSocket checks passed');
 }
-const run = process.argv[3] === '--requests-only'
+const run = process.argv[3] === '--pwa-only'
+  ? () => require('./test-provider-ui.cjs')({dir,db,connect,repository,curl})
+  : process.argv[3] === '--requests-only'
   ? () => require('./test-provider-requests.cjs')({dir,db,connect,repository,curl})
   : test;
 run().then(()=>clearTimeout(deadline)).catch(e=>{console.error(e);process.exit(1)});

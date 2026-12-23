@@ -25,6 +25,7 @@ module Hostenv.Provider.Service
   , recoveryStatus
   ) where
 
+import Hostenv.Provider.Protocol.V1.Admin (cleanupStatus, externalRunnerStatus, recoveryStatus)
 import Data.Foldable (toList)
 import Hostenv.Provider.Registration (renderProjectPin)
 import qualified Hostenv.Provider.Decision as D
@@ -229,12 +230,3 @@ deploymentScope (D.OneProfile profile node) =
   "Deploying " <> profile <> " on " <> node <> " because its system configuration and required secrets are unchanged."
 deploymentScope (D.Servers nodes) =
   "Deploying " <> T.intercalate ", " (toList nodes) <> " to update the project and any affected server settings."
-
-cleanupStatus :: Text
-cleanupStatus = "Deployment incomplete after a cancelled move"
-
-recoveryStatus :: Text
-recoveryStatus = "Provider generation needs recovery"
-
-externalRunnerStatus :: Text
-externalRunnerStatus = "Deploy this change from another machine"

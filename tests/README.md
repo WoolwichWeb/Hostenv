@@ -68,6 +68,9 @@ table. CI runs all of these checks.
 | Check | Where to add tests |
 | --- | --- |
 | `hostenv-provider-service-tests` | [Fingerprint comparisons, review expiry and other service decisions](../packages/provider/service/test/Spec.hs) |
+| `provider-service-migration` | [Move a provider from native inputs to Tack](../packages/provider/service/test/test-service-migration.sh) in Chromium |
+| `provider-service-pwa` | [Saved records, reconnection and release changes](../packages/provider/service/test/test-provider-ui.cjs) |
+| `provider-service-api` | [The shared protocol through both proxies](../packages/provider/service/test/test-provider-api.cjs) and [interactive requests](../packages/provider/service/test/test-provider-requests.cjs) |
 | `provider-service-browser` | [Browser interactions](../packages/provider/service/test/test-deployment-access.cjs) with a temporary Chromium profile |
 | `provider-repository-access` | [Repository approvals, withdrawals and recovery](../packages/provider/service/test/test-repository-access.sh) |
 | `provider-repository-status` | [Provider branch comparisons and concurrent checks](../packages/provider/service/test/test-repository-status.sh), [deployment access and restarts](../packages/provider/service/test/test-deployment-access.sh) |
@@ -76,11 +79,14 @@ table. CI runs all of these checks.
 | `provider-handoff` | [Moving the service and its pending work to another server](../packages/provider/service/test/test-handoff.sh) |
 | `provider-project-inputs` | [Project locks and Tack overrides](../packages/provider/service/test/provider-project-inputs.py) with real Nix downloads from a local GitLab archive fixture |
 
-To run all six service integration checks, pass them to one command.
+To run the service integration checks, pass them to one command.
 Nix can run them in parallel and reuse unchanged results.
 
 ```sh
 nix build --no-link -L \
+  .#checks.x86_64-linux.provider-service-api \
+  .#checks.x86_64-linux.provider-service-migration \
+  .#checks.x86_64-linux.provider-service-pwa \
   .#checks.x86_64-linux.provider-service-browser \
   .#checks.x86_64-linux.provider-repository-access \
   .#checks.x86_64-linux.provider-repository-status \
@@ -151,6 +157,22 @@ Both use the webhook queue’s PostgreSQL fixture. Put publisher changes
 and CLI repairs with the database offline in the interactive request
 tests. Use the [handoff fixture](../packages/provider/service/test/test-handoff.sh)
 to interrupt a transfer or retry an earlier delivery against a new plan.
+
+Add hosted browser tests
+for storage, updates and reconnection to
+[test-provider-ui.cjs](../packages/provider/service/test/test-provider-ui.cjs).
+Run them with `nix build .#checks.x86_64-linux.provider-service-pwa`.
+Use the [deployment access tests](#deployment-access) for changes to the
+administration screens.
+
+The service fixtures use [a native Miso test client](../packages/provider/ui/test/AdminClient.hs)
+for administration. It opens an authenticated WebSocket, submits the
+same typed commands as the browser and renders the results locally.
+The numbers and redirect addresses in these shell assertions describe
+the test client's interpretation of the result. Use Playwright to
+check navigation, focus and the controls available during a review.
+Use HTTP directly for the application files, session lookup, GitLab
+sign-in, sign-out and webhooks.
 
 Run the checks from the repository root on x86-64 Linux.
 

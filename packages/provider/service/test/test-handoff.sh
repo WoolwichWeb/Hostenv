@@ -137,7 +137,7 @@ rm "$scratch/abandoned-copy"
 retry_deferred projects
 # Wait for the saved deployment and then the newer delivery queued behind it.
 wait_for grep -Fxq "$deferred_commit" "$scratch/deployment-commits"
-wait_for managed_empty
+wait_attempts=450 wait_for managed_empty
 managed_db -c "DELETE FROM provider_cancelled_destination WHERE node = 'node2'"
 rm "$scratch/project-discovery"
 jq '.nodes.node2 = {} | .nodes.node3 = {}' "$scratch/plan-before-project-discovery" > "$scratch/candidate-plan.json"
@@ -724,7 +724,7 @@ callback_handoff --stage-handoff-data
 [[ $(git -C "$scratch/destination-checkout" rev-parse "refs/hostenv/handoff-commits/$handoff_id/$queued_commit") == "$queued_commit" ]] &&
   [[ $(destination_db -c 'SELECT proposed_commit FROM provider_publication') == "$queued_commit" ]] ||
   fail "The SSH transfer did not preserve an unpublished queued commit outside the handoff revision."
-[[ $(curl -s -o "$scratch/response" -w '%{http_code}' --unix-socket "$scratch/destination.sock" \
+[[ $(admin-client -s -o "$scratch/response" -w '%{http_code}' --unix-socket "$scratch/destination.sock" \
       --cookie "hostenv_session=$admin_session" "$keys_url") == 200 ]] &&
   grep -Fq 'Hostenv needs SSH access to ' "$scratch/response" &&
   grep -Fq 'discovery · SSH access verified' "$scratch/response" ||
@@ -1042,7 +1042,7 @@ destination_accepting() {
       -H 'Content-Type: application/json' -H 'X-Gitlab-Token: db-token' --data '{}' "http://localhost/webhook/$address") == 202 ]]
 }
 wait_for destination_accepting
-[[ $(curl -s -o "$scratch/response" -w '%{http_code}' --unix-socket "$scratch/destination.sock" \
+[[ $(admin-client -s -o "$scratch/response" -w '%{http_code}' --unix-socket "$scratch/destination.sock" \
   --cookie "hostenv_session=$admin_session" http://localhost/ui/deployments) == 200 ]] &&
   grep -Fq "$handoff_id" "$scratch/response" &&
   grep -Fq 'the old server forwards its remaining GitLab notifications' "$scratch/response" ||
@@ -1066,7 +1066,7 @@ rm "$scratch/provider-required-token"
     fail "The destination refused to reconnect the project administrator."
   touch "$scratch/private-settings"
   review_access() {
-    curl -s --max-time 15 --unix-socket "$scratch/destination.sock" --cookie "hostenv_session=$admin_session" \
+    admin-client -s --max-time 15 --unix-socket "$scratch/destination.sock" --cookie "hostenv_session=$admin_session" \
       -o "$scratch/response" -w '%{http_code}' "$@" 'http://localhost/ui/repository-access?branch&all'
   }
   read_access

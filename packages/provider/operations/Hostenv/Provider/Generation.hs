@@ -600,10 +600,14 @@ finish ctx inspect diff (CheckedGeneration store paths reservations) = do
     case ctx.mode of
         Preview -> inspect store reservations
         Prepare -> do
+            inspect store reservations
             hashes <- fileHashes ctx.checkout ctx.original
             unchanged ctx
             void (savePreparation ctx.root (Preparation ctx.selected ctx.revision hashes paths store))
-            lift $ say output ("Prepared " <> takeFileName store <> " at " <> store)
+            case ctx.requested of
+                Nothing -> lift $ say output ("Prepared " <> takeFileName store <> " at " <> store)
+                Just _ -> lift (output.receive (E.GenerationPrepared (T.pack (takeFileName store)))) >>=
+                    either (throwE . E.problemText) pure
         _ -> publish ctx store paths
 
 unchanged :: Context -> Planning ()

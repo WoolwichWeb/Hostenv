@@ -14,6 +14,8 @@ module Hostenv.Provider.Migration.Checkout
   , publishCheckout
   ) where
 
+import Hostenv.Provider.Protocol.V1.Admin (KeyAdvice(..))
+import Hostenv.Provider.Protocol.V1.Admin (Preview(..))
 import Control.Monad (forM_, unless, when)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Except (ExceptT(..), catchE, runExceptT, throwE)
@@ -68,14 +70,6 @@ deploymentKey (DeploymentKey key) = Just key
 commitMessage :: Change -> Text
 commitMessage TackMigration = "Migrate the Hostenv provider to Tack."
 commitMessage (DeploymentKey _) = "Authorise the Hostenv provider service deployment key."
-
-data Preview = Preview
-  { tree :: Text
-  , diff :: Text
-  , target :: Text
-  , warnings :: [Text]
-  , prepared :: UTCTime
-  }
 
 data Upstream = Upstream
   { branch :: Text
@@ -188,14 +182,6 @@ ignoreMissing :: IO () -> IO ()
 ignoreMissing action = do
   result <- tryIOError action
   either (\err -> unless (isDoesNotExistError err) (ioError err)) pure result
-
-data KeyAdvice
-  = AlreadyConfigured Text
-  | Restricted Text
-  | DuplicateKey Text
-  | ManualSetup Text (Maybe FilePath)
-  | Overridden Text
-  | KeyProblem KeySource Core.Problem
 
 generatePlan :: Core.Provider -> FilePath -> Work (Either Core.Problem D.Plan)
 generatePlan provider candidate = do

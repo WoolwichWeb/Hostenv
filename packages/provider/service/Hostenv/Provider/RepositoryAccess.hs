@@ -1,7 +1,7 @@
 {-# LANGUAGE OverloadedRecordDot, OverloadedStrings, NoFieldSelectors, PackageImports #-}
 
 module Hostenv.Provider.RepositoryAccess
-  ( Review(..), Entry(..), Grant(..), Submission(..), review, summary, submit, label, identifier, scope
+  ( Review(..), Entry(..), Grant(..), Submission(..), review, summary, summaryFor, submit, label, identifier, scope
   , approveNewProject, registrationUpdate, deliveryUpdate, prepareSources, claimRetry, retryDue, retryMigration, fetchSources, fetchKeys, updateSources, migrateSources, migrationPins
   ) where
 
@@ -181,7 +181,7 @@ migrationPins directory = do
   either throwE pure (declarations manifest plan)
 
 review :: AppConfig -> SessionInfo -> FilePath -> Bool -> Planning Review
-review = reviewInputs True
+review cfg sess = reviewInputs cfg sess.sessionUser.userId (Just sess)
 
 -- Projects only shows recorded observations. Every real download checks
 -- the repository again, irrespective of what was previously public.
@@ -196,10 +196,14 @@ probePublic cfg repo pins = ExceptT $ do
   pure result
 
 summary :: AppConfig -> SessionInfo -> FilePath -> Planning Review
-summary cfg sess directory = reviewInputs False cfg sess directory False
+summary cfg sess = summaryFor cfg sess.sessionUser.userId
 
-reviewInputs :: Bool -> AppConfig -> SessionInfo -> FilePath -> Bool -> Planning Review
-reviewInputs inspect cfg sess directory migration = do
+summaryFor :: AppConfig -> Int -> FilePath -> Planning Review
+summaryFor cfg owner directory = reviewInputs cfg owner Nothing directory False
+
+reviewInputs :: AppConfig -> Int -> Maybe SessionInfo -> FilePath -> Bool -> Planning Review
+reviewInputs cfg user session directory migration = do
+  let inspect = isJust session
   revision <- T.strip <$> run directory "git" ["rev-parse","HEAD"]
   committed <- if migration then ExceptT $ withSystemTempDirectory "hostenv-import" $ \tmp -> runExceptT $ do
       -- Convert only the declarations, preserving relative imports.
@@ -210,7 +214,9 @@ reviewInputs inspect cfg sess directory migration = do
       withExceptT commandErrorText (ExceptT (initialiseSubmodules cfg tmp))
       migrationPins (tmp </> cfg.appFlakeRoot)
     else readInventory directory
-  registration <- if migration || not inspect then pure Nothing else readDescriptions cfg (registrationKey cfg sess)
+  registration <- case session of
+    Just sess | not migration -> readDescriptions cfg (registrationKey cfg sess)
+    _ -> pure Nothing
   let base = case registration of
         Just (at,pins) | at == revision -> nub (committed <> pins)
         _ -> committed
@@ -267,7 +273,7 @@ reviewInputs inspect cfg sess directory migration = do
     let supported = host repo `elem` cfg.appGitlabHosts
     (account,approvals) <- liftIO $ withDb cfg $ \db -> do
       ids <- query db "SELECT id FROM gitlab_tokens WHERE user_id=? AND git_host=? AND project_id IS NULL AND 'read_repository'=ANY(string_to_array(scopes,' '))"
-        (sess.sessionUser.userId,host repo)
+        (user,host repo)
       pending <- query db "SELECT consumer,consumer_repo,to_char(retry_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS UTC') FROM repository_approvals WHERE (provider_url,git_host,repo_path,revision)=(?,?,?,?)"
         (cfg.appRepository.url,host repo,path repo,revision)
       pure (case ids of [Only key] | supported -> Just key; _ -> Nothing,pending)
@@ -330,7 +336,7 @@ reviewInputs inspect cfg sess directory migration = do
         (pin,Temporary,why):_ -> e{problem=Just ("Hostenv couldn’t read " <> pin.name <> ". Try again when the repository is available.\n" <> why),retryDiscovery=True}
         _ -> e
       entries = map (report . identify) raw
-      version = digest (cfg.appRepository.url,cfg.appRepository.branch,revision,sess.sessionId,waiting,
+      version = digest (cfg.appRepository.url,cfg.appRepository.branch,revision,maybe "" (.sessionId) session,waiting,
                         [(e.repo,e.use,e.pins,e.account,fmap (\g -> (g.connection,g.projectId,g.ownerAddress,g.ownerId)) e.grant,e.anonymous) | e <- entries <> detached])
   pure (Review version entries detached revision waiting)
 

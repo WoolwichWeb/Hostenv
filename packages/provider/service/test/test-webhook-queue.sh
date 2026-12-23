@@ -62,7 +62,7 @@ expect_startup_error "$scratch/config.json" 'missing generated/plan.json' "$scra
    $(db -c 'SELECT count(*) FROM webhook_events') == 1 ]] ||
   fail "Removing legacy URLs did not preserve the pending project-address delivery."
 db -c 'DELETE FROM projects WHERE repo_id IN (90, 91)'
-if [[ ${3:-} == --requests-only ]]; then
+if [[ ${3:-} == --requests-only || ${3:-} == --pwa-only ]]; then
   source "$tests/ssh.sh"
   mkdir -p "$HOME/.ssh"
   printf '[backend.test]:2222 %s\n' "$(cut -d' ' -f1,2 "$scratch/offered-key.pub")" > "$HOME/.ssh/known_hosts"
@@ -71,6 +71,12 @@ if [[ ${3:-} == --requests-only ]]; then
   mv "$scratch/requests.json" "$scratch/config.json"
   jq --slurpfile cfg "$scratch/config.json" '.nodes.node2 = {} |
     .environments.main.providerServiceRepository = ($cfg[0].repository | {url,branch})' "$scratch/candidate-plan.json" > "$scratch/two-servers"
+  mv "$scratch/two-servers" "$scratch/candidate-plan.json"
+fi
+if [[ ${3:-} == --pwa-only ]]; then
+  jq '.nodes.node2 = {} | .environments.manual.node = "node2" |
+    .environments.manual.deploymentVerification = {enforce:true,checks:[{request:{virtualHost:"manual.hosting.test"},constraints:[{rule:"maxHttpStatus",value:299}]}]}' \
+    "$scratch/candidate-plan.json" > "$scratch/two-servers"
   mv "$scratch/two-servers" "$scratch/candidate-plan.json"
 elif [[ ${3:-} == --api-only ]]; then
   jq '.nodes.node2 = {}' "$scratch/candidate-plan.json" > "$scratch/two-servers"
@@ -95,7 +101,7 @@ expect_startup_error "$scratch/linked-credentials.json" 'The Git credentials and
 [[ -L "$checkout/credential-link" ]] || fail "Startup replaced the credential symlink inside the checkout."
 unlink "$checkout/credential-link"
 
-if [[ ${3:-} == --requests-only ]]; then
+if [[ ${3:-} == --requests-only || ${3:-} == --pwa-only ]]; then
   # The interactive test restarts the worker while the WebSocket stays open.
   echo first > "$scratch/worker-generation"
   jq --arg path "$scratch/worker-generation" '.workerGenerationFile=$path' "$scratch/config.json" > "$scratch/external-worker.json"
@@ -175,6 +181,45 @@ ln -s "$real_curl" "$scratch/http-client"
 chmod +x "$scratch/bin/curl"
 }
 route_query="SELECT flake_input, webhook_address, secret FROM projects JOIN webhooks ON project_id = projects.id WHERE repo_id = 700"
+if [[ ${3:-} == --pwa-only ]]; then
+  stop_peer
+  stop_service
+  # After the worker and web service start, make the first web restart
+  # lose a deadlock. The sequence survives the transaction rollback.
+  db <<'SQL'
+CREATE SEQUENCE startup_attempt;
+CREATE FUNCTION interrupt_restart() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF nextval('startup_attempt') = 3 THEN
+    RAISE EXCEPTION 'Simulated deadlock during provider startup' USING ERRCODE = '40P01';
+  END IF;
+  RETURN NULL;
+END $$;
+CREATE TRIGGER interrupt_restart BEFORE INSERT ON provider_queue_state
+  FOR EACH STATEMENT EXECUTE FUNCTION interrupt_restart();
+SQL
+  real_curl=$(command -v curl)
+  printf '#!%s\n' "$BASH" > "$scratch/bin/curl"
+  cat >> "$scratch/bin/curl" <<'SH'
+if [[ "$*" == *manual.hosting.test* ]]; then
+  touch "$WEBHOOK_TEST_DIR/verifying"
+  while [[ -e "$WEBHOOK_TEST_DIR/hold-check" ]]; do sleep .1; done
+  if [[ -e "$WEBHOOK_TEST_DIR/unhealthy" ]]; then
+    printf 'down\n__HOSTENV_PROVIDER_HTTP_STATUS__:503\n'
+  else
+    printf 'ready\n__HOSTENV_PROVIDER_HTTP_STATUS__:200\n'
+  fi
+  exit
+fi
+exec "$REAL_CURL" "$@"
+SH
+  chmod +x "$scratch/bin/curl"
+  export REAL_CURL=$real_curl
+  node "$tests/test-provider-api.cjs" "$scratch" --pwa-only
+  [[ $(db -c "SELECT last_value >= 4 FROM startup_attempt") == t ]] ||
+    fail "The service did not retry database setup after the simulated deadlock."
+  exit
+fi
 if [[ ${3:-} == --requests-only ]]; then
   install_health_fixture
   PROVIDER_WEB_PID="$service_pid" node "$tests/test-provider-api.cjs" "$scratch" --requests-only
@@ -352,7 +397,7 @@ for code in 403 503; do
       fail "The worker should wait for access to the updated project."
     db -c "UPDATE webhook_events SET failure='Access blocked.'"
     [[ $(http --cookie hostenv_session=admin http://localhost/ui/deployments) == 200 ]] &&
-      grep -Fq "scope=$(db -c 'SELECT access_scope FROM webhook_events')&amp;deployments" "$scratch/response" ||
+      grep -Fq "scope=$(db -c 'SELECT access_scope FROM webhook_events')&deployments" "$scratch/response" ||
       fail "The repository access action depended on the wording of the deployment status."
   else
     [[ $(db -c 'SELECT isfinite(available_at) AND NOT waiting_for_access AND access_scope IS NULL FROM webhook_events') == t ]] ||
@@ -384,7 +429,7 @@ wait_for queued_for_retry
   fail "A denied published revision did not pause with the newer delivery queued."
 blocked_scope=$(db -c 'SELECT access_scope FROM webhook_events')
 [[ -n $blocked_scope && $(http --cookie hostenv_session=admin http://localhost/ui/deployments) == 200 ]] &&
-  grep -Fq "/repository-access?branch&amp;scope=$blocked_scope" "$scratch/response" ||
+  grep -Fq "/repository-access?branch&scope=$blocked_scope" "$scratch/response" ||
   fail "The deployment status did not link to the affected repository use."
 [[ $(http --cookie hostenv_session=admin "http://localhost/ui/repository-access?branch&scope=$blocked_scope") == 200 ]] &&
   grep -Fq 'fixture/acme__site' "$scratch/response" &&
@@ -715,8 +760,9 @@ touch "$scratch/ssh-auth-fails"
 [[ $(approve admin csrf "$first" "console=$rotated") == 409 &&
    $(approve admin csrf "$first" "console=${first%?}") == 409 &&
    $(approve admin csrf "$first" "console=$first $first") == 409 &&
-   $(approve admin csrf "$first" "") == 409 && ! -e "$HOME/.ssh/known_hosts" ]] && waiting_for_key ||
-  fail "An invalid console comparison approved the server or resumed the queue."
+   $(approve admin csrf "$first" "console=") == 409 &&
+   $(approve admin csrf "$first" "") == 400 && ! -e "$HOME/.ssh/known_hosts" ]] && waiting_for_key ||
+  fail "Expected the client to reject a missing comparison and the service to reject incorrect fingerprints. Check the trusted keys and the waiting deployment."
 [[ $(approve admin csrf "$first" "console=$(ssh-keygen -lf "$scratch/first-key.pub")") == 200 ]] &&
   grep -Fq 'Identity verified. Sign-in refused' "$scratch/response" &&
   waiting_for_key &&

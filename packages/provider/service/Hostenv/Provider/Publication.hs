@@ -14,6 +14,7 @@ module Hostenv.Provider.Publication
   , prepareRegistration
   , webhookErrorText
   , queueRegistration
+  , readHistory
   , recentProgress
   , publicationStatus
   , releaseProposal
@@ -699,7 +700,7 @@ startedGeneration cfg identifier = do
     [Only raw] | Just (E.DeploymentPlanned store _ _) <- A.decodeStrict' (TE.encodeUtf8 raw) -> pure (Just store)
     _ -> stop "Check the generation recorded for this request in provider_progress before retrying."
 
-runInteractive :: AppConfig -> Text -> Text -> V.Task -> (Text -> IO ()) -> Publication ()
+runInteractive :: AppConfig -> Text -> Text -> V.Task -> (Text -> IO ()) -> Publication (Maybe Text)
 runInteractive cfg identifier revision task send = do
   let repo = cfg.appRepository
       root = git cfg cfg.appDataDir
@@ -718,8 +719,12 @@ runInteractive cfg identifier revision task send = do
   let preserveBaseline = lift $ withDb cfg $ \conn -> void $ execute conn
         "UPDATE provider_branch_deployment SET seen_commit=? WHERE (provider_url,provider_branch)=(?,?) AND seen_commit=''"
         (current,repo.url,repo.branch)
-      review candidate mode request names = void $ operation $
+      review candidate mode request names = operation $
         Core.reviewHosted provider (appWorkDir candidate) mode request names
+      inspect candidate mode target = do
+        copies <- cancelledMoves cfg
+        let request = (Request.deployment (V.scope target)){Request.cancelledMoves = copies}
+        review candidate mode (Just request) Nothing
   case task of
     V.Update False names -> do
       preserveBaseline
@@ -755,13 +760,14 @@ runInteractive cfg identifier revision task send = do
         lift (releaseProposal cfg commit)
       lift (send ("Updated provider revision " <> commit))
       forM_ rejected (stop . Core.problemText)
+      pure Nothing
     _ -> withProviderWorktree cfg revision $ \candidate -> case task of
-      V.Prepare -> review candidate Gen.Prepare Nothing Nothing
-      V.Preview target -> do
-        copies <- cancelledMoves cfg
-        let request = (Request.deployment (V.scope target)){Request.cancelledMoves = copies}
-        review candidate Gen.Preview (Just request) Nothing
-      V.Update _ names -> review candidate Gen.Preview Nothing (Just names)
+      V.Prepare -> Nothing <$ review candidate Gen.Prepare Nothing Nothing
+      V.Preview target -> Nothing <$ inspect candidate Gen.Preview target
+      V.PrepareReview target -> do
+        details <- inspect candidate Gen.Prepare target
+        Just <$> either stop pure (Publisher.reviewedGeneration details)
+      V.Update _ names -> Nothing <$ review candidate Gen.Preview Nothing (Just names)
       V.Deploy saved target -> do
         plan <- lift (BL.readFile (appWorkDir candidate </> "generated/plan.json")) >>= either stop pure . D.readPlan
         targets <- either stop pure (D.resolveScope plan.environments (V.scope target))
@@ -786,3 +792,4 @@ runInteractive cfg identifier revision task send = do
         preserveBaseline
         void (root ["merge","--ff-only",revision])
         initialiseSubmodules cfg cfg.appDataDir
+        pure Nothing

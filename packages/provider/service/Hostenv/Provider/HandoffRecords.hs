@@ -81,7 +81,7 @@ queueHash :: Connection -> Planning Text
 queueHash conn = do
   rows <- lift $ query_ conn
     "SELECT jsonb_build_array(\
-    \(SELECT jsonb_agg(jsonb_build_array(id,user_id,revision,task,success,result,pending_ssh,covered) ORDER BY id) FROM provider_request),\
+    \(SELECT jsonb_agg(jsonb_build_array(id,user_id,revision,task,success,result,prepared_generation,pending_ssh,covered) ORDER BY id) FROM provider_request),\
     \(SELECT jsonb_agg(jsonb_build_array(request,sequence,message) ORDER BY sequence) FROM provider_request_output),\
     \(SELECT jsonb_agg(jsonb_build_array(id,revision,event_id,delivery_generation,request_id,failure) ORDER BY id) FROM provider_attempt),\
     \(SELECT jsonb_agg(jsonb_build_array(id,project_id,generation,waiting_for_host_key,pending_ssh) ORDER BY id) FROM webhook_events),\

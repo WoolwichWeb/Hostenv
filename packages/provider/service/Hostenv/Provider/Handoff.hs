@@ -25,9 +25,10 @@ module Hostenv.Provider.Handoff
   , continueHandoffCutover
   , continueHandoffRetirement
   , MoveStatus(..)
-  , sourceHandoffStatus
+  , sourceHandoffStatus, handoffStatus
   ) where
 
+import Hostenv.Provider.Protocol.V1.Admin (MoveStatus(..))
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (poll, wait, withAsync)
 import Control.Exception (finally)
@@ -1079,10 +1080,13 @@ saveDetail cfg handoff message = withDb cfg $ \conn ->
 
 -- A normal handover needs no administrator action. Keep its progress
 -- separate from a stalled move, even when both pause deployments.
-data MoveStatus = Moving Text | Stalled Text | Finished Text
-
 sourceHandoffStatus :: AppConfig -> IO (Maybe MoveStatus)
-sourceHandoffStatus cfg = withDb cfg $ \conn -> do
+sourceHandoffStatus cfg = withDb cfg (handoffStatus False)
+
+-- Command diagnostics belong to the online report. The browser can retain
+-- the ownership and recovery state when the provider cannot be reached.
+handoffStatus :: Bool -> Connection -> IO (Maybe MoveStatus)
+handoffStatus savedOnly conn = do
   rows <- query_ conn "SELECT handoff_id, source_node, destination_node, reviewed_commit, phase, operator_detail, preparation_error, deadline <= clock_timestamp() FROM provider_handoff_source"
   destinationRows <- query_ conn
     "SELECT handoff_id,source_node,destination_node,reviewed_commit,owned,receipt_received,retirement_source,retired,retirement_error \
@@ -1094,7 +1098,7 @@ sourceHandoffStatus cfg = withDb cfg $ \conn -> do
             | expired || not (T.null preparationError) = Stalled
             | otherwise = Moving
       in Just $ state ("Moving the provider service from " <> source <> " to " <> destination <> ". Handoff ID " <> handoff <> ". Commit for the move " <> reviewed <> ". " <>
-        stage phase expired <> T.concat [" " <> message | message <- [detail, preparationError], not (T.null message)])
+        stage phase expired <> T.concat [" " <> message | message <- [detail, preparationError], not savedOnly, not (T.null message)])
     _ -> case destinationRows of
       [(handoff,source,destination,revision,owned,received,retiring,retired,reason)] ->
         let identity = " Handoff ID " <> handoff <> ". Commit for the move " <> revision <> "."
@@ -1105,7 +1109,7 @@ sourceHandoffStatus cfg = withDb cfg $ \conn -> do
               | retired = Finished (owner <> "Hostenv has moved the provider service and removed its account on " <> source <> ".")
               | Just old <- retiring = (if T.null reason then Moving else Stalled) (owner <>
                   "This server is accepting GitLab notifications. Deployments will resume after Hostenv removes the old service account on " <>
-                  old <> "." <> if T.null reason then "" else " " <> reason)
+                  old <> "." <> if savedOnly || T.null reason then "" else " " <> reason)
               | otherwise = Moving (owner <> "This server has taken over the provider service. " <>
                   "Deployments are paused while the old server forwards its remaining GitLab notifications. Check Projects on the old server if forwarding stalls.")
         in Just $ case notice of

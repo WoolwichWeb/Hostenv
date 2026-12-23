@@ -3,7 +3,7 @@ set -euo pipefail
 tests=$(dirname "${BASH_SOURCE[0]}")
 source "$tests/fixture.sh"
 source "$tests/provider.sh"
-connect_provider
+BROWSER_SETUP=1 connect_provider
 enable_provider_webhook
 source "$tests/access.sh"
 separate_keys

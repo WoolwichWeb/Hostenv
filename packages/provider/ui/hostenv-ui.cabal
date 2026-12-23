@@ -6,7 +6,17 @@ build-type: Simple
 
 executable hostenv-ui
   main-is: Main.hs
-  build-depends: base, aeson, bytestring, text, miso, hostenv-provider-core
+  hs-source-dirs: . src views
+  other-modules: Browser Cache Model Admin Session Deployment Navigation Requests Connection
+    Hostenv.UI Hostenv.UI.State Hostenv.UI.Elements Hostenv.UI.Actions
+    Hostenv.UI.Common
+    Hostenv.UI.Access
+    Hostenv.UI.Dashboard
+    Hostenv.UI.Permissions
+    Hostenv.UI.Repository
+    Hostenv.UI.Views
+    Hostenv.UI.Layout
+  build-depends: base, aeson, bytestring, text, miso, containers, time, hostenv-provider-core, transformers, filepath, http-types
   ghc-options: -no-hs-main -optl-mexec-model=reactor "-optl-Wl,--export=hs_start"
   default-language: GHC2021
-  default-extensions: OverloadedStrings OverloadedRecordDot DuplicateRecordFields LambdaCase
+  default-extensions: OverloadedStrings OverloadedRecordDot DuplicateRecordFields LambdaCase NoFieldSelectors DeriveAnyClass RecordWildCards

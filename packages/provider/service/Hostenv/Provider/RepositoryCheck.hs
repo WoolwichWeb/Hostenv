@@ -11,6 +11,8 @@ module Hostenv.Provider.RepositoryCheck
   , Relationship(..), KeyState(..), ServerKey(..), keyConnection, currentKeys, correctsKeys
   ) where
 
+import Hostenv.Provider.Protocol.V1.Admin (KeySource(..))
+import Hostenv.Provider.Protocol.V1.Admin (Inputs(..), ServerKey(..), Relationship(..), Comparison(..), Problem(..), Result(..), RepositoryStatus(..))
 import Control.Concurrent (threadDelay)
 import Control.Exception (bracket, mask, onException)
 import Control.Monad (forM, unless, void, when)
@@ -56,32 +58,6 @@ import Hostenv.Provider.Migration.DeploymentKey (KeyState(..), keyState)
 import Hostenv.Provider.RepositoryAccess (fetchKeys,claimRetry,retryDue)
 import Hostenv.Provider.Service (CommandError(..), CommandSpec(..), CommandOutput(..))
 import Hostenv.Provider.Util (serviceFailure, trySynchronous)
-
-data Inputs = Inputs
-  { url :: Text, branch :: Text, root :: FilePath, working :: Text, publicKey :: Maybe Text }
-  deriving (Eq, Generic, A.ToJSON, A.FromJSON)
-
-data ServerKey = ServerKey
-  { node :: Text, destination :: Text, sshOpts :: [Text], state :: KeyState }
-  deriving (Generic, A.ToJSON, A.FromJSON)
-
-data Relationship = Current | NewerRemote Int | NewerLocal Int | Diverged Int Int
-  deriving (Generic, A.ToJSON, A.FromJSON)
-
-data Comparison = Comparison
-  { inputs :: Inputs, checked :: UTCTime, remote :: Text, summary :: Text
-  , relationship :: Relationship, keys :: [ServerKey] }
-  deriving (Generic, A.ToJSON, A.FromJSON)
-
-data Problem = ConfigurationFailed Comparison Text | PermissionRequired Comparison Text Text | RetryConfiguration Comparison Text | MissingBranch | LookupFailed Text | FetchFailed Text Text
-  | EvaluationFailed Text Text | CheckTimedOut (Maybe Text) | LocalFailure Text | InputsChanged
-  deriving (Generic, A.ToJSON, A.FromJSON)
-
-data Result = Unchecked | Historical Comparison | Latest Comparison
-
-data RepositoryStatus = RepositoryStatus
-  { checkout :: Maybe Inputs, automatic :: Bool, result :: Result, problem :: Maybe Problem
-  , lastCheckForInputs :: Maybe UTCTime, retryAt :: Maybe Text }
 
 keyConnection :: ServerKey -> Connection
 keyConnection key = Connection key.node key.destination key.sshOpts
@@ -447,9 +423,6 @@ reviewBranch cfg action = ExceptT $ withSystemTempDirectory "hostenv-review" $ \
 
 -- Only the initial check needs to prepare provider inputs. The generated
 -- flake already has its sources and uses the proposed plan's keys unchanged.
-data KeySource = ProviderSettings | ProposedPlan
-  deriving (Eq)
-
 checkDeploymentKeys :: AppConfig -> KeySource -> FilePath -> Text -> ExceptT E.Problem IO [ServerKey]
 checkDeploymentKeys cfg source candidate key = do
   flake <- case source of

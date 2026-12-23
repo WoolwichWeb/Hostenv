@@ -252,7 +252,7 @@ for project in client__site another__site; do
 done
 [[ $(http --cookie "hostenv_session=$admin_session" http://localhost/ui/repository-access) == 200 ]] ||
   fail "Could not find the individual library reviews."
-scope=$(grep -o 'scope=[0-9a-f]*&amp;overview" aria-label="Review access to fixture/acme__site for [^"]*client__site"' "$scratch/response" | cut -d'&' -f1)
+scope=$(grep -o 'scope=[0-9a-f]*&overview" aria-label="Review access to fixture/acme__site for [^"]*client__site"' "$scratch/response" | cut -d'&' -f1)
 [[ -n $scope && $(http --cookie "hostenv_session=$admin_session" "http://localhost/ui/repository-access?$scope") == 200 ]] &&
   grep -Fq "Project $gitlab_host/fixture/shop · client__site only" "$scratch/response" &&
   ! grep -Fq 'another__site' "$scratch/response" ||
@@ -340,11 +340,11 @@ choice=$(grep -o 'name="use" value="[^"]*"' "$scratch/response" | cut -d'"' -f4)
 touch "$scratch/missing-project-revision"
 check_diagnostic() {
   grep -Fq '<details><summary>Show technical details</summary><pre>' "$scratch/response" &&
-    grep -Fq '&lt;fixture&gt; [redacted]' "$scratch/response" &&
+    grep -Fq '<fixture> [redacted]' "$scratch/response" &&
     grep -Fq 'Cannot inspect the locked tree.' "$scratch/response" &&
     ! grep -Fq 'sign-in-admin' "$scratch/response"
 }
-saved_url=$(curl --silent --unix-socket "$scratch/service.sock" --output /dev/null --write-out '%{redirect_url}' \
+saved_url=$(admin-client --silent --unix-socket "$scratch/service.sock" --output /dev/null --write-out '%{redirect_url}' \
   --cookie "hostenv_session=$admin_session" --data "$access_form&use=$choice" "$review_url")
 [[ $saved_url == "$review_url&saved="* &&
    $(http --cookie "hostenv_session=$admin_session" "$saved_url") == 200 &&

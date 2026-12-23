@@ -149,6 +149,13 @@ in with GitLab. If the page fails to load, check the service log on the
 server with `journalctl --user -u hostenv-provider.service -n 50`.
 [Troubleshoot a service that does not load](provider-service-reference.md#the-sign-in-page-does-not-load)
 
+Once you have signed in, bookmark the provider address ending in
+`/ui`. If your browser offers **Install** or **Add to Home Screen**,
+you can open Hostenv from its icon. The installed application uses
+the same account and provider settings as the browser. See
+[using the web application](provider-service-reference.md#use-the-web-application)
+for saved results and connection problems.
+
 ## 4. Connect the provider repository
 
 Sign in as the GitLab user named in `initialAdmin`. Hostenv makes this

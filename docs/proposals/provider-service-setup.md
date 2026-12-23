@@ -750,6 +750,7 @@ failures separately and record which checks used a substitute for GitLab.
 | 5.09 | Verify current effects and outstanding targets. | Run the local part of the deployment. | Reconcile notifications with saved requests and observations. |
 | 5.10 | Check the plan and deployment outcome. | Finish setup from the terminal. | Show readiness and outstanding work. |
 | 5.11 | — | — | Connect Projects, Deployments, Servers and Repository access so the operator can follow a change to each server. |
+| 5.12 | — | — | Install the hosted application on a phone and open the correct provider from its icon and a saved link. |
 
 - **5.01** Before connection the administrator sees the GitLab account,
   repository, branch and effect of a push on all servers. Connecting
@@ -816,7 +817,9 @@ failures separately and record which checks used a substitute for GitLab.
 - **5.11** Check the [layout and actions](provider-service-information-architecture.md#layout-and-actions)
   on the four administrator pages. Complete the [project, deployment, server and access tasks](provider-service-information-architecture.md#how-to-test-the-design)
   on the running service. Include the outstanding outcomes from
-  [1d.10](provider-service-repository-access-assessment.md#decision-on-1d10).
+  [1d.10](provider-service-repository-access-assessment.md#decision-on-1d10)
+  and the [unaided administrator exercise](#usability-acceptance-tests)
+  transferred from [3a.08](provider-ui.md#stage-3a-acceptance-criteria).
   Confirm that returning from history or cancelling a review restores
   the operator's place with fresh results. A new project's configured
   version must never appear as a confirmed release before verification.
@@ -832,6 +835,14 @@ failures separately and record which checks used a substitute for GitLab.
   before confirming. Simulate a failed registration and retry with the
   existing sign-in. Confirm one webhook for the second project and no
   change to the first.
+- **5.12** On a physical phone, use a supported mobile browser to install
+  the hosted application. Close the browser and launch Hostenv from its
+  home screen icon. Check that the correct provider opens. Save a link
+  to **Deployments**, sign out and follow the link. After sign-in, the
+  same provider's **Deployments** page should open. Repeat with a
+  different `uiBasePath`. Record the device, operating system, browser
+  version and results for each path. This completes the installation
+  check transferred from [3a.10](provider-ui.md#stage-3a-acceptance-criteria).
 
 ### Usability acceptance tests
 
@@ -871,3 +882,7 @@ changing copied text. Only a diff or log may scroll horizontally.
   once review, deployment and recovery are available. Keep identifying
   a push and applying it as separate tasks. Include a large project
   list and a permission that could let a production deployment resume.
+  Ask the administrator to complete the [administration tasks](provider-service-usability.md#acceptance-tests)
+  without a tour or hints. Record what they expect before each decision,
+  where they need help and what the service actually changes. Report
+  these observations separately from automated browser results.

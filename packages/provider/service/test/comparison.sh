@@ -12,7 +12,7 @@ repository_snapshot() {
     managed_db | sha256sum
 }
 repository_post() {
-  curl --silent --show-error --max-time 60 --unix-socket "$scratch/$1.sock" \
+  admin-client --silent --show-error --max-time 60 --unix-socket "$scratch/$1.sock" \
     --cookie "hostenv_session=$admin_session" --data "csrf=$admin_csrf&action=check-repository&return=$2" \
     -o /dev/null -w '%{http_code} %{redirect_url}' http://localhost/ui/deployment
 }

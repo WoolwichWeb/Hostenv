@@ -768,7 +768,14 @@ jq -n --arg dir "$scratch" --arg gitlab "$gitlab_host" --arg remote "$fixture_re
   initialAdmin: {issuer:("https://" + $gitlab), username:"Admin"},
   gitConfigFile: ($dir + "/private files/gitconfig"), gitCredentialsFile: ($dir + "/private files/git-credentials")
 }' > "$scratch/config.json"
-http() { curl --silent --max-time 15 --unix-socket "$scratch/service.sock" --output "$scratch/response" --write-out '%{http_code}' "$@"; }
+http() {
+  local client=curl
+  case " $* " in
+    *"/ui/login "*|*"/ui/logout "*|*"/ui/oauth/"*|*"/webhook/"*) ;;
+    *"http://localhost/ui"*) client=admin-client ;;
+  esac
+  "$client" --silent --max-time 15 --unix-socket "$scratch/service.sock" --output "$scratch/response" --write-out '%{http_code}' "$@"
+}
 start_service() {
   "$service" --config "$scratch/config.json" >> "$scratch/service.log" 2>&1 &
   service_pid=$!

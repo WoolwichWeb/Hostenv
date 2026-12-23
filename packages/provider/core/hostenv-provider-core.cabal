@@ -17,7 +17,9 @@ library
     Hostenv.Provider.SigningTarget
     Hostenv.Provider.Progress
     Hostenv.Provider.Protocol.V1
-  build-depends: base >=4.14 && <5, containers, aeson, bytestring, scientific, text
+    Hostenv.Provider.Protocol.V1.Admin
+    Hostenv.Provider.Protocol.V1.Projects
+  build-depends: base >=4.14 && <5, containers, aeson, bytestring, scientific, text, time
   default-language:
     GHC2021
   default-extensions:

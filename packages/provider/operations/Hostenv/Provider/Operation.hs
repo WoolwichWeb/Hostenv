@@ -5,7 +5,7 @@ module Hostenv.Provider.Operation
     ( Step(..), Problem(..), Outcome(..), Progress(..), Report(..)
     , Provider, hosted, withSources, bindProvider, captureBaseline, checkAuthority, repairProfile, reconcileSelection, acceptedRevision, reviewPlacement, reassess
     , checkMoveMigrations, captureMove, Change(..), proposal, apply, applyPrepared, applyGeneration, applyGenerationAt, applyTransferred, Handoff(..), handoff, reopen, restore
-    , profileStatus, reviewHosted, runLocal, runLocalWith, observe, withOutput, reopenWith, describe, problemText, commandFailure, validProfileName, validNodeName
+    , profileStatus, profileSummary, reviewHosted, runLocal, runLocalWith, observe, withOutput, reopenWith, describe, problemText, commandFailure, validProfileName, validNodeName
     ) where
 
 import Control.Concurrent (threadDelay)
@@ -3711,6 +3711,11 @@ runLocalWith output op = perform output emptyHistory $ case op of
         ctx <- planning Authority (Gen.begin output Gen.Prepare)
         void (preparePlan ProjectUpdates.localPins ctx Nothing)
         pure Previewed
+    R.PrepareReview request -> locked "." $ do
+        ctx <- planning Authority (Gen.begin output Gen.Prepare)
+        void (preparePlanWith (previewScope output request) ProjectUpdates.localPins
+            ctx{Gen.requested = Just request.scope} Nothing)
+        pure Previewed
     R.Deploy source access request -> runRequest source access request R.Execute
     R.PreviewDeployment access request -> runRequest R.WorkingTree access request R.Preview
     R.PrepareMove path expected access build intent -> withTemp $ \temp -> do
@@ -3799,7 +3804,15 @@ acceptedRevision provider = runExceptT $ do
 -- Report each observation independently. A working profile link says
 -- which build is installed, but cannot establish the health check result.
 profileStatus :: FilePath -> A.Object -> IO (Either Text [Text])
-profileStatus store plan = runExceptT $ do
+profileStatus = inspectProfiles (" " <>)
+
+-- Keep command errors available to the CLI. A saved browser summary
+-- records an unknown result without retaining arbitrary SSH or Nix output.
+profileSummary :: FilePath -> A.Object -> IO (Either Text [Text])
+profileSummary = inspectProfiles (const " Run hostenv status to check the cause.")
+
+inspectProfiles :: (Text -> Text) -> FilePath -> A.Object -> IO (Either Text [Text])
+inspectProfiles detail store plan = runExceptT $ do
     connections <- either throwE pure (Verify.readConnections "generated/plan.json" plan)
     parsed <- either throwE pure (D.readPlan (A.encode plan))
     reference <- Gen.entryPoint store
@@ -3808,7 +3821,7 @@ profileStatus store plan = runExceptT $ do
     migrations <- forM (KM.keys parsed.machines) $ \key -> do
         let node = K.toText key
         lift (UserLifecycle.readNodeMigrationHandoffs lifecycle node) >>= \case
-            Left why -> pure [node <> "  Migration status unknown. " <> why]
+            Left why -> pure [node <> "  Migration status unknown." <> detail why]
             Right markers -> pure
                 [node <> "  Migration for UID " <> T.pack (show uid) <> " from " <>
                  MigrationHandoff.handoffSourceNode marker <> case MigrationHandoff.handoffPhase marker of
@@ -3823,14 +3836,14 @@ profileStatus store plan = runExceptT $ do
             _ <- installedProfile remote t
             pure Completed
         case outcome of
-            Held (Failure _ why) -> pure (label <> "Unknown. " <> why)
-            Held err -> pure (label <> "Unknown. " <> problemText err)
+            Held (Failure _ why) -> pure (label <> "Unknown." <> detail why)
+            Held err -> pure (label <> "Unknown." <> detail (problemText err))
             _ -> case info.events of
                 [ProfileInspected _ (Just path)] -> do
                     result <- lift $ runExceptT $ ProjectUpdates.nix "."
                         ["eval","--raw","--no-update-lock-file","--no-write-lock-file",T.unpack installable <> ".outPath"]
                     pure (label <> T.pack path <> case result of
-                        Left why -> "  Could not compare with the selected generation. " <> why
+                        Left why -> "  Could not compare with the selected generation." <> detail why
                         Right expected | T.strip expected == T.pack path -> "  Matches the selected generation."
                                        | otherwise -> "  Expected " <> T.strip expected)
                 _ -> pure (label <> "No installed profile.")

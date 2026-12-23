@@ -259,10 +259,16 @@ installed. Check the deployment output for the result of its health checks.
 
 To work in a browser, run `nix run .#provider-cli -- serve`. Open
 the private link in the terminal on that computer. Keep the link to
-yourself. In **Projects**, choose a server or environment, preview the
-changes or prepare a generation. You can use its identifier in the
-[deployment commands](#planning-and-deployment) below. Press Ctrl+C
-to end the session. Allow active local work to finish. If the process
+yourself. In **Projects**, choose a server, an environment or the whole
+fleet and select **Preview changes**. Hostenv prepares a generation and
+checks the chosen targets. **Deploy** uses that generation, including
+the local edits it contained when you previewed it. To include later
+edits, cancel the review and preview the changes again.
+
+**Prepare generation** saves a generation without choosing deployment
+targets. You can use its identifier in the
+[deployment commands](#planning-and-deployment) below. Allow active
+local work to finish, then press Ctrl+C to end the session. If the process
 was interrupted, run `status` again and check any unknown results by
 restoring SSH access before you retry.
 

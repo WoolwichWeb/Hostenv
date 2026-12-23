@@ -1,6 +1,20 @@
-{-# LANGUAGE OverloadedRecordDot, OverloadedStrings, LambdaCase, ImportQualifiedPost, NoFieldSelectors #-}
-module Hostenv.Provider.API (hosted, local) where
+{-# LANGUAGE TupleSections, OverloadedRecordDot, OverloadedStrings, LambdaCase, ImportQualifiedPost, NoFieldSelectors #-}
+module Hostenv.Provider.API (HostedFeed, newHostedFeed, hosted, session, local) where
 
+import qualified Hostenv.Provider.Records as Records
+import qualified Hostenv.Provider.RepositoryAccess as Access
+import Hostenv.Provider.Protocol.V1.Projects (savedProjects)
+import Hostenv.Provider.RepositoryCheck (repositoryStatus)
+import Hostenv.Provider.WebhookHost (pendingWebhookUpdates)
+import Hostenv.Provider.Handoff (sourceHandoffStatus)
+import Data.Aeson ((.=))
+import Data.List (sort)
+import Database.PostgreSQL.Simple.Transaction
+import Hostenv.Provider.Protocol.V1.Admin qualified as Admin
+import Hostenv.Provider.Subscription qualified as Subscription
+import Hostenv.Provider.Shell qualified as Shell
+import Hostenv.Provider.Administration qualified as Administration
+import System.Directory (getCurrentDirectory)
 import Control.Concurrent
 import Control.Concurrent.Async
 import Control.Exception (bracket, catch, finally, throwIO)
@@ -9,16 +23,14 @@ import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Except
 import Data.Aeson qualified as A
 import Data.ByteString.Lazy qualified as BL
-import Data.Char (isHexDigit)
 import Data.IORef
 import GHC.Clock (getMonotonicTimeNSec)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Text (Text)
-import Data.Time (getCurrentTime,diffUTCTime)
+import Data.Time (UTCTime, getCurrentTime, diffUTCTime)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
-import Data.Text.Encoding.Error (lenientDecode)
 import Data.Text.IO qualified as TIO
 import Database.PostgreSQL.Simple (Only(..),query,execute)
 import Hostenv.Provider.Client qualified as Client
@@ -35,15 +47,12 @@ import Hostenv.Provider.Publication (recentProgress)
 import Hostenv.Provider.Publisher qualified as P
 import Hostenv.Provider.Queue qualified as Queue
 import Hostenv.Provider.Util
-import Lucid
 import Network.HTTP.Types
 import Network.Socket qualified as Net
 import Network.Wai
 import Network.Wai.Handler.Warp qualified as Warp
 import Network.Wai.Handler.WebSockets (websocketsOr)
 import Network.WebSockets qualified as WS
-import System.Environment (getEnv)
-import System.FilePath ((</>))
 import System.IO (hFlush,stdout)
 import System.Posix.Signals qualified as Signals
 import System.Timeout (timeout)
@@ -96,18 +105,22 @@ socket origin authenticate req respond
                         guardSession $ case A.eitherDecode raw of
                           Left why -> write "protocol" (V.Refused ("Check the version 1 request. " <> T.pack why))
                           Right request -> do
-                            live <- readIORef jobs >>= filterM (fmap isNothing . poll)
-                            if length live >= 8
-                              then write request.identifier (V.Refused "Finish an open request before starting another.")
-                              else do
-                                job <- async (work request)
-                                writeIORef jobs (job:live)
+                            live <- readIORef jobs >>= filterM (fmap isNothing . poll . snd)
+                            case request.command of
+                              V.StopFollowing key -> forM_ live $ \(previous,job) ->
+                                when (previous.identifier == key) $ case previous.command of
+                                  V.Follow{} -> cancel job
+                                  _ -> pure ()
+                              _ | length live >= 8 -> write request.identifier (V.Refused "Finish an open request before starting another.")
+                                | otherwise -> do
+                                    job <- async (work request)
+                                    writeIORef jobs ((request,job):live)
                       watch = do
                         threadDelay 5000000
                         ok <- allowed
                         if ok then watch else refuse >> WS.sendClose ws ("Access expired" :: Text)
                   WS.withPingThread ws 20 (pure ()) (race_ watch receive)
-                    `finally` (readIORef jobs >>= mapM_ cancel)
+                    `finally` (readIORef jobs >>= mapM_ (cancel . snd))
         _ -> refuse
 
 snapshot :: Planning V.Snapshot -> V.Command -> Send -> Planning ()
@@ -125,24 +138,33 @@ snapshot readView operation send = case operation of
         V.Subscribe{} -> lift (threadDelay 2000000) >> once (Just pos) False
         _ -> pure ()
 
-stream :: (Int -> IO [V.Reply]) -> Int -> Send -> IO ()
-stream load cursor send = do
+stream :: Bool -> (Int -> IO [V.Reply]) -> Int -> Send -> IO ()
+stream first load cursor send = do
   replies <- load cursor
+  when (first && null replies) (send V.Accepted)
   mapM_ send replies
   let terminal V.Finished{} = True
+      terminal V.Prepared{} = True
       terminal V.Refused{} = True
+      terminal V.Missing = True
       terminal _ = False
   unless (any terminal replies) $ do
     threadDelay 300000
-    stream load (maximum (cursor:[n | V.Progress n _ <- replies])) send
+    stream False load (maximum (cursor:[n | V.Progress n _ <- replies])) send
 
-hostedView :: AppConfig -> Keys.Monitor -> Either Text Text -> Planning V.Snapshot
-hostedView cfg monitor branch = do
+hostedView :: Queue.HistoryCache -> Int -> Bool -> AppConfig -> Keys.Monitor -> Either Text Text -> Planning V.Snapshot
+hostedView history owner safe cfg monitor branch = do
   checkout <- T.strip <$> run (appWorkDir cfg) "git" ["rev-parse","HEAD"]
   publisher <- lift $ either (const (pure Nothing)) (Queue.publisherFor cfg) branch
   base <- P.snapshot (appWorkDir cfg) (fromMaybe "unknown" publisher <> "  " <> cfg.appWebhookHost <> "  " <> cfg.appRepository.branch) (either (const "") id branch) False
-  events <- lift (recentProgress cfg)
-  work <- lift (Queue.summary cfg)
+  (projects,work) <- lift $ if safe then do
+      review <- runExceptT (Access.summaryFor cfg owner (appWorkDir cfg))
+      withDb cfg $ \conn -> withTransactionMode (TransactionMode RepeatableRead ReadOnly) conn $ do
+        rows <- Records.projectsFor <$> loadProjects conn
+        summaries <- Queue.savedSummary history cfg conn
+        let inventory = either (const Nothing) (Just . Records.permissions) review
+        pure (sort (savedProjects cfg.appGitlabHosts rows inventory),summaries)
+    else ([],) <$> ((<>) <$> Queue.summary cfg <*> recentProgress cfg)
   known <- lift (readMVar monitor)
   now <- lift getCurrentTime
   let stale (Keys.Server _ _ Keys.Connected checked) = maybe True ((>= 30) . diffUTCTime now) checked
@@ -150,14 +172,22 @@ hostedView cfg monitor branch = do
   when (null known || any stale known) $ lift (void (Keys.projectAccess cfg monitor))
   observed <- lift (readMVar monitor)
   let label :: Keys.Server -> Text
-      label s = s.connection.node <> "  " <> case s.trust of
+      label s = s.connection.node <> "  " <> (if safe then maybe "" (\stamp -> "Last sign-in " <> T.pack (show stamp) <> "  ") s.lastSuccess else "") <> case s.trust of
         Keys.Connected -> "Connected"
         Keys.Refused _ -> "Access refused"
         Keys.ConnectionProblem _ -> "Connection failed"
         _ -> "Review server identity"
-  pure base{V.checkoutRevision = Just checkout,
+  administration <- lift $ if not safe then pure Nothing else do
+    repository <- Keys.deploymentIdentity cfg >>= repositoryStatus cfg
+    queue <- Records.loadQueue cfg
+    handoff <- sourceHandoffStatus cfg
+    changes <- pendingWebhookUpdates cfg
+    impact <- withDb cfg Records.approvalImpact
+    pure (Just (Client.digest (BL.toStrict (A.encode (repository,queue,handoff,changes,impact)))))
+  pure base{V.administration = administration,V.checkoutRevision = Just checkout,
             V.servers = if null observed then base.servers else map label observed,
-            V.deployments = either pure (const []) branch <> work <> events}
+            V.projects = projects <> base.projects,
+            V.deployments = either (\why -> [if safe then "Branch check failed. Check the provider on Projects." else why]) (const []) branch <> work}
 
 branchTip :: AppConfig -> Planning Text
 branchTip cfg = do
@@ -176,42 +206,121 @@ ready cfg = do
     isJust <$> lift (Queue.publisherFor cfg revision)
   pure (either (const False) id result)
 
-hostedHandler :: AppConfig -> Keys.Monitor -> Int -> Handler
-hostedHandler cfg monitor owner request send = case request.command of
+-- All tabs for one administrator share the same cursor and observations.
+-- An account change must not reuse another administrator's access results.
+newtype HostedFeed = HostedFeed (Int -> IO (Subscription.Feed, Planning V.Snapshot))
+
+newHostedFeed :: AppConfig -> Keys.Monitor -> IO HostedFeed
+newHostedFeed cfg monitor = do
+  readers <- newMVar Map.empty
+  pure $ HostedFeed $ \owner -> modifyMVar readers $ \known ->
+    case Map.lookup owner known of
+      Just existing -> pure (known,existing)
+      Nothing -> do
+        entry <- (,) <$> Subscription.new <*> observeProvider owner True cfg monitor
+        pure (Map.insert owner entry known,entry)
+
+observeProvider :: Int -> Bool -> AppConfig -> Keys.Monitor -> IO (Planning V.Snapshot)
+observeProvider owner safe cfg monitor = do
+  history <- Queue.newHistory
+  cached <- newIORef Nothing
+  pure $ do
+    now <- lift getMonotonicTimeNSec
+    previous <- lift (readIORef cached)
+    branch <- case previous of
+      Just (at,tip) | now - at < 30000000000 -> pure tip
+      _ -> do
+        tip <- lift (runExceptT (branchTip cfg))
+        lift (writeIORef cached (Just (now,tip)))
+        pure tip
+    hostedView history owner safe cfg monitor branch
+
+hostedHandler :: HostedFeed -> AppConfig -> Keys.Monitor -> Int -> Handler
+hostedHandler (HostedFeed reader) cfg monitor owner request send = case request.command of
   V.CheckBranch -> branchTip cfg >>= lift . send . V.Revision
   V.Submit rev task -> do
     when (T.null rev) (throwE "Check status and submit the full provider revision.")
     ExceptT (Queue.enqueue cfg owner request.identifier rev task)
-    lift (send V.Accepted >> stream (Queue.follow cfg owner request.identifier) 0 send)
-  V.Follow key n -> lift (stream (Queue.follow cfg owner key) n send)
+    lift (send V.Accepted >> stream False (Queue.follow cfg owner request.identifier) 0 send)
+  V.Follow key n -> lift (stream True (Queue.follow cfg owner key) n send)
+  V.Watch pos -> do
+    (feed,readView) <- lift (reader owner)
+    Subscription.watch feed readView pos send
   other -> do
-    -- A new view reads the branch straight away. During a subscription
-    -- progress can change much more frequently than the provider revision.
-    cached <- lift (newIORef Nothing)
-    let readView = do
-          now <- lift getMonotonicTimeNSec
-          previous <- lift (readIORef cached)
-          branch <- case previous of
-            Just (at,tip) | now - at < 30000000000 -> pure tip
-            _ -> do
-              tip <- lift (runExceptT (branchTip cfg))
-              lift (writeIORef cached (Just (now,tip)))
-              pure tip
-          hostedView cfg monitor branch
-    snapshot readView other send
+    load <- lift (observeProvider owner False cfg monitor)
+    snapshot load other send
 
-hosted :: AppConfig -> Keys.Monitor -> Application
-hosted cfg monitor req respond = case pathInfo req of
+-- During a provider change an HTTP keep-alive connection and the next
+-- WebSocket upgrade can reach different instances. Bind the new socket to
+-- the identity used for the browser's saved copy before sending any data.
+browserToken :: AppConfig -> SessionInfo -> Text
+browserToken cfg sess = Client.digest . BL.toStrict . A.encode $
+  (sess.sessionCsrf, cfg.appUiBaseUrl, cfg.appUiBasePath, cfg.appRepository.url,
+   cfg.appRepository.branch, sess.sessionUser.userId, sess.sessionUser.userGitlabId)
+
+session :: AppConfig -> Bool -> Application
+session cfg active req respond = do
+  current <- getSessionInfo cfg req
+  let denied = respond (Shell.session status403 (A.object
+        ["hosts" .= cfg.appGitlabHosts,"enabled" .= isJust cfg.appGitlabSecrets,"denied" .= isJust current]))
+  case current of
+    Just s | s.sessionUser.userRole == "admin" -> do
+      rows <- withDb cfg $ \db -> query db
+        "SELECT expires_at,COALESCE((SELECT publisher FROM provider_worker LIMIT 1),'unknown') FROM sessions WHERE id=?"
+        (Only s.sessionId)
+      case rows of
+        [(expiry,publisher)] -> respond $ Shell.session status200 $ A.object
+          ["protocols" .= [1 :: Int],"expiry" .= (expiry :: UTCTime),"csrf" .= s.sessionCsrf,
+           "socketToken" .= browserToken cfg s,"hosts" .= cfg.appGitlabHosts,"enabled" .= isJust cfg.appGitlabSecrets,"denied" .= False,
+           "publisher" .= (publisher :: Text),"account" .= (s.sessionUser.userId,s.sessionUser.userGitlabId),"name" .= s.sessionUser.userUsername,
+           "service" .= cfg.appUiBaseUrl,"branch" .= cfg.appRepository.branch,
+           "repository" .= Client.digest (TE.encodeUtf8 cfg.appRepository.url),"active" .= active]
+        _ -> denied
+    _ -> denied
+
+hosted :: HostedFeed -> IO (Bool,Administration.Handler) -> AppConfig -> Keys.Monitor -> Application
+hosted feed routes cfg monitor req respond = case pathInfo req of
   ["api","v1"] -> socket cfg.appUiBaseUrl authenticate req respond
-  ["api","v1","authorise"] -> authorise cfg req respond
-  ["api","v1","projects"] -> withAdmin cfg req respond (\s -> page s.sessionCsrf respond)
-  ["api","v1",file] -> asset file respond
+  ["api","v1","authorise"] | requestMethod req == methodGet ->
+    respond (responseLBS status302 [(hLocation, TE.encodeUtf8 (uiPath cfg "/workstations") <> rawQueryString req)] "")
+  ["api","v1","projects"] -> respond (responseLBS status302 [(hLocation, TE.encodeUtf8 (uiPath cfg "/generation"))] "")
   _ -> respond (responseLBS status400 [] "Use the version 1 WebSocket at /api/v1.")
   where
     repo = cfg.appRepository
-    browser token = do
-      session <- getSessionInfo cfg req
-      pure [s.sessionUser.userId | Just s <- [session],s.sessionCsrf == token,s.sessionUser.userRole == "admin"]
+    browser token = getSessionInfo cfg req >>= \case
+      -- Earlier version 1 clients send the session CSRF token directly.
+      Just s | s.sessionUser.userRole == "admin", token == browserToken cfg s || token == s.sessionCsrf -> pure (Just s)
+      _ -> pure Nothing
+    -- Review proofs expire independently of the observation. An open
+    -- comparison must keep its original deadline until the identity changes.
+    observations (V.Report ctx (Admin.ServerState _ (Right view) identity change status)) =
+      let unsigned (Admin.HostKey alg printValue review _) = Admin.HostKey alg printValue review ""
+          stable (Admin.Server connection address (Admin.ReviewKey host old new) lastSuccess) =
+            Admin.Server connection address (Admin.ReviewKey host (map unsigned old) (fmap unsigned new)) lastSuccess
+          stable server = server
+      in V.Report ctx (Admin.ServerState Nothing
+           (Right view{Admin.servers = map stable view.servers}) identity change status)
+    observations reply = reply
+    serveBrowser s focus request send = do
+      (active,handler) <- lift routes
+      let inspect = fmap (V.Report (Records.providerInfo cfg)) . handler s
+          observe previous = do
+            threadDelay 2500000
+            selected <- readIORef focus
+            when (selected == request.identifier) $ do
+              current <- inspect (Admin.GetServers Admin.Cached Nothing)
+              when (observations previous /= observations current) (send current)
+              observe current
+      case request.command of
+        V.Admin action -> lift $ do
+          writeIORef focus request.identifier
+          reply <- inspect action
+          send reply
+          case reply of
+            V.Report _ Admin.ServerState{} -> observe reply
+            _ -> pure ()
+        _ | not active -> throwE "Finish setting up the provider before submitting a request."
+        _ -> hostedHandler feed cfg monitor s.sessionUser.userId request send
     workstation secret = withDb cfg $ \conn -> do
       let device = Client.digest (TE.encodeUtf8 secret)
       rows <- query conn
@@ -221,94 +330,21 @@ hosted cfg monitor req respond = case pathInfo req of
         (device,device)
       pure [n | Only n <- rows]
     access lookupUser = lookupUser >>= \case
-      [owner] -> pure (Just ((==[owner]) <$> lookupUser,hostedHandler cfg monitor owner))
+      [owner] -> pure (Just ((==[owner]) <$> lookupUser,hostedHandler feed cfg monitor owner))
       _ -> pure Nothing
-    authenticate (V.Browser token) = access (browser token)
+    authenticate (V.Browser token) = browser token >>= \case
+      Nothing -> pure Nothing
+      Just s -> do
+        focus <- newIORef ""
+        let valid = maybe False (\current -> current.sessionUser.userId == s.sessionUser.userId) <$> browser token
+        pure (Just (valid,serveBrowser s focus))
     authenticate (V.Workstation url branch secret)
-      | url == repo.url && branch == repo.branch = access (workstation secret)
+      | url == repo.url && branch == repo.branch = do
+          (active,_) <- routes
+          if active then access (workstation secret) else pure Nothing
     authenticate (V.Probe url branch)
-      | url == repo.url && branch == repo.branch = pure (Just (ready cfg,\_ _ -> throwE "Check readiness only."))
+      | url == repo.url && branch == repo.branch = pure (Just (fst <$> routes >>= \active -> if active then ready cfg else pure False,\_ _ -> throwE "Check readiness only."))
     authenticate _ = pure Nothing
-
-type Respond = Response -> IO ResponseReceived
-
-withAdmin :: AppConfig -> Request -> Respond -> (SessionInfo -> IO ResponseReceived) -> IO ResponseReceived
-withAdmin cfg req respond action = do
-  user <- getSessionInfo cfg req
-  case user of
-    Just s | s.sessionUser.userRole == "admin" -> action s
-    _ -> respond $ html status403 $ do
-      a_ [href_ (uiPath cfg "/login")] "Sign in with an administrator account"
-      " then reopen this address."
-
-authorise :: AppConfig -> Application
-authorise cfg req respond = withAdmin cfg req respond $ \s -> do
-  let device = maybe "" (TE.decodeUtf8With lenientDecode) (join (lookup "device" (queryString req)))
-      owner = s.sessionUser.userId
-      change sql success = do
-        result <- withQueueSettings cfg $ \conn -> void (execute conn sql (device,owner))
-        case result of
-          Left why -> respond (responseLBS status503 [] (BL.fromStrict (TE.encodeUtf8 why)))
-          Right () -> respond (responseLBS status200 [] success)
-      deny = respond (responseLBS status403 [] "Open the authorisation link printed by the CLI.")
-  if T.null device && requestMethod req == "GET" then do
-    grants <- withDb cfg $ \conn -> query conn
-      "SELECT device,to_char(expires_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI UTC') FROM provider_workstation WHERE user_id=? AND expires_at>now() ORDER BY expires_at DESC"
-      (Only owner)
-    respond $ html status200 $ do
-      h1_ "Workstation access"
-      if null grants then p_ "You have no authorised workstations." else do
-        p_ "Compare the identifier with the end of the link printed by the CLI. You can authorise a workstation again by running hostenv status."
-        forM_ grants $ \(identifier,expiry) -> form_ [method_ "post",action_ ("/api/v1/authorise?device=" <> identifier)] $ do
-          input_ [type_ "hidden",name_ "csrf",value_ s.sessionCsrf]
-          code_ (toHtml identifier)
-          p_ (toHtml ("Access expires on " <> expiry <> "." :: Text))
-          button_ [name_ "action",value_ "revoke"] "Revoke access"
-  else if T.length device /= 64 || not (T.all isHexDigit device) then deny
-  else case requestMethod req of
-    "GET" -> respond $ html status200 $ do
-      h1_ "Workstation access"
-      p_ (toHtml ("Only approve the address printed by your own CLI for " <> cfg.appRepository.url <> " on " <> cfg.appRepository.branch <> "."))
-      code_ (toHtml device)
-      form_ [method_ "post"] $ do
-        input_ [type_ "hidden",name_ "csrf",value_ s.sessionCsrf]
-        button_ [name_ "action",value_ "allow"] "Allow administration from this workstation"
-        button_ [name_ "action",value_ "revoke"] "Revoke access"
-    "POST" -> do
-      params <- parseForm <$> strictRequestBody req
-      if lookupParam "csrf" params /= Just s.sessionCsrf then deny else
-        case lookupParam "action" params of
-          Just "allow" -> change
-            "INSERT INTO provider_workstation (device,user_id,expires_at) VALUES (?,?,now()+interval '30 days') ON CONFLICT (device) DO UPDATE SET user_id=excluded.user_id,expires_at=excluded.expires_at"
-            "Access granted. Repeat the command in your terminal."
-          Just "revoke" -> change "DELETE FROM provider_workstation WHERE device=? AND user_id=?" "Access revoked."
-          _ -> deny
-    _ -> deny
-
-html :: Status -> Html () -> Response
-html status body = responseLBS status [(hContentType,"text/html; charset=utf-8"),(hCacheControl,"no-store"),("X-Frame-Options","DENY"),("Referrer-Policy","no-referrer")] (renderBS (doctypehtml_ body))
-
-page :: Text -> Respond -> IO ResponseReceived
-page token respond = respond $ html status200 $ do
-  head_ $ do
-    title_ "Hostenv · Projects"
-    meta_ [name_ "viewport",content_ "width=device-width, initial-scale=1"]
-    meta_ [name_ "session",content_ token]
-    link_ [rel_ "stylesheet",href_ "/api/v1/projects.css"]
-  body_ $ do
-    div_ [id_ "loading"] "Loading Hostenv…"
-    script_ [type_ "module",src_ "/api/v1/boot.js"] ("" :: Text)
-
-asset :: Text -> Respond -> IO ResponseReceived
-asset file respond
-  | file `elem` ["hostenv-ui.wasm","boot.js","ghc_wasm_jsffi.js","wasi.js","projects.css"] = do
-      dir <- getEnv "HOSTENV_UI"
-      let mime = case file of
-            "hostenv-ui.wasm" -> "application/wasm"
-            "projects.css" -> "text/css"
-            _ -> "text/javascript"
-      respond (responseFile status200 [(hContentType,mime),(hCacheControl,"no-cache")] (dir </> T.unpack file) Nothing)
-  | otherwise = respond (responseLBS status404 [] "Unknown application file.")
 
 -- The private service owns only this session's active jobs. Publication
 -- and inspection use the same paths as the local command line.
@@ -317,6 +353,9 @@ local = bracket open Net.close $ \sock -> do
   selected <- runExceptT (P.publisherAt ".") >>= either (fail . T.unpack) pure
   port <- Net.socketPort sock
   token <- randomToken 32
+  private <- randomToken 16
+  checkout <- getCurrentDirectory
+  feed <- Subscription.new
   let origin = "http://127.0.0.1:" <> T.pack (show port)
   live <- newIORef True
   gate <- newMVar ()
@@ -335,7 +374,7 @@ local = bracket open Net.close $ \sock -> do
               case previous of
                 Just (saved,at,profiles) | name == saved && now - at < 30000000000 ->
                   pure (previous,Right profiles)
-                _ -> runExceptT (P.snapshot "." "local" revision True) >>= \case
+                _ -> runExceptT (P.browserSnapshot "." "local" revision True) >>= \case
                   Right current | current.selected == Just name ->
                     pure (Just (name,now,current.servers),Right current.servers)
                   Right _ -> pure (Nothing,Right view.servers)
@@ -359,19 +398,22 @@ local = bracket open Net.close $ \sock -> do
                   revision <- Client.localRevision
                   unless (request.command == V.Submit revision task) (throwE "The checkout changed. Review the new revision.")
                   result <- lift (Core.runLocalWith output (P.localRequest task))
-                  either throwE (const (pure ())) (Core.describe result)
+                  details <- either throwE pure (Core.describe result)
+                  case task of
+                    V.PrepareReview{} -> V.Prepared <$> either throwE pure (P.reviewedGeneration details)
+                    _ -> pure (V.Finished True "Completed.")
             let complete result = do
                   modifyMVar_ inspected (const (pure Nothing))
                   record result
             void $ forkFinally runTask $ \result -> complete $ case result of
               Left err -> V.Finished False (serviceFailure err)
               Right (Left why) -> V.Finished False why
-              Right (Right ()) -> V.Finished True "Completed."
+              Right (Right reply) -> reply
             pure (Map.insert request.identifier (request.command,events) jobs,True)
       follow key cursor = do
         jobs <- readMVar records
         case Map.lookup key jobs of
-          Nothing -> pure [V.Refused "The private session has no such request. Inspect the installed profiles."]
+          Nothing -> pure [V.Missing]
           Just (_,output) -> do
             replies <- reverse <$> readIORef output
             pure [msg | msg <- replies, case msg of V.Progress n _ -> n > cursor; _ -> True]
@@ -381,20 +423,32 @@ local = bracket open Net.close $ \sock -> do
         case publisher of
           P.Hosted -> do
             dest <- P.destination
-            Client.remote dest False request send
+            outcome <- lift $ runExceptT (Client.forward dest False request send)
+            case outcome of
+              Left why -> lift (send (V.Interrupted why))
+              Right (Left (Client.Unavailable why)) -> lift (send (V.Interrupted why))
+              Right (Left (Client.Withdrawn why)) -> lift (send (V.AccessWithdrawn why))
+              Right (Left (Client.Denied why)) -> throwE why
+              Right (Right ()) -> pure ()
           P.Local -> case request.command of
             V.Submit _ task -> do
               ok <- lift (start request task)
               unless ok (throwE "This request identifier already belongs to another operation.")
-              lift (send V.Accepted >> stream (follow request.identifier) 0 send)
-            V.Follow key n -> lift (stream (follow key) n send)
+              lift (send V.Accepted >> stream False (follow request.identifier) 0 send)
+            V.Follow key n -> lift (stream True (follow key) n send)
+            V.Watch pos -> Subscription.watch feed localView pos send
             other -> snapshot localView other send
       auth (V.Browser secret) | secret == token = pure (Just (readIORef live,handle))
       auth _ = pure Nothing
       route req respond = case pathInfo req of
-        [] -> page "" respond
+        [] -> Shell.serve False "/" [] req respond
+        ["app",name] -> Shell.serve False "/" ["app",name] req respond
+        ["session"] | lookup "Authorization" (requestHeaders req) == Just ("Bearer " <> TE.encodeUtf8 token) ->
+          respond $ Shell.session status200 $ A.object ["protocols" .= [1 :: Int],"account" .= private,
+            "publisher" .= show selected, "service" .= origin,"repository" .= checkout,"name" .= checkout,
+            "branch" .= show selected,"active" .= True]
+        ["session"] -> respond (Shell.session status403 A.Null)
         ["api","v1"] -> socket origin auth req respond
-        ["api","v1",file] -> asset file respond
         _ -> respond (responseLBS status404 [] "Open the private link printed by hostenv serve.")
       handler stop = forM_ [Signals.sigINT,Signals.sigTERM] $ \sig ->
         void (Signals.installHandler sig (Signals.Catch (writeIORef live False >> stop)) Nothing)

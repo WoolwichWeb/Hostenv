@@ -17,6 +17,7 @@ module Hostenv.Provider.Migration
   , publishChange
   ) where
 
+import Hostenv.Provider.Protocol.V1.Admin (ChangeState(..))
 import Control.Concurrent (forkFinally)
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, readMVar)
 import Control.Exception (mask_, try)
@@ -35,15 +36,6 @@ import Hostenv.Provider.RepositoryCheck
   , Result(..), correctsKeys, repositoryStatus, reserveComparison )
 import Hostenv.Provider.Migration.Checkout (Change(..), Preview(..), KeyAdvice(..), changeDescription, prepareCheckout, publishCheckout)
 import Hostenv.Provider.Repo (withCheckoutLock, withQueueChanges)
-
-data ChangeState
-  = AwaitingPreview Text
-  | KeySetup KeyAdvice Text
-  | Preparing
-  | ReadyToPublish Preview Text (Maybe Text)
-  | SupersededPublication Text Text
-  | Publishing
-  | Published [Text] Text UTCTime
 
 newtype ReviewedChange = ReviewedChange (MVar ChangeState)
 

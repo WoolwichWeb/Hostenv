@@ -9,6 +9,9 @@ module Hostenv.Provider.Server
   , runSetupServer
   ) where
 
+import qualified Data.Text
+import Hostenv.Provider.Config (uiPath)
+import qualified Hostenv.Provider.Auth as Auth
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (link, withAsync)
 import Control.Concurrent.MVar (modifyMVar, newEmptyMVar, newMVar, readMVar, tryPutMVar, tryReadMVar)
@@ -23,7 +26,7 @@ import Network.HTTP.Types (methodGet, methodPost, status204, status503)
 import qualified Network.Socket as Socket
 import Network.Wai (Application, pathInfo, requestMethod, responseLBS)
 import Network.Wai.Handler.Warp (defaultSettings, runSettingsSocket, setBeforeMainLoop, setGracefulShutdownTimeout, setInstallShutdownHandler)
-import Servant
+import Servant hiding (Handler)
 import System.Directory (doesDirectoryExist, doesFileExist)
 import System.IO (stderr)
 import qualified System.Posix.Signals as Signals
@@ -36,8 +39,7 @@ import Hostenv.Provider.RepositoryAccess (retryMigration)
 import Hostenv.Provider.Util (serviceFailure, trySynchronous)
 import Hostenv.Provider.Migration (Change(TackMigration), prepareChange, ReviewedChange, newKeyPreview, clearSetupError)
 import Hostenv.Provider.Repo (openUnixSocket, tryWithCheckoutLock, withCheckoutLock)
-import Hostenv.Provider.UI.Router (uiApp)
-import Hostenv.Provider.UI.Handlers (handleRepositorySetup, AccessSetup(..))
+import Hostenv.Provider.Administration (Handler, dispatch, AccessSetup(..))
 import Hostenv.Provider.Util (randomToken)
 import qualified Hostenv.Provider.API as API
 import Hostenv.Provider.Webhook (runWebhookWorker, webhookHandler, webhookPausedForMove)
@@ -76,6 +78,7 @@ serveProvider cfg initial = do
   reserved <- maybe (pure False) doesFileExist cfg.appHandoffReservationFile
   job <- newKeyPreview cfg
   monitor <- newMonitor
+  feed <- API.newHostedFeed cfg monitor
   secret <- TE.encodeUtf8 <$> randomToken 32
   let deploymentKey = AccessSetup monitor secret job
   let markReady = void (tryPutMVar ready ())
@@ -86,29 +89,35 @@ serveProvider cfg initial = do
       completeSetup = modifyMVar connection $ \current -> case current of
         Right _ -> do
           active <- isJust <$> tryReadMVar ready
-          pure (current, Right (if active then "/host-keys" else "/migration"))
+          pure (current, Right (not active))
         Left (_, connect) -> do
           result <- connect
           case result of
             Left problem -> pure (current, Left problem)
             Right migration -> do
-              path <- case migration of
+              migrating <- case migration of
                 Nothing -> do
                   unless reserved prepareSsh
                   markReady
-                  pure "/host-keys"
-                Just _ -> pure "/migration"
-              pure (Right migration, Right path)
+                  pure False
+                Just _ -> pure True
+              pure (Right migration, Right migrating)
   case initial of
     Right Nothing -> markReady
     _ -> pure ()
-  let serveSocket = bracket (openUnixSocket listenSocket) Socket.close $ \sock ->
+  let resolve = do
+        current <- fromMaybe initial <$> tryReadMVar connection
+        active <- isJust <$> tryReadMVar ready
+        pure $ case current of
+          Left (repository, _) -> (False,reserved,Nothing,Just (repository,completeSetup))
+          Right migration -> (active,False,activate migration,Nothing)
+      routes = do
+        (active,_,migration,setup) <- resolve
+        pure (active,dispatch cfg active migration deploymentKey setup)
+      serveSocket = bracket (openUnixSocket listenSocket) Socket.close $ \sock ->
         runSettingsSocket settings sock $ \request respond -> do
-          current <- fromMaybe initial <$> tryReadMVar connection
-          active <- isJust <$> tryReadMVar ready
-          case current of
-            Left (repository, _) -> app cfg False reserved Nothing deploymentKey (Just (handleRepositorySetup cfg repository completeSetup)) request respond
-            Right migration -> app cfg active False (activate migration) deploymentKey Nothing request respond
+          (active,preparing,_,setup) <- resolve
+          app feed routes cfg active preparing deploymentKey (isJust setup) request respond
       runWithWorker = case cfg.appWorkerGenerationFile of
         Just _ -> serveSocket
         Nothing -> withAsync (readMVar ready >> runWebhookWorker cfg) $ \worker -> do
@@ -157,10 +166,11 @@ serveProvider cfg initial = do
     onShutdown closeSocket =
       void (Signals.installHandler Signals.sigTERM (Signals.Catch closeSocket) Nothing)
 
-app :: AppConfig -> Bool -> Bool -> Maybe (ReviewedChange, IO ()) -> AccessSetup -> Maybe Application -> Application
-app cfg active preparingMove migration deploymentKey setup request respond =
+app :: API.HostedFeed -> IO (Bool,Handler) -> AppConfig -> Bool -> Bool -> AccessSetup -> Bool -> Application
+app feed routes cfg active preparingMove deploymentKey setup request respond =
   case pathInfo request of
-    "api":_ | active, AccessSetup monitor _ _ <- deploymentKey -> API.hosted cfg monitor request respond
+    "api":_ | AccessSetup monitor _ _ <- deploymentKey -> API.hosted feed routes cfg monitor request respond
+    _ | requestMethod request == methodGet, "/" <> Data.Text.intercalate "/" (pathInfo request) == uiPath cfg "/session" -> API.session cfg active request respond
     ["hostenv-handoff-ready"] | requestMethod request == methodGet -> do
       intake <- if active then withDb cfg (\conn -> withTransaction conn (lockWebhookIntake conn)) else pure Nothing
       respond $ responseLBS (case intake of Just QueueDeliveries -> status204; _ -> status503) [] ""
@@ -171,6 +181,6 @@ app cfg active preparingMove migration deploymentKey setup request respond =
             else if preparingMove
               then respond (responseLBS status503 [("Retry-After", "5")] webhookPausedForMove)
               else respond (responseLBS status503 [] (case setup of
-                Just _ -> "Open Hostenv and select Connect repository before resending this webhook."
-                Nothing -> "Open Hostenv and finish the migration to Tack before resending this webhook."))
-    _ -> uiApp cfg active migration deploymentKey setup request respond
+                True -> "Open Hostenv and select Connect repository before resending this webhook."
+                False -> "Open Hostenv and finish the migration to Tack before resending this webhook."))
+    _ -> Auth.application cfg request respond

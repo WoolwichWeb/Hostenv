@@ -29,7 +29,7 @@ inside a full-width panel. Opening a review and returning to its result
 should leave the heading and panel edges in the same place.
 
 Keep the page width, gutters, panel padding and action spacing in the
-[shared stylesheet](../../packages/provider/service/Hostenv/Provider/UI/Layout.hs).
+[shared stylesheet](../../packages/provider/ui/views/Hostenv/UI/Layout.hs).
 Use the same three arrangements throughout the service.
 
 - Put a page action such as **Add project from GitLab** to the right

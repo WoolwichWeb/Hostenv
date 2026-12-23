@@ -1,5 +1,8 @@
 # Stage 3a. Move provider administration into a separate web application
 
+**Stage 3a is complete.** The [assessment](provider-stage-3a-assessment.md)
+records the results and the checks that will run in stage 5.
+
 Hostenv helps a hosting provider run applications on a group of servers.
 The provider describes the servers and the projects they host in a Git
 repository. Each project can have several environments, such as a test
@@ -19,19 +22,16 @@ should pick up where it left off and show the result for `node-b`.
 
 ## What will change
 
-Today the provider service assembles [the administration pages](../../packages/provider/service/Hostenv/Provider/UI/Dashboard.hs)
-on the server. To keep the server access results up to date, the browser
-[fetches another copy of the page](../../packages/provider/service/Hostenv/Provider/UI/Access.hs)
-every few seconds and replaces sections of the open page. The operator
-has to wait for the next refresh to see a new result. The code that
-keeps a review open during a refresh depends on the layout of the page.
+Stage 3 introduced a separate page for preparing and deploying a
+generation. The older administration pages still fetched a complete
+copy of the server list every few seconds to keep its results current.
 
-Stage 3a will move the administration pages into `hostenv-ui`, a web
-application developed and released from its own repository. It will
-keep a local copy of projects, servers, deployments and their latest
-reported status. The service will send changes as they happen. The
-application can then update a result in every view that uses it while
-leaving the operator's work in place.
+Stage 3a brings these tasks together in [hostenv-ui](../../packages/provider/ui/),
+a web application in this repository. Providers can build and distribute
+it independently of the service. It keeps a local copy of projects,
+servers, deployments and their latest reported status. When the service
+sends a change, the application can update every view that uses it
+while leaving the operator's work in place.
 
 The application will use Miso, a Haskell framework for interactive web
 pages. Compiling Haskell to WebAssembly lets the browser run the same
@@ -330,9 +330,9 @@ in three steps.
    Preserve links to individual tasks, browser history, sign-in
    redirects and the configured web path.
    Use the same application for hosted and temporary sessions.
-3. **Switch the packaged interface.** Build the web application in its
-   own project. Pin a tested build in Hostenv's Nix packages and serve
-   its files from the provider's existing address. Update the
+3. **Switch the packaged interface.** Build the web application as a
+   separate package. Let providers select a compatible build or use
+   the one supplied with Hostenv. Serve its files from the provider's existing address. Update the
    [quickstart](../provider-service-quickstart.md) and
    [reference](../provider-service-reference.md). Retire the superseded
    HTML handlers and refresh scripts once the replacement passes the
@@ -407,8 +407,9 @@ each server.
 | 3a.13 | Download updates while the operator works. | Publish complete releases that the browser can switch between. |
 | 3a.14 | Recover when the browser clears files or data. | Supply the missing files, current records and deployment history. |
 
-- **3a.01** Build the application from its own checkout with the
-  published or pinned core library. Trace its dependencies and the
+- **3a.01** Build the application with the core library from this repository.
+  Repeat in an isolated checkout with a pinned copy of core, then
+  select the resulting web files independently of the service. Trace its dependencies and the
   paths taken by a local and a hosted deployment. Repeat the
   [stage 3 browser checks](provider-operation.md#stage-3-acceptance-criteria)
   for 3.06, 3.09, 3.11 and 3.12 with the packaged interface.
@@ -441,23 +442,28 @@ each server.
   the key under review, then try to submit the earlier comparison.
   Repeat with a changed revision and a withdrawn permission. The service
   refuses each outdated approval and explains what needs review.
-- **3a.08** Repeat the [administration scenarios](provider-service-usability.md#acceptance-tests)
-  and [deployment access tests](../../tests/README.md#deployment-access).
+- **3a.08** Automate the [administration scenarios](provider-service-usability.md#acceptance-tests)
+  and [deployment access tests](../../tests/README.md#deployment-access)
+  in the browser.
   Include initial connection, migration, project registration, failed
   publication and recovery. Exercise saved links, Back and reload.
   Compare the actual permissions, keys, registrations and queue before
-  and after each action, including cancellation.
+  and after each action, including cancellation. The
+  [unaided administrator exercise](provider-service-setup.md#usability-acceptance-tests)
+  is part of 5.11.
 - **3a.09** Change the UI build while a deployment is running, then
   restore the previous compatible build. Try an unsupported protocol
   version and an older cache format. Confirm that an incompatible
   client explains how to recover, the browser can rebuild its copy
   and the original request remains available.
 - **3a.10** Install the hosted application in a supported desktop
-  browser and a supported mobile browser. Launch it from its icon
-  and follow a saved link. Repeat with a different `uiBasePath`.
-  Check that sign-in returns to the correct provider. Open the same
-  build through `serve` and confirm that the private session works
-  without a manifest or service worker.
+  browser and launch it in its own window. Repeat with a different
+  `uiBasePath`. In mobile emulation, check the manifest, follow a saved
+  link and confirm that sign-in returns to the correct provider.
+  Open the same build through `hostenv serve` and confirm that the
+  private session works without a manifest or service worker.
+  [Criterion 5.12](provider-service-setup.md#stage-5-acceptance-criteria)
+  covers installation and launch on a phone.
 - **3a.11** Record how many bytes the browser downloads for the
   application and how long it takes to open Hostenv and inspect a
   project. Compare the first visit with a return visit on the same
@@ -483,7 +489,7 @@ each server.
   service's records and confirm that live updates resume. Repeat with
   only IndexedDB cleared, then with both the files and data cleared.
 
-The [stage assessment](README.md#assessing-a-stage) records both project
-revisions, the protocol versions and the result of each check. Report
-automated browser tests, simulated failures, live service checks and
-the unaided administrator exercise separately.
+The [stage assessment](provider-stage-3a-assessment.md) records the
+application and service revision, the protocol version and the result
+of each check. Distinguish automated browser tests and simulated
+failures from live service checks.

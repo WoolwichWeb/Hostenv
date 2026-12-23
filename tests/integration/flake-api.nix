@@ -70,7 +70,7 @@ let
     };
   } ]) "main";
   moduleService = serviceEnvironment.config.services.hostenv-provider.package;
-  names = [ "provider-cli" "hostenv-provider-service" "hostenv-runtime" ];
+  names = [ "provider-cli" "hostenv-provider-service" "hostenv-runtime" "hostenv-ui" ];
   packageOutputsEvaluate = lib.all (name:
     lib.isDerivation inputs.self.packages.${system}.${name}
     && builtins.seq inputs.self.packages.${system}.${name}.drvPath true

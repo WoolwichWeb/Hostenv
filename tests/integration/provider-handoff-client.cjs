@@ -14,10 +14,10 @@ async function check() {
   try {
     await page.context().addCookies([{url,name:'hostenv_session',value:'review'}]);
     await page.goto(url+'/api/v1/projects');
-    await page.getByRole('heading',{name:'Projects'}).waitFor();
+    await page.getByRole('heading',{name:'Projects',exact:true}).waitFor();
     const generation = page.getByLabel('Generation').locator('option');
     assert((await generation.evaluateAll(opts=>opts.map(o=>o.value))).includes(prepared));
-    await page.getByText(/earlier-result.*Confirmed before the move/).waitFor();
+    await page.getByText(/earlier-result.*Completed/).waitFor();
     await page.getByLabel('Request identifier').fill(request);
     await page.getByRole('button',{name:'Follow request'}).click();
     await page.locator('pre').filter({hasText:'Saved on the source'}).waitFor();
@@ -28,9 +28,9 @@ async function check() {
     const messages = await page.locator('pre').filter({hasText:'Saved on the source'}).textContent();
     assert.equal(messages.match(/Saved on the source/g).length,1);
     assert((await generation.evaluateAll(opts=>opts.map(o=>o.value))).includes(prepared));
-    await page.getByText(/earlier-result.*Confirmed before the move/).waitFor();
+    await page.getByText(/earlier-result.*Completed/).waitFor();
     const commands = sent.map(frame=>frame.command).filter(Boolean);
-    assert(commands.some(c=>c.tag==='Subscribe' && c.contents));
+    assert(commands.some(c=>c.tag==='Watch' && c.contents));
     assert(commands.some(c=>c.tag==='Follow' && c.contents[0]===request && c.contents[1]>0));
     assert(!commands.some(c=>c.tag==='Submit'));
     writeFileSync('/run/browser-reconnected',request);

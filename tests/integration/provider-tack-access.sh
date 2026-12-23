@@ -50,7 +50,7 @@ sed -i '/^ *imports =/a\  provider.deployPublicKeys = import (inputs.parent.inpu
 git commit -qam 'Read a project-only pin from the server configuration.'
 git push -q origin main
 
-request=(curl --silent --show-error --fail --unix-socket /run/hostenv-provider.sock -b hostenv_session=admin)
+request=(admin-client --silent --show-error --fail --unix-socket /run/hostenv-provider.sock -b hostenv_session=admin)
 check_blocked() {
   local page
   "${request[@]}" -d 'csrf=fixture-csrf&action=check-repository&return=projects' http://localhost/ui/deployment
@@ -97,7 +97,7 @@ for page in http://localhost/ui http://localhost/ui/host-keys?status; do
   "${request[@]}" "$page" > /root/result
   grep -Fq 'gitlab.test/example/server-settings' /root/result &&
     grep -Fq 'Review repository access' /root/result &&
-    grep -Fq '/repository-access?branch&amp;scope=' /root/result || {
+    grep -Fq '/repository-access?branch&scope=' /root/result || {
       cat /root/result
       echo "$page did not offer a review of the provider's use of server settings." >&2
       exit 1

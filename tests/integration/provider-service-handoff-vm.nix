@@ -311,7 +311,7 @@ let
     systemd.tmpfiles.rules = lib.optional config.users.users.provider.enable "d ${runtime} 0700 provider users -";
   };
   common = { lib, ... }: {
-    environment.systemPackages = serviceTools ++ [ serviceCommand pkgs.openssl pkgs.socat ];
+    environment.systemPackages = serviceTools ++ [ (pkgs.callPackage ../../packages/provider/ui/test/client.nix { }) serviceCommand pkgs.openssl pkgs.socat ];
     networking.firewall.allowedTCPPorts = [ 22 443 8080 ];
     services.openssh.enable = true;
     users.mutableUsers = false;
@@ -437,14 +437,14 @@ pkgs.testers.runNixOSTest {
     """))
 
     # Compare both keys with the VM consoles before authorising sign-in.
-    access = "curl --silent --fail --cookie hostenv_session=review http://source:8080/ui/host-keys"
+    access = "admin-client --unix-socket ${runtime}/provider.sock --fail --cookie hostenv_session=review http://localhost/ui/host-keys"
     for machine in (source, destination):
         output = machine.succeed("ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub").strip()
         fingerprint = output.split()[1]
-        forms = re.findall(r'<form [^>]*class="comparison">(.*?)</form>', source.succeed(access), re.S)
+        forms = re.findall(r'<form [^>]*class="comparison"[^>]*>(.*?)</form>', source.succeed(access), re.S)
         fields = [dict(re.findall(r'type="hidden" name="(\w+)" value="([^"]*)"', form)) for form in forms]
         [reviewed_key] = [fields_for_key for fields_for_key in fields if fields_for_key["fingerprint"] == fingerprint]
-        reviewed_key.update(action="approve", console=output)
+        reviewed_key.update(csrf="fixture", action="approve", console=output)
         result = source.succeed(access + " --location --max-redirs 1 --data " + shlex.quote(urlencode(reviewed_key)))
         assert "Hostenv saved the host key" in result and "Sign-in refused" in result, result
     source.succeed("systemctl --user --machine=provider@.host restart provider-web.service")
@@ -607,7 +607,8 @@ pkgs.testers.runNixOSTest {
     cli = "cd /root/workstation && export SYSTEM_CERTIFICATE_PATH=/run/client.crt SSL_CERT_FILE=/run/client.crt && ${provider}/bin/hostenv "
     destination.fail(cli + "deploy")
     expose("old-endpoint","source")
-    destination.succeed("curl --fail --silent --cacert /run/client.crt --cookie hostenv_session=review --data 'csrf=fixture&action=allow' https://${oldHostname}/api/v1/authorise?device=$(cat /run/device)")
+    device = destination.succeed("cat /run/device").strip()
+    source.succeed(f"admin-client --unix-socket ${runtime}/provider.sock --fail --cookie hostenv_session=review --data 'csrf=fixture&action=allow' http://localhost/ui/workstations?device={device}")
     source.succeed(as_provider(f"""
       psql -h /run/postgresql -v ON_ERROR_STOP=1 <<'SQL'
       INSERT INTO provider_request (id,user_id,provider_url,provider_branch,revision,task,success,result)
@@ -834,7 +835,7 @@ pkgs.testers.runNixOSTest {
     assert destination.succeed(as_provider(f"jq -cS . {inputs}")) == original_inputs
     ''}
     destination.succeed("systemctl --user --machine=provider@.host stop provider-worker.service")
-    review = "curl --fail --silent --cookie hostenv_session=review http://destination:8080/ui/host-keys"
+    review = "admin-client --unix-socket ${runtime}/provider.sock --fail --cookie hostenv_session=review http://localhost/ui/host-keys"
     page = destination.succeed(review)
     assert "${destinationNode} · SSH access verified" in page, page
     assert "Retry will queue Project fixture/site." in page, page

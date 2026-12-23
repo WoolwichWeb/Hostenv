@@ -27,7 +27,7 @@ dependencies and acceptance criteria of each stage.
 | `[x]` 2 | [Save deployment plans as generations](#2-save-deployment-plans-as-generations) | `feature/provider-plan-generations` |
 | `[x]` 2a | [Simplify the shared provider API](#2a-simplify-the-shared-provider-api) | `refactor/provider-core-api` |
 | `[x]` 3 | [Deploy locally or through the hosted service](#3-deploy-locally-or-through-the-hosted-service) | `feature/provider-local-and-hosted-cli` |
-| `[ ]` 3a | [Move provider administration into a separate web application](#3a-move-provider-administration-into-a-separate-web-application) | `feature/provider-ui` |
+| `[x]` 3a | [Move provider administration into a separate web application](#3a-move-provider-administration-into-a-separate-web-application) | `feature/provider-ui` |
 | `[x]` 4 | [Move the hosted service between servers](#4-move-the-hosted-service-between-servers) | `feature/provider-service-handoff` |
 | `[ ]` 4a | [Redesign the provider service database](#4a-redesign-the-provider-service-database) | `refactor/provider-service-database` |
 | `[ ]` 5 | [Complete automatic setup](#5-complete-automatic-setup) and [organise the administrator screens](provider-service-information-architecture.md) | `feature/provider-service-setup` |
@@ -279,6 +279,9 @@ operator can inspect a project on the first and subsequent visits.
 Check recovery after a disconnection, an upgrade and the loss of
 browser data, including a deployment whose first reply was lost.
 
+The [stage 3a assessment](provider-stage-3a-assessment.md) records the
+results and the two checks transferred to stage 5.
+
 ### 4. Move the hosted service between servers
 
 [Move a running service](provider-service-handoff.md) with its Git
@@ -335,13 +338,16 @@ branch selects the service and the required servers are accessible.
 Deliver a delayed GitLab notification and check that the worker
 recognises completed deployments and leaves them in place.
 
-Run the [5.11 walkthrough](provider-service-setup.md#usability-acceptance-tests)
-on the running service when setup, review and deployment work end to
-end. Start with a push Hostenv can read but has yet to deploy. Check
+Include the [administration tasks from stage 3a](provider-service-usability.md#acceptance-tests)
+in the [5.11 walkthrough](provider-service-setup.md#usability-acceptance-tests)
+when setup, review and deployment work end to end.
+Start with a push Hostenv can read but has yet to deploy. Check
 whether the administrator can explain each server's status before
 asking them to apply that one change. Earlier usability checks can
 cover individual tasks that an operator can finish independently.
-Stage 6 is independent of this walkthrough.
+For [5.12](provider-service-setup.md#stage-5-acceptance-criteria), install
+the application on a phone and launch it from the home screen.
+Stage 6 is independent of these checks.
 
 ### 6. Deploy Tack providers from the root flake
 

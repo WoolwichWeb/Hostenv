@@ -33,7 +33,7 @@ module Hostenv.Provider.DB
   , logoutCookie
   ) where
 
-import Control.Exception (bracket)
+import Control.Exception (bracket, catchJust)
 import Control.Monad (forM_, void, when)
 import qualified Data.ByteString as BS
 import Data.ByteString.Builder (toLazyByteString)
@@ -46,7 +46,6 @@ import qualified Data.Text.Encoding as TE
 import qualified Data.Text.Read as T
 import Data.Time (UTCTime, addUTCTime, getCurrentTime)
 import Database.PostgreSQL.Simple (Connection, Only (..), (:.) (..), Query, close, connectPostgreSQL, execute, execute_, query, query_, sqlState, withTransaction)
-import Database.PostgreSQL.Simple.Transaction (defaultTransactionMode, withTransactionModeRetry)
 import Database.PostgreSQL.Simple.FromRow (FromRow (..), field)
 import Network.Wai (Request)
 import qualified Network.Wai as Wai
@@ -169,9 +168,17 @@ reserveHandoffDestination cfg handoff revision tokenHash ownershipHash = prepare
       else Left "The database on the new server already belongs to another service or move. Check which service uses it. Prepare a separate empty database for this move."
 
 prepareSchema :: AppConfig -> (Connection -> IO a) -> IO a
--- A running worker can read several tables in a different order from the
--- migrations during a restart. Retry the whole transaction on a deadlock.
-prepareSchema cfg initialise = withDb cfg $ \conn -> withTransactionModeRetry defaultTransactionMode ((== "40P01") . sqlState) conn $ do
+prepareSchema cfg initialise = withDb cfg $ \conn -> do
+  -- A running worker can hold queue locks during a restart or a handoff.
+  -- Retry once if PostgreSQL rolled back the whole startup transaction.
+  let deadlock err
+        | sqlState err == "40P01" = Just ()
+        | otherwise = Nothing
+      migrate = withTransaction conn (migrateSchema cfg conn >> initialise conn)
+  catchJust deadlock migrate (const migrate)
+
+migrateSchema :: AppConfig -> Connection -> IO ()
+migrateSchema cfg conn = do
   lockProviderSchema conn
   let migrations :: [Query]
       migrations =
@@ -241,7 +248,7 @@ prepareSchema cfg initialise = withDb cfg $ \conn -> withTransactionModeRetry de
         , "CREATE TABLE IF NOT EXISTS provider_attempt (id BIGSERIAL PRIMARY KEY, provider_url TEXT NOT NULL, provider_branch TEXT NOT NULL, revision TEXT NOT NULL, event_id BIGINT, delivery_generation BIGINT, started_at TIMESTAMPTZ NOT NULL DEFAULT now(), finished_at TIMESTAMPTZ, failure JSONB);"
         , "CREATE TABLE IF NOT EXISTS provider_workstation (device TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, expires_at TIMESTAMPTZ NOT NULL);"
         , "CREATE TABLE IF NOT EXISTS provider_request (id TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), provider_url TEXT NOT NULL, provider_branch TEXT NOT NULL, revision TEXT NOT NULL, task JSONB NOT NULL, submitted TIMESTAMPTZ NOT NULL DEFAULT now(), started TIMESTAMPTZ, success BOOLEAN, result TEXT);"
-        , "ALTER TABLE provider_request ADD COLUMN IF NOT EXISTS proposed_commit TEXT, ADD COLUMN IF NOT EXISTS pending_ssh JSONB, ADD COLUMN IF NOT EXISTS pause TEXT, ADD COLUMN IF NOT EXISTS covered JSONB;"
+        , "ALTER TABLE provider_request ADD COLUMN IF NOT EXISTS proposed_commit TEXT, ADD COLUMN IF NOT EXISTS pending_ssh JSONB, ADD COLUMN IF NOT EXISTS pause TEXT, ADD COLUMN IF NOT EXISTS covered JSONB, ADD COLUMN IF NOT EXISTS prepared_generation TEXT;"
         , "ALTER TABLE provider_attempt ADD COLUMN IF NOT EXISTS request_id TEXT REFERENCES provider_request(id);"
         , "CREATE INDEX IF NOT EXISTS provider_attempt_request ON provider_attempt(request_id) WHERE request_id IS NOT NULL;"
         , "CREATE INDEX IF NOT EXISTS provider_waiting ON provider_request (submitted) WHERE success IS NULL;"
@@ -317,7 +324,6 @@ prepareSchema cfg initialise = withDb cfg $ \conn -> withTransactionModeRetry de
   -- These are descriptions for the review, never authority to fetch.
   void $ execute_ conn "CREATE TABLE IF NOT EXISTS repository_inputs (provider_url text NOT NULL, source_key text NOT NULL, inputs jsonb NOT NULL, \
     \PRIMARY KEY(provider_url,source_key))"
-  initialise conn
 
 -- Call inside a transaction. Startup and handoff snapshots share this lock
 -- so the schema stays in place while Hostenv copies or restores a database.

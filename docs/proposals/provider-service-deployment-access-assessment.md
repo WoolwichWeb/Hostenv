@@ -177,7 +177,7 @@ They found the different type sizes distracting and could not tell what
 approval would do or why the waiting deployment mattered. They were
 unsure why `node-2` opened or where to go after setup.
 
-**Checks after the walkthrough.** The [access page](../../packages/provider/service/Hostenv/Provider/UI/Access.hs)
+**Checks after the walkthrough.** The [access page](../../packages/provider/ui/views/Hostenv/UI/Access.hs)
 now aligns the saved and new fingerprints in one warning. A match leaves
 one primary action and explains that Hostenv will save the key and try to
 connect. In the service tests, the confirmation named `node-1` and linked

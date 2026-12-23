@@ -5,6 +5,7 @@
 
 module Hostenv.Provider.Migration.DeploymentKey (KeyState(..), keyState, addDeploymentKey) where
 
+import Hostenv.Provider.Protocol.V1.Admin (KeyState(..))
 import Control.Monad (guard)
 import qualified Data.Aeson as A
 import GHC.Generics (Generic)
@@ -72,9 +73,6 @@ bindings name bindings' = [value | NamedVar path value _ <- bindings', path == f
 literalKey :: Nix.NExprLoc -> Maybe Text
 literalKey (Nix.NStrAnn _ (DoubleQuoted [Plain value])) = Just value
 literalKey _ = Nothing
-
-data KeyState = Missing | Configured | RestrictedKey [Text] | UnrestrictedDuplicate [Text]
-  deriving (Eq, Generic, A.ToJSON, A.FromJSON)
 
 keyState :: Text -> [Text] -> KeyState
 keyState key entries =

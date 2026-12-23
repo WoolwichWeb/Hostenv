@@ -7,6 +7,7 @@
       ./hostenv-provider-service.cabal ./Main.hs ./Hostenv ./test/Spec.hs
     ];
   },
+  ui ? pkgs.callPackage ../ui/package.nix { },
   dependencyDocumentationEnabled ? true,
   haskellDeps ? [
     "aeson"
@@ -20,7 +21,6 @@
     "http-client"
     "http-client-tls"
     "http-types"
-    "lucid"
     "memory"
     "network"
     "network-uri"
@@ -51,11 +51,10 @@ let
   };
   raw = haskell.callCabal2nix "hostenv-provider-service" sourceRoot { };
   prefetch = pkgs.callPackage ./prefetch.nix { };
-  ui = pkgs.callPackage ../ui/package.nix { };
   service = (pkgs.haskell.lib.justStaticExecutables raw).overrideAttrs (old: {
     nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ pkgs.makeWrapper ];
     postFixup = (old.postFixup or "") + ''
-      wrapProgram "$out/bin/hostenv-provider-service" --prefix PATH : ${prefetch}/bin --set HOSTENV_UI ${ui}
+      wrapProgram "$out/bin/hostenv-provider-service" --prefix PATH : ${prefetch}/bin --set-default HOSTENV_UI ${ui}
     '';
   });
 in
