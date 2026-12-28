@@ -30,7 +30,7 @@ dependencies and acceptance criteria of each stage.
 | `[x]` 3a | [Move provider administration into a separate web application](#3a-move-provider-administration-into-a-separate-web-application) | `feature/provider-ui` |
 | `[x]` 4 | [Move the hosted service between servers](#4-move-the-hosted-service-between-servers) | `feature/provider-service-handoff` |
 | `[ ]` 4a | [Redesign the provider service database](#4a-redesign-the-provider-service-database) | `refactor/provider-service-database` |
-| `[ ]` 4b | [Write provider records through typed Haskell operations](#4b-write-provider-records-through-typed-haskell-operations) | `refactor/provider-database-operations` |
+| `[~]` 4b | [Write provider records through typed Haskell operations](#4b-write-provider-records-through-typed-haskell-operations) | `refactor/provider-database-operations` |
 | `[ ]` 5 | [Complete automatic setup](#5-complete-automatic-setup) and [organise the administrator screens](provider-service-information-architecture.md) | `feature/provider-service-setup` |
 | `[ ]` 6 | [Deploy Tack providers from the root flake](#6-deploy-tack-providers-from-the-root-flake) | `refactor/tack-deployment-entrypoint` |
 
@@ -353,6 +353,8 @@ The [stage 4b checks](provider-service-database-operations.md#stage-4b-acceptanc
 start with a fresh database. Repeat the stage 4a scenarios through the
 service, test the constraints independently and restore a backup with
 work still pending. Existing development providers can be rebuilt.
+The [Stage 4b assessment](provider-stage-4b-assessment.md) covers the
+service switch, the comparison with Stage 4a and the move checks.
 
 ### 5. Complete automatic setup
 

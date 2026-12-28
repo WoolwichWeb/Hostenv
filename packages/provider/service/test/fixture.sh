@@ -11,6 +11,12 @@ export WEBHOOK_TEST_DIR="$scratch"
 export WEBHOOK_TEST_SERVICE="$service"
 # Direct database assertions use the same synthetic credential key as the fixture service.
 export PGOPTIONS="-c hostenv.credential_key=$(printf %s hostenv.gitlab.credentials/fixture | sha256sum | cut -d' ' -f1)"
+fixture_psql() {
+  PGOPTIONS="$PGOPTIONS -c search_path=fixture,public,local,deployment,repository,identity,handoff" psql "$@"
+}
+install_fixtures() {
+  "$1" -1 -f "$tests/service-fixture.sql" -f "$tests/permission-fixture.sql"
+}
 export XDG_STATE_HOME="$scratch/local-state"
 mkdir "$scratch/nix-system"
 echo 'access-tokens = gitlab.example.test/fixture/site=OAuth2:SYSTEM gitlab.example.test=OAuth2:GLOBAL' > "$scratch/nix-system/nix.conf"
@@ -225,7 +231,7 @@ case "$*" in
       touch "$store/attempt"
       if [[ -e "$d/abandoned-copy" ]]; then echo "$revision" >> "$d/incomplete-attempts"; fi
       if [[ -e "$d/managed-checkout" || -e "$d/imported-checkout" ]]; then
-        if [[ -e "$d/project-fleet" || $(psql -h "$d" -d hostenv_managed -X -qAt -c "SELECT count(*) FROM provider_branch_deployment WHERE attempted_commit = '$revision'") == 1 ]]; then
+        if [[ -e "$d/project-fleet" || $(psql -h "$d" -d hostenv_managed -X -qAt -c "SELECT count(*) FROM deployment.provider_branch_deployment WHERE attempted_commit = '$revision'") == 1 ]]; then
         echo "$revision" >> "$d/fleet-deployment-commits"
         if [[ -e "$d/fail-fleet" ]]; then echo 'Fleet deployment failed in the fixture.' >&2; rm "$store/attempt"; exit 1; fi
         while [[ -e "$d/hold-fleet" ]]; do sleep .05; done
@@ -540,17 +546,19 @@ const server = https.createServer({
       if (fields.get('grant_type') === 'refresh_token') {
         const refreshPath = dir + '/oauth-current-refresh';
         const previous = fields.get('refresh_token');
+        fs.appendFileSync(dir + '/oauth-attempts', 'attempt\n');
         if (fields.get('redirect_uri') !== 'https://hosting.test/ui/oauth/gitlab/callback' ||
             !fs.existsSync(refreshPath) || previous !== fs.readFileSync(refreshPath, 'utf8')) {
           return res.writeHead(400).end(JSON.stringify({ error: 'invalid_grant' }));
         }
-        if (fs.existsSync(dir + '/oauth-refresh-unavailable')) return res.writeHead(503).end();
+        if (fs.existsSync(dir + '/oauth-refresh-unavailable')) return res.writeHead(503).end(JSON.stringify({error:'temporarily_unavailable'}));
         const serial = Number(previous.split('-').pop()) + 1;
         const refresh = 'fixture-refresh-' + serial;
         const access = 'fixture-access-' + serial;
         fs.appendFileSync(dir + '/oauth-refreshes', serial + '\n');
         fs.writeFileSync(refreshPath, refresh);
         fs.writeFileSync(dir + '/oauth-current-access', access);
+        if (fs.existsSync(dir + '/oauth-lost-reply')) return res.writeHead(504).end();
         const reply = () => res.writeHead(200, { 'Content-Type': 'application/json' })
           .end(JSON.stringify({ access_token: access, refresh_token: refresh, expires_in: 7200 }));
         if (fs.existsSync(dir + '/slow-renewal')) return setTimeout(reply, 11000);

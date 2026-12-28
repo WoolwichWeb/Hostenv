@@ -63,8 +63,8 @@ touch "$scratch/access-replaced"
 rm "$scratch/access-replaced"
 # Signing out cancels only that session's pending decisions.
 (
-  managed_db -c "INSERT INTO sessions (id,user_id,csrf_token,expires_at)
-    SELECT 'pending-approval',user_id,csrf_token,expires_at FROM sessions WHERE id='$admin_session'"
+  managed_db -c "INSERT INTO identity.sessions (session_key,user_id,csrf_token,expires_at)
+    SELECT 'pending-approval',user_id,csrf_token,expires_at FROM identity.sessions WHERE session_key='$admin_session'"
   admin_session=pending-approval
   read_access
   touch "$scratch/access-outage"
@@ -94,7 +94,7 @@ rm "$scratch/probing" "$scratch/probe-files"
 # than a disposable check is allowed to run.
 printf 'fixture-refresh-0' > "$scratch/oauth-current-refresh"
 touch "$scratch/slow-renewal"
-managed_db -c "UPDATE gitlab_tokens SET expires_at=now() WHERE token='sign-in-admin'"
+managed_db -c "UPDATE identity.credentials SET expires_at=now() WHERE connection_id IN (SELECT connection_id FROM gitlab_tokens WHERE token='sign-in-admin')"
 managed_db -c 'UPDATE repository_approvals SET retry_at=now()'
 approval_saved() { [[ $(managed_db -c 'SELECT repo_id FROM repository_permissions') == 709 ]]; }
 wait_for test -s "$scratch/oauth-refreshes"
@@ -106,7 +106,7 @@ worker_pid=
 [[ $(cat "$scratch/oauth-refreshes") == 1 &&
    $(managed_db -c "SELECT refresh_token FROM gitlab_tokens WHERE token='fixture-access-1'") == fixture-refresh-1 ]] ||
   fail "The slow response lost the replacement connection or renewed it twice."
-managed_db -c "UPDATE gitlab_tokens SET token='sign-in-admin',refresh_token='fixture-refresh-0' WHERE token='fixture-access-1'"
+managed_db -c "UPDATE identity.credentials SET access_token=identity.pgp_sym_encrypt('sign-in-admin',current_setting('hostenv.credential_key')),refresh_token=identity.pgp_sym_encrypt('fixture-refresh-0',current_setting('hostenv.credential_key')) WHERE connection_id IN (SELECT connection_id FROM gitlab_tokens WHERE token='fixture-access-1')"
 rm "$scratch/slow-renewal" "$scratch/oauth-current-refresh" "$scratch/oauth-current-access" "$scratch/oauth-refreshes"
 read_access
 [[ $(managed_db -c 'SELECT count(*) FROM repository_approvals') == 0 &&
@@ -129,7 +129,7 @@ touch "$scratch/hide-manual"
      $(review_access --data "$selection") == 409 ]] && grep -Fq 'Repository access has changed' "$scratch/response" ||
   fail "Check partial approval, the hidden repository and the stale approval form."
 rm "$scratch/hide-manual" "$scratch/private-settings" "$scratch/access-plan"
-managed_db -c 'DELETE FROM repository_permissions WHERE repo_id=727'
+managed_db -c 'UPDATE repository.access_grants SET revoked_at=clock_timestamp() WHERE id IN (SELECT grant_id FROM repository_permissions WHERE repo_id=727)'
 read_access
 use_id=${use_ids[0]}
 touch "$scratch/access-outage"
@@ -139,14 +139,12 @@ touch "$scratch/access-outage"
 rm "$scratch/access-outage"
 # A configuration check can recover before the worker wakes waiting jobs.
 managed_db <<'SQL'
-INSERT INTO repository_permissions(provider_url,consumer,git_host,repo_path,repo_id,connection_id,problem,retry_at)
-SELECT provider_url,'',git_host,'fixture/env-extra',727,connection_id,'Temporary outage',now()
-FROM repository_permissions WHERE repo_id=709;
+SELECT fixture.other_permission(709,'','',0,'fixture/env-extra',727,'Temporary outage');
 SQL
 [[ $(http --cookie "hostenv_session=$admin_session" --data "csrf=$admin_csrf&action=check-repository&return=projects" http://localhost/ui/deployment) == 302 &&
    $(managed_db -c 'SELECT checked_at IS NOT NULL AND problem IS NULL AND retry_at IS NOT NULL FROM repository_permissions WHERE repo_id=727') == t ]] ||
   fail "An ordinary configuration check consumed the worker's permission retry."
-managed_db -c 'DELETE FROM repository_permissions WHERE repo_id=727'
+managed_db -c 'UPDATE repository.access_grants SET revoked_at=clock_timestamp() WHERE id IN (SELECT grant_id FROM repository_permissions WHERE repo_id=727)'
 touch "$scratch/access-replaced"
 [[ $(review_access --data "$access_form&recheck=$use_id") == 409 &&
    $(managed_db -c 'SELECT repo_id=709 AND retry_at IS NULL FROM repository_permissions') == t ]] &&
@@ -158,9 +156,8 @@ rm "$scratch/access-replaced"
   fail "Removing read access left a permission in the database."
 (
 managed_db -v host="$gitlab_host" <<'SQL'
-INSERT INTO projects (org,project,git_host,repo_id,repo_url,repo_path,flake_input,webhook_address)
-VALUES ('acme','site',:'host',709,'https://'||:'host'||'/fixture/acme__site.git','fixture/acme__site','acme__site','project-'||repeat('1',48));
-INSERT INTO webhooks(project_id,secret,webhook_id) SELECT id,'previous','809' FROM projects WHERE repo_id=709;
+SELECT fixture.add_project('acme','site',:'host',709,'https://'||:'host'||'/fixture/acme__site.git','fixture/acme__site','acme__site','project-'||repeat('1',48));
+SELECT fixture.add_hook(id,'previous','809') FROM projects WHERE repo_id=709;
 SQL
 touch "$scratch/access-replaced"
 review_url='http://localhost/ui/repository-access?branch&all'
@@ -196,7 +193,7 @@ touch "$scratch/access-replaced"
    $(http --cookie "hostenv_session=$admin_session" http://localhost/ui) == 200 ]] &&
   grep -Fq 'data-label="Automatic updates"><strong>Enabled' "$scratch/response" ||
   fail "The confirmed replacement did not get a fresh webhook address and secret."
-managed_db -c 'DELETE FROM projects WHERE repo_id=710; DELETE FROM repository_permissions WHERE repo_id=710'
+managed_db -c 'UPDATE repository.projects SET retired_at=now() WHERE registration_number IN (SELECT id FROM projects WHERE repo_id=710); UPDATE repository.access_grants SET revoked_at=clock_timestamp() WHERE id IN (SELECT grant_id FROM repository_permissions WHERE repo_id=710)'
 rm "$scratch/access-replaced"
 )
 while read -r config; do
@@ -219,9 +216,8 @@ read_access
 ! grep -Fq 'fixture/shop · client__site' "$scratch/response" ||
   fail "The only shop should use its short repository name."
 managed_db -v host="$gitlab_host" <<'SQL'
-INSERT INTO projects (org,project,git_host,repo_id,repo_url,repo_path,flake_input,webhook_address)
-VALUES ('client','site',:'host',720,'https://'||:'host'||'/fixture/shop.git','fixture/shop','client__site','project-'||repeat('2',48));
-INSERT INTO webhooks(project_id,secret,webhook_id) SELECT id,'previous','820' FROM projects WHERE repo_id=720;
+SELECT fixture.add_project('client','site',:'host',720,'https://'||:'host'||'/fixture/shop.git','fixture/shop','client__site','project-'||repeat('2',48));
+SELECT fixture.add_hook(id,'previous','820') FROM projects WHERE repo_id=720;
 SQL
 touch "$scratch/replace-shop"
 read_access
@@ -233,7 +229,7 @@ read_access
   [[ $(managed_db -c 'SELECT count(*) FROM repository_permissions') == 0 ]] ||
   fail "The public replacement inherited its predecessor’s webhook or needed a read grant."
 rm "$scratch/replace-shop"
-managed_db -c 'DELETE FROM projects WHERE repo_id=720'
+managed_db -c 'UPDATE repository.projects SET retired_at=now() WHERE registration_number IN (SELECT id FROM projects WHERE repo_id=720)'
 cat >> "$manifest" <<EOF
 [inputs.projects.another__site]
 url = "git+https://$gitlab_host/fixture/shop.git"
@@ -296,7 +292,7 @@ allow_current
 shared_connection=$(managed_db -c "SELECT min(connection_id) FROM repository_permissions HAVING count(*)=2 AND count(DISTINCT connection_id)=1")
 [[ -n $shared_connection ]] || fail "The shop and museum did not share their approved connection."
 printf 'fixture-refresh-0' > "$scratch/oauth-current-refresh"
-managed_db -c "UPDATE gitlab_tokens SET expires_at=now() WHERE id=$shared_connection"
+managed_db -c "UPDATE identity.credentials SET expires_at=now() WHERE connection_id IN (SELECT connection_id FROM gitlab_tokens WHERE id=$shared_connection)"
 read_access
 shared_use=$(grep -o 'name="recheck" value="[^"]*"' "$scratch/response" | cut -d'"' -f4 | sed -n '1p')
 [[ -n $shared_use && $(review_access --data "$access_form&recheck=$shared_use") == 302 ]] ||
@@ -310,7 +306,7 @@ write_declarations shop
 remove_other 720
 [[ $(managed_db -c "SELECT connection_id FROM repository_permissions") == "$shared_connection" ]] ||
   fail "Revoking the museum's permission changed the shop's connection."
-managed_db -c "UPDATE gitlab_tokens SET token='sign-in-admin',refresh_token='fixture-refresh-0' WHERE id=$shared_connection"
+managed_db -c "UPDATE identity.credentials SET access_token=identity.pgp_sym_encrypt('sign-in-admin',current_setting('hostenv.credential_key')),refresh_token=identity.pgp_sym_encrypt('fixture-refresh-0',current_setting('hostenv.credential_key')) WHERE connection_id IN (SELECT connection_id FROM gitlab_tokens WHERE id=$shared_connection)"
 rm "$scratch/oauth-current-refresh" "$scratch/oauth-current-access" "$scratch/oauth-refreshes"
 write_declarations museum
 allow_current
@@ -377,7 +373,7 @@ read_access
 check_diagnostic ||
   fail "The detailed access review hid the original project discovery failure."
 rm "$scratch/missing-project-revision"
-managed_db -c 'DELETE FROM repository_permissions WHERE repo_id=709'
+managed_db -c 'UPDATE repository.access_grants SET revoked_at=clock_timestamp() WHERE id IN (SELECT grant_id FROM repository_permissions WHERE repo_id=709)'
 )
 read_access
 choice=$(grep -o 'name="use" value="[^"]*"' "$scratch/response" | cut -d'"' -f4)
@@ -397,7 +393,7 @@ mapfile -t choices < <(grep -o 'name="use" value="[^"]*"' "$scratch/response" | 
   fail "The further review did not reuse the shop's account."
 # The shop and its private input share an account. Losing the connection
 # needs one sign-in. A scheduled retry needs no decision.
-managed_db -c "UPDATE repository_permissions SET problem='Sign in to Hostenv again with the connected GitLab account.'"
+managed_db -c "UPDATE repository.grant_checks SET problem='Sign in to Hostenv again with the connected GitLab account.' WHERE grant_id IN (SELECT grant_id FROM repository_permissions)"
 [[ $(http --cookie "hostenv_session=$admin_session" http://localhost/ui) == 200 &&
    $(grep -o '>Review connection<' "$scratch/response" | wc -l) == 1 &&
    $(http --cookie "hostenv_session=$admin_session" http://localhost/ui/repository-access) == 200 &&
@@ -410,14 +406,14 @@ connection=$(managed_db -c 'SELECT DISTINCT connection_id FROM repository_permis
   grep -Fq 'Back without changes' "$scratch/response" &&
   ! grep -Eq 'permissions-form|Review all repositories' "$scratch/response" ||
   fail "The GitLab sign-in review lost an affected repository or offered unrelated permission changes."
-managed_db -c "UPDATE repository_permissions SET problem='GitLab is temporarily unavailable.', retry_at=now()+interval '1 minute'"
+managed_db -c "UPDATE repository.grant_checks SET problem='GitLab is temporarily unavailable.', retry_at=now()+interval '1 minute' WHERE grant_id IN (SELECT grant_id FROM repository_permissions)"
 [[ $(http --cookie "hostenv_session=$admin_session" http://localhost/ui) == 200 ]] &&
   ! grep -Fq '>Review connection<' "$scratch/response" &&
   grep -Fq 'Waiting for GitLab' "$scratch/response" &&
   [[ $(http --cookie "hostenv_session=$admin_session" http://localhost/ui/repository-access) == 200 ]] &&
   grep -Fq 'Hostenv will retry at' "$scratch/response" ||
   fail "A temporary failure should show the next automatic attempt without requesting sign-in."
-managed_db -c "UPDATE repository_permissions SET problem=NULL, retry_at=NULL"
+managed_db -c "UPDATE repository.grant_checks SET problem=NULL, retry_at=NULL WHERE grant_id IN (SELECT grant_id FROM repository_permissions)"
 # Planning a registration checks source access before Nix.
 preview() {
   http --cookie "hostenv_session=$admin_session" --data "csrf=$admin_csrf&repo_id=702&org=fixture&project=new" http://localhost/ui/add-project >/dev/null

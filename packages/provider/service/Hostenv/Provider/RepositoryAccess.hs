@@ -12,7 +12,6 @@ import Control.Monad.Trans.Except (ExceptT(..), catchE, runExceptT, throwE, with
 import "cryptonite" Crypto.Hash (Digest, SHA256, hash)
 import qualified Data.Aeson as A
 import qualified Data.Aeson.KeyMap as KM
-import qualified Data.ByteString.Lazy as BL
 import Data.Int (Int64)
 import Data.List (nub)
 import qualified Data.Map.Strict as M
@@ -22,7 +21,10 @@ import qualified Data.Set as S
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
-import Database.PostgreSQL.Simple (Only(..), (:.)(..), query, execute, Connection, withTransaction)
+import Hostenv.Provider.DB (Login(..),Problem(..))
+import Hostenv.Provider.DB.Permissions (Grant(..),Retry(..),Waiting)
+import qualified Hostenv.Provider.DB.Permissions as DB
+import qualified Hostenv.Provider.DB.Service as Service
 import Network.HTTP.Client (HttpException, Request(redirectCount,requestHeaders), httpLbs, parseRequest, responseBody, responseStatus)
 import Network.HTTP.Types (statusCode)
 import Network.HTTP.Types.URI (urlEncode)
@@ -31,7 +33,7 @@ import System.IO.Temp (withSystemTempDirectory)
 
 import Hostenv.Provider.Command (commandErrorText, initialiseSubmodules)
 import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..), appWorkDir)
-import Hostenv.Provider.DB (SessionInfo(..), User(..), withDb, repositoryChangesAllowed, queuePausedMessage)
+import Hostenv.Provider.Storage (SessionInfo(..), User(..), requireDB, describeProblem)
 import qualified Hostenv.Provider.Events as E
 import qualified Hostenv.Provider.Fetch as Fetch
 import Hostenv.Provider.Gitlab (GitlabProject(..), accessGitlabConnection, requireManager)
@@ -39,28 +41,16 @@ import qualified Hostenv.Provider.Migration.Import as Migration
 import Hostenv.Provider.ProjectUpdates (Planning, UpdatePins, run)
 import Hostenv.Provider.Sources
 
-data Grant = Grant { ownerAddress :: Text, ownerId :: Maybe Int64, connection :: Int, username :: Text, projectId :: Int64, checked :: Maybe Text, failure :: Maybe Text, retry :: Maybe Text }
-  deriving (Eq, Show)
 data Entry = Entry
   { repo :: Repository, use :: Use, pins :: [Pin], account :: Maybe Int
   , grant :: Maybe Grant, anonymous :: Bool, problem :: Maybe Text
   , owner :: Maybe Repository, sourceId :: Maybe Int64, consumerId :: Maybe Int64
   , pending :: Maybe Text, retryDiscovery :: Bool, deliveries :: [(Int64,Int64)] }
   deriving Show
-type Waiting = [(Int64,Int64,Text)]
 deliveryKey :: Int64 -> Int64 -> Text
 deliveryKey event generation = "waiting:" <> digest (event,generation)
 
 data Review = Review { version :: Text, entries :: [Entry], obsolete :: [Entry], revision :: Text, waiting :: Waiting } deriving Show
-
--- A newer push can arrive while the administrator or GitLab is answering.
--- At submission, hold these rows until the permission change commits.
-waitingAccess :: Connection -> IO Waiting
-waitingAccess db = query db
-  "SELECT e.id,COALESCE(p.generation,e.generation),e.access_scope FROM webhook_events e \
-  \LEFT JOIN provider_publication p ON p.event_id=e.id AND (p.deploy_commit IS NOT NULL OR p.generation=0) \
-  \WHERE e.waiting_for_access AND e.access_scope IS NOT NULL ORDER BY e.id FOR SHARE OF e" ()
-
 
 consumer :: Use -> Text
 consumer Provider = ""
@@ -96,17 +86,8 @@ ownerOf pins (Project name) = case [p.repo | p <- pins, p.project, p.name == nam
   [repo] -> Just repo
   _ -> Nothing
 
-permission :: AppConfig -> Connection -> Repository -> Use -> Text -> IO (Maybe Grant)
-permission cfg db repo use ownerAddress = do
-  rows <- query db
-    "SELECT p.consumer_repo,NULLIF(p.consumer_id,0),t.id,u.username,p.repo_id,to_char(p.checked_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI UTC'),p.problem,to_char(p.retry_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS UTC') \
-    \FROM repository_permissions p JOIN gitlab_tokens t ON t.id=p.connection_id AND t.git_host=p.git_host AND t.project_id IS NULL \
-    \JOIN users u ON u.id=t.user_id AND u.gitlab_host=t.git_host \
-    \WHERE (p.provider_url,p.consumer,p.git_host,p.repo_path,p.consumer_repo)=(?,?,?,?,?)"
-    (cfg.appRepository.url,consumer use,host repo,path repo,ownerAddress)
-  pure $ case rows of
-    [(owner,oid,key,user,project,checked,why,next)] -> Just (Grant owner oid key user project checked why next)
-    _ -> Nothing
+permission :: AppConfig -> Repository -> Use -> Text -> IO (Maybe Grant)
+permission cfg repo use owner = requireDB (DB.permission cfg.appDatabase (consumer use) (host repo) (path repo) owner)
 
 type ReadAccess = ExceptT (Bool,Text) IO
 
@@ -127,7 +108,7 @@ classify detail = (any (`T.isInfixOf` detail) transient,detail)
 lookupProject :: AppConfig -> Repository -> Maybe Int -> ReadAccess (Int64,Maybe Text)
 lookupProject cfg repo account = do
   unless (host repo `elem` cfg.appGitlabHosts) $ denied ("Hostenv cannot sign in to " <> host repo <> ".")
-  token <- traverse (\connection -> ExceptT $ withDb cfg $ \db -> accessGitlabConnection cfg db connection) account
+  token <- traverse (\connection -> ExceptT $ accessGitlabConnection cfg connection) account
   manager <- liftIO (requireManager cfg)
   let encoded = TE.decodeUtf8 (urlEncode False (TE.encodeUtf8 (path repo)))
   request <- liftIO (parseRequest (T.unpack ("https://" <> host repo <> "/api/v4/projects/" <> encoded)))
@@ -167,7 +148,7 @@ checkOwner cfg repo use owner expected = case owner of
   Nothing -> unless (use == Provider) (denied stale)
   Just project | project == repo -> pure ()
                | host project `elem` cfg.appGitlabHosts -> do
-      primary <- liftIO $ withDb cfg $ \db -> permission cfg db project use (address project)
+      primary <- liftIO $ permission cfg project use (address project)
       let account = [g.connection | Just g <- [primary], g.ownerAddress == address project, Just g.projectId == expected]
       (actual,_) <- lookupProject cfg project (case account of [key] -> Just key; _ -> Nothing)
       unless (Just actual == expected) $ denied ("The project using this source has changed. Review access for " <> address project <> ".")
@@ -220,13 +201,11 @@ reviewInputs cfg user session directory migration = do
   let base = case registration of
         Just (at,pins) | at == revision -> nub (committed <> pins)
         _ -> committed
-  saved <- ExceptT $ withDb cfg $ \db -> runExceptT $ do
-    rows <- liftIO $ query db "SELECT git_host,repo_path,consumer,consumer_repo FROM repository_permissions WHERE provider_url=?" (Only cfg.appRepository.url)
-    fmap M.fromList $ forM rows $ \(h,p,c,ownerPath) -> do
-      let use = if T.null c then Provider else Project c
-      repo <- either (throwE . ("Check the saved repository permission. " <>)) pure (repository h p)
-      g <- liftIO $ permission cfg db repo use ownerPath
-      pure ((repo,use,ownerPath),g)
+  rows <- liftIO (requireDB (DB.savedPermissions cfg.appDatabase))
+  saved <- fmap M.fromList $ forM rows $ \(h,p,c,ownerPath,g) -> do
+    let use = if T.null c then Provider else Project c
+    repo <- either (throwE . ("Check the saved repository permission. " <>)) pure (repository h p)
+    pure ((repo,use,ownerPath),g)
   let ownerPath use = maybe "" address (ownerOf base use)
       known repo use = M.lookup (repo,use,ownerPath use) saved >>= id
   -- Only an approved or publicly readable project can reveal more uses.
@@ -259,7 +238,7 @@ reviewInputs cfg user session directory migration = do
         pure (pin,result)
   -- A project push may introduce a new input before the provider lock
   -- has been published. Include it only while that delivery is waiting.
-  waiting <- liftIO (withDb cfg waitingAccess)
+  waiting <- liftIO (requireDB (DB.waitingAccess cfg.appDatabase))
   pendingPins <- fmap concat $ forM waiting $ \(event,generation,_) -> do
     descriptions <- readDescriptions cfg (deliveryKey event generation)
     pure [((event,generation),p) | Just (owner,pins) <- [descriptions], p <- pins,
@@ -271,12 +250,8 @@ reviewInputs cfg user session directory migration = do
                  | ((repo,use,owner),Just g) <- M.toList saved, (repo,use,owner) `notElem` currentUses]
   raw <- fmap concat $ forM (M.toList grouped) $ \(repo,uses) -> do
     let supported = host repo `elem` cfg.appGitlabHosts
-    (account,approvals) <- liftIO $ withDb cfg $ \db -> do
-      ids <- query db "SELECT id FROM gitlab_tokens WHERE user_id=? AND git_host=? AND project_id IS NULL AND 'read_repository'=ANY(string_to_array(scopes,' '))"
-        (user,host repo)
-      pending <- query db "SELECT consumer,consumer_repo,to_char(retry_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS UTC') FROM repository_approvals WHERE (provider_url,git_host,repo_path,revision)=(?,?,?,?)"
-        (cfg.appRepository.url,host repo,path repo,revision)
-      pure (case ids of [Only key] | supported -> Just key; _ -> Nothing,pending)
+    (found,approvals) <- liftIO $ requireDB $ DB.reviewAccount cfg.appDatabase (Login user) (host repo) (path repo) revision
+    let account = if supported then found else Nothing
     let unapproved = concat [refs | (use,refs) <- M.toList uses, isNothing (known repo use)]
     probe <- if host repo == "file:" then pure (Right (Just True))
       else if null unapproved then pure (Right (Just False))
@@ -337,7 +312,7 @@ reviewInputs cfg user session directory migration = do
         _ -> e
       entries = map (report . identify) raw
       version = digest (cfg.appRepository.url,cfg.appRepository.branch,revision,maybe "" (.sessionId) session,waiting,
-                        [(e.repo,e.use,e.pins,e.account,fmap (\g -> (g.connection,g.projectId,g.ownerAddress,g.ownerId)) e.grant,e.anonymous) | e <- entries <> detached])
+                        [(e.repo,e.use,e.pins,e.account,fmap (\g -> (g.grantId,g.connection,g.projectId,g.ownerAddress,g.ownerId)) e.grant,e.anonymous) | e <- entries <> detached])
   pure (Review version entries detached revision waiting)
 
 -- Both actions go through the same decision. Never take a repository,
@@ -366,17 +341,15 @@ approveNewProject cfg sess version input gitHost project = do
   unless (current.version == version) (throwE stale)
   repo <- either throwE pure (repository gitHost project.glProjectPath)
   let use = Project input
-  existing <- liftIO (withDb cfg (\db -> permission cfg db repo use (address repo)))
+  existing <- liftIO (permission cfg repo use (address repo))
   when (isNothing existing) $ do
     public <- liftIO (runExceptT (probePublic cfg repo []))
     case public of
       Right () -> pure ()
       Left _ -> do
-        accounts <- liftIO $ withDb cfg $ \db -> query db
-          "SELECT id FROM gitlab_tokens WHERE user_id=? AND git_host=? AND project_id IS NULL AND 'read_repository'=ANY(string_to_array(scopes,' '))"
-          (sess.sessionUser.userId,gitHost)
+        (accounts,_) <- liftIO $ requireDB $ DB.reviewAccount cfg.appDatabase (Login sess.sessionUser.userId) gitHost project.glProjectPath current.revision
         key <- case accounts of
-          [Only value] -> pure value
+          Just value -> pure value
           _ -> throwE "Sign in to GitLab again and review the new project."
         let entry = Entry repo use [] (Just key) Nothing False Nothing (Just repo) (Just project.glProjectId) (Just project.glProjectId) Nothing False []
         result <- submitWithIdentity "registration" cfg sess current{entries=[entry]} version [identifier entry] Nothing
@@ -384,9 +357,7 @@ approveNewProject cfg sess version input gitHost project = do
 
 submitWithIdentity :: Text -> AppConfig -> SessionInfo -> Review -> Text -> [Text] -> Maybe Text -> Planning Submission
 submitWithIdentity mode cfg sess current version selected remove = do
-  let assignment :: Grant -> (Int,Int64,Text,Maybe Int64)
-      assignment g = (g.connection,g.projectId,g.ownerAddress,g.ownerId)
-      requested = maybe selected (:[]) remove
+  let requested = maybe selected (:[]) remove
       candidates = case T.breakOn "scope=" mode of
         (_,value) | not (T.null value) -> [e | e <- current.entries,scope e.repo e.use == T.drop 6 value]
         _ -> current.entries <> [e | isJust remove,e <- current.obsolete]
@@ -411,38 +382,22 @@ submitWithIdentity mode cfg sess current version selected remove = do
   let restored = [scope e.repo e.use | (e,Right _) <- results, isNothing remove]
       errors = [address e.repo <> " · " <> label e.use <> ". " <> reason | (e,Left (_,reason)) <- results]
   -- Recheck the session and every assignment after the network requests.
-  ExceptT $ withDb cfg $ \db -> withTransaction db $ runExceptT $ do
-    allowed <- liftIO (repositoryChangesAllowed db)
-    unless allowed (throwE queuePausedMessage)
-    waiting <- liftIO (waitingAccess db)
-    unless (waiting == current.waiting) (throwE stale)
-    valid <- liftIO $ query db "SELECT true FROM sessions s JOIN users u ON s.user_id=u.id WHERE s.id=? AND s.csrf_token=? AND s.expires_at>now() AND u.id=? AND u.role='admin' FOR SHARE"
-      (sess.sessionId,sess.sessionCsrf,sess.sessionUser.userId)
-    unless (valid == [Only True]) $ throwE "Sign in as an administrator and review access again."
-    forM_ changes $ \(e,_) -> do
-      let ownerPath = maybe (maybe "" address e.owner) (.ownerAddress) e.grant
-      actual <- liftIO (permission cfg db e.repo e.use ownerPath)
-      unless (fmap assignment actual == fmap assignment e.grant) $ throwE stale
-      forM_ e.account $ \key -> do
-        own <- liftIO $ query db "SELECT true FROM identity.gitlab_connections WHERE id=? AND user_id=? AND git_host=? FOR SHARE"
-          (key,sess.sessionUser.userId,host e.repo)
-        unless (own == [Only True]) $ throwE stale
-    forM_ results $ \(e,result) -> liftIO $ do
-      let ownerPath = maybe (maybe "" address e.owner) (.ownerAddress) e.grant
-          ownerId = fromMaybe 0 (maybe e.consumerId (.ownerId) e.grant)
-          fields = (cfg.appRepository.url,consumer e.use,host e.repo,path e.repo,ownerPath,ownerId)
-      void $ execute db "DELETE FROM repository_approvals WHERE (provider_url,consumer,git_host,repo_path,consumer_repo,consumer_id)=(?,?,?,?,?,?)" fields
-      case result of
-        Left (True,_) | isNothing e.grant && isJust e.sourceId && mode /= "registration" -> void $ execute db
-          "INSERT INTO repository_approvals (provider_url,consumer,git_host,repo_path,consumer_repo,consumer_id,session_id,selection,revision,mode,retry_at) VALUES (?,?,?,?,?,?,?,?,?,?,clock_timestamp()+interval '1 minute')"
-          (fields :. (sess.sessionId,identifier e,current.revision,mode))
-        Left _ -> pure ()
-        Right Nothing | isNothing remove -> pure ()
-        Right Nothing -> void $ execute db "DELETE FROM repository_permissions WHERE (provider_url,consumer,git_host,repo_path,consumer_repo,consumer_id)=(?,?,?,?,?,?)" fields
-        Right (Just (key,project)) -> void $ execute db
-          "INSERT INTO repository_permissions (provider_url,consumer,git_host,repo_path,consumer_repo,consumer_id,connection_id,repo_id,checked_at) VALUES (?,?,?,?,?,?,?,?,now())"
-          (fields :. (key,project))
-    unless (null restored) (liftIO (resume cfg db))
+  let choice (e,result) =
+        let ownerPath = maybe (maybe "" address e.owner) (.ownerAddress) e.grant
+            ownerId = fromMaybe 0 (maybe e.consumerId (.ownerId) e.grant)
+            outcome = case result of
+              Left (True,_) | isNothing e.grant && isJust e.sourceId && mode /= "registration" -> DB.RetryLater (identifier e)
+              Left _ -> DB.Unavailable
+              Right Nothing | isNothing remove -> DB.Verified
+              Right Nothing -> DB.Remove
+              Right (Just (key,project)) -> DB.Allow key project
+        in DB.Choice (consumer e.use) (host e.repo) (path e.repo) ownerPath ownerId e.grant outcome
+  saved <- liftIO (DB.decide cfg.appDatabase sess current.waiting current.revision mode (map choice results))
+  case saved of
+    Left Stale -> throwE stale
+    Left Denied -> throwE "Sign in as an administrator and review access again."
+    Left err -> throwE (describeProblem err)
+    Right () -> pure ()
   pure (Submission restored errors)
 
 -- A grant remains bound to its original account during a recheck.
@@ -453,46 +408,11 @@ checkGrant cfg repo use owner grant = ExceptT $ do
     checkOwner cfg repo use owner grant.ownerId
     authorised cfg repo grant.connection grant.projectId
   let (temporary,reason) = either (fmap Just) (const (False,Nothing)) result
-  changed <- withDb cfg $ \db -> execute db
-    "UPDATE repository_permissions SET problem=?, retry_at=CASE WHEN ? THEN clock_timestamp()+interval '1 minute' WHEN ?::text IS NULL THEN retry_at END, \
-    \checked_at=CASE WHEN ?::text IS NULL THEN now() ELSE checked_at END \
-    \WHERE (provider_url,consumer,git_host,repo_path,connection_id,repo_id,consumer_repo,consumer_id)=(?,?,?,?,?,?,?,?)"
-    ((reason,temporary,reason,reason) :.
-     (cfg.appRepository.url,consumer use,host repo,path repo,grant.connection,grant.projectId,grant.ownerAddress,fromMaybe 0 grant.ownerId))
-  pure (if changed == 1 then result else Left (False,stale))
+  changed <- requireDB (DB.checked cfg.appDatabase grant temporary reason)
+  pure (if changed then result else Left (False,stale))
 
--- A successful read can come from an ordinary configuration check.
--- Clear its retry only in the transaction that wakes waiting work.
-resume :: AppConfig -> Connection -> IO ()
-resume cfg db = do
-  void $ execute db "UPDATE repository_permissions SET retry_at=NULL WHERE provider_url=? AND problem IS NULL AND retry_at IS NOT NULL" (Only cfg.appRepository.url)
-  void $ execute db "UPDATE provider_handoff_destination SET retirement_retry_at=NULL WHERE restored AND owned AND NOT retired" ()
-  void $ execute db "UPDATE webhook_events SET available_at=now(),waiting_for_access=false WHERE waiting_for_access AND available_at='infinity'" ()
-  void $ execute db "UPDATE provider_branch_deployment SET retry_at=now() WHERE retry_at='infinity' AND access_scope IS NOT NULL" ()
-
-data Retry = Approval Text Text Text Text | Permission Text Text Text Text
-
--- Move the deadline before starting the isolated check. Even a killed
--- process leaves the next overdue repository at the front of the queue.
 claimRetry :: AppConfig -> Bool -> IO (Maybe Retry)
-claimRetry cfg migration = withDb cfg $ \db -> do
-  pending <- query db
-    "UPDATE repository_approvals SET retry_at=clock_timestamp()+interval '1 minute' \
-    \WHERE (consumer,git_host,repo_path,consumer_repo,consumer_id,provider_url)=(SELECT consumer,git_host,repo_path,consumer_repo,consumer_id,provider_url FROM repository_approvals WHERE provider_url=? AND (mode=?)=? AND retry_at<=now() \
-    \ORDER BY retry_at LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING session_id,selection,revision,mode"
-    (cfg.appRepository.url,"?migration" :: Text,migration)
-  case pending of
-    [(sid,choice,revision,mode)] -> pure (Just (Approval sid choice revision mode))
-    _ | migration -> pure Nothing
-    _ -> do
-      rows <- query db
-        "UPDATE repository_permissions SET retry_at=clock_timestamp()+interval '1 minute' \
-        \WHERE grant_id=(SELECT c.grant_id FROM repository.grant_checks c JOIN repository_permissions r USING(grant_id) WHERE c.provider_id=repository.provider() AND r.provider_url=? AND c.retry_at<=now() \
-        \ORDER BY c.retry_at LIMIT 1 FOR UPDATE OF c SKIP LOCKED) RETURNING git_host,repo_path,consumer,consumer_repo"
-        (Only cfg.appRepository.url)
-      pure $ case rows of
-        [(h,p,c,ownerPath)] -> Just (Permission h p c ownerPath)
-        _ -> Nothing
+claimRetry cfg migration = requireDB (DB.claimRetry cfg.appDatabase migration)
 
 -- Migration runs in the web service before either deployment worker
 -- can use the checkout. Only retry decisions from the migration review.
@@ -501,16 +421,11 @@ retryMigration cfg = claimRetry cfg True >>= maybe (pure False) (retryDue cfg No
 
 retryDue :: AppConfig -> Maybe ((FilePath -> Planning Review) -> Planning Review) -> Retry -> IO Bool
 retryDue cfg branchReview (Approval sid choice revision mode) = do
-  users <- withDb cfg $ \db -> query db
-    "SELECT s.csrf_token,u.id,u.gitlab_user_id,u.username,u.name,u.role::text FROM sessions s JOIN users u ON s.user_id=u.id WHERE s.id=? AND s.expires_at>now() AND u.role='admin'"
-    (Only (sid :: Text))
-  let cancel = withDb cfg $ \db -> do
-        void $ execute db "DELETE FROM repository_approvals WHERE provider_url=? AND session_id=? AND selection=?" (cfg.appRepository.url,sid,choice)
-        pure False
-  case users of
-    [(csrf,uid,gid,user,name,role)] -> do
-      let sess = SessionInfo sid csrf (User uid gid user name role)
-          inspect dir = review cfg sess dir (mode == "?migration")
+  session <- requireDB (Service.sessionInfo cfg.appDatabase sid)
+  let cancel = False <$ requireDB (DB.cancelApproval cfg.appDatabase sid choice)
+  case session of
+    Just sess | sess.sessionUser.userRole == "admin" -> do
+      let inspect dir = review cfg sess dir (mode == "?migration")
       result <- runExceptT $ case branchReview of
         Just inspectBranch | T.isPrefixOf "?branch" mode -> inspectBranch inspect
         _ -> inspect (appWorkDir cfg)
@@ -529,14 +444,14 @@ retryDue cfg branchReview (Approval sid choice revision mode) = do
 retryDue cfg _ (Permission h p c ownerPath) = case repository h p of
   Right repo -> do
     let use = if T.null c then Provider else Project c
-    saved <- withDb cfg $ \db -> permission cfg db repo use ownerPath
+    saved <- permission cfg repo use ownerPath
     case saved of
       Just g -> do
         let (domain,suffix) = T.breakOn "/" g.ownerAddress
             owner = either (const Nothing) Just (repository domain (T.drop 1 suffix))
         result <- runExceptT (checkGrant cfg repo use owner g)
         case result of
-          Right _ -> withDb cfg (\db -> withTransaction db (resume cfg db)) >> pure True
+          Right _ -> requireDB (DB.resume cfg.appDatabase) >> pure True
           Left _ -> pure False
       Nothing -> pure False
   Left _ -> pure False
@@ -552,7 +467,7 @@ resolve cfg inventoryPins pins = fmap concat $ forM (M.toList (repositories pins
       context use (temporary,reason) =
         (if temporary then Temporary else NeedsPermission (scope repo use),
          need use <> ".\n" <> reason)
-  grants <- liftIO $ withDb cfg $ \db -> traverse (\use -> permission cfg db repo use (maybe "" address (ownerOf inventoryPins use))) (M.keys uses)
+  grants <- liftIO $ traverse (\use -> permission cfg repo use (maybe "" address (ownerOf inventoryPins use))) (M.keys uses)
   let accounts = nub [g.connection | Just g <- grants]
   when (length accounts > 1) $ throwE (NeedsPermission "","Cannot share the download of " <> address repo <> " between " <>
     T.intercalate ", " (map label (M.keys uses)) <> ". Check the accounts under Repository access.")
@@ -572,17 +487,13 @@ resolve cfg inventoryPins pins = fmap concat $ forM (M.toList (repositories pins
 
 -- Saved descriptions are for display and review only.
 saveDescriptions :: A.ToJSON a => AppConfig -> Text -> a -> IO ()
-saveDescriptions cfg key inputs = withDb cfg $ \db -> void $ execute db
-  "INSERT INTO repository_inputs(provider_url,source_key,inputs) VALUES (?,?,?::jsonb) \
-  \ON CONFLICT(provider_id,provider_url,source_key) DO UPDATE SET inputs=excluded.inputs WHERE repository_inputs.inputs <> excluded.inputs"
-  (cfg.appRepository.url,key,TE.decodeUtf8 (BL.toStrict (A.encode inputs)))
+saveDescriptions cfg key inputs = requireDB (DB.saveInputs cfg.appDatabase key (A.toJSON inputs))
 
 readDescriptions :: A.FromJSON a => AppConfig -> Text -> Planning (Maybe a)
 readDescriptions cfg key = do
-  rows <- liftIO $ withDb cfg $ \db -> query db
-    "SELECT inputs::text FROM repository_inputs WHERE provider_url=? AND source_key=?" (cfg.appRepository.url,key)
-  case rows of
-    [Only value] -> either (throwE . ("Could not read the saved project inputs. " <>) . T.pack) (pure . Just)
+  saved <- liftIO $ requireDB (DB.readInputs cfg.appDatabase key)
+  case saved of
+    Just value -> either (throwE . ("Could not read the saved project inputs. " <>) . T.pack) (pure . Just)
       (A.eitherDecodeStrict' (TE.encodeUtf8 value))
     _ -> pure Nothing
 
@@ -652,8 +563,7 @@ registrationUpdate cfg sess input = do
   revision <- T.strip <$> run (appWorkDir cfg) "git" ["rev-parse","HEAD"]
   let key = registrationKey cfg sess
       use = Project input
-  liftIO $ withDb cfg $ \db -> void $ execute db
-    "DELETE FROM repository_inputs WHERE provider_url=? AND source_key=?" (cfg.appRepository.url,key)
+  liftIO (requireDB (DB.discardInputs cfg.appDatabase key))
   pure $ \directory candidate names -> do
     locked <- refreshPins cfg directory candidate names
     let remember failure@(kind,_) = do

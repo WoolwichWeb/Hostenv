@@ -25,11 +25,11 @@ import Control.Monad (void)
 import Data.Int (Int64)
 import Data.Text (Text)
 import Data.Time (UTCTime, getCurrentTime)
-import Database.PostgreSQL.Simple (Only(..), execute, execute_, query, withTransaction)
 
 import Hostenv.Provider.Util (serviceFailure)
 import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..))
-import Hostenv.Provider.DB (withDb)
+import Hostenv.Provider.Storage (requireDB)
+import qualified Hostenv.Provider.DB.Service as DB
 import Hostenv.Provider.HostKeys (DeploymentIdentity(..), deploymentIdentity)
 import Hostenv.Provider.RepositoryCheck
   ( Comparison(..), KeySource(..), KeyState(Missing), ServerKey(..), RepositoryStatus(..)
@@ -49,12 +49,7 @@ reviewedChangeState (ReviewedChange state) = readMVar state
 -- service key. Keep command output and permission to push in memory only.
 newKeyPreview :: AppConfig -> IO ReviewedChange
 newKeyPreview cfg = do
-  let repo = cfg.appRepository
-  saved <- withDb cfg $ \conn -> do
-    -- A request from the previous service configuration may still be running.
-    void $ execute_ conn "UPDATE provider_repository_check SET request = request + 1"
-    query conn "SELECT public_key, reason, key_file FROM provider_key_advice WHERE provider_url = ? AND branch = ?"
-      (repo.url, repo.branch)
+  saved <- requireDB (DB.readAdvice cfg.appDatabase)
   case saved of
     [(key, reason, file)] -> do
       identity <- deploymentIdentity cfg
@@ -64,9 +59,7 @@ newKeyPreview cfg = do
     _ -> newReviewedChange ""
 
 forgetAdvice :: AppConfig -> IO ()
-forgetAdvice cfg = withDb cfg $ \conn -> do
-  let repo = cfg.appRepository
-  void $ execute conn "DELETE FROM provider_key_advice WHERE provider_url = ? AND branch = ?" (repo.url, repo.branch)
+forgetAdvice cfg = requireDB (DB.forgetAdvice cfg.appDatabase)
 
 -- Sign-in confirms access to the running servers. It cannot resolve a
 -- failure to prepare or publish the next deployment plan.
@@ -115,20 +108,12 @@ reviewedKeyState cfg (ReviewedChange state) identity = modifyMVar state $ \curre
 -- The comparison and the advice must belong to the same request. Discard
 -- the publish action too if another check started while we prepared it.
 saveKeyPreview :: AppConfig -> Text -> ChangeState -> Int64 -> ChangeState -> IO ChangeState
-saveKeyPreview cfg key previous request next = withDb cfg $ \conn -> withTransaction conn $ do
-  -- A preview can fail before reaching GitLab. Only a repository check
-  -- can replace the previous comparison error.
-  accepted <- execute conn
-    "UPDATE provider_repository_check SET historical = true WHERE request = ?" (Only request)
-  if accepted /= 1 then pure fallback else do
-    let repo = cfg.appRepository
-    case next of
-      KeySetup (ManualSetup reason file) _ -> void $ execute conn
-        "INSERT INTO provider_key_advice (provider_url, branch, public_key, reason, key_file) VALUES (?, ?, ?, ?, ?) \
-        \ON CONFLICT (provider_url, branch) DO UPDATE SET public_key = EXCLUDED.public_key, reason = EXCLUDED.reason, key_file = EXCLUDED.key_file"
-        (repo.url, repo.branch, key, reason, file)
-      _ -> void $ execute conn "DELETE FROM provider_key_advice WHERE provider_url = ? AND branch = ?" (repo.url, repo.branch)
-    pure next
+saveKeyPreview cfg key previous request next = do
+  let advice = case next of
+        KeySetup (ManualSetup reason file) _ -> Just (key,reason,file)
+        _ -> Nothing
+  accepted <- requireDB (DB.saveAdvice cfg.appDatabase request advice)
+  pure (if accepted then next else fallback)
   where
     fallback = case previous of
       -- Preparing a replacement removes the reviewed checkout. Keep the

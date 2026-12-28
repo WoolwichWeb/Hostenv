@@ -81,8 +81,22 @@ applyEdits edits entry = foldr applyEdit entry edits
     applyEdit (Reviewed key saved) e = e
       { reviews = [r | Just r <- [saved]] <> filter ((/=key) . (.identifier)) e.reviews }
 
--- Property access itself can throw when the browser prohibits storage.
-foreign import javascript safe "return globalThis.indexedDB" database :: IO JSVal
+-- Register the handlers in the same browser task as the request. If the
+-- Haskell thread yields first, IndexedDB can finish an empty transaction
+-- before we have asked for its object store.
+foreign import javascript safe
+  "let req; try { req = globalThis.indexedDB.open('hostenv', 1); } catch { $2(); return null; } \
+  \req.onupgradeneeded = () => req.result.createObjectStore('providers'); \
+  \req.onsuccess = $1; req.onerror = $2; return req;"
+  openDatabase :: JSVal -> JSVal -> IO JSVal
+
+foreign import javascript safe
+  "try { const tx = $1.transaction('providers', $2); \
+  \tx.oncomplete = $5; tx.onabort = $6; \
+  \const store = tx.objectStore('providers'); const req = store.get($3); \
+  \req.onsuccess = () => $4(store, req.result); } catch { $6(); }"
+  readProvider :: JSVal -> JSVal -> JSVal -> JSVal -> JSVal -> JSVal -> IO ()
+
 data Store = Store Text (IORef Bool) deriving Eq
 
 openStore :: Text -> IO Store
@@ -94,18 +108,11 @@ transaction :: Store -> Operation -> IO (Maybe Entry)
 transaction (Store key disposed) operation = attempt (pure Nothing) $ do
   let clearing = case operation of Clear -> True; _ -> False
   when clearing (writeIORef disposed True)
-  api <- database
-  opened <- api # "open" $ ("hostenv" :: Text,1 :: Int)
   gate <- newEmptyMVar
   let finish = void . tryPutMVar gate
-  upgrade <- syncCallback $ do
-    db <- opened ! "result"
-    void (db # "createObjectStore" $ ["providers" :: Text])
   success <- asyncCallback (finish True)
   failure <- asyncCallback (finish False)
-  setField opened "onupgradeneeded" upgrade
-  setField opened "onsuccess" success
-  setField opened "onerror" failure
+  opened <- openDatabase success failure
   ok <- takeMVar gate
   if not ok then pure Nothing else do
     db <- opened ! "result"
@@ -114,16 +121,15 @@ transaction (Store key disposed) operation = attempt (pure Nothing) $ do
       if cancelled && not clearing then pure Nothing else do
         let mode :: Text
             mode = case operation of Read -> "readonly"; _ -> "readwrite"
-        tx <- db # "transaction" $ ("providers" :: Text,mode)
-        store <- tx # "objectStore" $ ["providers" :: Text]
-        get <- store # "get" $ [key]
+        access <- toJSVal mode
+        storeKey <- toJSVal key
         result <- newIORef empty
         -- IndexedDB permits the write only during the request callback.
         -- Update requests and the cursor together, even with several tabs.
-        got <- syncCallback $ do
+        got <- syncCallback2 $ \store current -> do
           cancelled <- readIORef disposed
           unless (cancelled && not clearing) $ do
-            entry <- fromMaybe empty <$> (get ! "result" >>= parse)
+            entry <- fromMaybe empty <$> parse current
             writeIORef result entry
             case operation of
               Read -> pure ()
@@ -131,8 +137,6 @@ transaction (Store key disposed) operation = attempt (pure Nothing) $ do
               Write f -> do
                 value <- json (f entry)
                 void (store # "put" $ (value,key))
-        setField get "onsuccess" got
-        setField tx "oncomplete" success
-        setField tx "onabort" failure
+        readProvider db access storeKey got success failure
         committed <- takeMVar gate
         if committed then Just <$> readIORef result else pure Nothing

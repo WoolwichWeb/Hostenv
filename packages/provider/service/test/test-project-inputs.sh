@@ -1,9 +1,6 @@
 # The worker discovers a dependency in the proposed project revision
 # before it can publish a change to the provider's lock.
 (
-db -v host="$gitlab_host" <<'SQL'
-UPDATE users SET gitlab_host=:'host' WHERE username='admin';
-SQL
 touch "$scratch/private-shop"
 review_url=http://localhost/ui/repository-access?all
 review() { http --cookie hostenv_session=admin "$@" "$review_url"; }
@@ -103,9 +100,7 @@ wait_for_input_delivery 22
 # The museum already has access to a different repository. Keeping
 # myProjectDep as the input name must not authorise the shop to use it.
 db <<'SQL'
-INSERT INTO repository_permissions(provider_url,consumer,consumer_repo,consumer_id,git_host,repo_path,repo_id,connection_id,checked_at)
-SELECT provider_url,'museum',git_host||'/fixture/museum',722,git_host,'fixture/museum-data',726,connection_id,now()
-FROM repository_permissions WHERE repo_id=725;
+SELECT fixture.other_permission(725,'museum','fixture/museum',722,'fixture/museum-data',726);
 SQL
 : > "$scratch/data-reads"
 change_input 13 23 museum-data
@@ -121,5 +116,5 @@ token_delivery 202 "$address" db-token
 wait_for queue_empty
 cp "$scratch/valid-contents" "$scratch/lock-content"
 rm "$scratch/private-shop" "$scratch/replace-data"
-db -c 'DELETE FROM repository_permissions WHERE repo_id IN (709,725,726)'
+db -c 'UPDATE repository.access_grants SET revoked_at=clock_timestamp() WHERE id IN (SELECT grant_id FROM repository_permissions WHERE repo_id IN (709,725,726))'
 )

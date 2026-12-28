@@ -1,14 +1,14 @@
 {-# LANGUAGE OverloadedRecordDot, OverloadedStrings #-}
 module Hostenv.Provider.Auth (application) where
 
-import Control.Monad (void, forM_)
+import Hostenv.Provider.DB (Problem(Denied))
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
-import Database.PostgreSQL.Simple (Only(..), execute)
+import qualified Hostenv.Provider.DB.Accounts as Accounts
 import Network.HTTP.Types
 import qualified Network.Wai as Wai
 import Hostenv.Provider.Config (AppConfig(..), normalizeBasePath, uiPath)
-import Hostenv.Provider.DB (SessionInfo(..), getSessionInfo, logoutCookie, renderSessionCookie, withDb)
+import Hostenv.Provider.Storage (SessionInfo(..), getSessionInfo, logoutCookie, renderSessionCookie, requireDB)
 import Hostenv.Provider.Gitlab (GitlabTokenResponse(..), consumeOauthState, createOauthState, exchangeOAuthCode, fetchGitlabUser, oauthRedirectUri, requireSecrets, selectGitlabHost, upsertUserSession)
 import Hostenv.Provider.Service (GitlabSecrets(..))
 import qualified Hostenv.Provider.Shell as Shell
@@ -34,9 +34,15 @@ handleLogout cfg req respond = do
   session <- getSessionInfo cfg req
   -- Pending approvals belong to this session. Saved permissions belong
   -- to the GitLab connection and survive sign-out.
-  forM_ session $ \sess -> withDb cfg $ \db ->
-    void (execute db "DELETE FROM sessions WHERE id = ?" (Only sess.sessionId))
-  respond (redirect [(hLocation, TE.encodeUtf8 (uiPath cfg "/login")), ("Set-Cookie", logoutCookie)])
+  result <- case session of
+    Nothing -> pure (Right ())
+    Just sess -> Accounts.revokeSession cfg.appDatabase sess.sessionId
+  case result of
+    Left Denied -> Shell.failure (normalizeBasePath cfg.appUiBasePath) status409
+      "This server cannot end your session during a provider move. Sign out on the new server once it takes over." req respond
+    _ -> do
+      requireDB (pure result)
+      respond (redirect [(hLocation, TE.encodeUtf8 (uiPath cfg "/login")), ("Set-Cookie", logoutCookie)])
 
 handleOauthStart :: AppConfig -> Wai.Application
 handleOauthStart cfg req respond = do

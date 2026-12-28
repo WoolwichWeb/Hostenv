@@ -10,7 +10,11 @@ async function check() {
   const context = await browser.newContext({ignoreHTTPSErrors:true});
   const page = await context.newPage();
   const sent = [];
-  page.on('pageerror', error=>console.error(error));
+  const storageErrors = [];
+  page.on('pageerror', error=>{
+    console.error(error);
+    if (/IDBTransaction|IDBObjectStore/.test(error.message)) storageErrors.push(error.message);
+  });
   page.on('websocket', socket=>socket.on('framesent', ({payload})=>sent.push(JSON.parse(payload))));
   try {
     await context.addCookies([{url,name:'hostenv_session',value:'review'}]);
@@ -74,7 +78,10 @@ async function check() {
     await page.getByRole('button',{name:'Follow request'}).click();
     await page.locator('pre').filter({hasText:'Saved on the source'}).waitFor();
     writeFileSync('/run/browser-following',request);
-    await page.locator('pre').filter({hasText:'Resumed at the destination'}).waitFor({timeout:180000});
+    // The VM allows 60 seconds for reconnection once it switches the proxy.
+    // Keep following the request throughout the copy and ownership transfer.
+    while (!existsSync('/run/new-endpoint-ready')) await page.waitForTimeout(100);
+    await page.locator('pre').filter({hasText:'Resumed at the destination'}).waitFor({timeout:60000});
     await page.getByText(/destination.east is responsible for deployments/).waitFor();
     await page.getByText(/waiting for SSH host key approval/).first().waitFor();
     const messages = await page.locator('pre').filter({hasText:'Saved on the source'}).textContent();
@@ -85,6 +92,7 @@ async function check() {
     assert(commands.some(c=>c.tag==='Watch' && c.contents));
     assert(commands.some(c=>c.tag==='Follow' && c.contents[0]===request && c.contents[1]>0));
     assert(!commands.some(c=>c.tag==='Submit'));
+    assert.deepEqual(storageErrors,[]);
     writeFileSync('/run/browser-reconnected',request);
   } catch(err) {
     console.error(await page.locator('body').innerText(),sent.map(f=>f.command).filter(Boolean));

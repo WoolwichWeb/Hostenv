@@ -70,8 +70,9 @@ local PostgreSQL connection on both servers.
 For a new service, give its PostgreSQL account an empty database where
 it can create schemas and the `pgcrypto` extension. Hostenv installs
 the schema at startup. Restarting with the same schema keeps the records.
-An earlier service database without `local.schema_version` needs a
-separate installation.
+This release requires schema version 2. If the database uses version 1
+or has no `local.schema_version`, keep it with the matching release.
+Use a separate database for the new installation.
 
 For an existing provider, plan a maintenance window. Stop submissions
 and pause GitLab deliveries. Account for accepted requests and deliveries

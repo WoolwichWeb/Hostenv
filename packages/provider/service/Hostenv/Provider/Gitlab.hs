@@ -16,8 +16,6 @@ module Hostenv.Provider.Gitlab
   , exchangeOAuthCode
   , accessGitlabConnection
   , userGitlabConnection
-  , readGitlabConnections
-  , restoreGitlabConnections
   , fetchGitlabUser
   , loadUserProjects
   , fetchGitlabProjects
@@ -30,20 +28,18 @@ module Hostenv.Provider.Gitlab
 
 import Control.Applicative ((<|>))
 import Control.Exception (IOException, fromException, try)
-import Control.Monad (void, when)
 import Data.Aeson (FromJSON (..), (.:))
 import qualified Data.Aeson as A
 import Data.Aeson.Types (parseMaybe)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
-import Data.Char (isAsciiUpper, isControl, toLower)
+import Data.Char (isControl)
 import Data.Int (Int64)
 import Data.Maybe (listToMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Time (addUTCTime, getCurrentTime)
-import Database.PostgreSQL.Simple (Connection, Only (..), execute, query, query_, withTransaction)
 import Network.HTTP.Client.TLS (tlsManagerSettings)
 import Network.HTTP.Client (newManager, managerRetryableException, HttpException(..), HttpExceptionContent(..), Manager, Request (..), RequestBody (..), httpLbs, parseRequest, responseBody, responseStatus, responseTimeoutMicro)
 import Network.HTTP.Types (Status, methodPost, statusCode)
@@ -52,8 +48,11 @@ import qualified Network.TLS as TLS
 import qualified Network.Wai as Wai
 import System.IO.Error (ioeGetErrorString, isDoesNotExistError)
 
-import Hostenv.Provider.Config (AppConfig(..), InitialAdmin(..), ProviderRepository(..), uiPath)
-import Hostenv.Provider.DB (SessionInfo(..), User(..), createSession, lockQueueState, queuePausedMessage, repositoryChangesAllowed, withDb)
+import Hostenv.Provider.Config (AppConfig(..), InitialAdmin(..), uiPath)
+import Hostenv.Provider.Storage (SessionInfo(..), User(..), requireDB, databaseResult)
+import Hostenv.Provider.DB (Login(..), Problem(Denied))
+import qualified Hostenv.Provider.DB.Accounts as Accounts
+import qualified Hostenv.Provider.DB.Service as DB
 import Hostenv.Provider.Service (GitlabSecrets(..))
 import Hostenv.Provider.Util (randomToken, readInt64)
 
@@ -88,16 +87,11 @@ createOauthState cfg host = do
   state <- randomToken 18
   now <- getCurrentTime
   let expires = addUTCTime (60 * 10) now
-  withDb cfg $ \conn -> do
-    _ <- execute conn "INSERT INTO oauth_states (state, git_host, expires_at) VALUES (?, ?, ?)" (state, host, expires)
-    pure state
+  requireDB (Accounts.rememberState cfg.appDatabase state host expires)
+  pure state
 
 consumeOauthState :: AppConfig -> Text -> IO (Maybe Text)
-consumeOauthState cfg state = withDb cfg $ \conn -> do
-  rows <- query conn "DELETE FROM oauth_states WHERE state = ? RETURNING git_host, expires_at > now()" (Only state)
-  case rows of
-    [(host, True)] -> pure (Just host)
-    _ -> pure Nothing
+consumeOauthState cfg state = requireDB (Accounts.consumeState cfg.appDatabase state)
 
 oauthRedirectUri :: AppConfig -> Text
 oauthRedirectUri cfg =
@@ -110,11 +104,12 @@ exchangeOAuthCode cfg host code =
     requestOAuthToken cfg host (oauthRedirectUri cfg)
       [("grant_type", "authorization_code"), ("code", TE.encodeUtf8 code)]
 
-data OAuthFailure = OAuthGrantRejected | OAuthRequestFailed Bool Text
+data OAuthFailure = OAuthGrantRejected | OAuthRequestFailed Bool Text | NoReply Text
 
 oauthFailureDetails :: Text -> OAuthFailure -> (Bool, Text)
 oauthFailureDetails host OAuthGrantRejected = (False, reconnectGitlab host)
 oauthFailureDetails _ (OAuthRequestFailed retry message) = (retry, message)
+oauthFailureDetails _ (NoReply detail) = (False, detail)
 
 requestOAuthToken :: AppConfig -> Text -> Text -> [(BS.ByteString, BS.ByteString)] -> IO (Either OAuthFailure GitlabTokenResponse)
 requestOAuthToken cfg host redirect fields = do
@@ -140,15 +135,21 @@ requestOAuthToken cfg host redirect fields = do
           , responseTimeout = responseTimeoutMicro (15 * 1000000)
           }) manager
       pure $ case result of
-        Left failure -> Left (oauthTransportFailure host failure)
+        Left failure -> Left (NoReply (snd (oauthFailureDetails host (oauthTransportFailure host failure))))
         Right resp
           | isSuccessStatus (responseStatus resp) ->
               case A.eitherDecode' (responseBody resp) of
-                Left _ -> Left (OAuthRequestFailed False (host <> " returned an unreadable OAuth token. Sign in to Hostenv again."))
+                Left _ -> Left (NoReply (host <> " returned an unreadable OAuth token. Sign in to Hostenv again."))
                 Right token -> Right token
           | statusCode (responseStatus resp) == 400
           , Just ("invalid_grant" :: Text) <- A.decode (responseBody resp) >>= parseMaybe (A.withObject "OAuth error" (.: "error")) ->
               Left OAuthGrantRejected
+          -- A gateway error can arrive after GitLab spent the refresh
+          -- token. Only a definite refusal permits another use.
+          | let code = statusCode (responseStatus resp)
+          , code >= 500 || code == 408
+          , Just ("temporarily_unavailable" :: Text) /= (A.decode (responseBody resp) >>= parseMaybe (A.withObject "OAuth error" (.: "error"))) ->
+              Left (NoReply (host <> " returned HTTP " <> T.pack (show code) <> " without confirming the token exchange. Sign in again."))
           | otherwise ->
               let status = statusCode (responseStatus resp)
                   retry = status >= 500 || status == 429
@@ -196,94 +197,58 @@ oauthTransportFailure host failure = case failure of
 reconnectGitlab :: Text -> Text
 reconnectGitlab host = "Hostenv could not renew GitLab access for " <> host <> ". Sign in to Hostenv again with the connected GitLab account."
 
-userGitlabConnection :: AppConfig -> Connection -> Int -> Maybe Text -> IO (Either Text (Text, Text))
-userGitlabConnection cfg conn user host = do
-  rows <- query conn
-    "SELECT git_host, id FROM gitlab_tokens WHERE user_id = ? AND project_id IS NULL \
-    \AND git_host = COALESCE(?, git_host) ORDER BY id DESC LIMIT 1"
-    (user, host)
-  case rows of
-    [(gitHost, ident)] -> fmap (either (Left . snd) (Right . (,) gitHost)) (accessGitlabConnection cfg conn ident)
-    _ -> pure (Left "No GitLab connection is available. Sign in to Hostenv again with the account that can access the repository.")
+userGitlabConnection :: AppConfig -> Int -> Maybe Text -> IO (Either Text (Text, Text))
+userGitlabConnection cfg user host = do
+  connection <- requireDB (Accounts.lookupConnection cfg.appDatabase (Login user) host)
+  case connection of
+    Just (gitHost, ident) -> fmap (either (Left . snd) (Right . (,) gitHost)) (accessGitlabConnection cfg ident)
+    Nothing -> pure (Left "No GitLab connection is available. Sign in to Hostenv again with the account that can access the repository.")
 
--- GitLab replaces both tokens on refresh. Lock the connection so concurrent
--- requests reuse the replacement, and share the queue lock with the handoff.
-accessGitlabConnection :: AppConfig -> Connection -> Int -> IO (Either (Bool, Text) Text)
 -- A disposable check may be killed at any time. Ask the worker to renew
--- an expiring connection, then read the committed replacement from the DB.
-accessGitlabConnection cfg conn ident | Just renew <- cfg.appRequestRenewal = do
-  let current = query conn
-        "SELECT token FROM gitlab_tokens WHERE id=? AND project_id IS NULL \
-        \AND (expires_at IS NULL OR expires_at > clock_timestamp() + interval '30 seconds')" (Only ident)
-  rows <- current
-  case rows of
-    [Only token] -> pure (Right token)
-    _ -> do
-      result <- renew ident
+-- an expiring connection, then read the committed replacement.
+accessGitlabConnection :: AppConfig -> Int -> IO (Either (Bool, Text) Text)
+accessGitlabConnection cfg ident = do
+  saved <- current
+  case saved of
+    Accounts.Current token -> pure (Right token)
+    Accounts.Reconnect host -> pure (Left (False,reconnectGitlab host))
+    Accounts.Missing -> pure (Left (False,"This GitLab connection is no longer available. Sign in to Hostenv again."))
+    Accounts.Expiring conn version host scopes redirect -> do
+      result <- case cfg.appRequestRenewal of
+        Just renew -> renew ident
+        Nothing -> do
+          renewed <- Accounts.renew cfg.appDatabase conn version (rotate host scopes redirect)
+          case renewed of
+            Left Denied -> pure (Left (True,"GitLab access will be renewed on the server responsible for deployments. Check the move notice on Projects."))
+            _ -> do
+              outcome <- requireDB (pure renewed)
+              pure $ case outcome of
+                Accounts.Renewed -> Right ()
+                Accounts.AlreadyRenewed -> Right ()
+                Accounts.Refused retry reason -> Left (retry,reason)
+                _ -> Left (False,reconnectGitlab host)
       case result of
-        Left problem -> pure (Left problem)
+        Left failure -> pure (Left failure)
         Right () -> do
           updated <- current
           pure $ case updated of
-            [Only token] -> Right token
+            Accounts.Current token -> Right token
             _ -> Left (True,"The GitLab connection changed during renewal. Try the check again.")
-accessGitlabConnection cfg conn ident = withTransaction conn $ do
-  _ <- lockQueueState conn
-  -- Serialise rotation on this account's connection. Locking the whole
-  -- view would also block webhook intake for every project on the issuer.
-  void (query conn "SELECT 1 FROM identity.connections WHERE connection_number=? FOR UPDATE" (Only ident) :: IO [Only Int])
-  rows <- query conn
-    "SELECT git_host, token, scopes, refresh_token, oauth_redirect_uri, \
-    \COALESCE(expires_at <= clock_timestamp() + interval '30 seconds', FALSE) \
-    \FROM identity.gitlab_connections WHERE id = ?"
-    (Only ident)
-  case rows of
-    [(_, token, _, _, _, False)] -> pure (Right token)
-    [(host, _, scopes, Just refresh, Just redirect, True)] -> do
-      owner <- canRefreshOAuth conn
-      if owner
-        then do
-          fresh <- requestOAuthToken cfg host redirect
-            [("grant_type", "refresh_token"), ("refresh_token", TE.encodeUtf8 refresh)]
-          case fresh of
-            Right response | Just nextRefresh <- response.tokenRefreshToken
-                           , Just seconds <- response.tokenExpiresIn -> do
-                void $ execute conn
-                  "UPDATE gitlab_tokens SET token = ?, refresh_token = ?, scopes = ?, \
-                  \expires_at = clock_timestamp() + ? * interval '1 second', updated_at = clock_timestamp() WHERE id = ?"
-                  (response.tokenAccessToken, nextRefresh, if T.null response.tokenScope then scopes else response.tokenScope, seconds, ident)
-                pure (Right response.tokenAccessToken)
-            Right _ -> pure (Left (False, reconnectGitlab host))
-            Left OAuthGrantRejected -> do
-              void (execute conn "UPDATE gitlab_tokens SET refresh_token = NULL, updated_at = clock_timestamp() WHERE id = ?" (Only ident))
-              pure (Left (False, reconnectGitlab host))
-            Left failure -> pure (Left (oauthFailureDetails host failure))
-        else pure (Left (True, "GitLab access will be renewed on the server responsible for deployments. Check the move notice on Projects."))
-    [(host, _, _, _, _, True)] -> pure (Left (False, reconnectGitlab host))
-    _ -> pure (Left (False, "This GitLab connection is no longer available. Sign in to Hostenv again."))
-
-canRefreshOAuth :: Connection -> IO Bool
-canRefreshOAuth conn = do
-  rows <- query_ conn
-    "SELECT NOT EXISTS (SELECT FROM provider_handoff_source WHERE phase = 'transferred') \
-    \AND NOT EXISTS (SELECT FROM provider_handoff_destination WHERE NOT owned)"
-  pure (rows == [Only True])
-
--- The source may renew an access token after the database snapshot. Send the
--- current grants with the ownership receipt, once the source has stopped
--- refreshing them. The receipt travels over the private deployment SSH link.
-readGitlabConnections :: Connection -> IO (Either Text A.Value)
-readGitlabConnections conn = do
-  rows <- query_ conn
-    "SELECT COALESCE(jsonb_agg(to_jsonb(c)), '[]'::jsonb)::text FROM identity.credentials c"
-  pure $ case rows of
-    [Only payload] | Just grants <- A.decodeStrict' (TE.encodeUtf8 payload) -> Right grants
-    _ -> Left "Could not read the GitLab connections on the old server. Check its database before continuing the move."
-
-restoreGitlabConnections :: Connection -> A.Value -> IO ()
-restoreGitlabConnections conn grants =
-  void (query conn "SELECT handoff.renew_credentials(?::jsonb)"
-    (Only (TE.decodeUtf8 (BL.toStrict (A.encode grants)))) :: IO [Only Int])
+  where
+    current = requireDB (Accounts.accessToken cfg.appDatabase ident)
+    rotate host scopes redirect refresh = do
+      fresh <- requestOAuthToken cfg host redirect
+        [("grant_type","refresh_token"),("refresh_token",TE.encodeUtf8 refresh)]
+      now <- getCurrentTime
+      pure $ case fresh of
+        Right response | Just next <- response.tokenRefreshToken
+                       , Just seconds <- response.tokenExpiresIn ->
+          Accounts.Rotated (Accounts.Credentials response.tokenAccessToken (Just next)
+            (Just (addUTCTime (fromIntegral seconds) now))
+            (if T.null response.tokenScope then scopes else response.tokenScope) (Just redirect))
+        Left OAuthGrantRejected -> Accounts.Rejected
+        Left (OAuthRequestFailed retry reason) -> Accounts.NotProcessed retry reason
+        _ -> Accounts.Uncertain
 
 fetchGitlabUser :: AppConfig -> Text -> Text -> IO (Either Text GitlabUser)
 fetchGitlabUser cfg host token = do
@@ -298,9 +263,9 @@ fetchGitlabUser cfg host token = do
     else pure (Left "Could not load your GitLab account. Sign out, then sign in again.")
 
 loadUserProjects :: AppConfig -> SessionInfo -> IO (Either Text [GitlabProject])
-loadUserProjects cfg sess = withDb cfg $ \conn -> do
+loadUserProjects cfg sess = do
   let SessionInfo { sessionUser = User { userId = userIdVal } } = sess
-  credential <- userGitlabConnection cfg conn userIdVal Nothing
+  credential <- userGitlabConnection cfg userIdVal Nothing
   case credential of
     Left failure -> pure (Left failure)
     Right (host, token) -> fetchGitlabProjects cfg host token
@@ -509,79 +474,22 @@ instance FromJSON GitlabHook where
 
 
 upsertUserSession :: AppConfig -> Text -> GitlabUser -> GitlabTokenResponse -> IO (Either Text SessionInfo)
-upsertUserSession cfg host glUser token = withDb cfg $ \conn -> withTransaction conn $ do
-  state <- lockQueueState conn
-  case state of
-    [Only "open"] -> Right <$> signIn conn
-    [Only "receiving"] -> do
-      owner <- repositoryChangesAllowed conn
-      admins <- query conn
-        "SELECT id FROM users WHERE gitlab_host=? AND gitlab_user_id=? AND role='admin' FOR SHARE"
-        (host,glUser.glUserId)
-      case admins of
-        [Only uid] | owner -> Right <$> reconnect conn (uid :: Int)
-        _ -> pure (Left queuePausedMessage)
-    [Only paused] | paused `elem` ["buffering", "closed"] -> renewProviderSession conn
-    _ -> pure (Left queuePausedMessage)
-  where
-    repo = cfg.appRepository
-    providerAccess = host == repo.identityHost && "api" `elem` T.words token.tokenScope
-    foldUsername = T.map (\c -> if isAsciiUpper c then toLower c else c)
-
-    signIn conn = do
-      [Only userIdVal] <- query conn
-        "INSERT INTO users (gitlab_host, gitlab_user_id, username, name) VALUES (?, ?, ?, ?) RETURNING id"
-        (host, glUser.glUserId, glUser.glUserUsername, glUser.glUserName)
-      let InitialAdmin issuer username = cfg.appInitialAdmin
-      when (issuer == "https://" <> host && foldUsername username == foldUsername glUser.glUserUsername) $ do
-        claimed <- execute conn "INSERT INTO initial_admin_claim (singleton) SELECT TRUE WHERE NOT EXISTS (SELECT FROM users WHERE role = 'admin') ON CONFLICT DO NOTHING" ()
-        when (claimed == 1) $
-          void $ execute conn "UPDATE users SET role = 'admin' WHERE id = ?" (Only userIdVal)
-      when providerAccess $
-        void $ execute conn
-          "INSERT INTO provider_git_account (provider_url, user_id) SELECT ?, id FROM users WHERE id = ? AND role = 'admin' ON CONFLICT DO NOTHING"
-          (repo.url, userIdVal)
-      reconnect conn userIdVal
-
-    reconnect conn userIdVal = do
-      session <- saveSession conn userIdVal
-      -- Only the returning account can restore its failed reads.
-      void $ execute conn "UPDATE repository_permissions SET retry_at=now() WHERE problem IS NOT NULL AND connection_id IN \
-        \(SELECT id FROM gitlab_tokens WHERE user_id=? AND git_host=? AND project_id IS NULL)" (userIdVal,host)
-      pure session
-
-    -- A paused worker may need fresh credentials to finish the move.
-    -- Only the account already connected to this repository can renew them.
-    renewProviderSession conn
-      | providerAccess = do
-          accounts <- query conn
-            "SELECT users.id FROM provider_git_account AS account JOIN users ON users.id = account.user_id \
-            \WHERE account.provider_url = ? AND users.gitlab_host = ? AND users.gitlab_user_id = ? AND users.role = 'admin' \
-            \AND NOT EXISTS (SELECT FROM provider_handoff_source WHERE phase = 'transferred') \
-            \FOR SHARE OF account, users"
-            (repo.url, host, glUser.glUserId)
-          case accounts of
-            [Only userIdVal] -> do
-              [Only move] <- query_ conn "SELECT handoff.begin_renewal()::text"
-              session <- saveSession conn userIdVal
-              case move of
-                Nothing -> pure ()
-                Just ident -> void (query conn "SELECT handoff.finish_renewal(?::uuid)" (Only (ident :: Text)) :: IO [Only Bool])
-              pure (Right session)
-            _ -> pure (Left renewalMessage)
-      | otherwise = pure (Left renewalMessage)
-    renewalMessage = "While the service is moving, sign in with the GitLab administrator account that connected the provider repository if you need to renew access."
-
-    saveSession conn userIdVal = do
-      now <- getCurrentTime
-      let expiry = (\seconds -> addUTCTime (fromIntegral seconds) now) <$> token.tokenExpiresIn
-      _ <- execute conn
-        "INSERT INTO gitlab_tokens (user_id, git_host, token, scopes, refresh_token, expires_at, oauth_redirect_uri) VALUES (?, ?, ?, ?, ?, ?, ?)"
-        (userIdVal, host, token.tokenAccessToken, token.tokenScope, token.tokenRefreshToken, expiry, oauthRedirectUri cfg)
-      void $ execute conn "UPDATE webhooks SET update_token_id=NULL WHERE update_token_id IN \
-        \(SELECT id FROM gitlab_tokens WHERE user_id=? AND git_host=? AND project_id IS NULL)" (userIdVal,host)
-      createSession conn userIdVal
-
+upsertUserSession cfg host glUser token = do
+  sid <- randomToken 24
+  csrf <- randomToken 16
+  now <- getCurrentTime
+  let InitialAdmin issuer username = cfg.appInitialAdmin
+      session = Accounts.Session sid csrf (addUTCTime (60 * 60 * 24 * 7) now)
+      expiry = (\seconds -> addUTCTime (fromIntegral seconds) now) <$> token.tokenExpiresIn
+      credentials = Accounts.Credentials token.tokenAccessToken token.tokenRefreshToken expiry token.tokenScope (Just (oauthRedirectUri cfg))
+      user = Accounts.Identity host glUser.glUserId glUser.glUserUsername glUser.glUserName
+  result <- Accounts.signIn cfg.appDatabase (Accounts.InitialAdmin issuer username) user session credentials
+  case result of
+    Left Denied -> pure (Left "While the service is moving, sign in with the GitLab administrator account that connected the provider repository if you need to renew access.")
+    Left problem -> databaseResult (pure (Left problem))
+    Right _ -> do
+      saved <- requireDB (DB.sessionInfo cfg.appDatabase sid)
+      pure (maybe (Left "Could not find the new GitLab session. Sign in again.") Right saved)
 
 isSuccessStatus :: Status -> Bool
 isSuccessStatus st = statusCode st >= 200 && statusCode st < 300

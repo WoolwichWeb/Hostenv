@@ -60,14 +60,13 @@ import Data.List (nub, sort)
 import Data.List.NonEmpty (NonEmpty)
 import qualified Data.List.NonEmpty as NE
 import Data.Maybe (fromMaybe, isJust)
-import Data.Time (UTCTime, getCurrentTime)
+import Data.Time (UTCTime)
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.Text.IO as TIO
-import Database.PostgreSQL.Simple.Types (PGArray(..))
-import Database.PostgreSQL.Simple (In(..), Only(..), execute, executeMany, query, query_, withTransaction)
+import qualified Hostenv.Provider.DB.Reviews as R
 import System.Directory (createDirectoryIfMissing, createFileLink, doesFileExist, getHomeDirectory, getSymbolicLinkTarget, pathIsSymbolicLink, renameDirectory)
 import System.Environment (lookupEnv)
 import System.Exit (ExitCode(..))
@@ -82,8 +81,8 @@ import Text.Read (readMaybe)
 import qualified Hostenv.Provider.Decision as D
 import qualified Hostenv.Provider.DeployVerification as Verify
 import Hostenv.Provider.Command (commandErrorText, runCommand)
-import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..), appWorkDir)
-import Hostenv.Provider.DB (withDb, queueIsOpen)
+import Hostenv.Provider.Config (AppConfig(..), appWorkDir)
+import Hostenv.Provider.Storage (requireDB, databaseResult, queueIsOpen)
 import Hostenv.Provider.Fingerprint (validReview, matchesConsole)
 import Hostenv.Provider.Util (serviceFailure)
 import Hostenv.Provider.Repo (writePrivateFile)
@@ -119,7 +118,8 @@ data Server = Server
   }
 
 data Waiting = Waiting
-  { event :: Maybe Int64
+  { hold :: R.Hold
+  , event :: Maybe Int64
   , description :: Text
   , required :: [Connection]
   }
@@ -169,12 +169,12 @@ connectionsFor targets nodes o = do
 
 -- Save the exact connections that need approval while the proposed worktree
 -- is available. The SSH page can review them without checking out the plan.
-fleetHostKeysToApprove :: AppConfig -> IO (Either Text (Maybe Text))
+fleetHostKeysToApprove :: AppConfig -> IO (Either Text (Maybe (NonEmpty (Text,Text,[Text]))))
 fleetHostKeysToApprove cfg = projectHostKeysToApprove cfg D.WholeFleet
 
 -- Save every required connection so a retry also checks the ones that
 -- worked on the first attempt.
-projectHostKeysToApprove :: AppConfig -> D.Targets -> IO (Either Text (Maybe Text))
+projectHostKeysToApprove :: AppConfig -> D.Targets -> IO (Either Text (Maybe (NonEmpty (Text,Text,[Text]))))
 projectHostKeysToApprove cfg targets = runExceptT $ do
   required <- ExceptT (readConnections (Just targets) cfg)
   pending <- lift $ mapConcurrently (\conn -> do
@@ -182,33 +182,21 @@ projectHostKeysToApprove cfg targets = runExceptT $ do
     pure $ case result of
       Left err -> isHostKeyFailure (err.errStdout <> err.errStderr)
       Right _ -> False) required
-  pure $ if or pending then Just (TE.decodeUtf8 (BL.toStrict (A.encode (map connectionFields required)))) else Nothing
+  pure $ if or pending then NE.nonEmpty (map connectionFields required) else Nothing
 
 connectionFields :: Connection -> (Text, Text, [Text])
 connectionFields conn = (conn.node, conn.destination, conn.sshOpts)
 
-decodePendingConnections :: Text -> Either Text [Connection]
-decodePendingConnections raw =
-  either (Left . ("Could not read the pending SSH connections. " <>) . T.pack)
-    (Right . map (\(name, target, opts) -> Connection name target opts)) (A.eitherDecodeStrict' (TE.encodeUtf8 raw))
-
 reviewConnections :: AppConfig -> IO (Either Text ([Connection], [Waiting]))
-reviewConnections cfg = withDb cfg $ \conn -> do
+reviewConnections cfg = do
   current <- readConnections Nothing cfg
-  let repo = cfg.appRepository
-  requests <- query conn "SELECT DISTINCT pending_ssh::text FROM provider_request WHERE (provider_url,provider_branch)=(?,?) AND pending_ssh IS NOT NULL" (repo.url,repo.branch)
-  fleet <- query conn "SELECT pending_ssh::text FROM provider_branch_deployment WHERE (provider_url, provider_branch) = (?, ?) AND pending_ssh IS NOT NULL" (repo.url, repo.branch)
-  projects <- query_ conn "SELECT e.id, p.org || '/' || p.project, e.pending_ssh::text FROM webhook_events e JOIN projects p ON p.id = e.project_id WHERE e.waiting_for_host_key ORDER BY e.id"
+  pending <- databaseResult (R.pending cfg.appDatabase)
   pure $ do
-    branch <- forM fleet $ \(Only raw) ->
-      Waiting Nothing ("Fleet deployment from " <> repo.branch) <$> decodePendingConnections raw
-    updates <- forM projects $ \(eventId, project, raw) ->
-      Waiting (Just eventId) ("Project " <> project) <$> maybe current decodePendingConnections raw
-    interactive <- forM requests $ \(Only raw) -> decodePendingConnections raw
-    let jobs = branch <> updates
-        pending = concat interactive <> concatMap (.required) jobs
-    nodes <- if null pending then current else pure (either (const []) id current)
-    pure (nub (pending <> nodes), jobs)
+    jobs <- map (\(h,eventId,name,required) -> Waiting h eventId name
+      [Connection node dest args | R.Connection node dest args <- required]) <$> pending
+    let required = concatMap (.required) jobs
+    nodes <- if null required then current else pure (either (const []) id current)
+    pure (nub (required <> nodes),jobs)
 
 sshArgs :: Connection -> [Text]
 sshArgs conn = ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no", "-o", "ConnectTimeout=4"]
@@ -323,40 +311,30 @@ checkConnection cfg inspection conn = do
       | otherwise -> pure (ConnectionProblem (commandErrorText err))
   let endpoint = (\(host,port,_) -> (host,port)) <$> direct
   holds <- case status of
-    ReviewKey{} -> withDb cfg $ \db -> do
-      [Only (PGArray ids)] <- query db "SELECT deployment.ssh_scope(?::jsonb)::text[]" (Only (jsonText (connectionFields conn)))
-      pure ids
+    ReviewKey{} -> requireDB (R.scope cfg.appDatabase (connectionRecord conn))
     _ -> pure []
   pure (Server conn address status Nothing endpoint holds)
 
-jsonText :: A.ToJSON a => a -> Text
-jsonText = TE.decodeUtf8 . BL.toStrict . A.encode
+connectionRecord :: Connection -> R.Connection
+connectionRecord conn = R.Connection conn.node conn.destination conn.sshOpts
 
--- The signed form names the complete set of offers and the jobs
--- waiting for this connection. The database checks those jobs again.
 saveComparison :: AppConfig -> [Waiting] -> Server -> Maybe (Text,HostKey) -> IO Bool
 saveComparison cfg jobs server decision = case (server.endpoint,server.trust) of
-  (Just (host,port),ReviewKey _ _ keys) | not (null server.holds) || isJust decision ->
-    withDb cfg $ \db -> do
-      let offers = [(key.algorithm,key.fingerprint,key.encoded,reviewId jobs server key) | key <- NE.toList keys]
-      rows <- query db "SELECT deployment.compare_keys(?::jsonb,?::uuid[],?,?::integer,?::jsonb,?,?)"
-        (jsonText (connectionFields server.connection),PGArray server.holds,host,port,jsonText offers,
-          fst <$> decision,reviewId jobs server . snd <$> decision)
-      pure (rows == [Only True])
+  (Just (host,port),ReviewKey _ _ keys)
+    | not (null server.holds) || isJust decision, Just number <- readMaybe (T.unpack port) -> do
+      let offer key = R.Offer host number key.algorithm key.fingerprint key.encoded (reviewId jobs server key)
+          approve (session,key) = (session,reviewId jobs server key)
+      result <- R.compareOffers cfg.appDatabase (connectionRecord server.connection) server.holds (offer <$> keys) (approve <$> decision)
+      pure (result == Right ())
   _ -> pure False
 
 recordChecks :: AppConfig -> [Server] -> IO [Server]
 recordChecks _ [] = pure []
-recordChecks cfg servers = withDb cfg $ \db -> do
-  now <- getCurrentTime
-  let destinationId (Server conn address _ _ _ _) = digest (connectionFields conn, address)
-      successes = [(destinationId s, now) | s <- servers, Connected <- [s.trust]]
-  unless (null successes) $ void $ executeMany db
-    "INSERT INTO provider_ssh_success VALUES (?, ?) ON CONFLICT (connection) DO UPDATE SET checked_at = EXCLUDED.checked_at"
-    successes
-  rows <- query db "SELECT connection, checked_at FROM provider_ssh_success WHERE connection IN ?"
-    (Only (In (map destinationId servers)))
-  pure [s { lastSuccess = lookup (destinationId s) rows } | s <- servers]
+recordChecks cfg servers = do
+  let destinationId (Server conn address _ _ _ _) = digest (connectionFields conn,address)
+      successes = [destinationId s | s <- servers, Connected <- [s.trust]]
+  dates <- requireDB (R.recordConnections cfg.appDatabase (map destinationId servers) successes)
+  pure [s { lastSuccess = lookup (destinationId s) dates } | s <- servers]
 
 knownHostsPath :: IO FilePath
 knownHostsPath = (</> ".ssh/known_hosts") <$> getHomeDirectory
@@ -611,18 +589,6 @@ resumeSshDeployments cfg monitor approved = runExceptT $ do
   access <- ExceptT (refreshAccess cfg monitor OfferKeys recheck)
   let ready = [job | job <- access.waiting, deploymentReady access job,
                maybe True (`elem` job.required) approved]
-  lift $ withDb cfg $ \conn -> withTransaction conn $ do
-    let repo = cfg.appRepository
-    requests <- query conn "SELECT id,pending_ssh::text FROM provider_request WHERE (provider_url,provider_branch)=(?,?) AND pending_ssh IS NOT NULL" (repo.url,repo.branch)
-    forM_ requests $ \(key,raw) -> case decodePendingConnections raw of
-      Right connections | deploymentReady access (Waiting Nothing "" connections) ->
-        void $ execute conn "UPDATE provider_request SET pending_ssh=NULL WHERE id=?" (Only (key :: Text))
-      _ -> pure ()
-    results <- forM ready $ \job -> do
-      changed <- case job.event of
-        Nothing -> execute conn "UPDATE provider_branch_deployment SET retry_at = now(), ssh_hold_id=NULL, status = 'Fleet deployment queued', details = '' WHERE (provider_url, provider_branch) = (?, ?) AND pending_ssh IS NOT NULL"
-          (repo.url, repo.branch)
-        Just eventId -> execute conn "UPDATE webhook_events SET available_at = now(), waiting_for_host_key = false, ssh_hold_id=NULL WHERE id = ? AND waiting_for_host_key"
-          (Only eventId)
-      pure [job.description | changed == 1]
-    pure (concat results)
+  forM ready $ \job -> do
+    ExceptT (databaseResult (R.resumeConnected cfg.appDatabase job.hold (map connectionRecord job.required)))
+    pure job.description

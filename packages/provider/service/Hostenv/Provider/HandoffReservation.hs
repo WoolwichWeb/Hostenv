@@ -10,18 +10,19 @@ import Data.Int (Int64)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
-import Database.PostgreSQL.Simple (Only(..), execute, query, query_)
+import qualified Hostenv.Provider.DB.Handoff as H
+import Hostenv.Provider.DB.Moves (MoveRef(..))
+import qualified Hostenv.Provider.DB.Moves as Moves
 import System.IO.Error (isDoesNotExistError, tryIOError)
 import System.Posix.Files (getSymbolicLinkStatus)
 
 import Hostenv.Provider.Config (AppConfig(..))
-import Hostenv.Provider.DB (ensureSchema, reserveHandoffDestination, withDb)
+import Hostenv.Provider.Storage (databaseResult, ensureSchema, requireDB)
 import Hostenv.Provider.Handoff (takeOverHandoff, tokenHash)
 import Hostenv.Provider.HandoffFiles (readPrivateFile)
 import qualified Hostenv.Provider.HostKeys as SSH
 import Hostenv.Provider.Operation (validNodeName)
 import Hostenv.Provider.Repo (withCheckoutLock, writePrivateFile)
-import Hostenv.Provider.Util (databaseConnectionFailure)
 
 data Reservation = Reservation Text Text Text Text
 
@@ -42,7 +43,7 @@ hexField o key widths = do
 
 reserve :: AppConfig -> Reservation -> IO (Either Text ())
 reserve cfg (Reservation handoff revision tokenDigest ownershipDigest) =
-  reserveHandoffDestination cfg handoff revision tokenDigest ownershipDigest
+  databaseResult (Moves.reserve cfg.appDatabase (MoveRef handoff revision) tokenDigest ownershipDigest)
 
 reserveFromTicket :: AppConfig -> Text -> Text -> BL.ByteString -> IO (Either Text ())
 reserveFromTicket cfg handoff revision bytes =
@@ -63,15 +64,10 @@ installRenewedTicket cfg handoff revision generation bytes =
   case (cfg.appHandoffTicketFile, A.eitherDecode bytes >>= parseEither (A.withObject "renewed handoff ticket" parsePrivateTicket)) of
     (Just file, Right (Reservation ticketId ticketRevision digest ownership, _))
       | (ticketId, ticketRevision) == (handoff, revision) -> withCheckoutLock cfg $ do
-          updated <- withDb cfg $ \conn -> execute conn
-            "UPDATE provider_handoff_destination SET token_hash = ?, renewal_generation = ? \
-            \FROM provider_queue_state AS queue WHERE queue.state = 'closed' \
-            \AND handoff_id = ? AND reviewed_commit = ? AND ownership_hash = ? AND NOT owned \
-            \AND (renewal_generation < ? OR (renewal_generation = ? AND token_hash = ?))"
-            (digest, generation, handoff, revision, ownership, generation, generation, digest)
-          if updated == 1
-            then Right <$> writePrivateFile file (TE.decodeUtf8 (BL.toStrict bytes))
-            else pure (Left "The new server's move record has changed. Check its deployment log before renewing the ticket again.")
+          updated <- databaseResult (H.installRenewal cfg.appDatabase (MoveRef handoff revision) generation digest ownership)
+          case updated of
+            Right () -> Right <$> writePrivateFile file (TE.decodeUtf8 (BL.toStrict bytes))
+            Left problem -> pure (Left ("Check the move record before renewing the ticket again. " <> problem))
     _ -> pure (Left "Hostenv could not install the renewed ticket. Check the service configuration on the new server and the ticket sent from the old server.")
 
 -- A reboot can clear the ticket after the source has already granted
@@ -81,20 +77,15 @@ restorePrivateTicket cfg handoff revision bytes =
   case (cfg.appHandoffTicketFile, A.eitherDecode bytes >>= parseEither (A.withObject "handoff ticket" parsePrivateTicket)) of
     (Just file, Right (Reservation ticketId ticketRevision digest ownership, _))
       | (ticketId, ticketRevision) == (handoff, revision) -> withCheckoutLock cfg $ do
-          rows <- withDb cfg $ \conn -> query conn
-            "SELECT owned FROM provider_handoff_destination WHERE handoff_id = ? AND reviewed_commit = ? \
-            \AND token_hash = ? AND ownership_hash = ? AND restored"
-            (handoff, revision, digest, ownership)
-          case rows of
-            [Only True] -> pure (Right ())
-            [Only False] -> Right <$> writePrivateFile file (TE.decodeUtf8 (BL.toStrict bytes))
+          saved <- requireDB (H.ticket cfg.appDatabase (MoveRef handoff revision) digest (Just ownership))
+          case saved of
+            Just True -> pure (Right ())
+            Just False -> Right <$> writePrivateFile file (TE.decodeUtf8 (BL.toStrict bytes))
             _ -> pure (Left "The ticket differs from the move recorded on the new server. Check the handoff ID and commit before trying again.")
     _ -> pure (Left "Hostenv could not restore the ticket for this move. Check the service configuration on the new server and the ticket sent from the old server.")
 
 destinationWaitingForOwnership :: AppConfig -> IO Bool
-destinationWaitingForOwnership cfg = withDb cfg $ \conn -> do
-  rows <- query_ conn "SELECT EXISTS (SELECT FROM provider_handoff_destination WHERE NOT owned)"
-  pure (rows == [Only True])
+destinationWaitingForOwnership cfg = requireDB (H.awaiting cfg.appDatabase)
 
 takeOverFromTicket :: AppConfig -> FilePath -> IO (Either Text ())
 takeOverFromTicket cfg file = do
@@ -102,8 +93,8 @@ takeOverFromTicket cfg file = do
   case ticket of
     Left err -> pure (Left err)
     Right bytes -> case A.eitherDecodeStrict' bytes >>= parseEither (A.withObject "handoff ticket" parseCallback) of
-      Right (Reservation handoff revision _ _, token, destination, source, generation) ->
-        takeOverHandoff cfg handoff revision destination token source generation
+      Right (Reservation handoff revision _ ownership, token, destination, source, generation) ->
+        takeOverHandoff cfg handoff revision destination token ownership source generation
       Left _ -> pure (Left "Hostenv could not read the details in the ticket for this move. Check the handoff ID and commit in the Projects page notice.")
   where
     parseCallback o = do
@@ -150,10 +141,5 @@ prepareQueue cfg = case cfg.appHandoffReservationFile of
       Left err -> pure (Left (unreadable file err))
       Right _ -> readReservation file >>= either (pure . Left) (reserve cfg)
   where
-    normalStartup = do
-      -- A connection error from libpq can include the connection string.
-      result <- tryIOError (ensureSchema cfg)
-      pure $ case result of
-        Left _ -> Left databaseConnectionFailure
-        Right () -> Right ()
+    normalStartup = ensureSchema cfg
     unreadable file err = "Could not read the handoff reservation at " <> T.pack file <> ". Check that the service account can read it. " <> T.pack (show err)

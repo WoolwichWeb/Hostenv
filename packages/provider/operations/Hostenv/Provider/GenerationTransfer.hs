@@ -2,7 +2,7 @@
 -- | A provider profile is a set of numbered roots and a selection. Replaying
 -- publications would renumber the roots and could discard later reservations.
 module Hostenv.Provider.GenerationTransfer
-    ( Manifest, selection, capture, releaseTemporary, paths, proposal, restore, verifySelection, select, checkSource, revisions, copy
+    ( Manifest, Description(..), describe, reviewedManifest, selection, capture, releaseTemporary, paths, proposal, restore, verifySelection, select, checkSource, revisions, copy
     ) where
 
 import Control.Monad (forM, forM_, unless, void, when)
@@ -41,6 +41,33 @@ data Manifest = Manifest
     } deriving (Eq,Show,Generic)
 instance A.FromJSON Manifest
 instance A.ToJSON Manifest
+
+-- Preserve the order of the numbered links, prepared inputs and starting
+-- files when storing a review. The selected number must name a retained link.
+data Description = Description
+    { links :: [(Integer, FilePath)]
+    , current :: Maybe Integer
+    , reviews :: [(FilePath, Maybe FilePath, FilePath)]
+    , waiting :: [FilePath]
+    , generation :: FilePath
+    , files :: [(FilePath, Maybe Text)]
+    }
+
+describe :: Manifest -> Description
+describe m = Description m.numbered m.selected
+    [(r.store,r.selected,r.inputs) | r <- m.preparations] m.required m.proposed m.starting
+
+reviewedManifest :: Description -> Maybe Manifest
+reviewedManifest d = do
+    let numbers = map fst d.links
+        distinct xs = nub xs == xs
+        m = Manifest d.links d.current [Review store selected inputs | (store,selected,inputs) <- d.reviews]
+              d.waiting d.generation d.files
+    unless (numbers == reverse (sort (nub numbers)) && all (>0) numbers &&
+            maybe True (`elem` numbers) d.current && distinct (map fst d.files) &&
+            distinct d.waiting && distinct [s | (s,_,_) <- d.reviews] &&
+            all isAbsolute (paths m <> [i | (_,_,i) <- d.reviews])) Nothing
+    pure m
 
 proposal :: Manifest -> FilePath
 proposal m = m.proposed

@@ -5,7 +5,7 @@ module Wuss (runSecureClient) where
 
 import Control.Concurrent.Async (concurrently)
 import Control.Exception (bracket)
-import Control.Monad (unless, forM_, void)
+import Control.Monad (forM_, void)
 import Data.Aeson qualified as A
 import Data.ByteString.Lazy qualified as BL
 import Hostenv.Provider.Protocol.V1 qualified as V
@@ -24,7 +24,10 @@ runSecureClient host _ path client = bracket
           raw <- WS.receiveData socket
           case A.eitherDecode raw of
             Right (V.Request key (V.Follow "pilot" cursor)) -> do
-              unless (cursor == 0 || cursor == 5) (fail "Unexpected request cursor")
+              initial <- BL.readFile "replies.json" >>= either fail pure . A.eitherDecode
+              case take 3 initial of
+                [_,_,V.Progress lastSeen _] | cursor == 0 || cursor == lastSeen -> pure ()
+                _ -> fail "Expected Follow to resume after the third progress message"
               replies <- BL.readFile (if cursor == 0 then "replies.json" else "suffix.json")
                 >>= either fail pure . A.eitherDecode
               forM_ (if cursor == 0 then take 3 replies else replies) $

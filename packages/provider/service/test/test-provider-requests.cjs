@@ -153,14 +153,13 @@ async function requests({dir,db,connect,repository,curl},restart,withSecondWorke
   assert(!fs.existsSync(file('activated')));
 
   write('publisher-failed');
-  db("INSERT INTO provider_branch_deployment (singleton,provider_url,provider_branch,seen_commit,retry_at) "+
-     "SELECT TRUE,provider_url,provider_branch,'',now() FROM provider_request LIMIT 1");
+  db("SELECT fixture.fleet()");
   await wait(()=>db("SELECT status FROM provider_worker WHERE status LIKE '%Fixture publisher evaluation failed%'"),'Missing publisher failure.');
   await delay(2300);
   await probe('Refused');
   clear('publisher-failed');
   write('publisher-local');
-  db("UPDATE provider_branch_deployment SET retry_at=now()");
+  db("SELECT fixture.elapse_retry(true)");
   await submit('one-server',revision,deploy('node1'));
   await wait(()=>db("SELECT status FROM provider_worker WHERE status LIKE '%local deployment%'"),'Missing local pause.');
   assert.match((await checkedView()).publisher,/^local /);
@@ -208,7 +207,7 @@ async function requests({dir,db,connect,repository,curl},restart,withSecondWorke
         await submit('repeat-preparation',revision,{tag:'Prepare'});
         await finish();
         clear('same-output');
-        generation=(await view()).prepared.find(name=>!existing.includes(name));
+        generation=(await view()).prepared.find(name=>!existing.includes(name) && name!==selectedName);
         assert(generation && generation!==selectedName,'Two reviews of the same output need different identifiers.');
         assert.equal(db(`SELECT count(*) FROM deployment.preparations r JOIN deployment.generations g ON g.id=r.generation_id WHERE g.store_path='${path}'`),'2');
       }
@@ -226,6 +225,12 @@ async function requests({dir,db,connect,repository,curl},restart,withSecondWorke
     const events = db("SELECT event->>'tag' FROM provider_progress WHERE attempt="+
                       "(SELECT max(id) FROM provider_attempt WHERE request_id='"+id+"') ORDER BY sequence").split('\n');
     assert(events.includes('ProfileInspected') && events.indexOf('ProfileInspected')<events.indexOf('ActivationStarted'),events);
+    if(boundary.endsWith('-switch')){
+      const recovered=db("SELECT tag FROM deployment.progress p JOIN deployment.events e ON e.id=p.event_id "+
+        "JOIN deployment.client_requests r ON r.operation_id=e.operation_id "+
+        "WHERE r.public_request_id='"+id+"' AND e.attempt_number=1 AND tag IN ('DeploymentStarted','SelectionNotMade')");
+      assert.equal(recovered,boundary==='before-switch'?'SelectionNotMade':'DeploymentStarted');
+    }
     const completed = activations('node1');
     if(boundary==='after') assert(completed>before);
     else assert.equal(completed,before+1);
@@ -296,16 +301,13 @@ async function requests({dir,db,connect,repository,curl},restart,withSecondWorke
   }
   console.log('Checked concurrent redeployment and partial fleet results.');
 
-  // Simulate losing the reply to a profile switch. Only an operation
-  // allowed to recover the selection can record how the switch ended.
+  // After recovering a switch, previews may inspect the selection but
+  // only an authorised writer can repair a missing link.
   const records = 'checkout/.hostenv-provider/';
   const link = records+'provider-plan';
   const numbered = fs.readlinkSync(file(link));
   const store = fs.realpathSync(file(link));
   const activated = read('activated');
-  db("INSERT INTO deployment.progress(provider_id,event_id,tag) "+
-     "SELECT e.provider_id,deployment.record_event(e.provider_id,e.operation_id,e.attempt_number,'publication'),'DeploymentPlanned' "+
-     "FROM deployment.progress p JOIN deployment.events e ON e.id=p.event_id WHERE p.tag='DeploymentPlanned' ORDER BY p.sequence DESC LIMIT 1");
   const progress = () => db("SELECT count(*) FROM provider_progress");
   const prior = progress();
   await submit('inspect-switch',revision,preview);
@@ -328,7 +330,7 @@ async function requests({dir,db,connect,repository,curl},restart,withSecondWorke
   await submit('recover-selection',revision,{tag:'Prepare'});
   await finish();
   assert.equal(fs.realpathSync(file(link)),store);
-  assert.equal(db("SELECT event->>'tag' FROM provider_progress ORDER BY sequence DESC LIMIT 1"),'DeploymentStarted');
+  assert.equal(progress(),prior,'Repairing a link duplicated deployment progress.');
   assert.equal(read('activated'),activated);
   console.log('Checked preview and recovery of an interrupted profile switch.');
 
@@ -355,7 +357,7 @@ async function requests({dir,db,connect,repository,curl},restart,withSecondWorke
   assert.notEqual(updated,revision);
   assert(!fs.existsSync(file('lose-push-reply')));
   assert.equal(db("SELECT proposed_commit FROM provider_request WHERE id='update'"),updated);
-  db("UPDATE provider_branch_deployment SET retry_at=now(),delivery_generation=delivery_generation+1");
+  db("SELECT fixture.fleet()");
   await wait(()=>db("SELECT seen_commit FROM provider_branch_deployment WHERE retry_at IS NULL")===updated,
              'The worker did not recognise its own push.');
   assert.equal(read('activated'),before);
@@ -367,7 +369,7 @@ async function requests({dir,db,connect,repository,curl},restart,withSecondWorke
   clear('diagnostic');
   assert(db("SELECT message FROM provider_request_output WHERE request='profile'").includes('Fixture derivation error.'));
 
-  db("INSERT INTO provider_cancelled_destination (node) VALUES ('node2')");
+  db("INSERT INTO handoff.provider_cancelled_destination (provider_id,node) VALUES (fixture.provider_id(),'node2')");
   write('abandoned-copy');
   await submit('cleanup',updated,deploy());
   await finish(false);
@@ -399,7 +401,7 @@ async function requests({dir,db,connect,repository,curl},restart,withSecondWorke
   assert.equal(pins.acme__site.rev,lock.rev);
   assert.notEqual(pins.manual__site.rev,lock.rev);
   assert.equal(db("SELECT p.flake_input,u.outcome,old.commit_hash,new.commit_hash FROM deployment.project_update_results u "+
-    "JOIN provider_attempt a ON a.attempt_id=u.attempt_id JOIN repository.projects p ON p.id=u.project_id "+
+    "JOIN provider_attempt a USING(provider_id,operation_id,attempt_number) JOIN repository.projects p ON p.id=u.project_id "+
     "JOIN repository.revisions old ON old.id=u.previous_revision_id LEFT JOIN repository.revisions new ON new.id=u.proposed_revision_id "+
     "WHERE a.request_id='partial-update' ORDER BY p.flake_input"),
     'acme__site|succeeded|'+JSON.parse(git('show',updated+':.tack/pins.lock.json')).acme__site.rev+'|'+lock.rev+'\nmanual__site|failed|'+pins.manual__site.rev+'|');
@@ -430,7 +432,7 @@ async function requests({dir,db,connect,repository,curl},restart,withSecondWorke
   const secondCount = activations('node2');
   write('hold');
   write('node2-failure');
-  db("UPDATE provider_branch_deployment SET retry_at=now(),delivery_generation=delivery_generation+1");
+  db("SELECT fixture.fleet()");
   await wait(()=>activations('node1')===firstCount+1,'The fleet did not start deploying node1.');
   await submit('during-fleet',fleet,deploy('node1'));
   clear('hold');
@@ -448,13 +450,13 @@ async function requests({dir,db,connect,repository,curl},restart,withSecondWorke
   assert.equal(activations('node2'),secondCount+1);
   const shared = (await view()).deployments.find(row=>row.startsWith('during-fleet '));
   assert(shared.includes('node1.system') && shared.includes('node1.main'),shared);
-  const fulfilled = db("SELECT t.profile_name FROM provider_attempt a JOIN deployment.attempt_plans ap ON ap.attempt_id=a.attempt_id "+
+  const fulfilled = db("SELECT t.profile_name FROM provider_attempt a JOIN deployment.attempt_plans ap USING(provider_id,operation_id,attempt_number) "+
     "JOIN deployment.targets t ON t.plan_id=ap.plan_id JOIN deployment.requirements r ON r.target_id=t.id "+
     "LEFT JOIN deployment.fulfilments f ON f.requirement_id=r.id WHERE request_id='during-fleet' AND t.server_name='node1' "+
     "GROUP BY t.profile_name HAVING bool_and(f.confirmation_id IS NOT NULL)").split('\n');
   assert.deepEqual(fulfilled.sort(),['system',...Object.keys(plan.environments)].sort());
   clear('node2-failure');
-  db("UPDATE provider_branch_deployment SET retry_at=now()");
+  db("SELECT fixture.elapse_retry(true)");
   await wait(()=>db('SELECT deployed_commit FROM provider_branch_deployment')===fleet,'The fleet did not finish node2.');
   assert.equal(activations('node2'),secondCount+2);
   assert.equal(activations('node1'),firstCount+1);
@@ -467,7 +469,7 @@ async function requests({dir,db,connect,repository,curl},restart,withSecondWorke
   plan.nodes.node2.fixedSetting = 'repair';
   const repair = publish(plan,'Update a second server before a local repair.');
   write('node2-failure');
-  db("UPDATE provider_branch_deployment SET retry_at=now(),delivery_generation=delivery_generation+1");
+  db("SELECT fixture.fleet()");
   await wait(()=>db("SELECT attempted_commit FROM provider_branch_deployment WHERE status LIKE '%failed%'")===repair,
              'The worker did not retain the failed fleet request.');
   const address = db("SELECT webhook_address FROM projects WHERE repo_id=700");
@@ -478,7 +480,7 @@ async function requests({dir,db,connect,repository,curl},restart,withSecondWorke
   db("UPDATE webhook_events SET available_at=now()+interval '1 hour' WHERE project_id=(SELECT id FROM projects WHERE repo_id=700)");
   write('publisher-local');
   clear('node2-failure');
-  db("UPDATE provider_branch_deployment SET retry_at=now()");
+  db("SELECT fixture.elapse_retry(true)");
   await wait(()=>db('SELECT local_since FROM provider_worker'),'The worker ignored the switch to local.');
   const received = db('SELECT delivery_generation FROM provider_branch_deployment');
   const repaired = read('activated');
@@ -495,6 +497,8 @@ async function requests({dir,db,connect,repository,curl},restart,withSecondWorke
     cwd:dir, encoding:'utf8', env:{...process.env,PGHOST:dir,PGDATABASE:'hostenv_provider'},
     // Read the expected records and take the dump from the same committed state.
     input:String.raw`BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
+      -- Only the test coordinator waits inside a transaction for the dump process.
+      SET LOCAL idle_in_transaction_session_timeout = '60s';
       SELECT pg_export_snapshot() AS snapshot \gset
       \setenv SNAPSHOT :snapshot
       \! pg_dump -Fc --snapshot="$SNAPSHOT" -f backup
@@ -607,7 +611,7 @@ async function requests({dir,db,connect,repository,curl},restart,withSecondWorke
   clear('failed-check');
   write('repository/flake.nix',localSetting);
   const localCommit=publish(plan,'Pause the worker for local verification.');
-  const notifyBranch=()=>db("UPDATE provider_branch_deployment SET retry_at=now(),delivery_generation=delivery_generation+1 RETURNING delivery_generation");
+  const notifyBranch=()=>db("SELECT fixture.fleet()");
   notifyBranch();
   await wait(()=>db("SELECT revision FROM provider_worker WHERE publisher='local'")===localCommit,
              'The worker missed the local publisher on the branch.');
@@ -686,7 +690,9 @@ async function requests({dir,db,connect,repository,curl},restart,withSecondWorke
   const heldRequest="SELECT operation_id FROM provider_request WHERE id='new-server'";
   await wait(()=>db("SELECT pending_ssh IS NOT NULL AND success IS NULL FROM provider_request WHERE id='new-server'")==='t',
     'The unapproved key should pause this request.');
-  db(`SELECT deployment.hold(repository.provider(),(${heldRequest}),'repository','Review repository access',NULL)`);
+  db("WITH waiting AS (INSERT INTO deployment.holds(provider_id,operation_id,reason) "+
+     "VALUES(fixture.provider_id(),("+heldRequest+"),'repository') RETURNING provider_id,id) "+
+     "INSERT INTO deployment.hold_explanations SELECT provider_id,id,'Review repository access' FROM waiting");
   const comparison = () => {
     const pageText=page('host-keys');
     assert(pageText.includes('[pending.test]:2222'));
@@ -702,7 +708,11 @@ async function requests({dir,db,connect,repository,curl},restart,withSecondWorke
     'http://localhost/ui/host-keys'],{encoding:'utf8'});
   await withSecondWorker(async () => {
     const stale=comparison();
-    db(`SELECT deployment.hold(repository.provider(),(${heldRequest}),'repository',NULL,NULL)`);
+    db("WITH resolution AS (INSERT INTO deployment.events(provider_id,operation_id,sequence_number,event_type) "+
+       "SELECT provider_id,operation_id,max(sequence_number)+1,'released' FROM deployment.events "+
+       "WHERE operation_id=("+heldRequest+") GROUP BY provider_id,operation_id RETURNING operation_id,sequence_number) "+
+       "UPDATE deployment.holds h SET released_at=now(),resolution_sequence=r.sequence_number FROM resolution r "+
+       "WHERE h.operation_id=r.operation_id AND h.reason='repository' AND h.released_at IS NULL");
     fs.copyFileSync(file('rotated-key.pub'),file('pending-key.pub'));
     assert.equal(approve(stale),'409');
     assert.equal(db(`SELECT count(*) FROM deployment.eligible_operations WHERE id=(${heldRequest})`),'0');
@@ -759,7 +769,7 @@ async function requests({dir,db,connect,repository,curl},restart,withSecondWorke
   assert.equal(during.selected,selectedBefore);
   assert(during.deployments.some(row=>row.includes('from node1 to node2')),JSON.stringify(during.deployments));
   assert.equal(db("SELECT request_id FROM provider_move WHERE reviewed_commit='"+move+"'"),'deploy-move');
-  assert.equal(db("SELECT generations->>'proposed' FROM provider_move WHERE reviewed_commit='"+move+"'").split('/').pop(),name);
+  assert.equal(db("SELECT proposed FROM provider_move WHERE reviewed_commit='"+move+"'").split('/').pop(),name);
   fresh.send('competing',{tag:'Submit',contents:[move,deploy()]});
   assert.equal((await fresh.next())[1].tag,'Refused');
   assert.equal(db("SELECT count(*) FROM provider_request WHERE id='competing'"),'0');

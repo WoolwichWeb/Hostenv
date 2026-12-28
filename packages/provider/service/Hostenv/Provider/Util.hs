@@ -5,7 +5,6 @@
 module Hostenv.Provider.Util
   ( trySynchronous
   , serviceFailure
-  , databaseConnectionFailure
   , randomToken
   , parseForm
   , lookupParam
@@ -25,29 +24,20 @@ import Data.Int (Int64)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
-import Database.PostgreSQL.Simple (SqlError(..))
+import Hostenv.Provider.Storage (StorageError(..))
 import Network.HTTP.Types.URI (parseQuery)
-import System.IO.Error (ioeGetErrorString, ioeGetFileName, ioeGetLocation)
+import System.IO.Error (ioeGetErrorString, ioeGetFileName)
 
 trySynchronous :: IO a -> IO (Either SomeException a)
 trySynchronous = tryJust $ \err -> case fromException err :: Maybe SomeAsyncException of
   Just _ -> Nothing
   Nothing -> Just err
 
-databaseConnectionFailure :: Text
-databaseConnectionFailure =
-  "Could not connect to the provider database. Check that PostgreSQL is running and the service account can connect using dbUri. See docs/provider-service-reference.md#the-sign-in-page-does-not-load."
-
 -- The same failure can reach the journal, a saved deployment or the web UI.
 -- Never include a raw exception, SQL query or connection string.
 serviceFailure :: SomeException -> Text
 serviceFailure exception
-  | Just err <- fromException exception =
-      "PostgreSQL rejected a provider database operation (SQLSTATE " <> TE.decodeUtf8 (sqlState err) <>
-      "). Check the PostgreSQL log and the service account's database permissions."
-  -- postgresql-simple reports connection failures as I/O errors from libpq.
-  | Just err <- fromException exception, ioeGetLocation err == "libpq" =
-      databaseConnectionFailure
+  | Just (StorageError reason) <- fromException exception = reason
   | Just err <- fromException exception =
       "The provider service could not read or write data" <>
       maybe "" ((" on " <>) . T.pack) (ioeGetFileName err) <>

@@ -28,6 +28,15 @@ if [[ ${!#} =~ hostenv-provider-handoff\ (--publish-handoff|--prepare-transfer|-
 fi
 if [[ ${!#} =~ hostenv-provider-handoff\ (--restore-handoff-snapshot|--import-handoff-checkout)\ ([0-9a-f]+)\ ([0-9a-f]+) ]]; then
   [[ " $* " == *' deploy@handoff-node.test '* ]] || exit 2
+  # The source has test-only views. Install them before comparing schemas,
+  # as additional view dependencies can change the order of a schema dump.
+  if [[ ${BASH_REMATCH[1]} == --restore-handoff-snapshot && -n ${HOSTENV_HANDOFF_FIXTURES:-} ]]; then
+    DB=(psql -h "$WEBHOOK_TEST_DIR" -d hostenv_destination_retry -X -v ON_ERROR_STOP=1 -qAt)
+    if [[ $("${DB[@]}" -c "SELECT to_regnamespace('fixture') IS NULL") == t ]]; then
+      PGOPTIONS="-csearch_path=fixture,public,local,deployment,repository,identity,handoff" \
+        "${DB[@]}" -1 -f "$HOSTENV_HANDOFF_FIXTURES/service-fixture.sql" -f "$HOSTENV_HANDOFF_FIXTURES/permission-fixture.sql" </dev/null || exit 1
+    fi
+  fi
   exec "$WEBHOOK_TEST_SERVICE" "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" --config "$WEBHOOK_TEST_DIR/destination.json"
 fi
 if [[ ${!#} =~ hostenv-provider-handoff\ --restore-private-handoff-ticket\ ([0-9a-f]+)\ ([0-9a-f]+) ]]; then

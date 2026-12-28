@@ -15,10 +15,14 @@ import qualified Data.ByteString.Char8 as BSC
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import Data.Text (Text)
 import qualified Data.Text as T
-import Database.PostgreSQL.Simple (Only(..), query, execute, execute_)
+import Data.Time (addUTCTime, getCurrentTime)
+import Hostenv.Provider.DB (Login(..), RequestId(..))
+import qualified Hostenv.Provider.DB.Administration as Admin
+import qualified Hostenv.Provider.DB.Accounts as Accounts
+import qualified Hostenv.Provider.DB.Requests as Requests
 
 import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..), appWorkDir)
-import Hostenv.Provider.DB (SessionInfo(..), User(..), loadProjects, withDb, withQueueSettings, repositoryChangesAllowed, queuePausedMessage)
+import Hostenv.Provider.Storage (SessionInfo(..), User(..), loadProjects, requireDB, databaseResult, repositoryChangesAllowed, queuePausedMessage)
 import Hostenv.Provider.Gitlab (GitlabProject(..), loadUserProjects)
 import Hostenv.Provider.HostKeys (Connection(..), DeploymentIdentity(..), Comparison(..), Monitor, allConnected, checkAccess, observedAccess, deploymentIdentity, generateDeploymentIdentity, resumeSshDeployments, trustHostKey)
 import Hostenv.Provider.Fingerprint (reviewToken, validReview)
@@ -41,13 +45,12 @@ validId key = T.length key == 64 && T.all (\ch -> elem ch ("0123456789abcdef" ::
 dispatch :: AppConfig -> Bool -> Maybe (ReviewedChange, IO ()) -> AccessSetup
          -> Maybe (ProviderRepository, IO (Either Text Bool)) -> Handler
 dispatch cfg active migration (AccessSetup monitor secret job) setup sess command = case command of
-  P.ListWorkstations -> P.Workstations <$> withDb cfg (\conn -> query conn
-    "SELECT device,to_char(expires_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI UTC') FROM provider_workstation WHERE user_id=? AND expires_at>now() ORDER BY expires_at DESC"
-    (Only owner))
-  P.GrantWorkstation device | validId device -> changeWorkstation device (P.WorkstationGranted device)
-    "INSERT INTO provider_workstation (device,user_id,expires_at) VALUES (?,?,now()+interval '30 days')"
-  P.RevokeWorkstation device | validId device -> changeWorkstation device (P.WorkstationRevoked device)
-    "DELETE FROM provider_workstation WHERE device=? AND user_id=?"
+  P.ListWorkstations -> P.Workstations <$> requireDB (Admin.workstations db owner)
+  P.GrantWorkstation device | validId device -> do
+    expires <- addUTCTime (30 * 24 * 60 * 60) <$> getCurrentTime
+    change (P.WorkstationGranted device) (Accounts.registerWorkstation db owner device expires)
+  P.RevokeWorkstation device | validId device ->
+    change (P.WorkstationRevoked device) (Accounts.revokeWorkstation db owner device)
   P.ConnectRepository | Just (repository,connect) <- setup -> do
     result <- connect
     case result of
@@ -121,31 +124,22 @@ dispatch cfg active migration (AccessSetup monitor secret job) setup sess comman
     _ <- checkForUpdates cfg Manual
     (_, current) <- deploymentIdentity cfg >>= reviewedKeyState cfg job
     pure (P.RepositoryChecked (case current.problem of Just PermissionRequired{} -> True; _ -> False))
-  P.ResumeRequest key ->
-    retry $ \conn -> execute conn "UPDATE provider_request SET pause=NULL WHERE id=? AND pause IS NOT NULL" (Only key)
-  P.RetryProvider -> retry retryProvider
-  P.RetryProjects -> retry retryProjects
+  P.ResumeRequest key -> change P.QueueUpdated (Requests.resumeRequest db owner (RequestId key))
+  P.RetryProvider -> retry (Admin.retryFleet db owner)
+  P.RetryProjects -> retry (Admin.retryProjects db owner)
   P.RetryMove eventId generation -> do
-    result <- withQueueSettings cfg $ \conn ->
-      execute conn
-        "UPDATE webhook_events SET cancelled_destination = NULL, move_review_generation = NULL, available_at = now() \
-        \WHERE id = ? AND generation = ? AND move_review_generation = generation"
-        (eventId, generation)
+    result <- databaseResult (Admin.retryMove db owner eventId generation)
     pure $ case result of
-      Right 1 -> P.QueueUpdated
-      Right _ -> P.Rejected "The saved push changed. Review the latest move on Deployments."
+      Right True -> P.QueueUpdated
+      Right False -> P.Rejected "The saved push changed. Review the latest move on Deployments."
       Left msg -> P.Rejected msg
-  P.DismissNotice eventId generation -> do
-    result <- withQueueSettings cfg $ \conn ->
-      execute conn "DELETE FROM provider_project_manual_notice WHERE event_id = ? AND generation = ?" (eventId, generation)
-    pure (either P.Rejected (const P.QueueUpdated) result)
+  P.DismissNotice eventId generation -> change P.QueueUpdated (Admin.dismissNotice db owner eventId generation)
   P.EnableWebhook -> either P.Rejected (const P.QueueUpdated) <$> setupProviderWebhook cfg sess cfg.appRepository
   _ -> pure (P.Rejected "This operation is unavailable. Check the provider setup and review the request again.")
   where
-    owner = sess.sessionUser.userId
-    changeWorkstation device success sql = do
-      result <- withQueueSettings cfg $ \conn -> void (execute conn sql (device,owner))
-      pure (either P.Rejected (const success) result)
+    owner = Login sess.sessionUser.userId
+    db = cfg.appDatabase
+    change success operation = either P.Rejected (const success) <$> databaseResult operation
     state | Just (repo,_) <- setup = P.Disconnected (provider repo)
           | not active = P.MigrationRequired
           | otherwise = P.Operational
@@ -192,15 +186,10 @@ dispatch cfg active migration (AccessSetup monitor secret job) setup sess comman
 
     -- A provider failure can clear or appear while a project retry is
     -- open. Never switch the reviewed scope when the form is submitted.
-    retryProvider conn = execute conn
-      "UPDATE provider_branch_deployment SET retry_at = now(), waiting_for_cleanup = false, access_scope = NULL WHERE (provider_url, provider_branch) = (?, ?) AND (waiting_for_cleanup OR retry_at > now())"
-      (cfg.appRepository.url, cfg.appRepository.branch)
-    retryProjects conn = execute_ conn
-      "UPDATE webhook_events SET available_at = now(), waiting_for_cleanup = false, waiting_for_access = false, access_scope = NULL WHERE failure IS NOT NULL AND (waiting_for_cleanup OR (available_at > now() AND NOT waiting_for_host_key))"
     retry update = do
-      result <- withQueueSettings cfg update
+      result <- databaseResult update
       case result of
-        Right changed | changed > 0 -> pure P.QueueUpdated
+        Right True -> pure P.QueueUpdated
         Right _ -> pure (P.Rejected "These deployments are no longer waiting for a retry. Check the current queue on Deployments.")
         Left msg -> pure (P.Rejected msg)
 
@@ -220,7 +209,7 @@ repositoryAccess cfg sess migration source decision = case decision of
              | branch = "?branch"
              | otherwise = ""
     result <- withCheckoutLock cfg $ runExceptT $ do
-      allowed <- liftIO (withDb cfg repositoryChangesAllowed)
+      allowed <- liftIO (repositoryChangesAllowed cfg)
       when (not allowed) (throwE queuePausedMessage)
       current <- inspect
       saved <- Access.submit cfg sess current mode version selected remove
@@ -253,5 +242,5 @@ repositoryAccess cfg sess migration source decision = case decision of
             | otherwise = Access.review cfg sess (appWorkDir cfg) migrating
     report errors = do
       result <- runExceptT inspect
-      (projects,impact) <- withDb cfg $ \db -> (,) <$> loadProjects db <*> approvalImpact db
+      (projects,impact) <- (,) <$> loadProjects cfg <*> approvalImpact cfg
       pure (P.Permissions (projectsFor projects) impact (permissions <$> result) errors)

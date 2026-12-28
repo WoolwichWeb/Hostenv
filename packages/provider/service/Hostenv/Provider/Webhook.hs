@@ -22,24 +22,27 @@ import Data.Aeson.Types (Parser, parseMaybe)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
 import Data.Int (Int64)
-import Data.Maybe (isJust)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
-import Database.PostgreSQL.Simple (Connection, Only(..), execute, execute_, query, query_, withTransaction)
 import System.IO (stderr)
 import Servant
 
 import Hostenv.Provider.Command (commandErrorText, runProviderGit)
-import Hostenv.Provider.Util (serviceFailure, trySynchronous)
+import Hostenv.Provider.Util (randomToken,serviceFailure, trySynchronous)
 import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..))
-import Hostenv.Provider.DB (WebhookIntake(..), receiveDelivery, finishProjectDelivery, isOwnProviderPush, lockWebhookIntake, queueIsOpen, repositoryChangesAllowed, providerProjectId, providerPushProjectId, withDb)
+import Hostenv.Provider.Storage (requireDB,queueIsOpen,repositoryChangesAllowed)
+import qualified Hostenv.Provider.DB.Publication as Publication
+import Hostenv.Provider.DB (Problem(Denied,Stale))
+import qualified Hostenv.Provider.DB.Intake as Intake
+import qualified Hostenv.Provider.DB.Deliveries as Delivery
+import qualified Hostenv.Provider.DB.Worker as Worker
 import Hostenv.Provider.Handoff (recoverExpiredHandoff)
 import qualified Hostenv.Provider.Decision as D
 import Hostenv.Provider.RepositoryCheck (CheckedBranch(..), retryChecks)
 import Hostenv.Provider.Publication (FleetOutcome(..), webhookErrorText, checkProviderBranch, releaseProposal, runFleetDeployment, runHandoffCutover, runHandoffRetirement, runPublication)
 import Hostenv.Provider.Repo (tryWithCheckoutLock)
-import Hostenv.Provider.Queue (eligibleProjects, processQueue)
+import Hostenv.Provider.Queue (processQueue)
 import Hostenv.Provider.Http (ErrorResponse(..), errorWithBody)
 import Hostenv.Provider.WebhookHost (updateOneWebhook)
 import Hostenv.Provider.Service
@@ -64,60 +67,37 @@ webhookPausedForMove = "This server cannot accept webhooks while Hostenv moves t
 
 webhookHandler :: AppConfig -> Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> BL.ByteString -> Handler NoContent
 webhookHandler cfg address mHubSig mGitlabToken key gitlab github rawBody =
-  Handler $ ExceptT $ withDb cfg $ \conn -> withTransaction conn $ do
-    let delivery = key <|> gitlab <|> github
-    intake <- lockWebhookIntake conn
-    runHandler $ case intake of
-      Nothing -> throwError (err503
-        { errBody = webhookPausedForMove
-        , errHeaders = [("Retry-After", "5")]
-        })
-      Just mode
-        | address == "provider" -> acceptProviderPush cfg conn mode delivery mGitlabToken rawBody
-        | otherwise -> acceptProjectPush cfg conn mode delivery address mHubSig mGitlabToken rawBody
-
-acceptProviderPush :: AppConfig -> Connection -> WebhookIntake -> Maybe Text -> Maybe Text -> BL.ByteString -> Handler NoContent
-acceptProviderPush cfg conn intake delivery mGitlabToken rawBody = do
-  let repo = cfg.appRepository
-  registration <- liftIO $ do
-    project <- providerProjectId conn repo
-    case project of
-      Nothing -> pure Nothing
-      Just (repoId, key) -> do
-        secrets <- query conn "SELECT secret,hook_id::text FROM webhooks WHERE (provider_host, provider_repo_id) = (?, ?) FOR SHARE" (repo.identityHost, key)
-        pure $ case secrets of
-          [(secret,hook)] -> Just (repoId,secret,hook)
-          _ -> Nothing
-  (repoId,secret,hook) <- maybe (throwError err404) pure registration
-  verifyWebhook (TE.encodeUtf8 secret) Nothing mGitlabToken rawBody
-  case A.decode rawBody >>= parseMaybe (A.withObject "GitLab push" parseProviderPush) of
-    Just ("push", projectId, ref)
-      | projectId == repoId -> do
-          let push = sourcePush rawBody
-          liftIO $ do
-            own <- isOwnProviderPush conn repo repo.identityHost repoId push
-            receiveDelivery conn repo intake hook delivery Nothing Nothing (maybe (ref,"","") id push) own
-          pure NoContent
-    _ -> throwError (errorWithBody err400 (ErrorResponse "Send a GitLab push event from the configured provider project." Nothing Nothing Nothing Nothing))
+  do
+    registered <- liftIO (Intake.lookupEndpoint cfg.appDatabase address)
+    endpoint <- case registered of
+      Left Denied -> paused
+      Right Nothing -> throwError err404
+      other -> liftIO (requireDB (pure other)) >>= maybe (throwError err404) pure
+    let provider = address == "provider"
+    verifyWebhook (TE.encodeUtf8 endpoint.secret) (if provider then Nothing else mHubSig) mGitlabToken rawBody
+    ref <- if provider then case A.decode rawBody >>= parseMaybe (A.withObject "GitLab push" parseProviderPush) of
+      Just ("push", projectId, branch) | projectId == endpoint.project -> pure branch
+      _ -> throwError (errorWithBody err400 (ErrorResponse "Send a GitLab push event from the configured provider project." Nothing Nothing Nothing Nothing))
+      else pure "*"
+    external <- case key <|> gitlab <|> github of
+      Just value | not (T.null (T.strip value)) -> pure value
+      _ -> liftIO (randomToken 24)
+    let revision sha
+          | elem (T.length sha) [40,64] && T.all (\c -> elem c ("0123456789abcdef" :: String)) sha = Just sha
+          | otherwise = Nothing
+        push = case sourcePush rawBody of
+          Just (name,old,new) | not (T.null (T.strip name)) -> Delivery.Push external name (revision old) (revision new)
+          _ -> Delivery.Push external ref Nothing Nothing
+    result <- liftIO (Intake.accept cfg.appDatabase endpoint push)
+    case result of
+      Left Denied -> paused
+      Left Stale -> throwError err404
+      other -> liftIO (requireDB (pure other)) >> pure NoContent
   where
-    parseProviderPush :: A.Object -> Parser (Text, Int64, Text)
+    paused :: Handler a
+    paused = throwError err503 { errBody = webhookPausedForMove, errHeaders = [("Retry-After","5")] }
+    parseProviderPush :: A.Object -> Parser (Text,Int64,Text)
     parseProviderPush obj = (,,) <$> obj A..: "object_kind" <*> obj A..: "project_id" <*> obj A..: "ref"
-acceptProjectPush :: AppConfig -> Connection -> WebhookIntake -> Maybe Text -> Text -> Maybe Text -> Maybe Text -> BL.ByteString -> Handler NoContent
-acceptProjectPush cfg conn intake delivery address mHubSig mGitlabToken rawBody = do
-  registrations <- liftIO $
-    query conn
-      "SELECT projects.id, webhooks.secret, projects.git_host, projects.repo_id, webhooks.hook_id::text FROM projects JOIN webhooks ON webhooks.project_id = projects.id WHERE projects.webhook_address = ? FOR SHARE OF projects, webhooks"
-      (Only address)
-  case registrations of
-    [(pid, secret, host, repoId, hook)] -> do
-      verifyWebhook (TE.encodeUtf8 secret) mHubSig mGitlabToken rawBody
-      let push = sourcePush rawBody
-          (ref, before, after) = maybe ("", "", "") id push
-      liftIO $ do
-        ownPush <- isOwnProviderPush conn cfg.appRepository host repoId push
-        receiveDelivery conn cfg.appRepository intake hook delivery Nothing (Just pid) (ref,before,after) ownPush
-      pure NoContent
-    _ -> throwError err404
 
 sourcePush :: BL.ByteString -> Maybe (Text, Text, Text)
 sourcePush body = A.decode body >>= parseMaybe (A.withObject "push" parsePush)
@@ -146,7 +126,7 @@ runWebhookWorker cfg = runWebhookWorkerWhile cfg (pure True)
 -- interrupts a deployment that this process is already recording.
 runWebhookWorkerWhile :: AppConfig -> IO Bool -> IO ()
 runWebhookWorkerWhile cfg keepRunning = do
-  withDb cfg $ \conn -> void (execute_ conn "UPDATE provider_worker SET recheck_at=NULL WHERE publisher='local'")
+  requireDB (Worker.restart cfg.appDatabase)
   loop
   where
     loop = do
@@ -159,20 +139,12 @@ runWebhookIteration cfg = do
     open <- queueIsOpen cfg
     -- A receiving destination may need to retry an approval before
     -- retirement can finish. Keep deliveries paused until the queue opens.
-    canReview <- if open then pure True else withDb cfg repositoryChangesAllowed
+    canReview <- if open then pure True else repositoryChangesAllowed cfg
     when canReview (retryChecks cfg)
     if open
       then do
         updateOneWebhook cfg
-        -- A later fleet deployment can cover a pending project publication.
-        -- Keep accepting pushes, but resume neither path without operator review.
-        blocked <- withDb cfg $ \conn -> query_ conn
-          "SELECT EXISTS (SELECT FROM provider_branch_deployment WHERE waiting_for_cleanup) OR EXISTS (SELECT FROM webhook_events WHERE waiting_for_cleanup) OR EXISTS (SELECT FROM provider_request WHERE pause IS NOT NULL)"
-        if blocked == [Only False]
-          then processQueue cfg $ \checked -> do
-            fleet <- runFleetIteration cfg checked
-            maybe (runProjectIteration cfg) pure fleet
-          else pure False
+        processQueue cfg (runDelivery cfg)
       else do
         recoverExpiredHandoff cfg
         runHandoffCutover cfg
@@ -187,229 +159,101 @@ runWebhookIteration cfg = do
 
 -- Check under the checkout lock so the deployment and project publication
 -- see the same branch history. A delivery can arrive during either operation.
-runFleetIteration :: AppConfig -> Maybe (Int64, CheckedBranch) -> IO (Maybe Bool)
-runFleetIteration cfg checked = do
-  let repo = cfg.appRepository
-  rows <- withDb cfg $ \conn ->
-    query conn "SELECT seen_commit, delivery_generation, COALESCE(retry_at <= now(), false) FROM provider_branch_deployment WHERE (provider_url, provider_branch) = (?, ?) AND (retry_at IS NOT NULL OR pending_ssh IS NOT NULL)"
-      (repo.url, repo.branch)
-  case rows of
-    [(seen, generation, True)] -> do
-      -- A delivery can arrive while the worker is checking the branch.
-      -- Fetch its publisher on the next iteration before using it.
-      case checked of
-        Just (delivery,branch) | delivery == generation -> check repo seen generation branch
-        _ -> pure ()
-      pure (Just True)
-    [(_, _, False)] -> pure (Just False)
-    _ -> pure Nothing
-  where
-    check repo seen generation branch@(CheckedBranch tip _) = do
+runDelivery :: AppConfig -> Delivery.DeliveryClaim -> CheckedBranch -> IO Bool
+runDelivery cfg delivery branch@(CheckedBranch commit confirmAdvance) = do
+  scope <- requireDB (Delivery.details db delivery repo.projectPath)
+  case scope of
+    Delivery.Fleet seen -> do
       outcome <- trySynchronous $ runExceptT $ do
         baseline <- if T.null seen
           then do
             headCommit <- ExceptT (fmap (either (Left . WebhookCommandError) (Right . T.strip . (.outStdout))) $
               runProviderGit cfg cfg.appDataDir ["rev-parse", "HEAD"])
-            liftIO $ withDb cfg $ \conn -> void $ execute conn
-              "UPDATE provider_branch_deployment SET seen_commit = ? WHERE (provider_url, provider_branch) = (?, ?)"
-              (headCommit, repo.url, repo.branch)
+            liftIO $ requireDB (Publication.preserveBaseline db claim headCommit)
             pure headCommit
           else pure seen
-        checkProviderBranch cfg repo baseline generation branch
+        checkProviderBranch cfg repo baseline delivery branch
       case outcome of
-        Right (Right (Just targets)) -> deploy repo branch generation targets
-        Right (Right Nothing) ->
-          withDb cfg $ \conn -> withTransaction conn $ do
-            void (query conn "SELECT deployment.checked(NULL,?,NULL,'The branch is unchanged or only contains Hostenv publications')" (Only generation) :: IO [Only Bool])
-            void $ execute conn
-             "UPDATE provider_branch_deployment SET seen_commit = ?, attempted_commit = NULL, ssh_hold_id=NULL, retry_at = CASE WHEN delivery_generation = ? THEN NULL ELSE retry_at END, status = CASE WHEN status IN ('Could not check the provider branch', 'Fleet deployment is waiting for SSH host key approval', 'Fleet deployment is waiting for SSH access') THEN '' ELSE status END, details = CASE WHEN status = 'Could not check the provider branch' THEN '' ELSE details END WHERE (provider_url, provider_branch) = (?, ?)"
-             (tip, generation, repo.url, repo.branch)
-        failure -> retry repo generation "Could not check the provider branch" (failureDetails failure)
-
-    deploy repo (CheckedBranch commit confirmAdvance) generation targets = do
-      withDb cfg $ \conn -> void $ execute conn
-        "UPDATE provider_branch_deployment SET attempted_commit = ?, access_scope = NULL, status = 'Preparing or deploying the fleet', details = ? WHERE (provider_url, provider_branch) = (?, ?)"
-        (commit, "Deploying changes from the provider branch " <> repo.branch <> ".", repo.url, repo.branch)
-      outcome <- trySynchronous (runExceptT (runFleetDeployment cfg repo generation commit targets))
+        Right (Right (Just targets)) -> deploy targets
+        Right (Right Nothing) -> finish Delivery.Unchanged Nothing
+        failure -> defer Delivery.Temporary "Could not check the provider branch" (failureDetails failure)
+      pure True
+    Delivery.ProjectPush eventId generation name input pending own -> do
+      let description = "Project " <> name
+          record = requireDB . Delivery.reportProject db delivery
+          report deployResult = logNodeDeployment name deployResult >> record (Delivery.Append (deploymentDetails deployResult))
+          status body = record (Delivery.Status (description <> body))
+          done = finish Delivery.Deployed (Just eventId)
+      outcome <- trySynchronous $
+        if not pending && own then pure (Right (Just D.PublishOnly))
+        else runPublication cfg delivery repo eventId generation input (record . Delivery.Details) report
+      case outcome of
+        Right (Right Nothing) -> do
+          logOperator ("A newer push for " <> name <> " will replace the unpublished project update.")
+          finish Delivery.Replaced (Just eventId)
+        Right (Right (Just targets)) -> do
+          status $ case targets of
+            D.PublishOnly | not pending && own -> " push already handled by Hostenv."
+                          | otherwise -> " was added to the provider repository."
+            _ -> " deployment succeeded."
+          done
+          logOperator ("Finished handling the GitLab push for " <> name <> ".")
+        Right (Left (WebhookExternalRunnerRequired msg)) -> do
+          let notice = description <> ". " <> msg
+          finish (Delivery.Manual notice) (Just eventId)
+          logOperator notice
+        Right (Left (WebhookPinError reason)) ->
+          defer (Delivery.SourceIssue Nothing) (description <> " needs a correction to the provider pins.") reason
+        Right (Left (WebhookNeedsAccess scopeKey reason)) ->
+          defer (Delivery.SourceIssue (Just scopeKey)) (description <> " is waiting for repository access.") reason
+        Right (Left (WebhookProjectUnavailable msg)) -> do
+          status (". " <> msg)
+          logOperator (name <> ". " <> msg)
+          done
+        Right (Left (WebhookPaused reason body)) -> defer Delivery.Cleanup (reason <> " for " <> name) body
+        Right (Left (WebhookWaitingForHostKeys keys)) -> do
+          status " is waiting for SSH access."
+          waitForKeys keys (description <> " is waiting for SSH access.")
+        Right (Left (WebhookMoveConfirmation node)) ->
+          defer Delivery.MoveReview (description <> " would repeat the cancelled move to " <> node <> ".") ""
+        Right (Left (WebhookHandoffStarted msg)) -> logOperator msg
+        _ -> defer Delivery.Temporary (description <> " will be retried. " <> failureDetails outcome) ""
+      pure True
+  where
+    repo = cfg.appRepository
+    db = cfg.appDatabase
+    claim = Delivery.deliveryClaim delivery
+    finish result key = do
+      proposal <- maybe (pure Nothing) (requireDB . Publication.proposalFor db) key
+      void (requireDB (Delivery.finish db delivery result))
+      forM_ proposal (releaseProposal cfg)
+    defer retry status body = do
+      logOperator (T.unwords [status,body])
+      proposals <- requireDB (Delivery.reschedule db delivery retry status body)
+      mapM_ (releaseProposal cfg) proposals
+    waitForKeys keys status = do
+      logOperator (status <> " Open Servers to review access.")
+      requireDB (Delivery.pauseForKeys db claim keys status)
+    deploy targets = do
+      requireDB (Delivery.startFleet db delivery ("Deploying changes from the provider branch " <> repo.branch <> "."))
+      outcome <- trySynchronous (runExceptT (runFleetDeployment cfg delivery repo commit targets))
       case outcome of
         Right (Left (WebhookHandoffStarted message)) -> logOperator message
         Right (Right (FleetDeployed covered)) -> do
-          proposals <- withDb cfg $ \conn -> withTransaction conn $ do
-            _ <- execute conn
-              "UPDATE provider_branch_deployment SET seen_commit = ?, deployed_commit = ?, attempted_commit = NULL, ssh_hold_id=NULL, status = 'Fleet deployment succeeded', details = '', retry_at = CASE WHEN delivery_generation = ? THEN NULL ELSE retry_at END WHERE (provider_url, provider_branch) = (?, ?)"
-              (commit, commit, generation, repo.url, repo.branch)
-            void (execute_ conn "UPDATE provider_worker SET local_since=NULL")
-            case covered of
-              Nothing -> pure []
-              Just (eventId, projectGeneration) -> do
-                _ <- execute conn
-                  "UPDATE provider_project_deployment SET status = 'Project update deployed with the fleet' WHERE event_id = ?" (Only eventId)
-                finishProjectDelivery conn eventId projectGeneration
+          case covered of
+            Nothing -> finish Delivery.Deployed Nothing
+            Just (key,n,revision) -> finish (Delivery.DeployedWithFleet key n revision) (Just key)
           confirmAdvance
-          forM_ proposals $ \(Only proposal) -> releaseProposal cfg proposal
-        Right (Left (WebhookPaused reason details)) -> do
-          logOperator (reason <> ". " <> details)
-          withDb cfg $ \conn -> void $ execute conn
-            "UPDATE provider_branch_deployment SET waiting_for_cleanup = true, retry_at = NULL, ssh_hold_id=NULL, status = ?, details = ? WHERE (provider_url, provider_branch) = (?, ?)"
-            (reason, details, repo.url, repo.branch)
-        Right (Right (FleetWaitingForHostKeys keys)) -> do
-          let status = "Fleet deployment is waiting for SSH access" :: Text
-          logOperator (status <> ". Open Servers to see which servers are waiting.")
-          withDb cfg $ \conn -> void $ execute conn
-            "UPDATE provider_branch_deployment SET ssh_hold_id=deployment.wait_for_keys(NULL,delivery_generation,ssh_hold_id,?::jsonb), status = ?, details = '', retry_at = CASE WHEN delivery_generation = ? THEN NULL ELSE retry_at END WHERE (provider_url, provider_branch) = (?, ?)"
-            (keys, status, generation, repo.url, repo.branch)
-        Right (Left (WebhookExternalRunnerRequired details)) -> do
-          logOperator details
-          withDb cfg $ \conn -> void $ execute conn
-            "UPDATE provider_branch_deployment SET ssh_hold_id=NULL, status = ?, details = ?, retry_at = CASE WHEN delivery_generation = ? THEN NULL ELSE retry_at END WHERE (provider_url, provider_branch) = (?, ?)"
-            (externalRunnerStatus, details, generation, repo.url, repo.branch)
-        Right (Left (WebhookPinError reason)) -> withDb cfg $ \conn -> void $ execute conn
-          "UPDATE provider_branch_deployment SET ssh_hold_id=NULL, status='Check the provider pins', details=?, retry_at=CASE WHEN delivery_generation=? THEN 'infinity' ELSE retry_at END WHERE (provider_url,provider_branch)=(?,?)"
-          (reason,generation,repo.url,repo.branch)
-        Right (Left (WebhookNeedsAccess scope reason)) -> withDb cfg $ \conn -> void $ execute conn
-          "UPDATE provider_branch_deployment SET ssh_hold_id=NULL, status='Review repository access', details=?, access_scope=?, retry_at=CASE WHEN delivery_generation=? THEN 'infinity' ELSE retry_at END WHERE (provider_url,provider_branch)=(?,?)"
-          (reason,scope,generation,repo.url,repo.branch)
+        Right (Left (WebhookPaused reason body)) -> defer Delivery.Cleanup reason body
+        Right (Right (FleetWaitingForHostKeys keys)) -> waitForKeys keys "Fleet deployment is waiting for SSH access"
+        Right (Left (WebhookExternalRunnerRequired body)) -> defer Delivery.External externalRunnerStatus body
+        Right (Left (WebhookPinError reason)) -> defer (Delivery.SourceIssue Nothing) "Check the provider pins" reason
+        Right (Left (WebhookNeedsAccess scopeKey reason)) -> defer (Delivery.SourceIssue (Just scopeKey)) "Review repository access" reason
         failure -> do
-          let details = case failure of
+          let body = case failure of
                 Right (Left (WebhookCommandError err)) -> commandErrorText err <> err.errStdout
                 _ -> failureDetails failure
-          retry repo generation "Fleet deployment failed" details
-
-    retry :: ProviderRepository -> Int64 -> Text -> Text -> IO ()
-    retry repo generation status details = do
-      logOperator (status <> ". Will retry the provider branch " <> repo.branch <> ". " <> details)
-      withDb cfg $ \conn -> void $ execute conn
-        "UPDATE provider_branch_deployment SET status = ?, details = ?, ssh_hold_id=NULL, retry_at = CASE WHEN delivery_generation = ? THEN clock_timestamp() + interval '30 seconds' ELSE retry_at END WHERE (provider_url, provider_branch) = (?, ?)"
-        (status, details, generation, repo.url, repo.branch)
-
-runProjectIteration :: AppConfig -> IO Bool
-runProjectIteration cfg = do
-    -- Skip the event only if every saved delivery matches a Hostenv push.
-    let repo = cfg.appRepository
-    rows <- withDb cfg $ \conn -> do
-      providerProject <- providerPushProjectId conn repo
-      query conn
-        ("SELECT event.id, COALESCE(publication.generation, event.generation), project.org, project.project, project.flake_input, publication.event_id IS NOT NULL, \
-        \COALESCE((SELECT bool_and(published.repository_host IS NOT NULL) FROM webhook_event_push AS delivery \
-        \LEFT JOIN provider_published_push AS published ON published.repository_host = ? AND published.repository_host = project.git_host \
-        \AND published.repository_id = ? AND project.repo_id = ? \
-        \AND published.ref = delivery.ref AND published.before_commit = delivery.before_commit AND published.after_commit = delivery.after_commit \
-        \WHERE delivery.event_id = event.id), false)" <>
-        eligibleProjects)
-        (repo.identityHost, snd <$> providerProject, fst <$> providerProject) :: IO [(Int64, Int64, Text, Text, Text, Bool, Bool)]
-    case rows of
-      [(eventId, generation, org, project, input, pending, onlyPublishedPushes)] -> do
-        let finishWith update = do
-              proposals <- withDb cfg $ \conn -> withTransaction conn $ do
-                update conn
-                finishProjectDelivery conn eventId generation
-              forM_ proposals $ \(Only commit) -> releaseProposal cfg commit
-            finish = finishWith (const (pure ()))
-            retry message = withDb cfg $ \conn -> void $ execute conn
-              "UPDATE webhook_events SET available_at = clock_timestamp() + interval '30 seconds', \
-              \failure = ?, failure_details = deployment.details, waiting_for_access=false, access_scope=NULL FROM provider_project_deployment AS deployment \
-              \WHERE webhook_events.id = ? AND deployment.event_id = webhook_events.id"
-              (message, eventId)
-        let projectName = org <> "/" <> project
-        let describeProject = "Project " <> projectName
-            reportScope scope = withDb cfg $ \conn -> void $ execute conn
-              "UPDATE provider_project_deployment SET details = ? WHERE event_id = ?" (scope, eventId)
-            report deploy = do
-              logNodeDeployment projectName deploy
-              withDb cfg $ \conn -> void $ execute conn
-                "UPDATE provider_project_deployment SET details = details || ? WHERE event_id = ?"
-                ("\n" <> deploymentDetails deploy, eventId)
-            status message = withDb cfg $ \conn -> void $ execute conn
-              "UPDATE provider_project_deployment SET status = ? WHERE event_id = ?" (describeProject <> message, eventId)
-            -- A published revision still owns this delivery when another push
-            -- has advanced the event. Leave the newer generation queued.
-            pauseSource message reason target = do
-              let summary = describeProject <> message
-              changed <- withDb cfg $ \conn -> withTransaction conn $ do
-                count <- execute conn
-                  "UPDATE webhook_events AS event SET available_at='infinity', waiting_for_access=?, access_scope=?, failure=?, failure_details=? \
-                  \WHERE event.id=? AND COALESCE((SELECT generation FROM provider_publication \
-                  \WHERE event_id=event.id AND (deploy_commit IS NOT NULL OR generation=0)),event.generation)=?"
-                  (isJust target, target :: Maybe Text, summary, reason :: Text, eventId, generation)
-                when (count == 1) $ void $ execute conn
-                  "UPDATE provider_project_deployment SET status=?, details=? WHERE event_id=?"
-                  (summary,reason,eventId)
-                pure count
-              unless (changed == 1) $
-                logOperator (describeProject <> " changed during the source check. The worker will check the latest push.")
-            waitForHostKeys keys = do
-              withDb cfg $ \conn -> void $ execute conn
-                "UPDATE webhook_events SET failure = NULL, failure_details = NULL, waiting_for_host_key = true, ssh_hold_id=deployment.wait_for_keys(id,generation,ssh_hold_id,?::jsonb) WHERE id = ?"
-                (keys :: Maybe Text, eventId)
-              status " is waiting for SSH access."
-              logOperator (describeProject <> " is waiting for SSH access. Open Servers to review access.")
-        withDb cfg $ \conn -> void $ execute conn
-          "INSERT INTO provider_project_deployment (singleton, event_id, generation, status) VALUES (TRUE, ?, ?, ?) \
-          \ON CONFLICT (provider_id,singleton) DO UPDATE SET event_id = EXCLUDED.event_id, generation = EXCLUDED.generation, status = EXCLUDED.status, details = ''"
-          (eventId, generation, describeProject <> " is being prepared or deployed.")
-        outcome <- trySynchronous $ do
-          if not pending && onlyPublishedPushes
-            then pure (Right (Just D.PublishOnly))
-            else runPublication cfg cfg.appRepository eventId generation input reportScope report
-        case outcome of
-          Right (Right Nothing) -> do
-            logOperator ("A newer push for " <> projectName <> " will replace the project update that has yet to reach the provider branch.")
-            finish
-          Right (Right (Just targets)) -> do
-            status $ case targets of
-              D.PublishOnly | not pending && onlyPublishedPushes -> " push already handled by Hostenv."
-                 | otherwise -> " was added to the provider repository."
-              _ -> " deployment succeeded."
-            logOperator ("Finished handling the GitLab push for " <> projectName <> ".")
-            finish
-          Right (Left (WebhookExternalRunnerRequired msg)) -> do
-            let notice = describeProject <> ". " <> msg
-            finishWith $ \conn -> do
-              void $ execute conn
-                "INSERT INTO provider_project_manual_notice (event_id, generation, project_id, details) SELECT id, ?, project_id, ? FROM webhook_events WHERE id = ? ON CONFLICT (provider_id,event_id, generation) DO NOTHING"
-                (generation, notice, eventId)
-              void $ execute conn "DELETE FROM provider_project_deployment WHERE event_id = ?" (Only eventId)
-            logOperator notice
-          Right (Left (WebhookPinError reason)) ->
-            pauseSource " needs a correction to the provider pins." reason Nothing
-          Right (Left (WebhookNeedsAccess scope reason)) ->
-            pauseSource " is waiting for repository access." reason (Just scope)
-          Right (Left (WebhookProjectUnavailable msg)) -> do
-            status (". " <> msg)
-            logOperator (projectName <> ". " <> msg)
-            finish
-          Right (Left (WebhookPaused reason details)) -> do
-            let message = reason <> " for " <> projectName
-            logOperator (message <> ". " <> details)
-            withDb cfg $ \conn -> void $ execute conn
-              "UPDATE webhook_events SET waiting_for_cleanup = true, failure = ?, failure_details = deployment.details || E'\\n' || ? \
-              \FROM provider_project_deployment AS deployment WHERE webhook_events.id = ? AND deployment.event_id = webhook_events.id"
-              (message, details, eventId)
-          Right (Left (WebhookWaitingForHostKeys keys)) -> waitForHostKeys (Just keys)
-          Right (Left (WebhookMoveConfirmation node)) -> do
-            -- Release the unpublished proposal so other projects can proceed.
-            -- Confirmation will plan the saved deliveries again.
-            proposals <- withDb cfg $ \conn -> withTransaction conn $ do
-              void $ execute conn
-                "UPDATE webhook_events SET move_review_generation = ?, failure = NULL, failure_details = NULL WHERE id = ?"
-                (generation, eventId)
-              query conn "DELETE FROM provider_publication WHERE event_id = ? AND deploy_commit IS NULL RETURNING proposed_commit" (Only eventId)
-            forM_ proposals $ \(Only commit) -> releaseProposal cfg commit
-            status (" would repeat the cancelled move to " <> node <> ".")
-          Right (Left (WebhookHandoffStarted msg)) -> do
-            withDb cfg $ \conn -> void $ execute conn
-              "UPDATE webhook_events SET failure = NULL, failure_details = NULL WHERE id = ?" (Only eventId)
-            status " triggered a move of the provider service. See the move notice on the Projects page."
-            logOperator msg
-          _ -> do
-            let message = describeProject <> " will be retried. " <> failureDetails outcome
-            retry message
-            logOperator message
-        pure $ case outcome of
-          Right (Left WebhookPinError{}) -> False
-          Right (Left WebhookNeedsAccess{}) -> False
-          _ -> True
-      _ -> pure False
+          defer Delivery.Temporary "Fleet deployment failed" body
 
 failureDetails :: Either SomeException (Either WebhookError a) -> Text
 failureDetails = \case

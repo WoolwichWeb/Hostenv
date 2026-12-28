@@ -35,7 +35,8 @@ import System.IO.Error (ioeGetErrorString, tryIOError)
 import System.FilePath (isAbsolute, splitDirectories, takeDirectory, (</>))
 
 import qualified Hostenv.Provider.HandoffFiles as HandoffFiles
-import Hostenv.Provider.Service (GitlabSecrets, WebhookConfig(..), readGitlabSecrets)
+import qualified Hostenv.Provider.DB as DB
+import Hostenv.Provider.Service (GitlabSecrets(..), WebhookConfig(..), readGitlabSecrets)
 
 -- Configuration
 
@@ -47,7 +48,7 @@ data AppConfig = AppConfig
   , appUiBasePath :: Text
   , appUiBaseUrl :: Text
   , appWebhookHost :: Text
-  , appDbConnString :: Maybe BS.ByteString
+  , appDatabase :: DB.Database
   , appGitlabSecrets :: Maybe GitlabSecrets
   , appGitlabOAuthSecretsFile :: Maybe FilePath
   , appGitlabHosts :: [Text]
@@ -236,7 +237,7 @@ loadServiceConfig loadSecrets configPath = runExceptT $ do
       , appUiBasePath = normalizeBasePath providerCfg.uiBasePath
       , appUiBaseUrl = T.dropWhileEnd (== '/') providerCfg.uiBaseUrl
       , appWebhookHost = providerCfg.webhookHost
-      , appDbConnString = Just (BSC.pack providerCfg.dbUri)
+      , appDatabase = DB.database (BSC.pack providerCfg.dbUri) ((.gitlabClientSecret) <$> secrets)
       , appGitlabSecrets = secrets
       , appGitlabOAuthSecretsFile = providerCfg.gitlabOAuthSecretsFile
       , appGitlabHosts = providerCfg.gitlabHosts

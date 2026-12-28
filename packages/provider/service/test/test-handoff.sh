@@ -45,7 +45,7 @@ commit_origin 'Change the deployment address.'
 pending_commit=$(git_origin rev-parse main)
 queue_provider_deployment
 fleet_waiting() {
-  [[ $(managed_db -c 'SELECT pending_ssh IS NOT NULL AND retry_at IS NULL FROM provider_branch_deployment') == t ]]
+  [[ $(managed_db -c 'SELECT ssh_hold_id IS NOT NULL AND retry_at IS NULL FROM provider_branch_deployment') == t ]]
 }
 wait_for fleet_waiting
 fleet_attempts "$fleet_before" &&
@@ -79,7 +79,7 @@ jq '.nodes.node1.fixtureRevision = "discovery" |
 touch "$scratch/project-discovery"
 token_delivery 202 "$address" db-token
 project_discovery_waiting() {
-  [[ $(managed_db -c "SELECT waiting_for_host_key AND pending_ssh::text LIKE '%discovery.test%' FROM webhook_events") == t ]]
+  [[ $(managed_db -c "SELECT waiting_for_host_key AND EXISTS(SELECT FROM deployment.waiting_connections WHERE hold_id=ssh_hold_id AND destination LIKE '%discovery.test%') FROM webhook_events") == t ]]
 }
 wait_for project_discovery_waiting
 token_delivery 202 "$address" db-token
@@ -87,16 +87,18 @@ token_delivery 202 "$address" db-token
   FROM webhook_events e JOIN provider_publication p ON e.id = p.event_id") == t ]] ||
   fail "A newer delivery displaced the SSH approval for an already published deployment."
 # Keep the exact targets captured by the worker for the later database copy.
-pending_connections=$(managed_db -c 'SELECT pending_ssh FROM webhook_events')
-[[ $(managed_db -c "SELECT targets->>'tag' = 'Servers' FROM provider_publication") == t ]] ||
+pending_connections=$(managed_db -c 'SELECT jsonb_agg(jsonb_build_array(w.server_name,w.destination,
+  ARRAY(SELECT argument FROM deployment.connection_arguments a WHERE a.hold_id=w.hold_id AND a.connection_number=w.position ORDER BY a.position)) ORDER BY w.position)
+  FROM deployment.waiting_connections w JOIN webhook_events e ON e.ssh_hold_id=w.hold_id')
+[[ $(managed_db -c "SELECT scope = 'Servers' FROM provider_publication") == t ]] ||
   fail "The SSH discovery fixture did not run a node-scoped deployment."
 jq -e 'any(.[]; .[0]=="node3" and .[1]=="deploy@node3.hosting.test")' <<<"$pending_connections" &&
-  [[ $(managed_db -c "SELECT NOT (targets->'contents' ? 'node3') FROM provider_publication") == t ]] ||
+  [[ $(managed_db -c "SELECT NOT EXISTS(SELECT FROM deployment.publication_servers s WHERE s.event_id=provider_publication.event_id AND server_name='node3') FROM provider_publication") == t ]] ||
   fail "The worker must check SSH access to node3 without requesting its activation."
 [[ $(http --cookie "hostenv_session=$admin_session" "$keys_url") == 200 ]] &&
   grep -Fq '[discovery.test]:2222' "$scratch/response" ||
   fail "The discovery connection that blocked the project deployment is missing from SSH host key review."
-managed_db -c "INSERT INTO provider_cancelled_destination (node) VALUES ('node2')"
+managed_db -c "INSERT INTO provider_cancelled_destination (provider_id,node) VALUES (fixture.provider_id(),'node2')"
 touch "$scratch/abandoned-copy" "$scratch/deny-node3"
 read_review "$pending_fingerprint"
 [[ $(approve "$admin_session" "$admin_csrf" "$pending_fingerprint") == 200 ]] ||
@@ -146,7 +148,7 @@ mv "$scratch/managed-checkout/$HOSTENV_SIGNING_KEY_FILE" "$scratch/managed-check
 unset HOSTENV_SIGNING_KEY_FILE
 stop_service
 # Restart against the installed baseline with queued deployment history.
-[[ $(managed_db -c "SELECT version FROM local.schema_version") == 1 ]] || fail "Check the provider schema version before restarting."
+[[ $(managed_db -c "SELECT version FROM local.schema_version") == 2 ]] || fail "Check the provider schema version before restarting."
 jq --arg generation "$scratch/worker-generation" '
   .workerGenerationFile = $generation
 ' "$scratch/config.json" > "$scratch/separate-worker.json"
@@ -210,10 +212,10 @@ cp "$scratch/config.json" "$scratch/config-before-webhook-rename"
 jq '.webhookHost = "renamed.hosting.test"' "$scratch/config-before-webhook-rename" > "$scratch/config.json"
 touch "$scratch/test-webhook-renaming"
 managed_db -v url="https://hosting.test/webhook/$address" <<'SQL'
-UPDATE webhooks SET webhook_url = :'url', webhook_id = '805' FROM projects
-WHERE webhooks.project_id = projects.id AND projects.flake_input = 'acme__site';
-UPDATE gitlab_tokens SET user_id = (SELECT id FROM users WHERE gitlab_user_id = 43)
-FROM projects WHERE gitlab_tokens.project_id = projects.id AND projects.flake_input = 'acme__site';
+UPDATE repository.hook_registrations SET webhook_url = :'url', webhook_id = '805' FROM projects
+WHERE hook_registrations.project_id = projects.id AND projects.flake_input = 'acme__site';
+UPDATE repository.hook_owners SET user_id = (SELECT id FROM users WHERE gitlab_user_id = 43)
+FROM projects WHERE hook_owners.project_id = projects.id AND projects.flake_input = 'acme__site';
 SQL
 start_service
 "$service" --worker --config "$scratch/config.json" >> "$scratch/service.log" 2>&1 &
@@ -267,13 +269,13 @@ latest_rename_rejected() {
 wait_for latest_rename_rejected 503 true
 for code in 400 422 403; do
   echo "$code" > "$scratch/reject-next-rename"
-  managed_db -c "UPDATE webhooks SET update_retry_at = now() WHERE webhook_id = '805'"
+  managed_db -c "UPDATE repository.hook_registrations SET update_retry_at = now() WHERE webhook_id = '805'"
   wait_for latest_rename_rejected "$code" false
 done
 [[ $(managed_db -c "SELECT 'https://renamed.hosting.test/webhook/$address' = ANY (possible_webhook_urls) FROM webhooks WHERE webhook_id = '805'") == t ]] ||
   fail "Trying a third address discarded the unconfirmed address GitLab still uses."
 rm "$scratch/reject-next-rename"
-managed_db -c "UPDATE webhooks SET update_retry_at = now() WHERE webhook_id = '805'"
+managed_db -c "UPDATE repository.hook_registrations SET update_retry_at = now() WHERE webhook_id = '805'"
 project_hook_updated() {
   [[ $(managed_db -c "SELECT webhook_url || ':' || (update_error IS NULL AND cardinality(possible_webhook_urls) = 0)::text FROM webhooks WHERE webhook_id = '805'") == "https://latest.hosting.test/webhook/$address:true" ]]
 }
@@ -291,10 +293,10 @@ stop_service
 mv "$scratch/config-before-webhook-rename" "$scratch/config.json"
 rm "$scratch/test-webhook-renaming"
 managed_db <<'SQL'
-UPDATE webhooks SET webhook_url = replace(replace(webhook_url, 'renamed.hosting.test', 'hosting.test'), 'latest.hosting.test', 'hosting.test'),
+UPDATE repository.hook_registrations SET webhook_url = replace(replace(webhook_url, 'renamed.hosting.test', 'hosting.test'), 'latest.hosting.test', 'hosting.test'),
   update_target = NULL, update_token_id = NULL, update_retry_at = NULL, update_error = NULL, possible_webhook_urls = '{}';
-UPDATE gitlab_tokens SET user_id = (SELECT user_id FROM provider_git_account)
-FROM projects WHERE gitlab_tokens.project_id = projects.id AND projects.flake_input = 'acme__site';
+UPDATE repository.hook_owners SET user_id = (SELECT user_id FROM provider_git_account)
+FROM projects WHERE hook_owners.project_id = projects.id AND projects.flake_input = 'acme__site';
 SQL
 start_service
 "$service" --worker --config "$scratch/config.json" >> "$scratch/service.log" 2>&1 &
@@ -418,7 +420,7 @@ done
 jq '.nodeConnections.node2.hostname = "wrong.test"' "$scratch/move-plan" > "$scratch/candidate-plan.json"
 token_delivery 202 "$address" db-token
 unpublished_ssh_wait() {
-  [[ $(managed_db -c "SELECT waiting_for_host_key AND deploy_commit IS NULL AND pending_ssh::text LIKE '%wrong.test%'
+  [[ $(managed_db -c "SELECT waiting_for_host_key AND deploy_commit IS NULL AND EXISTS(SELECT FROM deployment.waiting_connections WHERE hold_id=e.ssh_hold_id AND destination LIKE '%wrong.test%')
     FROM webhook_events e JOIN provider_publication p ON e.id = p.event_id") == t ]]
 }
 wait_for unpublished_ssh_wait
@@ -444,7 +446,7 @@ token_delivery 202 "$address" db-token
 [[ $(git_origin rev-parse main) == "$move_base" ]] &&
   [[ $(managed_db -c "
     SELECT state = 'buffering' AND proposed_commit = reviewed_commit AND deploy_commit IS NULL
-      AND targets->>'tag' = 'WholeFleet'
+      AND scope = 'WholeFleet'
     FROM provider_queue_state JOIN provider_handoff_source USING (singleton)
     JOIN provider_publication ON event_id = trigger_event AND generation = trigger_generation") == t ]] ||
   fail "The project worker published the move or lost its saved deployment while preparing the destination."
@@ -526,13 +528,13 @@ SQL
 wait_for queue_lock_ready
 token_delivery 202 "$address" db-token &
 in_flight_pid=$!
-wait_for waiting_on_lock 'WITH queued AS (INSERT INTO webhook_events%'
+wait_for waiting_on_lock 'INSERT INTO deployment.webhook_events%'
 source_profile="$scratch/managed-checkout/.hostenv-provider"
 prepared_before=$(find "$source_profile" -name inputs -type l -printf '%p %l\n' | sort)
 selected_before=$(readlink "$source_profile/provider-plan")
 begin_move &
 pause_pid=$!
-wait_for waiting_on_lock 'SELECT state FROM provider_queue_state WHERE singleton FOR UPDATE'
+wait_for waiting_on_lock 'SELECT state FROM local.provider_queue_state FOR UPDATE'
 managed_db -c "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE application_name = 'handoff-test-queue-lock'" >/dev/null
 wait "$queue_lock_pid" || true
 wait "$in_flight_pid"
@@ -556,15 +558,15 @@ handoff_id=$(jq -er '.handoff' "$handoff_credentials")
 token_delivery 202 "$address" db-token
 [[ $(provider_delivery refs/heads/main) == 202 ]] ||
   fail "The source rejected a provider push while buffering was active."
-[[ $(managed_db -c 'SELECT count(*) FROM provider_delivery_buffer WHERE project_id IS NOT NULL') == 1 ]] &&
-  [[ $(managed_db -c 'SELECT count(*) FROM provider_delivery_buffer WHERE project_id IS NULL') == 1 ]] &&
+[[ $(managed_db -c 'SELECT count(*) FROM local.forwarding_queue q JOIN repository.hook_registrations h ON h.hook_id=q.webhook_id WHERE q.acknowledged_at IS NULL AND h.project_id IS NOT NULL') == 1 ]] &&
+  [[ $(managed_db -c 'SELECT count(*) FROM local.forwarding_queue q JOIN repository.hook_registrations h ON h.hook_id=q.webhook_id WHERE q.acknowledged_at IS NULL AND h.project_id IS NULL') == 1 ]] &&
   [[ $(managed_db -c 'SELECT sum(generation) FROM webhook_events') == 1 ]] &&
   provider_queue_empty ||
   fail "The source did not buffer both project and provider pushes separately from the worker queue."
 
 stop_service
 start_service
-[[ $(managed_db -c 'SELECT count(*) FROM provider_delivery_buffer') == 2 ]] ||
+[[ $(managed_db -c 'SELECT count(*) FROM local.forwarding_queue WHERE acknowledged_at IS NULL') == 2 ]] ||
   fail "The web service lost a saved delivery after a restart."
 [[ $(http --cookie "hostenv_session=$admin_session" --data 'action=setup-provider-webhook' \
   --data-urlencode "csrf=$admin_csrf" http://localhost/ui/deployment) == 409 ]] &&
@@ -596,14 +598,22 @@ jq --arg dir "$scratch" '
 mkdir "$scratch/destination-home" "$scratch/destination-state"
 install -m 0600 "$scratch/oauth" "$scratch/destination-state/gitlab-oauth"
 managed_db -v "pending=$pending_connections" <<'SQL'
-UPDATE webhook_events SET waiting_for_host_key = TRUE, ssh_hold_id=deployment.wait_for_keys(id,generation,ssh_hold_id,:'pending'::jsonb);
+INSERT INTO deployment.holds(provider_id,operation_id,reason)
+ SELECT provider_id,operation_id,'ssh' FROM deployment.next_deliveries WHERE queue_number IS NOT NULL
+ RETURNING id AS hold \gset
+INSERT INTO deployment.waiting_connections(provider_id,hold_id,position,server_name,destination)
+ SELECT fixture.provider_id(),:'hold',n,c->>0,c->>1 FROM jsonb_array_elements(:'pending'::jsonb) WITH ORDINALITY t(c,n);
+INSERT INTO deployment.connection_arguments(provider_id,hold_id,connection_number,position,argument)
+ SELECT fixture.provider_id(),:'hold',n,i,argument FROM jsonb_array_elements(:'pending'::jsonb) WITH ORDINALITY t(c,n)
+ CROSS JOIN LATERAL jsonb_array_elements_text(c->2) WITH ORDINALITY a(argument,i);
+UPDATE webhook_events SET waiting_for_host_key=true,ssh_hold_id=:'hold';
 SQL
 managed_db -c "UPDATE provider_branch_deployment SET retry_at = '2099-01-01 12:00:00+00', status = 'Fleet deployment failed'"
 queued_commit=$(git -C "$scratch/managed-checkout" -c user.name=Fixture -c user.email=fixture@example.test \
   commit-tree "$move_base^{tree}" -p "$move_base" -m 'A queued unpublished update.')
 managed_db -v "base=$move_base" -v "proposed=$queued_commit" -v "url=https://$gitlab_host/example/provider.git" <<'SQL'
-INSERT INTO provider_publication (singleton, event_id, generation, provider_url, provider_branch, base_commit, proposed_commit, targets)
-SELECT TRUE, id, generation, :'url', 'main', :'base', :'proposed', '{"tag":"WholeFleet"}'::jsonb FROM webhook_events;
+INSERT INTO provider_publication (provider_id,singleton,event_id,generation,provider_url,provider_branch,base_commit,proposed_commit,scope)
+SELECT provider_id,true,id,generation,:'url','main',:'base',:'proposed','WholeFleet' FROM webhook_events;
 SQL
 archive="$scratch/handoff.dump"
 mkdir "$scratch/snapshot-bin"
@@ -629,7 +639,7 @@ snapshot_pid=$!
 wait_for test -e "$scratch/snapshot-started"
 snapshot_protected=$(managed_db -c "SELECT NOT pg_try_advisory_xact_lock($((0x686f7374656e76)))")
 token_delivery 202 "$address" db-token
-[[ $(managed_db -c 'SELECT count(*) FROM provider_delivery_buffer') == 3 ]] ||
+[[ $(managed_db -c 'SELECT count(*) FROM local.forwarding_queue WHERE acknowledged_at IS NULL') == 3 ]] ||
   fail "The web service acknowledged a push during the database copy without saving it."
 touch "$scratch/resume-snapshot"
 wait "$snapshot_pid"
@@ -639,7 +649,7 @@ wait "$snapshot_pid"
 managed_db -c "UPDATE provider_queue_state SET state = 'closed'"
 token_delivery 503 "$address" db-token
 [[ $(provider_delivery refs/heads/main) == 503 ]] &&
-  [[ $(managed_db -c 'SELECT count(*) FROM provider_delivery_buffer') == 3 ]] ||
+  [[ $(managed_db -c 'SELECT count(*) FROM local.forwarding_queue WHERE acknowledged_at IS NULL') == 3 ]] ||
   fail "Webhook intake changed the buffer after closing."
 
 reserve_destination() {
@@ -672,16 +682,17 @@ grep -Fq 'This server cannot accept webhooks while Hostenv moves the provider se
   fail "The new server's webhook response did not explain why it was paused."
 reserve_destination "$scratch/destination.json"
 destination_database=hostenv_destination
-destination_db() { psql -h "$scratch" -d "$destination_database" -X -qAt -v ON_ERROR_STOP=1 "$@"; }
+destination_db() { fixture_psql -h "$scratch" -d "$destination_database" -X -qAt -v ON_ERROR_STOP=1 "$@"; }
 [[ $(destination_db -c 'SELECT state, handoff_id, reviewed_commit FROM provider_queue_state JOIN provider_handoff_destination USING (singleton)') == "closed|$handoff_id|$reviewed_revision" ]] ||
   fail "The destination startup replaced the saved handoff reservation."
 
 restore_snapshot() {
   "$service" --restore-handoff-snapshot "$handoff_id" "$reviewed_revision" --config "$scratch/destination.json" < "$archive"
 }
+install_fixtures destination_db
 destination_db -c 'ALTER TABLE repository.projects ADD COLUMN other_schema_column text'
 if restore_snapshot > "$scratch/restore.log" 2>&1 ||
-  ! grep -Fq 'same database structure' "$scratch/restore.log"; then
+  ! grep -Fq 'same schema' "$scratch/restore.log"; then
   cat "$scratch/restore.log" >&2
   fail "The restore did not reject a destination with a different schema."
 fi
@@ -707,7 +718,7 @@ restore_snapshot
   [[ $(destination_db -c 'SELECT count(*) FROM webhook_events') == 1 ]] &&
   [[ $(destination_db -c "SELECT count(*) FROM projects JOIN webhooks ON projects.id = webhooks.project_id WHERE secret = 'db-token'") == 1 ]] ||
   fail "The destination lost the saved project registration, webhook, SSH approval or retry state."
-[[ $(destination_db -c 'SELECT count(*) FROM provider_delivery_buffer') == 0 ]] &&
+[[ $(destination_db -c 'SELECT count(*) FROM local.forwarding_queue WHERE acknowledged_at IS NULL') == 0 ]] &&
   [[ $(destination_db -c 'SELECT count(*) FROM provider_handoff_source') == 0 ]] &&
   [[ $(destination_db -c 'SELECT checkout_path FROM webhook_queue_checkout') == "$scratch/destination-checkout" ]] &&
   [[ $(destination_db -c "SELECT restored AND state = 'closed' FROM provider_handoff_destination JOIN provider_queue_state USING (singleton)") == t ]] &&
@@ -784,7 +795,7 @@ wait_for released_move_roots
 [[ $(managed_db -c 'SELECT node FROM provider_cancelled_destination') == node2 ]] ||
   fail "The old server did not protect the cancelled copy before reopening deployments."
 [[ $(managed_db -c 'SELECT generation = 3 AND waiting_for_host_key FROM webhook_events') == t ]] &&
-  [[ $(managed_db -c 'SELECT count(*) FROM provider_delivery_buffer') == 0 ]] &&
+  [[ $(managed_db -c 'SELECT count(*) FROM local.forwarding_queue WHERE acknowledged_at IS NULL') == 0 ]] &&
   [[ $(http --cookie "hostenv_session=$admin_session" http://localhost/ui/deployments) == 200 ]] &&
   grep -Fq 'The old server has resumed deployments and kept the GitLab notifications it saved' "$scratch/response" &&
   grep -Fq 'provider-service-reference.md#recover-a-provider-service-handoff' "$scratch/response" ||
@@ -822,7 +833,19 @@ jq --arg db "host=$scratch dbname=$destination_database" --arg checkout "$scratc
 mv "$scratch/destination-retry.json" "$scratch/destination.json"
 cp "$scratch/reviewed-move/generated/plan.json" "$scratch/candidate-plan.json"
 echo '{"updated":true}' > "$scratch/lock-content"
-managed_db -c 'UPDATE webhook_events SET waiting_for_host_key = FALSE, ssh_hold_id = NULL, available_at = now()'
+managed_db <<'SQL'
+WITH released AS (
+  INSERT INTO deployment.events(provider_id,operation_id,sequence_number,event_type)
+  SELECT h.provider_id,h.operation_id,max(e.sequence_number)+1,'released' FROM deployment.holds h
+  JOIN webhook_events w ON w.ssh_hold_id=h.id JOIN deployment.events e ON e.operation_id=h.operation_id
+  GROUP BY h.provider_id,h.operation_id RETURNING provider_id,operation_id,sequence_number
+)
+UPDATE deployment.holds h SET released_at=now(),resolution_sequence=r.sequence_number FROM released r
+ WHERE h.operation_id=r.operation_id AND h.reason='ssh' AND h.released_at IS NULL;
+UPDATE webhook_events SET waiting_for_host_key=false,ssh_hold_id=NULL,available_at=now();
+SQL
+export HOSTENV_HANDOFF_FIXTURES
+HOSTENV_HANDOFF_FIXTURES=$(realpath "$tests")
 touch "$scratch/test-worker-handoff" "$scratch/project-fleet" "$scratch/provision-handoff"
 export HOSTENV_SIGNING_KEY_FILE=secrets/signing/provider.key
 mv "$scratch/managed-checkout/secrets/signing/secret.key" "$scratch/managed-checkout/$HOSTENV_SIGNING_KEY_FILE"
@@ -846,8 +869,8 @@ wait_for worker_handoff_started
 worker_handoff_staged() {
   [[ -d "$scratch/imported-checkout" ]] &&
     [[ $(managed_db -c "
-      SELECT phase = 'preparing' AND operator_detail = '' AND status LIKE '%triggered a move%'
-      FROM provider_handoff_source JOIN provider_project_deployment ON event_id = trigger_event") == t ]] &&
+      SELECT phase = 'preparing' AND operator_detail = '' AND staged AND preparation_error = ''
+      FROM provider_handoff_source JOIN provider_publication ON event_id = trigger_event AND generation = trigger_generation") == t ]] &&
     [[ $(destination_db -c 'SELECT restored FROM provider_handoff_destination') == t ]]
 }
 wait_for worker_handoff_staged
@@ -867,7 +890,7 @@ cmp "$scratch/oauth" "$scratch/destination-state/gitlab-oauth" &&
 grep -Fxq pinned "$scratch/imported-checkout/module/value" || fail "The restored provider omitted the pinned module."
 [[ $(git -C "$scratch/imported-checkout" rev-parse HEAD) == "$reviewed_revision" ]] &&
   [[ $(git -C "$scratch/imported-checkout" for-each-ref --format='%(upstream:remotename) %(upstream:remoteref)' refs/heads/main) == 'origin refs/heads/main' ]] &&
-  [[ $(destination_db -c "SELECT proposed_commit, deploy_commit IS NULL, targets->>'tag' = 'WholeFleet' FROM provider_publication") == "$reviewed_revision|t|t" ]] &&
+  [[ $(destination_db -c "SELECT proposed_commit, deploy_commit IS NULL, scope = 'WholeFleet' FROM provider_publication") == "$reviewed_revision|t|t" ]] &&
   [[ $(git_origin rev-parse main) == "$move_base" ]] ||
   fail "The automatic handoff did not preserve the reviewed checkout, its upstream branch or the deployment that triggered it."
 stop_peer
@@ -942,6 +965,9 @@ refuse_incomplete_move() {
     fail "The incomplete transfer did not identify $1 and leave the source responsible. $(cat "$scratch/handoff-error.log")"
 }
 imported="$scratch/imported-checkout"
+destination_db -c "UPDATE provider_handoff_destination SET ownership_hash=repeat('0',64)"
+refuse_incomplete_move 'ownership hash'
+destination_db -c "UPDATE provider_handoff_destination SET ownership_hash='$(jq -er .ownershipHash "$handoff_credentials")'"
 mv "$imported/state.json" "$scratch/latest-state"
 refuse_incomplete_move state.json
 mv "$scratch/latest-state" "$imported/state.json"
@@ -970,6 +996,10 @@ BEGIN;
 ALTER TABLE deployment.progress DISABLE TRIGGER USER;
 UPDATE deployment.progress SET tag=:'label' WHERE event_id=:'event';
 ALTER TABLE deployment.progress ENABLE TRIGGER USER;
+-- The independent review must catch a change even if the row inventory
+-- was rebuilt from the damaged history.
+UPDATE handoff.copy_rows c SET row_digest=i.row_digest FROM handoff.inventory() i
+WHERE c.relation_name='deployment.progress' AND c.relation_name=i.relation_name AND c.key_digest=i.key_digest;
 COMMIT;
 SQL
 }
@@ -1072,7 +1102,7 @@ rm "$scratch/provider-required-token"
 (
   # A second administrator may need to renew the account that reads a
   # project. Only the destination that owns the queue may change access.
-  destination_db -c "UPDATE users SET role='admin' WHERE gitlab_user_id=43"
+  destination_db -c "UPDATE identity.provider_memberships SET role='admin' WHERE user_id=(SELECT person FROM fixture.users WHERE gitlab_user_id=43)"
   [[ $(renew_destination_token user) == 302 ]] ||
     fail "The destination refused to reconnect the project administrator."
   touch "$scratch/private-settings"
@@ -1093,12 +1123,12 @@ touch "$scratch/lose-delivery-receipt"
 if callback_handoff --drain-handoff > "$scratch/handoff-error.log" 2>&1; then
   fail "The source reported successful forwarding after losing the receipt."
 fi
-[[ $(managed_db -c 'SELECT count(*) FROM provider_delivery_buffer') == 1 ]] &&
+[[ $(managed_db -c 'SELECT count(*) FROM local.forwarding_queue WHERE acknowledged_at IS NULL') == 1 ]] &&
   [[ $(destination_db -c 'SELECT count(*) FROM provider_forwarded_delivery') == 1 ]] &&
   [[ $(destination_db -c 'SELECT generation FROM webhook_events') == "$((generation_before_forward + 1))" ]] ||
   fail "The lost receipt did not leave one accepted delivery at the destination and its copy at the source."
 callback_handoff --drain-handoff
-[[ $(managed_db -c 'SELECT count(*) FROM provider_delivery_buffer') == 0 ]] &&
+[[ $(managed_db -c 'SELECT count(*) FROM local.forwarding_queue WHERE acknowledged_at IS NULL') == 0 ]] &&
   [[ $(destination_db -c 'SELECT generation FROM webhook_events') == "$((generation_before_forward + 1))" ]] ||
   fail "Forwarding the same delivery again duplicated it or left it in the source buffer."
 
@@ -1220,7 +1250,7 @@ wait_for test -s "$scratch/handoff-deployment-commits"
 wait "$destination_worker_pid"
 destination_worker_pid=
 token_delivery 503 "$address" db-token
-[[ $(managed_db -c 'SELECT count(*) FROM provider_delivery_buffer') == 0 ]] &&
+[[ $(managed_db -c 'SELECT count(*) FROM local.forwarding_queue WHERE acknowledged_at IS NULL') == 0 ]] &&
   [[ $(destination_db -c 'SELECT count(*) FROM provider_forwarded_delivery') == 2 ]] &&
   [[ $(destination_db -c "SELECT retired AND state = 'open' FROM provider_queue_state JOIN provider_handoff_destination USING (singleton)") == t ]] &&
   [[ $(cat "$scratch/handoff-deployment-commits") == "$(git_origin rev-parse main)" ]] &&
@@ -1237,13 +1267,16 @@ active=$(readlink -e "$selected")
 destination_db -c "UPDATE webhook_events SET available_at=now()+interval '1 day'"
 for requested in "" "$previous"; do
   expected=${requested:-$active}
+  git -C "$imported" update-ref "refs/hostenv/proposals/$move_base" "$move_base"
   destination_db -v "base=$move_base" -v "requested=$requested" -v "url=https://$gitlab_host/example/provider.git" <<'SQL'
 WITH delivery AS (
-  INSERT INTO webhook_events (project_id)
-  SELECT id FROM projects WHERE flake_input='fixture__new' RETURNING id,generation
+  INSERT INTO webhook_events (provider_id,project_id)
+  SELECT provider_id,id FROM projects WHERE flake_input='fixture__new' RETURNING provider_id,id,generation
+), pending AS (
+  SELECT *,fixture.schedule(id,generation) FROM delivery
 )
-INSERT INTO provider_publication (singleton,event_id,generation,provider_url,provider_branch,base_commit,proposed_commit,deploy_commit,targets,requested_generation)
-SELECT true,id,generation,:'url','main',:'base',:'base',:'base','{"tag":"OneProfile","contents":["registration","node1"]}',nullif(:'requested','') FROM delivery;
+INSERT INTO provider_publication (provider_id,singleton,event_id,generation,provider_url,provider_branch,base_commit,proposed_commit,deploy_commit,scope,profile_name,expected_server,requested_generation)
+SELECT provider_id,true,id,generation,:'url','main',:'base',:'base',:'base','OneProfile','registration','node1',nullif(:'requested','') FROM pending;
 SQL
   [[ $(destination_db -c 'SELECT count(*) FROM provider_publication') == 1 ]] || fail "Missing the original project request."
   : >"$scratch/activated"
@@ -1259,6 +1292,7 @@ SQL
   wait "$destination_worker_pid"
   destination_worker_pid=
   [[ $(destination_db -c 'SELECT count(*) FROM provider_publication') == 0 ]] &&
+    ! git -C "$imported" show-ref --verify --quiet "refs/hostenv/proposals/$move_base" &&
     [[ $(cat "$scratch/activated") == '"node1"."registration"' ]] &&
     [[ $(readlink -e "$selected") == "$active" ]] &&
     grep -Fq "path:$expected?dir=generated#\"node1\".\"registration\"" "$scratch/nix.log" ||

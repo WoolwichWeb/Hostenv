@@ -28,7 +28,7 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.Text.IO as TIO
 import Data.Time (UTCTime, getCurrentTime)
-import Database.PostgreSQL.Simple (Only(..), execute, query, query_, withTransaction)
+import qualified Hostenv.Provider.DB.Checks as Checks
 import GHC.Generics (Generic)
 import GHC.Clock (getMonotonicTimeNSec)
 import Network.HTTP.Client (newManager)
@@ -47,7 +47,7 @@ import Text.Read (readMaybe)
 
 import Hostenv.Provider.Command (commandErrorText, exactRemoteRef, initialiseSubmodules, runProviderGit, runCommandSpec)
 import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..))
-import Hostenv.Provider.DB (withDb)
+import Hostenv.Provider.Storage (requireDB)
 import Hostenv.Provider.Gitlab (accessGitlabConnection)
 import Hostenv.Provider.HostKeys (Connection(..), DeploymentIdentity(..), deploymentIdentity, planConnections)
 import Hostenv.Provider.ProjectUpdates (nix, withCandidate)
@@ -90,45 +90,36 @@ readInputs cfg identity = runExceptT $ do
 -- Order previews and branch checks by when they start, including across processes.
 -- Retire the old result in the same write, even if we cannot save the outcome.
 reserveComparison :: AppConfig -> IO Int64
-reserveComparison cfg = do
-  [Only request] <- withDb cfg $ \db -> query_ db
-    "INSERT INTO provider_repository_check (request, historical) VALUES (1, true) \
-    \ON CONFLICT (singleton) DO UPDATE SET request = provider_repository_check.request + 1, historical = true, retry_at = NULL RETURNING request"
-  pure request
+reserveComparison cfg = requireDB (Checks.reserve cfg.appDatabase)
 
 repositoryStatus :: AppConfig -> Either Text DeploymentIdentity -> IO RepositoryStatus
 repositoryStatus cfg identity = do
   now <- readInputs cfg identity
-  withDb cfg $ \db -> do
-    let repo = cfg.appRepository
-    hooks <- query db "SELECT webhook_id IS NOT NULL FROM webhooks WHERE (provider_host, provider_url) = (?, ?)"
-      (repo.identityHost, repo.url)
-    rows <- query_ db "SELECT success::text, failure::text, historical, to_char(retry_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS UTC') FROM provider_repository_check"
-    let automatic = hooks == [Only True]
-        decode value = A.eitherDecodeStrict' (TE.encodeUtf8 value)
-        showStatus :: Maybe Comparison -> Maybe (Inputs,Problem) -> Bool -> Maybe Text -> RepositoryStatus
-        showStatus saved failure old retry =
-          let result = case saved of
-                Nothing -> Unchecked
-                Just success | not old, Nothing <- failure, Right actual <- now, actual == success.inputs -> Latest success
-                             | otherwise -> Historical success
-              problem = case now of
-                Left why -> Just (LocalFailure why)
-                Right actual -> case failure of
-                  Just (original,reason) | actual == original -> Just reason
-                  Just _ -> Just InputsChanged
-                  _ -> Nothing
-              -- A failed refresh must not bring back advice contradicted
-              -- by the last successful check of these same inputs.
-              lastCheck = case saved of
-                Just success | Right success.inputs == now -> Just success.checked
+  (automatic,rows) <- requireDB (Checks.status cfg.appDatabase)
+  let decode value = A.eitherDecodeStrict' (TE.encodeUtf8 value)
+      showStatus :: Maybe Comparison -> Maybe (Inputs,Problem) -> Bool -> Maybe Text -> RepositoryStatus
+      showStatus saved failure old retry =
+        let result = case saved of
+              Nothing -> Unchecked
+              Just success | not old, Nothing <- failure, Right actual <- now, actual == success.inputs -> Latest success
+                           | otherwise -> Historical success
+            problem = case now of
+              Left why -> Just (LocalFailure why)
+              Right actual -> case failure of
+                Just (original,reason) | actual == original -> Just reason
+                Just _ -> Just InputsChanged
                 _ -> Nothing
-          in RepositoryStatus (either (const Nothing) Just now) automatic result problem lastCheck retry
-    pure $ case rows of
-      [(success, failure, old, retry)] -> case (traverse decode success, traverse decode failure) of
-        (Right saved, Right problem) -> showStatus saved problem old retry
-        _ -> RepositoryStatus Nothing automatic Unchecked (Just (LocalFailure "Could not read the saved comparison. Check the configuration again.")) Nothing Nothing
-      _ -> showStatus Nothing Nothing False Nothing
+            -- A failed refresh must not bring back advice contradicted
+            -- by the last successful check of these same inputs.
+            lastCheck = case saved of
+              Just success | Right success.inputs == now -> Just success.checked
+              _ -> Nothing
+        in RepositoryStatus (either (const Nothing) Just now) automatic result problem lastCheck retry
+  pure $ case rows of
+    [(success, failure, old, retry)] -> case (traverse decode success, traverse decode failure) of
+      (Right saved, Right problem) -> showStatus saved problem old retry
+      _ -> RepositoryStatus Nothing automatic Unchecked (Just (LocalFailure "Could not read the saved comparison. Check the configuration again.")) Nothing Nothing
+    _ -> showStatus Nothing Nothing False Nothing
 
 data CheckMode = Manual | Worker
 
@@ -140,21 +131,11 @@ correctsKeys :: [ServerKey] -> Bool
 correctsKeys = any ((/= Missing) . (.state))
 
 saveComparison :: AppConfig -> Int64 -> Comparison -> IO ()
-saveComparison cfg request comparison = withDb cfg $ \db -> withTransaction db $ do
-  saved <- execute db
-    "UPDATE provider_repository_check SET success = ?::jsonb, failure = NULL, historical = false, retry_at = NULL WHERE request = ?"
-    (TE.decodeUtf8 (BL.toStrict (A.encode comparison)), request)
-  when (saved == 1 && correctsKeys comparison.keys) $ do
-    let inputs = comparison.inputs
-    void $ execute db
-      "DELETE FROM provider_key_advice WHERE provider_url = ? AND branch = ? AND public_key = ?"
-      (inputs.url, inputs.branch, inputs.publicKey)
+saveComparison cfg request comparison =
+  requireDB (Checks.saveComparison cfg.appDatabase request comparison (correctsKeys comparison.keys))
 
 saveFailure :: AppConfig -> Int64 -> Inputs -> Problem -> IO ()
-saveFailure cfg request inputs problem = withDb cfg $ \db -> void $ execute db
-  "UPDATE provider_repository_check SET failure = ?::jsonb, retry_at=CASE WHEN ? THEN clock_timestamp()+interval '1 minute' END WHERE request = ?"
-  (TE.decodeUtf8 (BL.toStrict (A.encode (inputs,problem))), temporary, request)
-  where temporary = case problem of RetryConfiguration {} -> True; _ -> False
+saveFailure cfg request inputs problem = requireDB (Checks.saveFailure cfg.appDatabase request inputs problem)
 
 -- The deployment can succeed even when its advisory check failed. Only
 -- the working revision changes, and a newer request still takes priority.
@@ -240,7 +221,7 @@ branchFailure cfg problem = case problem of
 -- as well as the evaluation, and keep the managed Git refs untouched.
 retryChecks :: AppConfig -> IO ()
 retryChecks cfg = advisory "retry" () $ do
-  [Only scheduled] <- withDb cfg $ \db -> query_ db "SELECT EXISTS (SELECT FROM provider_repository_check WHERE retry_at<=now())"
+  scheduled <- requireDB (Checks.retryDue cfg.appDatabase)
   retry <- claimRetry cfg False
   restored <- case retry of
     Nothing -> pure False
@@ -312,7 +293,7 @@ isolatedCheck cfg tip action = ExceptT $ withSystemTempDirectory "hostenv-reposi
             pending <- hReady requests
             if pending then do
               ident <- receive requests
-              result <- withDb cfg $ \db -> accessGitlabConnection cfg db ident
+              result <- accessGitlabConnection cfg ident
               send sendAnswer (void result)
               end <- getMonotonicTimeNSec
               wait (deadline + (end - now))

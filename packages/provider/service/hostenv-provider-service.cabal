@@ -4,7 +4,72 @@ version: 0.1.0.0
 synopsis: Hostenv provider service (webhooks and administration API)
 license: LicenseRef-OtherLicense
 build-type: Simple
-extra-source-files: Hostenv/Provider/Database/*.sql
+extra-source-files: db/Hostenv/Provider/DB/Schema/*.sql, test/test-database.sh, test/database/*.sh, test/database/*.sql
+
+common database
+  default-language: GHC2021
+  default-extensions: OverloadedStrings, OverloadedRecordDot, LambdaCase, DerivingStrategies
+  ghc-options: -Wall
+  build-depends:
+    base >=4.14 && <5,
+    hostenv-provider-core,
+    hostenv-provider-operations,
+    aeson,
+    bytestring,
+    containers,
+    cryptonite,
+    directory,
+    filepath,
+    memory,
+    postgresql-libpq,
+    postgresql-simple,
+    temporary,
+    typed-process,
+    template-haskell,
+    text,
+    time,
+    transformers,
+    uuid-types
+  other-modules:
+    Hostenv.Provider.DB.Internal.Service
+    Hostenv.Provider.DB.Internal.Connection
+    Hostenv.Provider.DB.Internal.Access
+    Hostenv.Provider.DB.Internal.Inputs
+    Hostenv.Provider.DB.Internal.Preparations
+    Hostenv.Provider.DB.Internal.Delivery
+    Hostenv.Provider.DB.Internal.Claims
+    Hostenv.Provider.DB.Internal.Progress
+    Hostenv.Provider.DB.Internal.History
+    Hostenv.Provider.DB.Internal.Transaction
+    Hostenv.Provider.DB.Internal.Types
+    Hostenv.Provider.DB.Schema
+    Hostenv.Provider.DB.HandoffManifest
+
+library provider-db
+  import: database
+  hs-source-dirs: db
+  exposed-modules:
+    Hostenv.Provider.DB
+    Hostenv.Provider.DB.Requests
+    Hostenv.Provider.DB.Service
+    Hostenv.Provider.DB.Intake
+    Hostenv.Provider.DB.Status
+    Hostenv.Provider.DB.Worker
+    Hostenv.Provider.DB.Publication
+    Hostenv.Provider.DB.Handoff
+    Hostenv.Provider.DB.Administration
+    Hostenv.Provider.DB.Permissions
+    Hostenv.Provider.DB.Hooks
+    Hostenv.Provider.DB.Checks
+    Hostenv.Provider.DB.Accounts
+    Hostenv.Provider.DB.Repositories
+    Hostenv.Provider.DB.Deliveries
+    Hostenv.Provider.DB.Reviews
+    Hostenv.Provider.DB.Snapshot
+    Hostenv.Provider.DB.Moves
+    Hostenv.Provider.DB.Recovery
+    Hostenv.Provider.DB.Reports
+    Hostenv.Provider.DB.Progress
 
 executable hostenv-provider-service
   main-is: Main.hs
@@ -14,7 +79,7 @@ executable hostenv-provider-service
     Hostenv.Provider.API
     Hostenv.Provider.Command
     Hostenv.Provider.Config
-    Hostenv.Provider.DB
+    Hostenv.Provider.Storage
     Hostenv.Provider.Gitlab
     Hostenv.Provider.Handoff
     Hostenv.Provider.HandoffRecords
@@ -29,10 +94,10 @@ executable hostenv-provider-service
     Hostenv.Provider.Project
     Hostenv.Provider.Publication
     Hostenv.Provider.Queue
+    Hostenv.Provider.Reconcile
     Hostenv.Provider.Repo
     Hostenv.Provider.RepositoryCheck
     Hostenv.Provider.RepositoryAccess
-    Hostenv.Provider.Schema
     Hostenv.Provider.Server
     Hostenv.Provider.Service
     Hostenv.Provider.Fingerprint
@@ -65,8 +130,7 @@ executable hostenv-provider-service
     memory,
     network,
     network-uri,
-    postgresql-libpq,
-    postgresql-simple,
+    provider-db,
     process,
     servant,
     servant-server,
@@ -105,3 +169,36 @@ test-suite hostenv-provider-service-tests
     memory,
     text,
     transformers
+
+test-suite provider-database-operations
+  import: database
+  type: exitcode-stdio-1.0
+  main-is: Main.hs
+  hs-source-dirs: test/database, db, .
+  ghc-options: -threaded
+  other-modules:
+    Automatic
+    Fixture
+    Hostenv.Provider.DB
+    Hostenv.Provider.DB.Requests
+    Hostenv.Provider.DB.Service
+    Hostenv.Provider.DB.Intake
+    Hostenv.Provider.DB.Status
+    Hostenv.Provider.DB.Worker
+    Hostenv.Provider.DB.Publication
+    Hostenv.Provider.DB.Handoff
+    Hostenv.Provider.DB.Administration
+    Hostenv.Provider.DB.Permissions
+    Hostenv.Provider.DB.Hooks
+    Hostenv.Provider.DB.Checks
+    Hostenv.Provider.DB.Accounts
+    Hostenv.Provider.DB.Repositories
+    Hostenv.Provider.DB.Deliveries
+    Hostenv.Provider.DB.Reviews
+    Hostenv.Provider.DB.Snapshot
+    Hostenv.Provider.DB.Moves
+    Hostenv.Provider.DB.Recovery
+    Hostenv.Provider.DB.Reports
+    Hostenv.Provider.DB.Progress
+    Hostenv.Provider.Subscription
+  build-depends: async, process

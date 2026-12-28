@@ -13,6 +13,7 @@ library
     Hostenv.Provider.Sources
     Hostenv.Provider.Fetch
     Hostenv.Provider.Events
+    Hostenv.Provider.Feed
     Hostenv.Provider.Request
     Hostenv.Provider.Registration
     Hostenv.Provider.Dns
@@ -25,6 +26,7 @@ library
     Hostenv.Provider.Recovery
     Hostenv.Provider.Generation
     Hostenv.Provider.GenerationTransfer
+    Hostenv.Provider.ObservedProgress
     Hostenv.Provider.HandoffFiles
     Hostenv.Provider.TlsReadiness
     Hostenv.Provider.UserLifecycle

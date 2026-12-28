@@ -15,4 +15,4 @@ start_service
 node "$tests/test-deployment-access.cjs" "$scratch" "$admin_session" "$first"
 [[ $(managed_db -c "SELECT consumer || '/' || repo_id FROM repository_permissions") == /727 ]] ||
   fail "Reviewing the server settings should grant just the provider permission, with no project approvals."
-managed_db -c 'DELETE FROM repository_permissions WHERE repo_id=727'
+managed_db -c 'UPDATE repository.access_grants SET revoked_at=clock_timestamp() WHERE id IN (SELECT grant_id FROM repository.active_reads WHERE repo_id=727)'

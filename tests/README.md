@@ -71,7 +71,8 @@ table. CI runs all of these checks.
 | `provider-service-migration` | [Move a provider from native inputs to Tack](../packages/provider/service/test/test-service-migration.sh) in Chromium |
 | `provider-service-pwa` | [Saved records, reconnection and release changes](../packages/provider/service/test/test-provider-ui.cjs) |
 | `provider-service-api` | [The shared protocol through both proxies](../packages/provider/service/test/test-provider-api.cjs) and [interactive requests](../packages/provider/service/test/test-provider-requests.cjs) |
-| `provider-database` | [PostgreSQL constraints, queue ordering, recovery and transfer coverage](../packages/provider/service/test/test-database.sh) |
+| `provider-database` | [Credential races and ownership recovery](../packages/provider/service/test/database/Main.hs), [automatic deployments](../packages/provider/service/test/database/Automatic.hs), [transaction rollback](../packages/provider/service/test/database/Fixture.hs) and [database setup and restores](../packages/provider/service/test/test-database.sh) |
+| `provider-database-operations` | [CLI and browser replay of the replies recorded by `provider-database`](../packages/provider/service/test/database/clients.sh) |
 | `provider-service-browser` | [Browser interactions](../packages/provider/service/test/test-deployment-access.cjs) with a temporary Chromium profile |
 | `provider-repository-access` | [Repository approvals, withdrawals and recovery](../packages/provider/service/test/test-repository-access.sh) |
 | `provider-repository-status` | [Provider branch comparisons and concurrent checks](../packages/provider/service/test/test-repository-status.sh), [deployment access and restarts](../packages/provider/service/test/test-deployment-access.sh) |

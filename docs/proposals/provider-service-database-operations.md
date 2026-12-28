@@ -4,10 +4,10 @@ When the hosted worker finishes a request, it needs to save the result,
 close any outstanding attempt and let the operator see the final message.
 Today [Queue.processQueue](../../packages/provider/service/Hostenv/Provider/Queue.hs)
 updates two columns of `public.provider_request`. The
-[`change_request` trigger](../../packages/provider/service/Hostenv/Provider/Database/001-10-requests.sql)
+`change_request` trigger (Stage 4a, `001-10-requests.sql`)
 interprets those columns, updates the operation and records the result.
-Updating the operation fires [`stop_client`](../../packages/provider/service/Hostenv/Provider/Database/001-11-workers.sql),
-which in turn calls [`stop_attempt`](../../packages/provider/service/Hostenv/Provider/Database/001-06-queue.sql).
+Updating the operation fires `stop_client` (Stage 4a, `001-11-workers.sql`),
+which in turn calls `stop_attempt` (Stage 4a, `001-06-queue.sql`).
 A contributor changing how the worker finishes a request has to discover
 that sequence before they can tell which records will survive a restart.
 
@@ -45,7 +45,7 @@ can still [repair records directly](#preserving-history-and-repairing-records).
 | Can an attempt belong to another provider's operation? Can two attempts share a number? | PostgreSQL enforces keys, foreign keys, uniqueness, domains and simple checks on individual rows for every writer. |
 | Can the worker rewrite a past decision? | The database library exposes operations for recording a new decision and reading the history. It offers no operation for rewriting that history. |
 
-The [version 1 scripts](../../packages/provider/service/Hostenv/Provider/Database)
+The version 1 scripts at revision `f39196f92960a9f35f528cba5c44c1505195e6c0`
 declare 30 views and 56 triggers directly. Loops bring the installed
 totals to 51 views and 152 non-internal triggers, alongside 137 tables,
 217 foreign keys and 88 Hostenv functions. Of those triggers, 74 call
@@ -78,7 +78,7 @@ should name the underlying table.
 
 Keep [`postgresql-simple`](https://github.com/haskellari/postgresql-simple)
 for queries and transactions. Keep `postgresql-libpq` for the two places
-that already need the underlying connection. [DB.withDb](../../packages/provider/service/Hostenv/Provider/DB.hs)
+that already need the underlying connection. [DB.withDb](../../packages/provider/service/db/Hostenv/Provider/DB/Internal/Connection.hs)
 binds the credential key separately from the SQL text.
 [HandoffSnapshot](../../packages/provider/service/Hostenv/Provider/HandoffSnapshot.hs)
 uses the local socket and connection settings selected by libpq for
@@ -115,9 +115,9 @@ before extending the library. Use one driver for ordinary queries.
 Keep the SQL schema authoritative and avoid a general-purpose ORM.
 
 Keep the existing service on its own baseline during this work.
-The [ordering trigger](../../packages/provider/service/Hostenv/Provider/Database/001-02-operations.sql)
+The ordering trigger (Stage 4a, `001-02-operations.sql`)
 allocates a second number if the new insert supplies one. Removing it
-early breaks other writers, including [membership changes](../../packages/provider/service/Hostenv/Provider/Database/001-07-accounts.sql).
+early breaks other writers, including membership changes (Stage 4a, `001-07-accounts.sql`).
 The first task tests the new library independently. The service
 switches once, after all writers and readers have been converted.
 
@@ -439,7 +439,7 @@ two repositories. Neither establishes that the request used the
 configured provider repository.
 
 Remove `deployment.request_sources`. Today the worker can claim a
-request that the [request view](../../packages/provider/service/Hostenv/Provider/Database/001-10-requests.sql)
+request that the request view (Stage 4a, `001-10-requests.sql`)
 omits when this row is missing. Load and decode the claimed request
 inside the claim transaction. Roll it back on a missing or inconsistent
 result so a failed read cannot leave an open worker record.
@@ -656,7 +656,7 @@ Criterion 4b.11 covers this change.
 | Replace | What the service does |
 | --- | --- |
 | `repository.configure_hook`, `repository.disable_hook` | Save the registration, hook identity and subscriptions explicitly. Close the old subscriptions when replacing or disabling a hook. |
-| `repository.receive`, `deployment.schedule`, `checked`, `automatic` | [Receive a delivery](../../packages/provider/service/Hostenv/Provider/DB.hs) under the intake lock. Deduplicate by hook and external ID. While buffering, save the delivery locally. Otherwise record a decision or schedule a check for each matching subscription. Link each check to the resulting deployment or record why it was skipped. |
+| `repository.receive`, `deployment.schedule`, `checked`, `automatic` | [Receive a delivery](../../packages/provider/service/db/Hostenv/Provider/DB.hs) under the intake lock. Deduplicate by hook and external ID. While buffering, save the delivery locally. Otherwise record a decision or schedule a check for each matching subscription. Link each check to the resulting deployment or record why it was skipped. |
 | `local.observe_publisher` | Save the branch observation, worker status, counter increment and any reassessments together. A heartbeat alone cannot change the publisher. |
 | `deployment.wait_for_keys`, `clear_wait`, `pending_connections`, `ssh_scope`, `compare_keys` | Store typed connections, ordered arguments and offered keys. Lock and recheck the outstanding holds, session, administrator and comparison before saving a decision. Supersede changed comparisons. Release only the matching wait when a queue entry changes or goes away. |
 
@@ -665,7 +665,7 @@ Criterion 4b.11 covers this change.
 Today [Publication.executeRequest](../../packages/provider/service/Hostenv/Provider/Publication.hs)
 can commit a successful deployment before the
 [webhook worker](../../packages/provider/service/Hostenv/Provider/Webhook.hs)
-finishes its [queue entry](../../packages/provider/service/Hostenv/Provider/DB.hs).
+finishes its [queue entry](../../packages/provider/service/db/Hostenv/Provider/DB.hs).
 After a restart the same entry can start a second operation. If the
 first operation already consumed the project checks, the new record
 can even describe a fleet deployment.
@@ -718,7 +718,7 @@ request resumes within its original scope.
 
 ### Replace the nine result checks
 
-Remove [`deployment.check_result`](../../packages/provider/service/Hostenv/Provider/Database/001-05-integrity.sql)
+Remove `deployment.check_result` (Stage 4a, `001-05-integrity.sql`)
 and all nine triggers that call it. The first five branches compare
 the owners of related rows. Carry the shared identifier through the
 foreign keys. The last four decide when a service action is valid.
@@ -809,7 +809,7 @@ has no transition back to an open state.
 
 Keep the current database account arrangement. The
 [provider module](../../modules/features/hostenv-provider-service.nix)
-uses the service account by default. [Startup](../../packages/provider/service/Hostenv/Provider/Schema.hs)
+uses the service account by default. [Startup](../../packages/provider/service/db/Hostenv/Provider/DB/Schema.hs)
 installs the schema and [service moves](../../packages/provider/service/Hostenv/Provider/HandoffSnapshot.hs)
 use the configured connection for the PostgreSQL tools.
 
@@ -884,7 +884,7 @@ numbers on the original records across a move.
 Remove `deployment.changes`, the `hostenv_operations` notification and
 the corresponding writes during offline recovery. This revises the
 [stage 4a subscription requirement](provider-service-database.md#ordering-and-reconnection).
-Keep [the worker's wake time](../../packages/provider/service/Hostenv/Provider/DB.hs)
+Keep [the worker's wake time](../../packages/provider/service/db/Hostenv/Provider/DB.hs)
 and retry schedule. On startup and at the next poll the worker looks
 for eligible work in PostgreSQL.
 
@@ -913,7 +913,7 @@ including `deployment.server_status`, `blocked_operations` and
 The Haskell worker chooses the work, rechecks eligibility under lock
 and decides what to do after an attempt.
 
-Remove the [generated public aliases](../../packages/provider/service/Hostenv/Provider/Database/001-09-service.sql)
+Remove the generated public aliases (Stage 4a, `001-09-service.sql`)
 and `public.webhooks` once their callers use the underlying relations.
 Replace the JSON projections for requests, preparations, publications,
 progress, SSH connections and moves with typed readers. Keep useful
@@ -931,7 +931,7 @@ Stage 4b needs no upgrade scripts, compatibility views or readers for
 previously stored requests.
 
 Give the replacement baseline its own schema version so neither release
-mistakes the other's database for its own. [Schema.install](../../packages/provider/service/Hostenv/Provider/Schema.hs)
+mistakes the other's database for its own. [Schema.install](../../packages/provider/service/db/Hostenv/Provider/DB/Schema.hs)
 installs it in one transaction under the existing lock shared with
 snapshots. Startup on the same version preserves the records. If an
 existing database has a different or missing version, stop before

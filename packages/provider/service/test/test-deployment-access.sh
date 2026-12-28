@@ -47,13 +47,10 @@ read_review "$first"
   fail "Manual comparison did not verify the second server, or offered to retry an empty queue."
 cp "$HOME/.ssh/known_hosts" "$scratch/access-trust"
 managed_db <<'SQL'
-INSERT INTO projects (org, project, git_host, repo_id, repo_url, repo_path, flake_input)
-VALUES ('example','single','example.test',908,'https://example.test/example/single','example/single','example__single'),
-       ('example','both','example.test',909,'https://example.test/example/both','example/both','example__both');
-INSERT INTO webhook_events (project_id,waiting_for_host_key,ssh_hold_id)
-SELECT id,true,deployment.wait_for_keys(NULL,0,NULL,CASE project WHEN 'single' THEN '[["node-1","deploy@node-1.access.test",["-p","2222"]]]'::jsonb
-  ELSE '[["node-1","deploy@node-1.access.test",["-p","2222"]],["node-2","deploy@node-2.access.test",["-p","2222"]]]'::jsonb END)
-FROM projects WHERE org = 'example';
+SELECT fixture.add_project('example','single','example.test',908,'https://example.test/example/single','example/single','example__single');
+SELECT fixture.add_project('example','both','example.test',909,'https://example.test/example/both','example/both','example__both');
+SELECT fixture.await_keys(id, CASE project WHEN 'single' THEN ARRAY['node-1'] ELSE ARRAY['node-1','node-2'] END)
+ FROM projects WHERE org='example';
 SQL
 source "$tests/test-repository-status.sh"
 before_queue=$(access_queue)
@@ -97,7 +94,7 @@ sleep 11
   grep -Fq 'Deployment access verified' "$scratch/response" &&
   ! grep -Fq 'Could not find a single literal' "$scratch/response" ||
   fail "Background checks did not stop and clear obsolete advice after both repairs, or altered trust or waiting work."
-managed_db -c "DELETE FROM projects WHERE org='example'"
+managed_db -c "DELETE FROM deployment.webhook_events WHERE project_id IN (SELECT id FROM projects WHERE org='example'); UPDATE repository.projects SET retired_at=now() WHERE organisation='example'"
 touch "$scratch/offline-node-1.access.test"
 access_page && grep -Fq 'Server unreachable' "$scratch/response" &&
   grep -Fq '[node-1.access.test]:2222' "$scratch/response" &&

@@ -6,12 +6,11 @@ module Hostenv.Provider.Records where
 import Control.Monad.Trans.Except (runExceptT)
 import Data.Text (Text)
 import qualified Data.Text as T
-import Database.PostgreSQL.Simple (Connection, query, query_)
-import Database.PostgreSQL.Simple.Types (Only(..), (:.)(..))
 import Hostenv.Provider.Config (AppConfig(..), appWorkDir)
 import qualified Hostenv.Provider.Config as Config
-import qualified Hostenv.Provider.DB as DB
-import Hostenv.Provider.DB (SessionInfo(..), loadProjects, queueIsOpen, repositoryChangesAllowed, withDb)
+import qualified Hostenv.Provider.Storage as DB
+import qualified Hostenv.Provider.DB.Status as Status
+import Hostenv.Provider.Storage (SessionInfo(..), loadProjects, queueIsOpen, repositoryChangesAllowed, requireDB)
 import Hostenv.Provider.Handoff (sourceHandoffStatus)
 import qualified Hostenv.Provider.HostKeys as K
 import Hostenv.Provider.Migration (ReviewedChange, reviewedKeyState)
@@ -80,80 +79,23 @@ configuration status = status{result = current status.result, problem = fmap fai
     failure other = other
 
 loadQueue :: AppConfig -> IO Queue
-loadQueue cfg = withDb cfg $ \conn -> do
-  let repo = cfg.appRepository
-  -- Source failures wait indefinitely. A scope (including the empty scope
-  -- for a joint review) identifies a permission request. Other source
-  -- failures need a corrected pin. A retry clears the hold.
-  branch <- query conn
-    "SELECT status, COALESCE(attempted_commit, deployed_commit, seen_commit), details, \
-    \(waiting_for_cleanup OR COALESCE(retry_at > now(), false)), \
-    \CASE WHEN retry_at='infinity' THEN access_scope END, \
-    \COALESCE(retry_at='infinity' AND access_scope IS NULL, false), \
-    \CASE WHEN isfinite(retry_at) THEN to_char(retry_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS UTC') END, deployed_commit \
-    \FROM provider_branch_deployment WHERE (provider_url, provider_branch) = (?, ?)"
-    (repo.url, repo.branch)
-  -- The worker can clear a temporary error while retaining the last deployment.
-  let fleet = [deployment job | job :. _ <- branch, not (T.null (deployment job).status)]
-      deployed = case branch of
-        [_ :. Only revision] -> revision
-        _ -> Nothing
-  -- A later push can share the active event ID. Show it as queued until
-  -- the worker starts its generation. A failure already describes its job.
-  projects <- query_ conn
-    "SELECT status, '', details, retry, scope, bad_pin, scheduled FROM (\
-    \ SELECT e.id, COALESCE(e.failure, 'Project ' || p.org || '/' || p.project || \
-    \   CASE WHEN e.waiting_for_host_key THEN ' is waiting for SSH access.' ELSE ' is queued.' END) AS status, \
-    \ COALESCE(e.failure_details, '') AS details, e.failure IS NOT NULL AND (e.waiting_for_cleanup OR (e.available_at > now() AND NOT e.waiting_for_host_key)) AS retry, \
-    \ CASE WHEN e.waiting_for_access THEN COALESCE(e.access_scope, '') END AS scope, \
-    \ e.failure IS NOT NULL AND e.available_at='infinity' AND NOT (e.waiting_for_access OR e.waiting_for_host_key OR e.waiting_for_cleanup) AS bad_pin, \
-    \ CASE WHEN e.failure IS NOT NULL AND isfinite(e.available_at) AND NOT (e.waiting_for_host_key OR e.waiting_for_cleanup OR e.waiting_for_access) \
-    \ THEN to_char(e.available_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS UTC') END AS scheduled \
-    \ FROM webhook_events e JOIN projects p ON p.id = e.project_id \
-    \ WHERE e.failure IS NOT NULL OR (e.move_review_generation IS DISTINCT FROM e.generation AND NOT EXISTS \
-    \ (SELECT FROM provider_project_deployment d WHERE d.event_id=e.id AND (d.generation IS NULL OR d.generation=e.generation))) \
-    \ UNION ALL SELECT NULL, status, details, false, NULL, false, NULL FROM provider_project_deployment AS deployment \
-    \ WHERE NOT EXISTS (SELECT FROM webhook_events WHERE id = deployment.event_id AND failure IS NOT NULL)\
-    \) AS jobs ORDER BY id NULLS LAST"
-  notices <- query_ conn "SELECT event_id, generation, details FROM provider_project_manual_notice ORDER BY event_id DESC, generation DESC"
-  moves <- query_ conn
-    "SELECT e.id, e.generation, p.org || '/' || p.project, e.cancelled_destination FROM webhook_events e \
-    \JOIN projects p ON p.id = e.project_id WHERE e.generation = e.move_review_generation AND e.cancelled_destination IS NOT NULL"
-  pure (Queue fleet deployed (map (separateOutput . deployment) projects) notices moves)
-  where
-    deployment (a,b,c,d,e,f,g) = Deployment a b c d e f g
-    -- A scheduled retry can include the original command output after
-    -- its summary. Keep that output in the deployment details.
-    separateOutput :: Deployment -> Deployment
-    separateOutput d = case T.breakOn "\n" d.status of
-      (_, "") -> d
-      (message, rest) -> d{status=message, output=T.strip (rest <> "\n" <> d.output)}
+loadQueue cfg = requireDB (Status.loadQueue cfg.appDatabase)
 
-approvalImpact :: Connection -> IO Impact
-approvalImpact db = do
-  allowed <- repositoryChangesAllowed db
-  rows <- query_ db
-    "WITH jobs AS (SELECT waiting_for_access AS access, waiting_for_host_key AS ssh, waiting_for_cleanup AS paused FROM webhook_events \
-    \UNION ALL SELECT retry_at='infinity' AND access_scope IS NOT NULL, pending_ssh IS NOT NULL, waiting_for_cleanup FROM provider_branch_deployment \
-    \UNION ALL SELECT false, false, true FROM provider_request WHERE pause IS NOT NULL) \
-    \SELECT EXISTS(SELECT FROM provider_queue_state WHERE state='open'), EXISTS(SELECT FROM jobs WHERE paused), \
-    \count(*) FILTER (WHERE access AND NOT ssh), count(*) FILTER (WHERE ssh) FROM jobs"
-  pure $ case rows of
-    [(open,paused,waiting,ssh)] -> Impact allowed (not open || paused) waiting ssh
-    _ -> Impact False True 0 0
+approvalImpact :: AppConfig -> IO Impact
+approvalImpact cfg = requireDB (Status.approvalImpact cfg.appDatabase)
 
 overview :: AppConfig -> SessionInfo -> K.Monitor -> Bool -> ReviewedChange -> IO Overview
 overview cfg sess monitor cached job = do
   access <- (if cached then K.cachedAccess else K.projectAccess) cfg monitor
   open <- either (const (queueIsOpen cfg)) (pure . (.queueOpen)) access
   handoff <- sourceHandoffStatus cfg
-  receiving <- if open then pure False else withDb cfg repositoryChangesAllowed
+  receiving <- if open then pure False else repositoryChangesAllowed cfg
   updates <- pendingWebhookUpdates cfg
   (_, repository) <- K.deploymentIdentity cfg >>= reviewedKeyState cfg job
   queue <- loadQueue cfg
   publication <- publicationStatus cfg
   Requests.Report _ _ requests progress holds <- Requests.report cfg
-  projects <- withDb cfg loadProjects
+  projects <- loadProjects cfg
   inventory <- fmap permissions <$> runExceptT (Access.summary cfg sess (appWorkDir cfg))
   let summarise (Server conn addr (ReviewKey _ old _) lastSuccess) =
         Server conn addr (NeedsReview (not (null old))) lastSuccess

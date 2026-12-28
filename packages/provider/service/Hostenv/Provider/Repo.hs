@@ -44,7 +44,7 @@ import qualified Hostenv.Provider.Decision as D
 import qualified Hostenv.Provider.Operation as Core
 import Hostenv.Provider.Command (commandErrorText, initialiseSubmodules, runCommand, runProviderGit)
 import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..), appWorkDir)
-import Hostenv.Provider.DB (queueIsOpen, queuePausedMessage)
+import Hostenv.Provider.Storage (queueIsOpen, queuePausedMessage)
 import qualified Hostenv.Provider.RepositoryAccess as Access
 import Hostenv.Provider.Service (CommandOutput(..), CommandSpec(..), WebhookConfig(..), WebhookError(..))
 import Hostenv.Provider.Util (randomToken)

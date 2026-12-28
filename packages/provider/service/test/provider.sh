@@ -29,7 +29,7 @@ mkdir -p "$scratch/managed-state"
 printf '[user]\n  name = Fixture\n[credential]\n  helper = unrelated\n' > "$scratch/managed-state/gitconfig"
 cp "$scratch/managed-state/gitconfig" "$scratch/original-gitconfig"
 
-managed_db() { psql -h "$scratch" -d hostenv_managed -X -qAt -v ON_ERROR_STOP=1 "$@"; }
+managed_db() { fixture_psql -h "$scratch" -d hostenv_managed -X -qAt -v ON_ERROR_STOP=1 "$@"; }
 new_oauth_state() {
   local headers
   local start=http://localhost/ui/oauth/gitlab/start
@@ -46,6 +46,7 @@ callback=http://localhost/ui/oauth/gitlab/callback
 
 connect_provider() {
   start_service
+  install_fixtures managed_db
   user_state=$(new_oauth_state)
   [[ -n "$user_state" && $(http "$callback?code=user&state=$user_state") == 302 ]] ||
     fail "The ordinary GitLab user could not sign in."

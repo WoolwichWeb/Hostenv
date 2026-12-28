@@ -141,7 +141,7 @@ module.exports = async ({dir,db,connect,curl}) => {
   const config = JSON.parse(fs.readFileSync(file('config.json')));
   const run = (args,release = original) => spawn(process.env.WEBHOOK_TEST_SERVICE,
     [...args,'--config',file('config.json')],{stdio:['ignore',log,log],env:{...process.env,HOSTENV_UI:release}});
-  const worker = run(['--worker']);
+  let worker = run(['--worker']);
   let service;
   const stop = async child => {
     if (!child || child.exitCode !== null || child.signalCode) return;
@@ -182,7 +182,7 @@ module.exports = async ({dir,db,connect,curl}) => {
   const connected = page => page.locator('#state').filter({hasText:'Connected.'}).waitFor();
   const saved = async page => (await page.evaluate(database))[0]?.copy;
   const has = async (page,name) => (await saved(page))?.view.projects.some(row => row.includes(name));
-  const update = label => db("UPDATE projects SET repo_path='acme/"+label+"' WHERE repo_id=1");
+  const update = label => db("UPDATE repository.repository_paths SET path='acme/"+label+"' WHERE repository_id=(SELECT id FROM repository.repositories WHERE external_repository_id='1')");
   const check = async (page,name) => {
     const start = Date.now();
     await page.locator('table.sites').getByText(/fixture\/acme__site/).first().waitFor();
@@ -216,11 +216,11 @@ module.exports = async ({dir,db,connect,curl}) => {
     const workstation = await tab('/api/v1/authorise?device='+device);
     await workstation.getByRole('button',{name:'Allow administration from this workstation'}).click();
     await workstation.getByText(/Access granted/).waitFor();
-    assert.equal(db("SELECT count(*) FROM provider_workstation WHERE device='"+device+"'"),'1');
+    assert.equal(db("SELECT count(*) FROM identity.workstations WHERE revoked_at IS NULL AND device='"+device+"'"),'1');
     await workstation.getByRole('link',{name:'Review workstation access'}).click();
     await workstation.getByRole('button',{name:'Revoke access'}).click();
     await workstation.getByText('Access revoked.').waitFor();
-    assert.equal(db("SELECT count(*) FROM provider_workstation WHERE device='"+device+"'"),'0');
+    assert.equal(db("SELECT count(*) FROM identity.workstations WHERE revoked_at IS NULL AND device='"+device+"'"),'0');
     await workstation.close();
     await first.evaluate(()=>{window.hold=true;});
     await first.getByRole('link',{name:'Repository access',exact:true}).first().click();
@@ -256,13 +256,13 @@ module.exports = async ({dir,db,connect,curl}) => {
     assert(await page.getByText('Loading…',{exact:true}).isHidden());
     const servers = await tab('/ui/host-keys');
     await connected(servers);
-    db("INSERT INTO projects (org,project,git_host,repo_id,repo_url,repo_path,flake_input,webhook_address) VALUES ('acme','added','gitlab.test',77,'https://gitlab.test/acme/added','acme/added','acme__added','project-'||lpad('77',48,'0'))");
+    db("SELECT fixture.add_project('acme','added','gitlab.test',77,'https://gitlab.test/acme/added','acme/added','acme__added','project-'||lpad('77',48,'0'))");
     await until(()=>has(servers,'acme/added'),'Another tab missed the new project.');
     await page.evaluate(()=>{ sessionStorage.clear(); window.duplicate = true; release(); });
     await connected(page);
     await page.locator('table.sites').getByText(/acme\/added/).first().waitFor();
     assert.equal((await saved(page)).view.projects.filter(p=>p.includes('acme/added')).length,1);
-    db('DELETE FROM projects WHERE repo_id=77');
+    db("UPDATE repository.projects SET retired_at=now() WHERE flake_input='acme__added'");
     await until(async()=>!(await has(page,'acme/added')),'The project removal did not reach storage.');
     await page.locator('table.sites').getByText(/acme\/added/).waitFor({state:'detached'});
     // Hold one subscription while another tab advances the same provider feed.
@@ -578,7 +578,7 @@ module.exports = async ({dir,db,connect,curl}) => {
 
     const cancel = page.getByRole('button',{name:'Cancel review'});
     await cancel.waitFor();
-    const prepared = db("SELECT prepared_generation FROM provider_request WHERE task->>'tag'='PrepareReview'");
+    const prepared = db("SELECT prepared_generation FROM provider_request WHERE prepared_generation IS NOT NULL");
     assert.match(prepared,/^[a-zA-Z0-9]+-hostenv-provider$/);
     const reviews = async () => (await page.evaluate(database))[0]?.reviews ?? [];
     await until(async()=>(await reviews()).length===1,'The completed review was not saved.');
@@ -669,6 +669,33 @@ module.exports = async ({dir,db,connect,curl}) => {
     }
     console.log('Restored files, records and both stores independently.');
 
+    // Damage one submitted preview while the worker is stopped. The
+    // administrator must be able to inspect and resume the original.
+    await stop(worker);
+    const repair = await connect();
+    await repair.next();
+    repair.send('repair-preview',{tag:'Submit',contents:[dropped.command.contents[0],
+      {tag:'Preview',contents:{tag:'Server',contents:'node1'}}]});
+    assert.equal((await repair.next())[1].tag,'Accepted');
+    repair.ws.close();
+    const operation = "SELECT provider_id,operation_id FROM deployment.client_requests WHERE public_request_id='repair-preview'";
+    const match = ' WHERE (provider_id,operation_id) IN ('+operation+')';
+    assert.equal(db('DELETE FROM deployment.previews'+match+' RETURNING server_name'),'node1');
+    worker = run(['--worker']);
+    const holds = 'SELECT count(*) FROM deployment.holds'+match+" AND reason='inspection' AND released_at IS NULL";
+    await until(()=>db(holds)==='1','The worker did not isolate the damaged preview.');
+    await page.reload();
+    await connected(page);
+    const panel = page.locator('section').filter({has:page.getByRole('heading',{name:'Request paused'})}).last();
+    await panel.getByText(/Request repair-preview/).first().waitFor();
+    db('INSERT INTO deployment.previews(provider_id,operation_id,server_name) SELECT provider_id,operation_id,\'node1\' FROM ('+operation+') AS original');
+    await panel.getByRole('button',{name:'Recheck request'}).click();
+    await until(()=>db(holds)==='0','The repair did not release the inspection hold.');
+    await until(()=>db("SELECT outcome FROM deployment.operations WHERE (provider_id,id) IN ("+operation+")")==='succeeded','The repaired preview did not finish.');
+    assert.equal(db('SELECT count(*) FROM deployment.attempts'+match),'1');
+    assert.deepEqual(activations(),targets);
+    console.log('Rechecked and completed the original preview after repairing its saved scope.');
+
     const other = await tab('/ui');
     await connected(other);
     await page.evaluate(()=>{window.hold=true;});
@@ -690,7 +717,7 @@ module.exports = async ({dir,db,connect,curl}) => {
     await page.getByRole('link',{name:'Sign out'}).waitFor();
     assert.deepEqual(await page.evaluate(database),[]);
     await other.close();
-    db("INSERT INTO sessions(id,user_id,csrf_token,expires_at) SELECT 'new',id,'replacement',now()+interval '1 day' FROM users WHERE username='admin'");
+    db("INSERT INTO identity.sessions(session_key,user_id,csrf_token,expires_at) SELECT 'new',person,'replacement',now()+interval '1 day' FROM users WHERE username='admin'");
     await session('new');
     await page.reload();
     await connected(page);
@@ -708,7 +735,7 @@ module.exports = async ({dir,db,connect,curl}) => {
     },{times:1});
     await delayed.goto(origin+'/ui');
     await until(()=>!!finishLookup,'The initial session lookup did not start.');
-    db("UPDATE users SET role='admin' WHERE username='user'");
+    db("UPDATE identity.provider_memberships SET role='admin' WHERE user_id=(SELECT person FROM fixture.users WHERE username='user')");
     await session('user');
     const replacement = await context.newPage();
     await replacement.addInitScript(()=>{sessionStorage.hold='yes'; window.hold=true;});
@@ -732,10 +759,10 @@ module.exports = async ({dir,db,connect,curl}) => {
     await session('new');
     await page.reload();
     await connected(page);
-    db("UPDATE users SET role='user' WHERE username='admin'");
+    db("UPDATE identity.provider_memberships SET role='user' WHERE user_id=(SELECT person FROM fixture.users WHERE username='admin')");
     await page.locator('#login').waitFor();
     await until(async()=>!(await page.evaluate(database)).length,'The withdrawn account retained a saved copy.');
-    db("UPDATE users SET role='admin' WHERE username='admin'");
+    db("UPDATE identity.provider_memberships SET role='admin' WHERE user_id=(SELECT person FROM fixture.users WHERE username='admin')");
     db("UPDATE identity.sessions SET expires_at=now()+interval '12 seconds' WHERE session_key='new'");
     await page.reload();
     await connected(page);
@@ -753,13 +780,13 @@ module.exports = async ({dir,db,connect,curl}) => {
     await context.setOffline(false);
     await page.close();
     console.log('Checked sign-out, late replies, withdrawal, offline expiry and offline relaunch.');
-    db("INSERT INTO sessions(id,user_id,csrf_token,expires_at) SELECT 'phone',id,'phone-test',now()+interval '1 day' FROM users WHERE username='admin'");
+    db("INSERT INTO identity.sessions(session_key,user_id,csrf_token,expires_at) SELECT 'phone',person,'phone-test',now()+interval '1 day' FROM users WHERE username='admin'");
     await restart(incompatible,'/management');
     await session('phone');
     const mismatch = await tab('/management/deployments');
     await mismatch.locator('#state').filter({hasText:/protocol 2.*compatible/}).waitFor();
     assert(await mismatch.locator('#deployment').isHidden());
-    assert.equal(db('SELECT count(*) FROM provider_request'),'2');
+    assert.equal(db('SELECT count(*) FROM provider_request'),'3');
     await mismatch.close();
     await restart(current,'/management');
     const mobile = await browser.newContext({isMobile:true,hasTouch:true,viewport:{width:375,height:700}});

@@ -25,6 +25,7 @@ module Hostenv.Provider.Service
   , recoveryStatus
   ) where
 
+import Data.List.NonEmpty (NonEmpty)
 import Hostenv.Provider.Protocol.V1.Admin (cleanupStatus, externalRunnerStatus, recoveryStatus)
 import Data.Foldable (toList)
 import Hostenv.Provider.Registration (renderProjectPin)
@@ -216,7 +217,7 @@ data WebhookError
   | WebhookExternalRunnerRequired Text
   | WebhookMoveConfirmation Text
   | WebhookHandoffStarted Text
-  | WebhookWaitingForHostKeys Text
+  | WebhookWaitingForHostKeys (NonEmpty (Text, Text, [Text]))
   | WebhookPaused Text Text
   deriving (Eq, Show)
 

@@ -15,12 +15,11 @@ start_embedded_worker() {
 
 register_project() {
   managed_db -v fixture_host="$gitlab_host" <<'SQL'
-INSERT INTO projects (org, project, git_host, repo_id, repo_url, repo_path, flake_input, webhook_address)
-VALUES ('acme','site',:'fixture_host',1,'https://' || :'fixture_host' || '/example/provider.git','example/provider','acme__site','project-' || lpad('1',48,'0'));
-INSERT INTO webhooks (project_id, secret) SELECT id, 'db-token' FROM projects;
-INSERT INTO gitlab_tokens (user_id, project_id, git_host, token, scopes)
-SELECT users.id, projects.id, projects.git_host, 'registration-token', 'api read_repository'
-FROM users JOIN projects ON users.gitlab_host = projects.git_host WHERE users.role = 'admin' AND projects.repo_id = 1;
+SELECT fixture.add_project('acme','site',:'fixture_host',1,'https://' || :'fixture_host' || '/example/provider.git','example/provider','acme__site','project-' || lpad('1',48,'0'));
+SELECT fixture.add_hook(id,'db-token') FROM projects WHERE repo_id=1;
+INSERT INTO repository.hook_owners(provider_id,user_id,project_id)
+SELECT fixture.provider_id(),users.id,projects.id FROM users JOIN projects ON users.gitlab_host=projects.git_host
+ WHERE users.role='admin' AND projects.repo_id=1;
 SQL
 }
 
@@ -33,7 +32,9 @@ branch_seen() {
 fleet_retry() {
   [[ $(managed_db -c "SELECT status FROM provider_branch_deployment") == "Fleet deployment failed" ]]
 }
-resume_managed() { managed_db -c 'UPDATE webhook_events SET available_at = now()'; }
+resume_managed() {
+  managed_db -c 'SELECT fixture.elapse_retry(false)'
+}
 push_delivery() {
   local ref=$1 before=$2 after=$3
   [[ $(http -H 'X-Gitlab-Token: db-token' -H 'Content-Type: application/json' \
@@ -56,7 +57,7 @@ provider_queue_empty() {
 add_managed_project() {
   local branch=deploy%2Fproduction
   if (($#)); then branch=$1; fi
-  http --cookie "hostenv_session=$admin_session" --data "csrf=$admin_csrf&repo_id=702&org=fixture&project=new&branch=$branch" http://localhost/ui/add-project
+  http --max-time 60 --cookie "hostenv_session=$admin_session" --data "csrf=$admin_csrf&repo_id=702&org=fixture&project=new&branch=$branch" http://localhost/ui/add-project
 }
 
 fleet_attempts() { [[ $(wc -l < "$scratch/fleet-deployment-commits") == "$1" ]]; }

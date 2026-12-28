@@ -53,10 +53,10 @@ async function verify() {
     await page.getByLabel('Request identifier').fill('pilot');
     await page.getByRole('button',{name:'Follow request'}).click();
     await page.getByText('Completed.',{exact:true}).waitFor();
-    assert.deepEqual(cursors,[0,5]);
+    assert.deepEqual(cursors,[0,replies[2].contents[0]]);
     assert.equal((await page.locator('#deployment pre').textContent()).trim(),
         replies.slice(0,-1).map(msg => msg.contents[1]).join('\n'));
-    console.log('Browser resumed at sequence 5 and displayed all six messages and the result.');
+    console.log('Browser resumed after the third message and displayed all six messages and the result.');
   } catch (error) {
     console.error('Cursors', cursors, await page.locator('body').innerText());
     throw error;

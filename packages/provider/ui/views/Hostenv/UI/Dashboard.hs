@@ -52,16 +52,22 @@ dashboard cfg screen receipt Overview{..} = do
         notice pins
         problems servers
         forM_ holds $ \(key,reason) -> element H.section_ [class_ "panel"] $ do
-          element H.h2_ [] "Deployments paused"
+          let cleanup = cleanupStatus `T.isPrefixOf` reason
+              recovery = recoveryStatus `T.isPrefixOf` reason
+              stopped = cleanup || recovery
+          element H.h2_ [] (if stopped then "Deployments paused" else "Request paused")
           element H.p_ [] $ toHtml ("Request " <> key <> " · " <> reason :: Text)
-          if reason == cleanupStatus then do
+          when cleanup $ do
             element H.p_ [] "Check which copy of the service is abandoned and remove it before resuming the queue."
             element H.a_ [href_ "https://gitlab.com/woolwichweb/hostenv/-/blob/main/docs/provider-service-reference.md#recover-a-provider-service-handoff"] "Review the service move"
-          else element H.p_ [] "Restore the missing generation on the provider server before resuming the queue."
+          when recovery $ element H.p_ [] "Restore the missing generation on the provider server before resuming the queue."
           when open $ element H.form_ [method_ "post", action_ (uiPath cfg "/deployment")] $ do
-            element H.p_ [] "Resuming allows queued deployments to proceed. Submit the failed request again if it is still needed."
+            element H.p_ [] $ if stopped
+              then "Resuming allows queued deployments to proceed. Submit the failed request again if it is still needed."
+              else "After repairing the saved records, the administrator who submitted this request can recheck it. Hostenv will resume the original request only if the inputs match."
             input_ [type_ "hidden", name_ "request", value_ key]
-            element H.button_ [prop "disabled" (not cfg.controls.enabled), type_ "submit", name_ "action", value_ "resume"] "Resume deployments"
+            element H.button_ [prop "disabled" (not cfg.controls.enabled), type_ "submit", name_ "action", value_ "resume"]
+              (if stopped then "Resume deployments" else "Recheck request")
         deploymentPanel cfg open progress publication updates repository queue
         unless (null requests) $ element H.section_ [class_ "panel"] $ do
           element H.h2_ [] "Recent requests"

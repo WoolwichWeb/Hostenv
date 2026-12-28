@@ -21,7 +21,7 @@ import Hostenv.Provider.Migration (ReviewedChange, newReviewedChange)
 import Hostenv.Provider.Config (AppConfig(..), deploymentSigningKey, handoffSigningKey)
 import qualified Hostenv.Provider.Config as Config
 import qualified Data.Text.IO as TIO
-import Hostenv.Provider.DB (bindWebhookQueue)
+import Hostenv.Provider.Storage (bindWebhookQueue)
 import Hostenv.Provider.Handoff (allowDroppedWebhookHosts, beginHandoff, checkHandoffDestination, checkHandoffOwner, confirmHandoffDestination, drainHandoff, finishHandoffDelivery, importHandoffCheckout, publishHandoff, receiveHandoffDelivery, renewPublishedHandoff, resumeRestoredSource, stageHandoffData, transferHandoff)
 import Hostenv.Provider.HandoffCredentials (installHandoffCredentials)
 import Hostenv.Provider.HandoffReservation (checkDestinationReservation, destinationWaitingForOwnership, installRenewedTicket, prepareQueue, reserveFromTicket, restorePrivateTicket, takeOverFromTicket)

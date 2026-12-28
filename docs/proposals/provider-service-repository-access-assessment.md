@@ -428,7 +428,7 @@ This exercise simulated conversion and planning.
 
 ### 1d.03 and 1d.06. Independent settings and enforcement
 
-**Implemented and verified.** The [database](../../packages/provider/service/Hostenv/Provider/DB.hs)
+**Implemented and verified.** The [database](../../packages/provider/service/db/Hostenv/Provider/DB.hs)
 keeps the consuming project's repository and GitLab ID with each
 permission and pending approval. The worker checks both identities
 before use. The [repository access scenarios](../../packages/provider/service/test/test-repository-access.sh)

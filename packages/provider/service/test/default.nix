@@ -10,6 +10,17 @@ let
     installDocumentation = documentationEnabled;
   }) (p: [ core (pkgs.callPackage ../../operations/package.nix { }) p.ram ] ++ map (name: p.${name}) service.haskellDeps);
   client = pkgs.callPackage ../../ui/test/client.nix { };
+  databaseCheck = pkgs.runCommand "provider-database" {
+    nativeBuildInputs = [ ghc pkgs.postgresql ];
+  } ''
+    export HOME="$TMPDIR"
+    cp -R ${src} service
+    chmod -R u+w service
+    cd service
+    mkdir "$out"
+    HOSTENV_REPLAY_FIXTURE="$out" bash test/database/boundary.sh \
+      ${../../core/Hostenv} ${../../operations/Hostenv} ${../../cli/cli.hs}
+  '';
   tests = ./.;
   serviceCheck = {
     name, script ? "test-${name}.sh", fixtures,
@@ -19,7 +30,7 @@ let
       suite = pkgs.lib.fileset.toSource {
         root = tests;
         fileset = pkgs.lib.fileset.unions (map (file: tests + "/${file}") (
-          [ script "fixture.sh" "ssh.sh" ] ++ fixtures
+          [ script "fixture.sh" "ssh.sh" "service-fixture.sql" "permission-fixture.sql" ] ++ fixtures
         ));
       };
     in
@@ -55,20 +66,18 @@ let
 in
 {
   hostenv-provider-service-build = service;
-  provider-database = pkgs.runCommand "provider-database" {
-    nativeBuildInputs = [ pkgs.postgresql ];
+  provider-database = databaseCheck;
+  provider-database-operations = pkgs.runCommand "provider-database-operations" {
+    nativeBuildInputs = [ ghc pkgs.nodejs pkgs.git pkgs.jq ];
+    PLAYWRIGHT_CORE = pkgs.playwright-driver;
+    CHROMIUM = "${pkgs.playwright-driver.components.chromium-headless-shell}/chrome-headless-shell-linux64/chrome-headless-shell";
+    FONTCONFIG_FILE = pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; };
+    UI = pkgs.callPackage ../../ui/package.nix { };
   } ''
-    mkdir tests
-    cp ${./test-database.sh} tests/test-database.sh
-    cp ${./database.sql} tests/database.sql
-    cp ${./integrity.sql} tests/integrity.sql
-    cp ${./scheduling.sql} tests/scheduling.sql
-    cp ${./reporting.sql} tests/reporting.sql
-    cp ${./requests.sql} tests/requests.sql
-    cp ${./transfer.sql} tests/transfer.sql
-    cp ${./compare-transfer.sql} tests/compare-transfer.sql
-    cp ${./resumption.sql} tests/resumption.sql
-    bash tests/test-database.sh ${../Hostenv/Provider/Database}
+    export HOME="$TMPDIR"
+    cp ${databaseCheck}/*.json .
+    bash ${./database/clients.sh} ${../../../../docs/proposals/evidence/stage-4b} \
+      ${../../operations/Hostenv/Provider/Client.hs} ${../../cli/cli.hs}
     touch "$out"
   '';
   provider-project-inputs = pkgs.runCommand "provider-project-inputs" {
@@ -115,7 +124,8 @@ in
   '';
   hostenv-provider-service-tests = pkgs.runCommand "hostenv-provider-service-tests" { } ''
     set -euo pipefail
-    ${ghc}/bin/ghc -fno-code -i${src} ${src}/Main.hs
+    test -x ${service}/bin/hostenv-provider-service
+    test -s ${databaseCheck}/replies.json
     ${ghc}/bin/runghc -i${src} ${./Spec.hs}
     # Ask the packaged helper which credentials it would use, without
     # contacting a remote repository. The caller and system both disagree.

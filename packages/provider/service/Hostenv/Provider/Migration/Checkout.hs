@@ -31,7 +31,6 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.Text.IO as TIO
 import Data.Time (UTCTime, getCurrentTime)
-import Database.PostgreSQL.Simple (execute_)
 import GHC.Generics (Generic)
 import System.Directory (XdgDirectory(XdgState), canonicalizePath, createDirectoryIfMissing, doesDirectoryExist, getXdgDirectory, pathIsSymbolicLink, removeFile)
 import System.FilePath ((</>), isAbsolute, makeRelative, normalise)
@@ -41,7 +40,8 @@ import System.Posix.Files (setFileMode)
 import Hostenv.Provider.Command (commandErrorText, exactRemoteRef, initialiseSubmodules, runCommandSpec, runProviderGit)
 import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..), appWorkDir)
 import Hostenv.Provider.RepositoryCheck (KeyState(..), ServerKey(..), KeySource(..), checkDeploymentKeys)
-import Hostenv.Provider.DB (recordProviderPush, withDb)
+import Hostenv.Provider.Storage (recordProviderPush,requireDB)
+import qualified Hostenv.Provider.DB.Service as DB
 import Hostenv.Provider.Repo (providerContext)
 import Hostenv.Provider.RepositoryAccess (migrateSources, prepareSources)
 import Hostenv.Provider.ProjectUpdates (UpdatePins)
@@ -349,8 +349,7 @@ publishCheckout cfg change reviewedTree = runWork $ do
             <> ". Check the branch before retrying. " <> err)
           either throwE pure (D.confirmPush headCommit (confirmed == headCommit))
         forM_ (deploymentKey change) $ \_ -> do
-          saved <- io $ trySynchronous $ withDb cfg $ \conn ->
-            recordProviderPush conn cfg.appRepository upstream.ref base headCommit
+          saved <- io $ trySynchronous $ recordProviderPush cfg upstream.ref base headCommit
           case saved of
             Left err -> throwE ("Git accepted the change. Hostenv could not save a record of the push. Retry publishing the same preview so Hostenv can recognise its own push for commit "
               <> headCommit <> ". " <> serviceFailure err)
@@ -361,8 +360,7 @@ publishCheckout cfg change reviewedTree = runWork $ do
   warnings <- case deploymentKey change of
     Nothing -> pure []
     Just _ -> do
-      invalidated <- io $ trySynchronous $ withDb cfg $ \conn ->
-        execute_ conn "UPDATE provider_repository_check SET request = request + 1, historical = true, failure = NULL"
+      invalidated <- io $ trySynchronous $ requireDB (DB.invalidateComparison cfg.appDatabase)
       case invalidated of
         Right _ -> pure []
         Left err -> do

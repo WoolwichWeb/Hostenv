@@ -57,6 +57,7 @@ async function run() {
       return text;
     };
     const cancel = () => page.getByRole('link',{name:'Back without changes'}).press('Enter');
+    process.env.PGOPTIONS += ' -c search_path=fixture,public,local,deployment,repository,identity,handoff';
     const db = sql => require('node:child_process').execFileSync('psql',
       ['-XqAt','-h',dir,'-d','hostenv_managed','-v','ON_ERROR_STOP=1','-c',sql],{encoding:'utf8'}).trim();
     const posts = [];
@@ -191,11 +192,9 @@ async function run() {
       const chosen = await checked();
       assert.equal(chosen.length,2);
       db(`WITH added AS (
-            INSERT INTO projects (org,project,git_host,repo_id,repo_url,repo_path,flake_input)
-            VALUES ('example','waiting','example.test',908,'https://example.test/example/waiting','example/waiting','example__waiting')
-            RETURNING id)
-          INSERT INTO webhook_events (project_id,waiting_for_access,access_scope,available_at)
-          SELECT id,true,'waiting','infinity' FROM added`);
+            SELECT fixture.add_project('example','waiting','example.test',908,'https://example.test/example/waiting','example/waiting','example__waiting') AS id)
+          INSERT INTO deployment.webhook_events (provider_id,project_id,waiting_for_access,access_scope,available_at)
+          SELECT fixture.provider_id(),id,true,'waiting','infinity' FROM added`);
       const grants = () => db('SELECT repo_path FROM repository_permissions ORDER BY repo_path');
       await page.locator('#allow').click();
       await page.getByText(/Repository access has changed/).waitFor();
@@ -206,7 +205,7 @@ async function run() {
       await page.waitForURL(origin+'/ui/repository-access'); await ready(page);
       assert.deepEqual(posts.splice(0),['/ui/repository-access','/ui/repository-access']);
       assert.equal(grants(),'fixture/manual__site\nfixture/subgroup/imported');
-      db("DELETE FROM repository_permissions WHERE repo_path IN ('fixture/manual__site','fixture/subgroup/imported'); DELETE FROM projects WHERE repo_id=908");
+      db("UPDATE repository.access_grants SET revoked_at=clock_timestamp() WHERE id IN (SELECT grant_id FROM repository.active_reads WHERE repo_path IN ('fixture/manual__site','fixture/subgroup/imported')); DELETE FROM deployment.webhook_events WHERE project_id IN (SELECT id FROM projects WHERE repo_id=908); UPDATE repository.projects SET retired_at=now() WHERE name='waiting'");
       console.log('Checked the selected permissions after a rejected review and a second submission.');
     } finally {
       fs.unlinkSync(review);

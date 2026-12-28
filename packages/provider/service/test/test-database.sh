@@ -1,114 +1,132 @@
 #!/usr/bin/env bash
 set -euo pipefail
-
-# Run against a separate cluster so the race tests use real transactions.
-schema=$1
-tests=$(dirname "${BASH_SOURCE[0]}")
-export PGHOST
-PGHOST=$(mktemp -d "${TMPDIR:-/tmp}/hostenv-db.XXXXXX")
-export PGDATABASE=postgres
-initdb -D "$PGHOST/data" --no-locale -E UTF8 -A trust > "$PGHOST/init.log"
-pg_ctl -D "$PGHOST/data" -l "$PGHOST/postgres.log" -o "-h '' -k $PGHOST" -w start
+suite=$1
+tests=$(realpath "$(dirname "$0")/database")
+unset PGSERVICE PGHOSTADDR PGPORT PGUSER
+export PGHOST PGDATABASE=postgres
+PGHOST=$(mktemp -d "${TMPDIR:-/tmp}/hostenv-ops.XXXXXX")
+export PGDATA=$PGHOST/data
 cleanup() {
-  if ! pg_ctl -D "$PGHOST/data" -m fast -w stop; then
-    cat "$PGHOST/postgres.log" >&2
-    exit 1
+  if [[ -f "$PGDATA/postmaster.pid" ]]; then
+    pg_ctl -m fast -w stop || { cat "$PGHOST/log" >&2; exit 1; }
   fi
-  rm -rf "$PGHOST"
+  rm -rf -- "$PGHOST"
 }
 trap cleanup EXIT
+initdb --no-locale -E UTF8 -A trust > "$PGHOST/init.log"
+pg_ctl -l "$PGHOST/log" -o "-h '' -k $PGHOST" -w start
 db() { psql -XqAt -v ON_ERROR_STOP=1 "$@"; }
-for file in "$schema"/001-*.sql; do db -1 -f "$file"; done
-createdb submissions
-for file in "$schema"/001-*.sql; do db -d submissions -1 -f "$file"; done
-db -d submissions -f "$tests/requests.sql"
-# Exercise the same four-schema data-only dump as a service handoff.
-shared=(--schema=identity --schema=repository --schema=deployment --schema=handoff --no-owner --no-privileges)
-pg_dump -d submissions "${shared[@]}" --data-only --format=custom -f "$PGHOST/shared"
-pg_restore --data-only --no-owner --no-privileges -f "$PGHOST/restore.sql" "$PGHOST/shared"
-createdb destination
-for file in "$schema"/001-*.sql; do db -d destination -1 -f "$file"; done
-db -d destination <<'SQL'
-INSERT INTO local.schema_version VALUES(1);
-INSERT INTO provider_handoff_destination(handoff_id,reviewed_commit) VALUES('move-1',repeat('a',40));
-INSERT INTO provider_queue_state(state) VALUES('closed');
-SQL
-db -d destination -1 -c "SELECT local.restore_tables(true)" -f "$PGHOST/restore.sql" -c "SELECT local.restore_tables(false)"
-[[ $(db -d destination -c "SELECT mode='paused' AND handoff.discrepancy('move-1') IS NULL AND NOT EXISTS(SELECT FROM local.worker_runs) AND NOT EXISTS(SELECT FROM local.transfer_credentials) FROM local.authority") == t ]] ||
-  { echo 'The restored destination was active, had different records or gained local claims or credentials.' >&2; exit 1; }
-for database in submissions destination; do
-  db -d "$database" -f "$tests/compare-transfer.sql" > "$PGHOST/$database"
-done
-diff -u "$PGHOST/submissions" "$PGHOST/destination"
-db -d submissions -c "UPDATE provider_handoff_source SET phase='published',staged=true; UPDATE provider_handoff_source SET phase='transferred'"
-[[ $(db -d submissions -c "SELECT mode='retired' AND EXISTS(SELECT FROM local.transfer_credentials WHERE consumed_at IS NOT NULL) FROM local.authority") == t ]] ||
-  { echo 'The old server retained its credential or failed to retire.' >&2; exit 1; }
-db -d destination -c "UPDATE provider_handoff_destination SET receipt_received=true; UPDATE provider_handoff_destination SET owned=true; UPDATE provider_queue_state SET state='receiving'"
-[[ $(db -d destination -c 'SELECT max(ownership_epoch) FROM handoff.receipts') == $(db -d submissions -c 'SELECT max(ownership_epoch) FROM handoff.receipts') ]] ||
-  { echo 'The installations do not agree on the ownership number.' >&2; exit 1; }
-db -d destination -c "UPDATE provider_handoff_destination SET retired=true; UPDATE provider_queue_state SET state='open'"
-db -d destination -f "$tests/resumption.sql"
-[[ $(db -d destination -c "SELECT deployment.transferred_pin(operation_id) FROM provider_request WHERE id='two'") == /nix/store/saved-hostenv-provider &&
-   $(db -d destination -c "SELECT mode FROM local.authority") == active &&
-   $(db -d destination -c "SELECT count(*) FROM deployment.claim_client() WHERE resuming") == 1 ]] ||
-  { echo 'The new owner lost the published pin or failed to reclaim the initiating request.' >&2; exit 1; }
-echo 'Snapshot, transfer and recovery checks passed.'
-db -f "$tests/database.sql"
-# The two sessions see the same eligible work. Keep the winner's lock
-# until the second connection has tried to claim the operation.
-db -c "BEGIN; SELECT deployment.claim(provider_id) FROM local.authority; SELECT pg_sleep(1); COMMIT" >"$PGHOST/first" &
-first=$!
-db -c "BEGIN; SELECT deployment.claim(provider_id) FROM local.authority; SELECT pg_sleep(1); COMMIT" >"$PGHOST/second" &
-second=$!
-wait "$first"
-wait "$second"
-[[ $(db -c 'SELECT count(*) FROM local.worker_runs WHERE stopped_at IS NULL') == 1 &&
-   $(db -c "SELECT count(*) FROM deployment.attempts JOIN deployment.client_requests USING (provider_id,operation_id) WHERE public_request_id='eligible' AND finished_at IS NULL") == 1 ]] ||
-  { echo "Expected exactly one claim of the highest priority eligible operation." >&2; exit 1; }
-echo "Concurrent worker claims passed."
-db -f "$tests/scheduling.sql"
-[[ $(db -c "WITH next AS MATERIALIZED (SELECT deployment.claim(provider_id) AS id FROM local.authority) SELECT id IS NOT NULL FROM next") == t &&
-   $(db -c "SELECT priority FROM deployment.operations o JOIN deployment.attempts a ON o.id=a.operation_id WHERE finished_at IS NULL") == 30 ]] ||
-  { echo 'A new worker missed the released prerequisite or ignored the higher priority retry time.' >&2; exit 1; }
-db -c "UPDATE local.authority SET mode='paused'"
-[[ -z $(db -c 'SELECT deployment.claim(provider_id) FROM local.authority') ]] ||
-  { echo 'A paused installation claimed another operation.' >&2; exit 1; }
-db -c "UPDATE local.authority SET mode='active'"
+cd "$PGHOST"
+createdb old
+db -d old -c "CREATE SCHEMA local; CREATE TABLE local.schema_version(version integer); INSERT INTO local.schema_version VALUES(1)"
+PGDATABASE=old "$suite" incompatible
+[[ $(db -d old -c "SELECT version FROM local.schema_version") == 1 ]] || exit 1
+createdb interrupted
+db -d interrupted -c "CREATE SCHEMA handoff"
+PGDATABASE=interrupted "$suite" failed-install
+[[ $(db -d interrupted -c "SELECT to_regnamespace('identity') IS NULL") == t ]] || exit 1
+createdb accounts
+PGDATABASE=accounts timeout 45 "$suite" accounts
+createdb priorities
+PGDATABASE=priorities timeout 45 "$suite" install
+db -d priorities -1 -f "$tests/fixture.sql"
+PGDATABASE=priorities timeout 45 "$suite" priorities
+# Observe real plan files and profile links. Only the Nix output lookup is stubbed.
+createdb automatic
+(
+  export PGDATABASE=automatic
+  timeout 45 "$suite" install
+  db -1 -f "$tests/fixture.sql"
+  createdb -T automatic retained
+  mkdir automatic
+  cd automatic
+  mkdir -p bin generation/generated
+  touch generation/state.json generation/generated/plan.json
+  echo '"generated"' > generation/generated/entry-point.json
+  ln -s "$PWD/generation" provider-plan-1-link
+  ln -s provider-plan-1-link provider-plan
+  printf '#!%s\n' "$BASH" >bin/nix
+  cat >>bin/nix <<'NIX'
+[[ $* == *"eval --raw "*".outPath" ]] || exit 1
+echo /nix/store/fixture-automatic
+NIX
+  chmod +x bin/nix
+  PATH="$PWD/bin:$PATH" timeout 60 "$suite" automatic
+  cp -r generation move
+  cp -r generation later
+  PGDATABASE=retained PATH="$PWD/bin:$PATH" timeout 60 "$suite" retained "$tests/retained.sql"
+)
+timeout 45 "$suite" install
+db -1 -f "$tests/fixture.sql"
+timeout 45 "$suite" write
+timeout 45 "$suite" read
+timeout 120 "$suite" variants
+db -f "$tests/relationships.sql"
 
-# Two administrators approve the current path while another submits a
-# review of the same repository at its former path.
-db -c "INSERT INTO repository.repository_paths(repository_id,path,valid_from,valid_until)
-  SELECT repository_id,'example/former',valid_from-interval '1 day',valid_from
-  FROM repository.repository_paths WHERE path='example/shop'"
-grant_read() {
-  db -c "BEGIN; INSERT INTO repository.access_grants(provider_id,consumer_id,repository_id,approved_path_id,connection_id,capability,granted_by)
-    SELECT c.provider_id,c.id,p.repository_id,p.id,k.id,'read',m.user_id FROM repository.consumers c
-    JOIN identity.provider_memberships m USING(provider_id) CROSS JOIN identity.connections k CROSS JOIN repository.repository_paths p
-    WHERE p.path='$1'; SELECT pg_sleep(0.4); COMMIT"
+# Restore into a new database, with intake and ownership paused before
+# the data become visible. The owner must check the binding and epoch.
+db -c "INSERT INTO local.webhook_queue_checkout(installation_id,checkout_path) VALUES('origin','/checkout')"
+pg_dump -O -x -f backup.sql
+createdb backup
+db -d backup -1 -f backup.sql -c 'SELECT local.pause_restore()'
+[[ $(db -d backup -c "SELECT state,mode FROM local.provider_queue_state CROSS JOIN local.authority") == 'closed|paused' ]] ||
+  { echo "The backup resumed before ownership was checked." >&2; exit 1; }
+inventory() {
+  db -d "$1" -c "SELECT * FROM handoff.inventory() ORDER BY relation_name,key_digest" > "$1.rows"
 }
-grant_read example/shop >"$PGHOST/a" 2>&1 &
-first=$!
-grant_read example/shop >"$PGHOST/b" 2>&1 &
-second=$!
-grant_read example/former >"$PGHOST/former" 2>&1 &
-former=$!
-if wait "$former" || ! grep -q 'current repository path' "$PGHOST/former"; then
-  cat "$PGHOST/former" >&2
-  echo 'Expected the historical path to be refused during concurrent approvals.' >&2
+inventory postgres
+inventory backup
+db -d backup -f "$tests/relationships.sql"
+diff -u postgres.rows backup.rows
+[[ $(db -d backup -c "SELECT local.resume_restore('origin','/checkout',2)") == f ]] ||
+  { echo "The backup resumed with an incorrect ownership number." >&2; exit 1; }
+before=$(db -d backup -c 'SELECT last_number FROM deployment.change_counters')
+[[ $(db -d backup -c "SELECT local.resume_restore('origin','/checkout',1)") == t ]] ||
+  { echo "The verified owner could not resume the backup." >&2; exit 1; }
+[[ $(db -d backup -c 'SELECT last_number FROM deployment.change_counters') == $((before+1)) ]] ||
+  { echo "Restoring the backup did not advance the counter exactly once." >&2; exit 1; }
+
+PGDATABASE=backup timeout 45 "$suite" after-restore
+db -1 -f "$tests/transfer.sql"
+timeout 45 "$suite" export
+createdb restored
+PGDATABASE=restored "$suite" install
+PGDATABASE=restored "$suite" reserve
+db -d restored -c "ALTER TABLE identity.accounts ADD COLUMN unexpected text"
+PGDATABASE=restored "$suite" mismatch
+db -d restored -c 'ALTER TABLE identity.accounts DROP COLUMN unexpected'
+# Exercise a lost reply with the original archive.
+for attempt in 1 2; do PGDATABASE=restored timeout 45 "$suite" import; done
+inventory postgres
+inventory restored
+diff -u postgres.rows restored.rows
+
+pg_dump -O -x --schema=identity --schema=repository --schema=deployment --schema=handoff --data-only -Fc -f shared.dump
+pg_restore --data-only -O -x -f shared.sql shared.dump
+createdb destination
+PGDATABASE=destination "$suite" install
+db -d destination -c "INSERT INTO local.provider_handoff_destination(handoff_id,reviewed_commit) VALUES('copy',repeat('a',40));
+  INSERT INTO local.provider_queue_state(state) VALUES('closed')"
+restore() {
+  db -d destination -1 -c "SELECT local.restore_tables(true)" -f shared.sql "$@" -c "SELECT local.restore_tables(false)"
+}
+if restore -c "UPDATE deployment.messages SET message='Changed during import'" >damage.log 2>&1 ||
+    ! grep -q 'deployment.messages key .* differs' damage.log; then
+  cat damage.log >&2
+  echo "Expected the comparison to identify the changed message." >&2
   exit 1
 fi
-wins=0
-for pid in "$first" "$second"; do if wait "$pid"; then wins=$((wins+1)); fi; done
-[[ $wins == 1 ]] && grep -q current_grant "$PGHOST/a" "$PGHOST/b" ||
-  { cat "$PGHOST/a" "$PGHOST/b" >&2; echo 'Expected precisely one open grant.' >&2; exit 1; }
-db <<'SQL'
-SELECT repository_id AS repo FROM repository.repository_paths WHERE path='example/shop' \gset
-UPDATE repository.repository_paths SET valid_until=clock_timestamp() WHERE repository_id=:'repo' AND valid_until IS NULL;
-INSERT INTO repository.repository_paths(repository_id,path) VALUES(:'repo','example/moved');
-INSERT INTO repository.repositories(issuer_id,external_repository_id) SELECT issuer_id,'41' FROM repository.repositories
-  WHERE id=:'repo' RETURNING id AS replacement \gset
-INSERT INTO repository.repository_paths(repository_id,path) VALUES(:'replacement','example/shop');
-SQL
-[[ $(db -c 'SELECT count(*),count(revoked_at) FROM repository.access_grants') == '1|1' ]] ||
-  { echo 'A renamed repository or its replacement inherited the old grant.' >&2; exit 1; }
-db -f "$tests/reporting.sql"
+[[ $(db -d destination -c "SELECT NOT restored AND NOT EXISTS(SELECT FROM repository.providers) FROM local.provider_handoff_destination") == t ]] ||
+  { echo "The failed import left a partial copy." >&2; exit 1; }
+restore
+inventory postgres
+inventory destination
+db -d destination -f "$tests/relationships.sql"
+diff -u postgres.rows destination.rows
+[[ $(db -d destination -c "SELECT mode FROM local.authority") == paused ]] ||
+  { echo "The destination gained ownership during import." >&2; exit 1; }
+timeout 45 "$suite" transfer
+echo "Paused restore, ownership checks, rollback of a changed copy and data-only transfer passed."
+if [[ -n ${HOSTENV_REPLAY_FIXTURE:-} ]]; then
+  cp replies.json suffix.json "$HOSTENV_REPLAY_FIXTURE/"
+fi

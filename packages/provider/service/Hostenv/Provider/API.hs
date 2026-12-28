@@ -9,7 +9,6 @@ import Hostenv.Provider.WebhookHost (pendingWebhookUpdates)
 import Hostenv.Provider.Handoff (sourceHandoffStatus)
 import Data.Aeson ((.=))
 import Data.List (sort)
-import Database.PostgreSQL.Simple.Transaction
 import Hostenv.Provider.Protocol.V1.Admin qualified as Admin
 import Hostenv.Provider.Subscription qualified as Subscription
 import Hostenv.Provider.Shell qualified as Shell
@@ -32,12 +31,13 @@ import Data.Time (UTCTime, getCurrentTime, diffUTCTime)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Text.IO qualified as TIO
-import Database.PostgreSQL.Simple (Only(..),query,execute)
 import Hostenv.Provider.Client qualified as Client
 import Hostenv.Provider.Command qualified as Command
 import Hostenv.Provider.Service (CommandOutput(..))
 import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..), appWorkDir, uiPath)
-import Hostenv.Provider.DB
+import Hostenv.Provider.Storage
+import qualified Hostenv.Provider.DB.Service as DB
+import qualified Hostenv.Provider.DB.Reports as Reports
 import Hostenv.Provider.Events qualified as E
 import Hostenv.Provider.HostKeys qualified as Keys
 import Hostenv.Provider.Operation qualified as Core
@@ -60,8 +60,8 @@ type Send = V.Reply -> IO ()
 type Handler = V.Request -> Send -> Planning ()
 
 -- Authorisation is checked again before each message, including pushed events.
-socket :: Text -> (V.Hello -> IO (Maybe (IO Bool,Handler))) -> Application
-socket origin authenticate req respond
+socket :: Text -> IO Bool -> (V.Hello -> IO (Maybe (IO Bool,Handler))) -> Application
+socket origin moved authenticate req respond
   | maybe False (/= TE.encodeUtf8 origin) browser = deny req respond
   | otherwise = websocketsOr options accept deny req respond
   where
@@ -74,11 +74,19 @@ socket origin authenticate req respond
     session pending = do
       ws <- WS.acceptRequest pending
       lock <- newMVar ()
-      let write key msg = withMVar lock $ \_ -> WS.sendTextData ws (A.encode (V.Frame key msg))
+      -- A retired source can no longer answer Follow or Watch. Close
+      -- the transport so a client resumes its cursor on the new owner.
+      let checkOwner = do
+            transferred <- moved
+            when transferred $ do
+              WS.sendClose ws ("Reconnect to the current provider" :: Text)
+              throwIO WS.ConnectionClosed
+          write key msg = withMVar lock $ \_ -> checkOwner >> WS.sendTextData ws (A.encode (V.Frame key msg))
           refuse = write "access" (V.Refused "Access expired or was refused. Sign in to Hostenv again.")
       first <- timeout 10000000 (WS.receiveData ws)
       case first >>= A.decode of
         Just hello | case hello of V.Browser{} -> browser /= Nothing; _ -> browser == Nothing -> do
+          checkOwner
           auth <- authenticate hello
           case auth of
             Nothing -> refuse
@@ -116,6 +124,7 @@ socket origin authenticate req respond
                                     writeIORef jobs ((request,job):live)
                       watch = do
                         threadDelay 5000000
+                        checkOwner
                         ok <- allowed
                         if ok then watch else refuse >> WS.sendClose ws ("Access expired" :: Text)
                   WS.withPingThread ws 20 (pure ()) (race_ watch receive)
@@ -129,10 +138,8 @@ snapshot readView operation send = case operation of
   _ -> throwE "Choose status or subscribe."
   where
     once previous first = do
-      (change,view) <- readView
-      let pos = change <> Client.digest (BL.toStrict (A.encode view))
-      if Just pos /= previous then lift (send (V.View pos view))
-        else when first (lift (send (V.Current pos)))
+      (pos,reply) <- Subscription.subscribe previous <$> readView
+      when (first || Just pos /= previous) (lift (send reply))
       case operation of
         V.Subscribe{} -> lift (threadDelay 2000000) >> once (Just pos) False
         _ -> pure ()
@@ -158,12 +165,10 @@ hostedView history owner safe cfg monitor branch = do
   base <- P.snapshot (appWorkDir cfg) (fromMaybe "unknown" publisher <> "  " <> cfg.appWebhookHost <> "  " <> cfg.appRepository.branch) (either (const "") id branch) False
   (projects,Queue.Report number reviews work events _) <- lift $ if safe then do
       review <- runExceptT (Access.summaryFor cfg owner (appWorkDir cfg))
-      withDb cfg $ \conn -> withTransactionMode (TransactionMode RepeatableRead ReadOnly) conn $ do
-        rows <- Records.projectsFor <$> loadProjects conn
-        summaries <- Queue.reportOn history cfg True conn
-        let inventory = either (const Nothing) (Just . Records.permissions) review
-        pure (sort (savedProjects cfg.appGitlabHosts rows inventory),summaries)
-    else ([],) <$> Queue.report cfg
+      (registered,summaries) <- Queue.reportOn history cfg True
+      let inventory = either (const Nothing) (Just . Records.permissions) review
+      pure (sort (savedProjects cfg.appGitlabHosts (Records.projectsFor registered) inventory),summaries)
+    else ([],) . snd <$> Queue.reportOn history cfg False
   known <- lift (readMVar monitor)
   now <- lift getCurrentTime
   let stale (Keys.Server _ _ Keys.Connected checked _ _) = maybe True ((>= 30) . diffUTCTime now) checked
@@ -181,7 +186,7 @@ hostedView history owner safe cfg monitor branch = do
     queue <- Records.loadQueue cfg
     handoff <- sourceHandoffStatus cfg
     changes <- pendingWebhookUpdates cfg
-    impact <- withDb cfg Records.approvalImpact
+    impact <- Records.approvalImpact cfg
     pure (Just (Client.digest (BL.toStrict (A.encode (repository,queue,handoff,changes,impact)))))
   let inventory = [(name,items) | (path,name) <- reviews, Just items <- [lookup path base.inventories]]
   pure (T.pack (show number) <> "-", base{V.administration = administration,V.checkoutRevision = Just checkout,
@@ -209,7 +214,7 @@ ready cfg = do
 
 -- All tabs for one administrator share the same cursor and observations.
 -- An account change must not reuse another administrator's access results.
-newtype HostedFeed = HostedFeed (Int -> IO (Subscription.Feed, Planning V.Snapshot))
+newtype HostedFeed = HostedFeed (Int -> IO (Subscription.Feed Reports.Audience, Planning V.Snapshot))
 
 newHostedFeed :: AppConfig -> Keys.Monitor -> IO HostedFeed
 newHostedFeed cfg monitor = do
@@ -237,8 +242,8 @@ observeProvider owner safe cfg monitor = do
         pure tip
     hostedView history owner safe cfg monitor branch
 
-hostedHandler :: HostedFeed -> AppConfig -> Keys.Monitor -> Int -> Handler
-hostedHandler (HostedFeed reader) cfg monitor owner request send = case request.command of
+hostedHandler :: HostedFeed -> AppConfig -> Keys.Monitor -> Int -> Reports.Viewer -> Handler
+hostedHandler (HostedFeed reader) cfg monitor owner viewer request send = case request.command of
   V.CheckBranch -> branchTip cfg >>= lift . send . V.Revision
   V.Submit rev task -> do
     when (T.null rev) (throwE "Check status and submit the full provider revision.")
@@ -247,10 +252,12 @@ hostedHandler (HostedFeed reader) cfg monitor owner request send = case request.
   V.Follow key n -> lift (stream True (Queue.follow cfg owner key) n send)
   V.Watch pos -> do
     (feed,readView) <- lift (reader owner)
-    Subscription.watch feed readView pos send
+    Subscription.watch feed access readView pos send
   other -> do
     load <- lift (observeProvider owner False cfg monitor)
-    snapshot load other send
+    snapshot (Subscription.authorised access load) other send
+  where
+    access = ExceptT (databaseResult (Reports.currentAudience cfg.appDatabase viewer))
 
 -- During a provider change an HTTP keep-alive connection and the next
 -- WebSocket upgrade can reach different instances. Bind the new socket to
@@ -267,9 +274,7 @@ session cfg active req respond = do
         ["hosts" .= cfg.appGitlabHosts,"enabled" .= isJust cfg.appGitlabSecrets,"denied" .= isJust current]))
   case current of
     Just s | s.sessionUser.userRole == "admin" -> do
-      rows <- withDb cfg $ \db -> query db
-        "SELECT expires_at,COALESCE((SELECT publisher FROM provider_worker LIMIT 1),'unknown') FROM sessions WHERE id=?"
-        (Only s.sessionId)
+      rows <- requireDB (DB.sessionStatus cfg.appDatabase s.sessionId)
       case rows of
         [(expiry,publisher)] -> respond $ Shell.session status200 $ A.object
           ["protocols" .= [1 :: Int],"expiry" .= (expiry :: UTCTime),"csrf" .= s.sessionCsrf,
@@ -282,7 +287,7 @@ session cfg active req respond = do
 
 hosted :: HostedFeed -> IO (Bool,Administration.Handler) -> AppConfig -> Keys.Monitor -> Application
 hosted feed routes cfg monitor req respond = case pathInfo req of
-  ["api","v1"] -> socket cfg.appUiBaseUrl authenticate req respond
+  ["api","v1"] -> socket cfg.appUiBaseUrl (requireDB (DB.retired cfg.appDatabase)) authenticate req respond
   ["api","v1","authorise"] | requestMethod req == methodGet ->
     respond (responseLBS status302 [(hLocation, TE.encodeUtf8 (uiPath cfg "/workstations") <> rawQueryString req)] "")
   ["api","v1","projects"] -> respond (responseLBS status302 [(hLocation, TE.encodeUtf8 (uiPath cfg "/generation"))] "")
@@ -322,17 +327,10 @@ hosted feed routes cfg monitor req respond = case pathInfo req of
             V.Report _ Admin.ServerState{} -> observe reply
             _ -> pure ()
         _ | not active -> throwE "Finish setting up the provider before submitting a request."
-        _ -> hostedHandler feed cfg monitor s.sessionUser.userId request send
-    workstation secret = withDb cfg $ \conn -> do
-      let device = Client.digest (TE.encodeUtf8 secret)
-      rows <- query conn
-        "WITH renewed AS (UPDATE provider_workstation w SET expires_at=now()+interval '30 days' FROM users u \
-        \WHERE w.device=? AND w.expires_at>now() AND w.expires_at<now()+interval '29 days' AND u.id=w.user_id AND u.role='admin') \
-        \SELECT u.id FROM provider_workstation w JOIN users u ON u.id=w.user_id WHERE w.device=? AND w.expires_at>now() AND u.role='admin'"
-        (device,device)
-      pure [n | Only n <- rows]
-    access lookupUser = lookupUser >>= \case
-      [owner] -> pure (Just ((==[owner]) <$> lookupUser,hostedHandler feed cfg monitor owner))
+        _ -> hostedHandler feed cfg monitor s.sessionUser.userId (Reports.BrowserSession s.sessionId) request send
+    workstation secret = requireDB (DB.workstation cfg.appDatabase (Client.digest (TE.encodeUtf8 secret)))
+    access device lookupUser = lookupUser >>= \case
+      [owner] -> pure (Just ((==[owner]) <$> lookupUser,hostedHandler feed cfg monitor owner (Reports.Workstation device)))
       _ -> pure Nothing
     authenticate (V.Browser token) = browser token >>= \case
       Nothing -> pure Nothing
@@ -343,7 +341,7 @@ hosted feed routes cfg monitor req respond = case pathInfo req of
     authenticate (V.Workstation url branch secret)
       | url == repo.url && branch == repo.branch = do
           (active,_) <- routes
-          if active then access (workstation secret) else pure Nothing
+          if active then access (Client.digest (TE.encodeUtf8 secret)) (workstation secret) else pure Nothing
     authenticate (V.Probe url branch)
       | url == repo.url && branch == repo.branch = pure (Just (fst <$> routes >>= \active -> if active then ready cfg else pure False,\_ _ -> throwE "Check readiness only."))
     authenticate _ = pure Nothing
@@ -438,7 +436,7 @@ local = bracket open Net.close $ \sock -> do
               unless ok (throwE "This request identifier already belongs to another operation.")
               lift (send V.Accepted >> stream False (follow request.identifier) 0 send)
             V.Follow key n -> lift (stream True (follow key) n send)
-            V.Watch pos -> Subscription.watch feed localView pos send
+            V.Watch pos -> Subscription.watch feed (pure ()) localView pos send
             other -> snapshot (((,) "") <$> localView) other send
       auth (V.Browser secret) | secret == token = pure (Just (readIORef live,handle))
       auth _ = pure Nothing
@@ -450,7 +448,7 @@ local = bracket open Net.close $ \sock -> do
             "publisher" .= show selected, "service" .= origin,"repository" .= checkout,"name" .= checkout,
             "branch" .= show selected,"active" .= True]
         ["session"] -> respond (Shell.session status403 A.Null)
-        ["api","v1"] -> socket origin auth req respond
+        ["api","v1"] -> socket origin (pure False) auth req respond
         _ -> respond (responseLBS status404 [] "Open the private link printed by hostenv serve.")
       handler stop = forM_ [Signals.sigINT,Signals.sigTERM] $ \sig ->
         void (Signals.installHandler sig (Signals.Catch (writeIORef live False >> stop)) Nothing)

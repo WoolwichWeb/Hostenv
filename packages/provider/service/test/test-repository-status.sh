@@ -1,5 +1,15 @@
 # Sourced with two trusted servers, a failed preview and two waiting
 # deliveries. The Git HTTP server handles real fetches but sends no pushes.
+# Simulate a reviewed branch change while the old comparison is in flight.
+fixture_branch() {
+  managed_db -v branch="$1" <<'SQL'
+BEGIN;
+UPDATE repository.configuration SET provider_branch=:'branch';
+UPDATE repository.sources s SET branch=:'branch' FROM repository.configuration c
+  WHERE (s.provider_id,s.consumer_id)=(c.provider_id,c.consumer_id) AND s.valid_until IS NULL;
+COMMIT;
+SQL
+}
 compare_branch() {
   local expected='302 http://localhost/ui' actual
   if [[ $page == access ]]; then expected+='/host-keys?status'; fi
@@ -49,17 +59,16 @@ initial=$(git_origin rev-parse main)
 git_origin branch test/refs/heads/main
 public=$(cat "$managed_key.pub")
 ssh-keygen -q -t ed25519 -N '' -f "$scratch/alternate-key"
-managed_db -c 'CREATE TABLE saved_hook AS WITH removed AS (DELETE FROM webhooks WHERE provider_url IS NOT NULL RETURNING *) SELECT * FROM removed'
+managed_db -c 'COPY (DELETE FROM repository.hook_registrations WHERE provider_url IS NOT NULL RETURNING *) TO STDOUT' > "$scratch/saved-hook"
 
 # The provider account still works, but a different account owns the
 # project. An independent key check must leave that account alone.
 managed_db -v host="$gitlab_host" <<'SQL'
-INSERT INTO projects (org, project, git_host, repo_id, repo_url, repo_path, flake_input)
-VALUES ('example','private',:'host',910,'https://' || :'host' || '/example/private.git','example/private','example__private');
-INSERT INTO gitlab_tokens (user_id, project_id, git_host, token, scopes)
-SELECT users.id, projects.id, projects.git_host, 'old-registration', 'api read_repository'
+SELECT fixture.add_project('example','private',:'host',910,'https://' || :'host' || '/example/private.git','example/private','example__private');
+INSERT INTO repository.hook_owners (provider_id,user_id,project_id)
+SELECT fixture.provider_id(),users.id,projects.id
 FROM users JOIN projects ON users.gitlab_host = projects.git_host WHERE users.gitlab_user_id = 43 AND projects.repo_id = 910;
-UPDATE gitlab_tokens SET expires_at = now() - interval '1 day' WHERE token = 'sign-in-user' AND project_id IS NULL;
+UPDATE identity.credentials SET expires_at=now()-interval '1 day' WHERE connection_id IN (SELECT connection_id FROM gitlab_tokens WHERE token='sign-in-user');
 SQL
 printf 'fixture-refresh-0' > "$scratch/oauth-current-refresh"
 shared_git_files() { sha256sum "$scratch/managed-state/"{gitconfig,git-credentials,git-credentials.config}; }
@@ -78,7 +87,7 @@ wait "$delayed_pid"
 grep -q '^302 ' "$scratch/delayed-response" && key_page_shows 'Hostenv’s copy is up to date.' &&
   [[ $(shared_git_files) == "$before_credentials" ]] ||
   fail "The manual check failed or replaced the worker's Git files."
-managed_db -c "DELETE FROM projects WHERE repo_id = 910"
+managed_db -c "UPDATE repository.projects SET retired_at=now() WHERE registration_number IN (SELECT id FROM projects WHERE repo_id=910)"
 rm -f "$scratch/oauth-current-refresh" "$scratch/oauth-current-access" "$scratch/oauth-refreshes"
 [[ $(http "$callback?code=user&state=$(new_oauth_state)") == 302 ]] ||
   fail "Could not restore the project owner's sign-in after checking renewal."
@@ -192,6 +201,8 @@ for automation in 'Automatic deployments are off' 'Automatic deployments are ena
           jq --arg dir "$scratch" --arg checkout "$(realpath --relative-to="$PWD" "$access_checkout")" \
             '.dataDir=$checkout | .repository.branch="alternate" | .listenSocket=($dir+"/peer.sock")' \
             "$scratch/config.json" > "$scratch/peer.json"
+          expect_startup_error "$scratch/peer.json" 'The saved details have changed' "$scratch/unbound-branch.log"
+          fixture_branch alternate
           # The disposable repository must use the checkout's SHA-1 format.
           GIT_DEFAULT_HASH=sha256 "$service" --config "$scratch/peer.json" >> "$scratch/service.log" 2>&1 &
           peer_pid=$!
@@ -216,6 +227,7 @@ for automation in 'Automatic deployments are off' 'Automatic deployments are ena
       case $changed in
         branch)
           stop_peer
+          fixture_branch main
           local_git switch -q main
           local_git branch -D alternate
           git_origin branch -D alternate ;;
@@ -227,7 +239,7 @@ for automation in 'Automatic deployments are off' 'Automatic deployments are ena
     done
   done
   if [[ $automation == *off ]]; then
-    managed_db -c 'INSERT INTO webhooks SELECT * FROM saved_hook; DROP TABLE saved_hook'
+    managed_db -c 'COPY repository.hook_registrations FROM STDIN' < "$scratch/saved-hook"
   fi
 done
 # A preview that fetched the old configuration must leave the newer

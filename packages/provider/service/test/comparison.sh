@@ -5,10 +5,10 @@ repository_snapshot() {
     git show-ref
     git ls-files --stage
   )
-  managed_db -c "SELECT 'SELECT row_to_json(r) FROM ' || quote_ident(tablename) ||
-    ' r ORDER BY row_to_json(r)::text;' FROM pg_tables WHERE schemaname = 'public' AND
-    (tablename LIKE 'provider_%' OR tablename LIKE 'webhook%') AND
-    tablename NOT IN ('provider_repository_check','provider_ssh_success','provider_key_advice','provider_worker') ORDER BY tablename" |
+  managed_db -c "SELECT format('SELECT row_to_json(r) FROM %I.%I r ORDER BY row_to_json(r)::text;',schemaname,tablename)
+    FROM pg_tables WHERE schemaname IN ('deployment','local','repository')
+    AND tablename NOT IN ('provider_repository_check','provider_ssh_success','provider_key_advice','provider_worker',
+                          'repository_inputs','grant_checks') ORDER BY schemaname,tablename" |
     managed_db | sha256sum
 }
 repository_post() {

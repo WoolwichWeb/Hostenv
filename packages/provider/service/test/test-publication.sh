@@ -383,8 +383,8 @@ wait_for provider_queue_empty
 : > "$scratch/fleet-deployment-commits"
 
 expire_admin_oauth() {
-  managed_db -c "UPDATE gitlab_tokens SET expires_at = now() - interval '1 week' WHERE id =
-    (SELECT max(gitlab_tokens.id) FROM gitlab_tokens JOIN users ON user_id = users.id
+  managed_db -c "UPDATE identity.credentials SET expires_at = now() - interval '1 week' WHERE connection_id =
+    (SELECT connection_id FROM gitlab_tokens JOIN users ON user_id = users.id
      WHERE role = 'admin' AND project_id IS NULL)"
 }
 printf 'fixture-refresh-0' > "$scratch/oauth-current-refresh"
@@ -409,6 +409,19 @@ wait_for provider_queue_empty
 [[ $(cat "$scratch/oauth-refreshes") == $'1\n2' &&
    $(managed_db -c "SELECT expires_at > now() AND refresh_token = 'fixture-refresh-2' FROM gitlab_tokens WHERE token = 'fixture-access-2'") == t ]] ||
   fail "The Git and webhook requests did not share the replacement grant."
+# GitLab accepted this renewal but the gateway lost the reply. A
+# second request must not send the potentially spent token again.
+expire_admin_oauth
+: > "$scratch/oauth-attempts"
+touch "$scratch/oauth-lost-reply"
+[[ $(setup_provider_webhook "$admin_csrf") == 409 ]] ||
+  fail "The webhook setup succeeded without the replacement access token."
+rm "$scratch/oauth-lost-reply"
+[[ $(setup_provider_webhook "$admin_csrf") == 409 &&
+   $(cat "$scratch/oauth-current-refresh") == fixture-refresh-3 &&
+   $(wc -l < "$scratch/oauth-attempts") == 1 &&
+   $(managed_db -c "SELECT renewal_pending FROM identity.credentials WHERE connection_id IN (SELECT connection_id FROM gitlab_tokens WHERE token='fixture-access-2')") == t ]] ||
+  fail "The service repeated or forgot the renewal after a gateway timeout."
 [[ $(http "$callback?code=admin&state=$(new_oauth_state)") == 302 ]] ||
   fail "Could not restore the fixture's sign-in for the following tests."
 
@@ -417,7 +430,7 @@ touch "$scratch/escalate-project"
 printf '{"escalated":true}\n' > "$scratch/lock-content"
 token_delivery 202 "$address" db-token
 wait_for managed_retry
-scoped_revision=$(managed_db -c "SELECT deploy_commit FROM provider_publication WHERE targets->>'tag' = 'OneProfile'")
+scoped_revision=$(managed_db -c "SELECT deploy_commit FROM provider_publication WHERE scope = 'OneProfile'")
 [[ -n "$scoped_revision" && ! -s "$scratch/fleet-deployment-commits" ]] ||
   fail "The worker widened the failed request."
 rm "$scratch/escalate-project"
@@ -668,7 +681,7 @@ managed_empty && [[ $(wc -l < "$scratch/deployment-commits") == "$before_registr
 
 # Return the fixture to a public project for the publication and SSH tests.
 rm "$scratch/private-registration" "$new_source/flake.lock"
-managed_db -c "DELETE FROM repository_permissions WHERE consumer='fixture__new'"
+managed_db -c "UPDATE repository.access_grants SET revoked_at=clock_timestamp() WHERE id IN (SELECT grant_id FROM repository.active_reads WHERE consumer='fixture__new')"
 
 install_rejection_hook
 before_rejection=$(git_origin rev-parse main)
@@ -771,6 +784,10 @@ git_origin -c user.name=Fixture -c user.email=fixture@example.test commit --allo
 fixed_fleet=$(git_origin rev-parse main)
 rm "$scratch/fail" "$scratch/fail-fleet"
 queue_provider_deployment
+# A new push must respect the original retry deadline. Request an early
+# retry so the fleet can cover the project before its own timer expires.
+[[ $(http --cookie "hostenv_session=$admin_session" --data "csrf=$admin_csrf&action=retry&scope=provider" "$retry_url") == 302 ]] ||
+  fail "The administrator could not retry the corrected fleet deployment."
 wait_for branch_seen "$fixed_fleet"
 wait_for managed_empty
 [[ $(sed -n '3p' "$scratch/fleet-deployment-commits") == "$fixed_fleet" &&

@@ -318,6 +318,7 @@ pkgs.testers.runNixOSTest {
       memorySize = 3072;
       additionalPaths = [
         fixtureFiles
+        ../../packages/provider/service/test/service-fixture.sql
         pkgs.jq
         pkgs.bash
         # The offline planner reads the fixture's secret names from YAML.
@@ -503,11 +504,19 @@ pkgs.testers.runNixOSTest {
     controller.succeed("""
       set -eu
       export PGOPTIONS=-chostenv.credential_key=${builtins.hashString "sha256" "hostenv.gitlab.credentials/fixture"}
-      psql hostenv_provider -v ON_ERROR_STOP=1 \
-        -c "INSERT INTO users (gitlab_host,gitlab_user_id, username, name, role) VALUES ('gitlab.test',1, 'admin', 'Admin', 'admin'), ('gitlab.test',2, 'viewer', 'Viewer', 'user')" \
-        -c "INSERT INTO provider_git_account (provider_url, user_id) SELECT 'https://gitlab.test/example/provider.git', id FROM users WHERE username = 'admin'" \
-        -c "INSERT INTO gitlab_tokens (user_id, git_host, token, scopes) SELECT id, 'gitlab.test', 'fixture-provider-token', 'api read_repository' FROM users WHERE username = 'admin'" \
-        -c "INSERT INTO sessions (id, user_id, csrf_token, expires_at) SELECT username, id, 'fixture-csrf', now() + interval '1 day' FROM users"
+      psql hostenv_provider -v ON_ERROR_STOP=1 -1 \
+        -f ${../../packages/provider/service/test/service-fixture.sql} \
+        -c "SELECT fixture.add_user('gitlab.test',1,'admin','Admin','admin');
+            SELECT fixture.add_user('gitlab.test',2,'viewer','Viewer','user');
+            INSERT INTO repository.provider_git_account(provider_id,provider_url,user_id)
+              SELECT provider_id,provider_url,id FROM repository.configuration CROSS JOIN fixture.users WHERE username='admin';
+            WITH connected AS (
+              INSERT INTO identity.connections(account_id) SELECT id FROM identity.accounts WHERE username='admin' RETURNING id
+            ), period AS (INSERT INTO identity.connection_periods(connection_id) SELECT id FROM connected)
+            INSERT INTO identity.credentials(connection_id,access_token,scopes)
+              SELECT id,identity.pgp_sym_encrypt('fixture-provider-token',current_setting('hostenv.credential_key')),'api read_repository' FROM connected;
+            INSERT INTO identity.sessions(session_key,user_id,csrf_token,expires_at)
+              SELECT username,person,'fixture-csrf',now()+interval '1 day' FROM fixture.users"
       url=http://localhost/ui/migration
       socket=/run/hostenv-provider.sock
       test "$(admin-client -s -o /dev/null -w '%{http_code}' --unix-socket "$socket" "$url")" = 403

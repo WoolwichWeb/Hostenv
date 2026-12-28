@@ -20,7 +20,6 @@ import Data.List (isPrefixOf)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Text.Encoding.Error (lenientDecode)
-import Database.PostgreSQL.Simple (Only(..), query_)
 import System.Directory (makeAbsolute)
 import System.Environment (getEnvironment)
 import System.Exit (ExitCode (..))
@@ -29,7 +28,7 @@ import System.IO.Error (tryIOError)
 import qualified System.Process.Typed as Proc
 
 import Hostenv.Provider.Config (AppConfig(..), ProviderRepository(..))
-import Hostenv.Provider.DB (providerGitConnection, withDb)
+import Hostenv.Provider.Storage (providerGitConnection)
 import Hostenv.Provider.Gitlab (accessGitlabConnection)
 import Hostenv.Provider.Service (CommandError(..), CommandOutput(..), CommandRunner, CommandSpec(..))
 import qualified Hostenv.Provider.Service as Service
@@ -58,9 +57,9 @@ exactRemoteRef ref output = do
 runProviderGit :: AppConfig -> FilePath -> [T.Text] -> IO (Either CommandError CommandOutput)
 runProviderGit cfg directory args
   | remoteOperation = do
-      token <- withDb cfg $ \conn -> do
-        connection <- providerGitConnection conn cfg.appRepository
-        maybe (pure (Left (False, signIn))) (accessGitlabConnection cfg conn) connection
+      token <- do
+        connection <- providerGitConnection cfg
+        maybe (pure (Left (False, signIn))) (accessGitlabConnection cfg) connection
       case token of
         Left (_, problem) -> pure (Left (Service.CommandError (git []) (ExitFailure 1) "" problem))
         Right accessToken -> do

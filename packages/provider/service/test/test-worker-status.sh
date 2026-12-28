@@ -2,14 +2,14 @@
 # hold. Only the worker may change the checkout or deployment records.
 check_during_deployment() {
   local page hooked tip waiting count
-  managed_db -c "INSERT INTO webhook_events (project_id,waiting_for_host_key)
-    SELECT id,true FROM projects WHERE org='acme' AND project='site'"
+  managed_db -c "INSERT INTO deployment.webhook_events (provider_id,project_id,waiting_for_host_key)
+    SELECT provider_id,id,true FROM projects WHERE org='acme' AND project='site'"
   waiting=$(access_queue)
   [[ -n $waiting ]] || fail "The worker test needs a waiting project."
-  managed_db -c 'CREATE TABLE saved_hook AS WITH removed AS (DELETE FROM webhooks WHERE provider_url IS NOT NULL RETURNING *) SELECT * FROM removed'
+  managed_db -c 'CREATE TABLE saved_hook AS WITH removed AS (DELETE FROM repository.hook_registrations WHERE provider_url IS NOT NULL RETURNING *) SELECT * FROM removed'
   for hooked in no yes; do
     if [[ $hooked == yes ]]; then
-      managed_db -c 'INSERT INTO webhooks SELECT * FROM saved_hook; DROP TABLE saved_hook'
+      managed_db -c 'INSERT INTO repository.hook_registrations SELECT * FROM saved_hook; DROP TABLE saved_hook'
     fi
     for page in projects access; do
       count=$(wc -l < "$scratch/fleet-deployment-commits")
@@ -21,7 +21,7 @@ check_during_deployment() {
       git_origin -c user.name=Fixture -c user.email=fixture@example.test commit --allow-empty -qm 'Advance the checkout during a comparison.'
       tip=$(git_origin rev-parse main)
       # Resume an outstanding deployment independently of webhook delivery.
-      managed_db -c 'UPDATE provider_branch_deployment SET retry_at = now()'
+      managed_db -c 'SELECT fixture.fleet()'
       wait_for branch_seen "$tip"
       [[ $(local_git rev-parse HEAD) == "$tip" && $(comparison | jq -r .remote) == "$tip" &&
          $(access_queue) == "$waiting" ]] && fleet_attempts "$((count + 1))" ||

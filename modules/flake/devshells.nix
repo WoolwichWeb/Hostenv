@@ -39,6 +39,7 @@ in
               (lib.optional providerEnabled config.packages.provider-cli)
               ++ [
                 pkgs.jq
+                pkgs.postgresql
                 pkgs.sops
                 pkgs.age
                 haskellPackages.cabal-install

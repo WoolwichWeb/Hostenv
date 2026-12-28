@@ -41,7 +41,7 @@ At the switch remove the old module, SQL scripts, driver dependencies
 and temporary test setup. Keep the new component's integration tests.
 
 This separation matters for every insert into `deployment.operations`.
-The [old trigger](../../packages/provider/service/Hostenv/Provider/Database/001-02-operations.sql)
+The old trigger (Stage 4a, `001-02-operations.sql`)
 assigns an acceptance number to requests, membership and grant changes,
 checks, automatic deployments, moves and standalone SSH reviews.
 All those writers must allocate the number explicitly in version 2.
@@ -95,7 +95,7 @@ each check. Keep SQL fixtures and the standalone pilot out of that list.
 ## The fresh schema
 
 Write the final definitions directly in dependency order. Start from
-the [Stage 4a scripts](../../packages/provider/service/Hostenv/Provider/Database)
+the Stage 4a scripts at revision `f39196f92960a9f35f528cba5c44c1505195e6c0`
 and the [proposed baseline](provider-service-database-operations.md#installing-the-new-baseline).
 The pilot assembles an empty test database from a pinned export. Its
 setup script is only for reproducing that experiment.
@@ -122,7 +122,7 @@ setup script is only for reproducing that experiment.
    and update the transfer list and version together. Check every
    table with `handoff.require_catalogue()`.
 5. Replace the version and filename tests in
-   [Schema.install](../../packages/provider/service/Hostenv/Provider/Schema.hs),
+   [Schema.install](../../packages/provider/service/db/Hostenv/Provider/DB/Schema.hs),
    [the database fixture](../../packages/provider/service/test/test-database.sh)
    and [the handoff fixture](../../packages/provider/service/test/test-handoff.sh).
    Compare both a new installation and a restart with pending work.
@@ -150,7 +150,7 @@ runBody conn tx =
 Keep this helper internal. `runWrite` brackets the configured connection
 and handles recognised driver errors around the whole call, including
 commit. Use the existing credential-key setup in
-[DB.withDb](../../packages/provider/service/Hostenv/Provider/DB.hs).
+[DB.withDb](../../packages/provider/service/db/Hostenv/Provider/DB/Internal/Connection.hs).
 Let asynchronous cancellation propagate after cleanup. A failed
 rollback or uncertain connection must close that connection.
 A committed refusal such as `ReconnectionRequired` is a successful
@@ -382,7 +382,7 @@ event, even if its query returns two rows.
 | `completeDelivery` | [Publication](../../packages/provider/service/Hostenv/Provider/Publication.hs) returns observed deployment and publication results. Use the [automatic completion transaction](provider-service-database-operations.md#completing-an-automatic-deployment). Return the committed outcome and proposal references to release after commit. Preserve the newer queued generation and its own blockers. |
 | `retryAttempt` | The webhook worker supplies a delivery claim, classified failure and next eligible time. Save both timers and the closed attempt. If the branch check failed before a claim, update only that check and its matching generation. Do not invent an attempt. |
 | `pauseForApproval` | Both queue workers can need SSH approval before deployment begins. Supply the existing claim or scheduled check and typed, ordered SSH connections and arguments. Save the hold and message, closing an attempt only if it exists. [HostKeys.resumeSshDeployments](../../packages/provider/service/Hostenv/Provider/HostKeys.hs) rechecks the approved comparison and releases only matching holds. |
-| `recoverAttempt` | Replace the unconditional closure in [recover_claims](../../packages/provider/service/Hostenv/Provider/Database/001-11-workers.sql). Under the checkout lock, read the interrupted claim, plan and last intent. [Publication.loadProvider](../../packages/provider/service/Hostenv/Provider/Publication.hs) inspects external state. Recheck the attempt and last event under lock before saving the recovery decision. |
+| `recoverAttempt` | Replace the unconditional closure in recover_claims (Stage 4a, `001-11-workers.sql`). Under the checkout lock, read the interrupted claim, plan and last intent. [Publication.loadProvider](../../packages/provider/service/Hostenv/Provider/Publication.hs) inspects external state. Recheck the attempt and last event under lock before saving the recovery decision. |
 | `beginMove`, `cancelMove` | [Handoff.beginHandoffLocked and reopenSource](../../packages/provider/service/Hostenv/Provider/Handoff.hs) distinguish a manual move, interactive request and automatic generation. Pass the move ID, expected phase and reviewed decision about deploying the restored source. Recheck ownership, deadline and absence of transfer. Conclude the initiating request or delivery, replay buffered work and reopen intake together. Return any ticket and reference cleanup for after commit. |
 | `runWrite`, `readSnapshot` | Only the private library starts these. Move schema installation, [reports](../../packages/provider/service/Hostenv/Provider/Records.hs), [credential renewal](../../packages/provider/service/Hostenv/Provider/Gitlab.hs) and [snapshot clients](../../packages/provider/service/Hostenv/Provider/HandoffSnapshot.hs) behind task functions. A callback performing token rotation receives the required inputs and returns a typed outcome, with no database handle. |
 

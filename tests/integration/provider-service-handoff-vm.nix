@@ -31,6 +31,19 @@ let
     initialAdmin.username = "admin";
     gitlabHosts = [ "source" ];
   };
+  fixtureGhc = (import ../../lib/haskell-packages.nix pkgs).ghcWithPackages (p: [
+    (pkgs.callPackage ../../packages/provider/core/package.nix { })
+    (pkgs.callPackage ../../packages/provider/operations/package.nix { })
+  ] ++ map (name: p.${name}) service.haskellDeps);
+  fixture = pkgs.runCommand "provider-handoff-fixture" { nativeBuildInputs = [ fixtureGhc ]; } ''
+    cp -R ${service.src}/db .
+    ghc -XGHC2021 -XOverloadedRecordDot -XOverloadedStrings -XLambdaCase -XDerivingStrategies \
+      -hide-all-packages -package base -package bytestring -package text -package transformers \
+      -package containers -package aeson -package time -package cryptonite -package memory \
+      -package filepath -package directory -package temporary -package typed-process -package template-haskell \
+      -package postgresql-simple -package postgresql-libpq -package uuid-types \
+      -package hostenv-provider-core -package hostenv-provider-operations -idb -outputdir build ${./provider-handoff-fixture.hs} -o "$out"
+  '';
   browser = pkgs.writeShellScript "follow-provider" ''
     export PLAYWRIGHT_CORE=${pkgs.playwright-driver}
     export CHROMIUM=${pkgs.playwright-driver.components.chromium-headless-shell}/chrome-headless-shell-linux64/chrome-headless-shell
@@ -60,6 +73,12 @@ let
       config=${configFile "source"}
       if [[ "$machine" == destination ]]; then
         config=${configFile "destination"}
+      fi
+      # Match the test-only view dependencies on both servers before
+      # comparing schema dumps. The first credential import installs the schema.
+      if [[ "''${1:-}" == --restore-handoff-snapshot && $(psql -h /run/postgresql -XAtc "SELECT to_regnamespace('fixture') IS NULL") == t ]]; then
+        PGOPTIONS="-csearch_path=fixture,public,local,deployment,repository,identity,handoff" \
+          psql -h /run/postgresql -Xq -v ON_ERROR_STOP=1 -f ${../../packages/provider/service/test/service-fixture.sql} </dev/null
       fi
       if [[ "''${1:-}" == --import-handoff-checkout && -f ${runtime}/withhold-generation ]]; then
         read -r path < ${runtime}/withhold-generation
@@ -350,6 +369,12 @@ let
     };
     systemd.tmpfiles.rules = lib.optional config.users.users.provider.enable "d ${runtime} 0700 provider users -";
   };
+  # Keep the fixed test tools and activation inputs available across
+  # collection. The service must protect all generations created by the VM.
+  handoffTools = pkgs.linkFarm "handoff-tools" ({
+    inherit fixture provider deploy prepareSystem retireSystem shopSystem shopApp serviceProfile gitlabFixture;
+    dns = pkgs.python3.withPackages (p: [ p.dnslib ]);
+  } // pkgs.lib.optionalAttrs (!renewTicket) { inherit browser; reports = ./provider-reports.sql; });
   common = { lib, ... }: {
     environment.systemPackages = serviceTools ++ [ (pkgs.callPackage ../../packages/provider/ui/test/client.nix { }) serviceCommand pkgs.openssl pkgs.socat ];
     networking.firewall.allowedTCPPorts = [ 22 443 8080 ];
@@ -393,6 +418,7 @@ pkgs.testers.runNixOSTest {
   };
   nodes.source = {
     imports = [ common account ];
+    environment.etc."handoff-tools".source = handoffTools;
     networking.hosts."127.0.0.1" = [ "api.cloudflare.com" "ns.hosting.test" ];
     networking.hosts."127.0.0.2" = [ "ns2.hosting.test" ];
     networking.nameservers = [ "127.0.0.1" ];
@@ -402,12 +428,7 @@ pkgs.testers.runNixOSTest {
   nodes.destination = {
     imports = [ common ];
     networking.hosts."127.0.0.1" = [ "ns.hosting.test" oldHostname ];
-    # Run the clients and DNS fixture after collection without retaining any
-    # of the provider generations created during the test.
-    environment.etc."handoff-tools".source = pkgs.linkFarm "handoff-tools" ({
-      inherit deploy prepareSystem retireSystem shopSystem shopApp serviceProfile gitlabFixture;
-      dns = pkgs.python3.withPackages (p: [ p.dnslib ]);
-    } // pkgs.lib.optionalAttrs (!renewTicket) { inherit provider browser; reports = ./provider-reports.sql; });
+    environment.etc."handoff-tools".source = handoffTools;
     networking.hosts."127.0.0.2" = [ "ns2.hosting.test" "api.cloudflare.com" ];
     networking.nameservers = [ "127.0.0.1" ];
     networking.dhcpcd.extraConfig = "nohook resolv.conf";
@@ -427,7 +448,7 @@ pkgs.testers.runNixOSTest {
     def as_provider(command):
         # The fixture also exercises credential renewal through psql.
         key = "${builtins.hashString "sha256" "hostenv.gitlab.credentials/fixture"}"
-        return f"sudo -H -u provider -- env PGOPTIONS=-chostenv.credential_key={key} bash -lc {shlex.quote(command)}"
+        return f"sudo -H -u provider -- env PGOPTIONS='-chostenv.credential_key={key} -csearch_path=fixture,public,local,deployment,repository,identity,handoff' bash -lc {shlex.quote(command)}"
 
     source.succeed("""
       openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=source \
@@ -466,20 +487,9 @@ pkgs.testers.runNixOSTest {
     source.succeed("systemctl --user --machine=provider@.host start provider-web.service provider-proxy.service")
     source.wait_until_succeeds("curl --fail --silent http://source:8080/ui/login")
     source.succeed(as_provider("""
-      psql -h /run/postgresql -v ON_ERROR_STOP=1 <<'SQL'
-      INSERT INTO users (gitlab_host, gitlab_user_id, username, name, role)
-      VALUES ('source', 1, 'admin', 'Fixture Admin', 'admin');
-      INSERT INTO sessions (id, user_id, csrf_token, expires_at) VALUES ('review', 1, 'fixture', now() + interval '1 day');
-      INSERT INTO provider_git_account (provider_url,user_id) VALUES ('${remote}', 1);
-      INSERT INTO gitlab_tokens (user_id, git_host, token, scopes, refresh_token, expires_at, oauth_redirect_uri)
-      VALUES (1, 'source', 'fixture-provider-token', 'api read_repository', 'fixture-refresh-0', now() + interval '1 hour',
-              'https://provider.hosting.test/ui/oauth/gitlab/callback');
-      INSERT INTO repository_permissions (provider_url,consumer,git_host,repo_path,repo_id,connection_id)
-      VALUES ('${remote}', 'fixture__site', 'source', 'example/site', 2, 1);
-      INSERT INTO projects (org, project, git_host, repo_id, repo_url, repo_path, flake_input, webhook_address)
-      VALUES ('fixture', 'site', 'source', 2, 'https://source/example/site.git', 'example/site', 'fixture__site', '${webhook}');
-      INSERT INTO webhooks (project_id, secret, webhook_url) VALUES (1, 'fixture-webhook', 'https://${oldHostname}/webhook/${webhook}');
-    SQL
+      set -eu
+      ${fixture} setup ${webhook} https://${oldHostname}/webhook/${webhook}
+      psql -h /run/postgresql -v ON_ERROR_STOP=1 -f ${../../packages/provider/service/test/service-fixture.sql}
     """))
 
     # Compare one set of offers with all three consoles. Opening the review
@@ -526,7 +536,11 @@ pkgs.testers.runNixOSTest {
     deliver("source", 202, "initial-push")
     source.succeed(as_provider("""
       psql -h /run/postgresql -v ON_ERROR_STOP=1 <<'SQL'
-      UPDATE webhook_events SET waiting_for_host_key = TRUE, ssh_hold_id=deployment.wait_for_keys(id,generation,ssh_hold_id,'[["${destinationNode}","shipper@destination",[]]]');
+      INSERT INTO deployment.holds(provider_id,operation_id,reason)
+        SELECT provider_id,operation_id,'ssh' FROM deployment.next_deliveries WHERE queue_number IS NOT NULL RETURNING id AS hold \\gset
+      INSERT INTO deployment.waiting_connections(provider_id,hold_id,position,server_name,destination)
+        SELECT provider_id,:'hold',1,'${destinationNode}','shipper@destination' FROM repository.configuration;
+      UPDATE webhook_events SET waiting_for_host_key=true,ssh_hold_id=:'hold';
     SQL
     """))
     # A rollback can leave the selected number below the newest publication.
@@ -616,6 +630,16 @@ pkgs.testers.runNixOSTest {
     assert status != 0 and "unexpected provider files" in detail and prepared.split("/")[-1] in detail, detail
     assert selection(source) == f"provider-plan-{selected}-link" and retained(source) == paths
     source.succeed(as_provider(f"mv ~/original-inputs {review}/inputs"))
+    ${pkgs.lib.optionalString renewTicket ''
+    # No numbered link or open preparation protects this request.
+    waiting = source.succeed(as_provider("""
+      set -eu
+      cp -r ~/generation ~/waiting
+      echo waiting > ~/waiting/notes
+      nix store add-path --name hostenv-provider ~/waiting
+    """)).strip()
+    source.succeed(as_provider(f"${fixture} waiting {base} {waiting}"))
+    ''}
     ticket = "${stateDir}/fixture-source-ticket.json"
     source.succeed(as_provider(f"umask 077; hostenv-provider-handoff --begin-handoff {base} {reviewed} --deadline-seconds 4 > {ticket}"))
     expired = source.succeed(as_provider(f"jq -er .handoff {ticket}")).strip()
@@ -629,6 +653,13 @@ pkgs.testers.runNixOSTest {
     # A profile expression can fail even though all server names evaluate.
     temporary = "${home}/repo/.hostenv-provider/handoff-temporary"
     source.succeed(as_provider(f'test -z "$(find {temporary} -type l -print -quit)"'))
+    ${pkgs.lib.optionalString renewTicket ''
+    source.succeed("nix-store --gc")
+    pending_root = "${home}/repo/.hostenv-provider/handoff/" + waiting.split("/")[-1]
+    assert source.succeed(as_provider(f"readlink -e {pending_root}")).strip() == waiting
+    source.succeed(as_provider(f'nix-store --verify-path {waiting} && test -z "$(find {temporary} -type l -print -quit)"'))
+    assert retained(source) == paths and selection(source) == "provider-plan-13-link"
+    ''}
     broken = source.succeed(as_provider(f"""
       set -eu
       cp -r ~/generation ~/broken
@@ -666,11 +697,7 @@ pkgs.testers.runNixOSTest {
     device = destination.succeed("cat /run/device").strip()
     source.succeed(f"admin-client --unix-socket ${runtime}/provider.sock --fail --cookie hostenv_session=review --data 'csrf=fixture&action=allow' http://localhost/ui/workstations?device={device}")
     source.succeed(as_provider(f"""
-      psql -h /run/postgresql -v ON_ERROR_STOP=1 <<'SQL'
-      SELECT deployment.submit('earlier-result',1,'${remote}','main','{base}','{{"tag":"Prepare"}}',NULL);
-      SELECT deployment.prepare('earlier-result',$review$ {original_inputs} $review$::jsonb);
-      UPDATE provider_request SET success=true,result='Confirmed before the move.' WHERE id='earlier-result';
-    SQL
+      ${fixture} prepare {base} {inputs}
     """))
     assert prepared.split("/")[-1] in destination.succeed(cli + "status")
     pinned = paths[0]
@@ -680,7 +707,7 @@ pkgs.testers.runNixOSTest {
     destination.wait_until_succeeds("grep -q '^Request ' /run/client.log")
     request = destination.succeed("awk '/^Request / {print $2}' /run/client.log").strip()
     source.wait_until_succeeds(as_provider(f"""psql -h /run/postgresql -Atc "SELECT id FROM provider_request WHERE id='{request}' AND success IS NULL" | grep -Fx {request}"""))
-    source.succeed(as_provider(f"""psql -h /run/postgresql -c "INSERT INTO provider_request_output (request,message) VALUES ('{request}','Saved on the source')" """))
+    source.succeed(as_provider(f"""${fixture} message {request} 'Saved on the source' """))
     destination.wait_until_succeeds("grep -q 'Saved on the source' /run/client.log")
     destination.succeed(f"systemd-run --unit=browser-follow ${browser} https://${oldHostname} {request} {prepared.split('/')[-1]}")
     def wait_client(file):
@@ -699,6 +726,9 @@ pkgs.testers.runNixOSTest {
         raise
     source.succeed("systemctl --user --machine=provider@.host kill --signal=KILL provider-worker.service")
     shop.succeed("touch /run/interrupt-shop")
+    source.succeed(as_provider(f"""psql -h /run/postgresql -Atc "SELECT g.store_path,s.generation_number FROM deployment.client_requests c
+      JOIN deployment.publications p USING(provider_id,operation_id) JOIN deployment.selections s ON s.publication_id=p.id
+      JOIN deployment.generations g ON g.id=p.generation_id WHERE c.public_request_id='{request}' AND p.confirmed_at IS NOT NULL" | grep -Fx '{pinned}|{selected}'"""))
     source.succeed(as_provider(f"""psql -h /run/postgresql -Atc "SELECT count(*) FROM deployment.deployment_history h
       JOIN deployment.requirements r ON r.target_id=h.target_id LEFT JOIN deployment.requirement_evidence e ON e.requirement_id=r.id
       WHERE h.public_request_id='{request}' AND h.profile_name='storefront' AND r.requirement_type='dns' AND e.event_id IS NULL" | grep -Fx 1"""))
@@ -707,24 +737,7 @@ pkgs.testers.runNixOSTest {
     ${pkgs.lib.optionalString renewTicket ''
     # Keep a previous request and its migration receipt with the move.
     source.succeed(as_provider(f"""
-      psql -h /run/postgresql -v ON_ERROR_STOP=1 <<'SQL'
-      SELECT deployment.submit('waiting-on-12',1,'${remote}','main','{base}',
-        jsonb_build_object('tag','Deploy','contents',jsonb_build_array('{paths[1].split("/")[-1]}'::text,jsonb_build_object('tag','Server','contents','source'))),
-        '{paths[1]}');
-      SELECT deployment.submit('previous-migration',1,'${remote}','main','{base}',
-        '{{"tag":"Deploy","contents":[null,{{"tag":"Fleet"}}]}}',NULL);
-      INSERT INTO deployment.attempts(provider_id,operation_id,installation_id,attempt_number)
-        SELECT a.provider_id,r.operation_id,a.installation_id,1 FROM local.authority a, provider_request r WHERE r.id='previous-migration';
-      INSERT INTO deployment.attempt_inputs(provider_id,attempt_id,revision_id)
-        SELECT provider_id,id,repository.provider_revision('{base}') FROM deployment.attempts WHERE finished_at IS NULL;
-      SELECT deployment.progress_event(id,jsonb_build_object('tag','DeploymentPlanned','contents',
-        jsonb_build_array('{paths[1]}'::text,null,jsonb_build_array(jsonb_build_object('serverName','${destinationNode}','profileName','retired')))),
-        '["/nix/store/retired"]',NULL) FROM provider_attempt WHERE request_id='previous-migration';
-      SELECT deployment.progress_event(id,jsonb_build_object('tag','MigrationAccepted','contents',
-          jsonb_build_array(jsonb_build_object('serverName','${destinationNode}','profileName','retired'),'source')),NULL,NULL)
-        FROM provider_attempt WHERE request_id='previous-migration';
-      UPDATE provider_request SET success=false,result='Migration interrupted' WHERE id='previous-migration';
-    SQL
+      ${fixture} migration {base} {paths[1]} ${destinationNode}
     """))
     marker = "/var/lib/hostenv/provider/migration-handoffs/2100"
     destination.succeed(f"mkdir -p $(dirname {marker}); echo accepted source > {marker}")
@@ -771,6 +784,9 @@ pkgs.testers.runNixOSTest {
     ''}
     source.succeed(stage)
     destination.succeed("nix-store --gc")
+    ${pkgs.lib.optionalString renewTicket ''
+    assert destination.succeed(as_provider(f"readlink -e {pending_root}")).strip() == waiting
+    ''}
     assert retained(destination) == paths
     assert selection(destination) == selection(source)
     assert destination.succeed(as_provider(f"readlink -e {review}/inputs")).strip() == inputs
@@ -784,14 +800,27 @@ pkgs.testers.runNixOSTest {
     destination.wait_until_succeeds(f"test \"$(sudo -H -u provider git -C ${home}/repo rev-parse HEAD)\" = {reviewed}")
     deliver("destination", 503)
     ${pkgs.lib.optionalString renewTicket ''
-    destination.succeed(as_provider(f"""psql -h /run/postgresql -Atc "SELECT task->'contents'->>0 FROM provider_request WHERE id='waiting-on-12'" | grep -Fx {paths[1].split("/")[-1]}"""))
+    destination.succeed(as_provider(f"""psql -h /run/postgresql -Atc "SELECT requested_generation_name FROM deployment.client_requests WHERE public_request_id='waiting-on-12'" | grep -Fx {paths[1].split("/")[-1]}"""))
     destination.succeed(f"mv {marker} /run/saved-marker")
     result, detail = destination.execute(as_provider("hostenv-provider-handoff --take-over-handoff ${runtime}/hostenv-provider-handoff.json") + " 2>&1")
     assert result != 0 and "migration of retired from source to ${destinationNode}" in detail, detail
     source.succeed(as_provider("psql -h /run/postgresql -Atc 'SELECT phase FROM provider_handoff_source' | grep -Fx preparing"))
     destination.succeed(f"mv /run/saved-marker {marker}")
     ''}
-    source.succeed(as_provider("psql -h /run/postgresql -c 'UPDATE gitlab_tokens SET expires_at = now()'"))
+    # A change to the required SSH approval must not pass readiness.
+    destination.succeed(as_provider("""psql -h /run/postgresql -v ON_ERROR_STOP=1 -c "UPDATE deployment.waiting_connections SET destination='shipper@wrong' WHERE destination='shipper@destination'" """))
+    status, detail = destination.execute(as_provider(f"hostenv-provider-handoff --check-handoff-destination {handoff} {reviewed}") + " 2>&1")
+    assert status != 0 and "deployment.waiting_connections key" in detail, detail
+    source.succeed(as_provider("psql -h /run/postgresql -Atc 'SELECT phase FROM provider_handoff_source' | grep -Fx preparing"))
+    destination.succeed(as_provider("""psql -h /run/postgresql -v ON_ERROR_STOP=1 -c "UPDATE deployment.waiting_connections SET destination='shipper@destination' WHERE destination='shipper@wrong'" """))
+    # Simulate expiry without introducing a discrepancy in the sealed copy.
+    source.succeed(as_provider("""
+      psql -h /run/postgresql -v ON_ERROR_STOP=1 -1 <<'SQL'
+      UPDATE identity.credentials SET expires_at=now();
+      UPDATE handoff.copy_rows c SET row_digest=i.row_digest FROM handoff.inventory() i
+        WHERE c.relation_name='identity.credentials' AND c.relation_name=i.relation_name AND c.key_digest=i.key_digest;
+    SQL
+    """))
     assert source.succeed("git --git-dir=/root/provider-origin rev-parse main").strip() == tip
     publish = as_provider(
         f"jq -er .token {ticket} | hostenv-provider-handoff --publish-handoff {handoff} {reviewed} ${destinationNode}"
@@ -848,17 +877,22 @@ pkgs.testers.runNixOSTest {
     assert destination.succeed(as_provider(f"readlink -e {review}/inputs")).strip() == inputs
     assert destination.succeed(as_provider(f"readlink -e {profile}")).strip() == move_path
     assert selection(source) == f"provider-plan-{selected}-link"
-    destination.succeed(as_provider("psql -h /run/postgresql -Atc 'SELECT consumer, repo_path, repo_id, connection_id FROM repository_permissions' | grep -Fx 'fixture__site|example/site|2|1'"))
-    destination.succeed(as_provider("psql -h /run/postgresql -Atc 'SELECT refresh_token FROM gitlab_tokens ORDER BY id DESC LIMIT 1' | grep -Fx fixture-refresh-1"))
-    destination.succeed(as_provider("psql -h /run/postgresql -c 'UPDATE gitlab_tokens SET expires_at = now()'"))
+    destination.succeed(as_provider("psql -h /run/postgresql -Atc 'SELECT consumer, repo_path, repo_id, connection_id FROM repository.active_reads' | grep -Fx 'fixture__site|example/site|2|1'"))
+    destination.succeed(as_provider("psql -h /run/postgresql -Atc 'SELECT refresh_token FROM gitlab_tokens WHERE project_id IS NULL ORDER BY id DESC LIMIT 1' | grep -Fx fixture-refresh-1"))
+    destination.succeed(as_provider("psql -h /run/postgresql -c 'UPDATE identity.credentials SET expires_at = now()'"))
     destination.wait_until_succeeds("curl --fail --silent http://destination:8080/ui/login")
     deliver("destination", 202, "new-owner")
     ${pkgs.lib.optionalString (!renewTicket) ''
-    destination.succeed(as_provider(f"""psql -h /run/postgresql -c "INSERT INTO provider_request_output (request,message) VALUES ('{request}','Resumed at the destination')" """))
+    destination.succeed(as_provider(f"""${fixture} message {request} 'Resumed at the destination' """))
     destination.succeed("systemctl stop old-endpoint.service")
     expose("new-endpoint","127.0.0.1")
+    destination.succeed("touch /run/new-endpoint-ready")
     wait_client("browser-reconnected")
-    destination.wait_until_succeeds("grep -q 'Resumed at the destination' /run/client.log")
+    try:
+        destination.wait_until_succeeds("grep -q 'Resumed at the destination' /run/client.log", timeout=timedelta(seconds=60))
+    except Exception:
+        print(destination.succeed("journalctl --no-pager -u cli-follow | tail -20; cat /run/client.log"))
+        raise
     assert destination.succeed("grep -c 'Saved on the source' /run/client.log").strip() == "1"
     report = destination.succeed(cli + "status")
     for detail in [request, "earlier-result", prepared.split("/")[-1], "destination.east is responsible for deployments", "waiting for SSH host key approval"]:
@@ -872,7 +906,7 @@ pkgs.testers.runNixOSTest {
         f"jq -er .token {ticket} | hostenv-provider-handoff --drain-handoff {handoff} {reviewed} ${destinationNode}"
     )
     source.fail(drain)
-    source.succeed(as_provider("psql -h /run/postgresql -Atc 'SELECT count(*) FROM provider_delivery_buffer' | grep -Fx 1"))
+    source.succeed(as_provider("psql -h /run/postgresql -Atc 'SELECT count(*) FROM local.forwarding_queue WHERE acknowledged_at IS NULL' | grep -Fx 1"))
     destination.succeed(as_provider("psql -h /run/postgresql -Atc 'SELECT count(*) FROM provider_forwarded_delivery' | grep -Fx 1"))
     source.succeed(drain)
     source.succeed("getent passwd provider")
@@ -969,7 +1003,7 @@ pkgs.testers.runNixOSTest {
     assert "Hostenv can connect to ${destinationNode}." in page, page
     assert 'name="action" value="retry"' in page, page
     destination.succeed(review + " --data 'csrf=fixture&action=retry'")
-    destination.succeed(as_provider("psql -h /run/postgresql -Atc 'SELECT NOT waiting_for_host_key AND pending_ssh IS NULL AND generation = 4 FROM webhook_events' | grep -Fx t"))
+    destination.succeed(as_provider("psql -h /run/postgresql -Atc 'SELECT NOT waiting_for_host_key AND ssh_hold_id IS NULL AND generation = 4 FROM webhook_events' | grep -Fx t"))
     ${pkgs.lib.optionalString (!renewTicket) ''
     # Keep the browser subscribed across a failed check, two inspections
     # and a DNS retry. Compare each complete status row with the CLI.
@@ -982,6 +1016,7 @@ pkgs.testers.runNixOSTest {
             raise
     observed("reports-loading")
     def release(stage, configured, confirmed, failure="", observed_server="reachable", installed="installed"):
+        destination.succeed(as_provider(f"${fixture} report {stage} {reviewed} {configured}"))
         query = f"psql -h /run/postgresql -XqAt -v stage={stage} -v revision={reviewed} -v generation={configured} -f ${./provider-reports.sql}"
         row = destination.succeed(as_provider(query)).strip()
         assert row == "|".join([configured,confirmed,failure,observed_server,installed]), row

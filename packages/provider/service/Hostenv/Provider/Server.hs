@@ -32,8 +32,7 @@ import System.IO (stderr)
 import qualified System.Posix.Signals as Signals
 
 import Hostenv.Provider.Config (AppConfig(..), ProviderRepository)
-import Hostenv.Provider.DB (WebhookIntake(..), lockWebhookIntake, withDb)
-import Database.PostgreSQL.Simple (withTransaction)
+import Hostenv.Provider.Storage (readyForDeliveries)
 import Hostenv.Provider.HostKeys (ensureDeploymentIdentity, newMonitor, monitorAccess)
 import Hostenv.Provider.RepositoryAccess (retryMigration)
 import Hostenv.Provider.Util (serviceFailure, trySynchronous)
@@ -175,8 +174,8 @@ app feed routes cfg active preparingMove deploymentKey setup request respond =
     "api":_ | AccessSetup monitor _ _ <- deploymentKey -> API.hosted feed routes cfg monitor request respond
     _ | requestMethod request == methodGet, "/" <> Data.Text.intercalate "/" (pathInfo request) == uiPath cfg "/session" -> API.session cfg active request respond
     ["hostenv-handoff-ready"] | requestMethod request == methodGet -> do
-      intake <- if active then withDb cfg (\conn -> withTransaction conn (lockWebhookIntake conn)) else pure Nothing
-      respond $ responseLBS (case intake of Just QueueDeliveries -> status204; _ -> status503) [] ""
+      ready <- if active then readyForDeliveries cfg else pure False
+      respond $ responseLBS (if ready then status204 else status503) [] ""
     ["webhook", address]
       | address /= "" && requestMethod request == methodPost ->
           if active
